@@ -18,6 +18,24 @@ _Avoid_: First mate, orchestrator agent, assistant
 An autonomous agent dispatched by the Mind to carry out one Task in its own working copy.
 _Avoid_: Crewmate, worker agent, subagent
 
+### Model roles
+
+**Model role**:
+A named slot that resolves to one provider, model, and thinking level for the Mind, Drones, Special Circumstances, or Sub-Mind.
+_Avoid_: Tier, routing policy
+
+**Special Circumstances**:
+The role of a Drone explicitly dispatched to review another Drone's work; it runs on a model from a provider different from the reviewed work.
+_Avoid_: Reviewer, auditor, reviewer model
+
+**Sub-Mind**:
+A bounded one-shot model role that answers one closed-set typed question for the Hub without holding a Session or tools.
+_Avoid_: Decision model, classifier, judge
+
+**Cut-off**:
+A typed provider failure that pauses the affected Session until it is retried, switched, or resolved by the Citizen's action.
+_Avoid_: Error, crash, quota limit
+
 ### Places and surfaces
 
 **Hub**:
