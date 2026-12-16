@@ -72,6 +72,22 @@ _Avoid_: Job, ticket, issue
 A durable item addressed to the Citizen: a decision when it carries actions, or a note when it does not; threads, revisions, and read or answered state attach to it.
 _Avoid_: Message, notification, prompt
 
+**Card revision**:
+One immutable version of a Card's content; updating an open Card creates a new revision, and an answered or withdrawn Card keeps the revision it closed with.
+_Avoid_: Card edit, version
+
+**Card thread**:
+The ordered replies attached to a Card; a reply carries words between the Citizen and the Card's author and never decides the Card.
+_Avoid_: Card chat, comments
+
+**Evidence**:
+The account a result Card carries of what changed, what was verified, the risk, what was not done, before and after pictures, and checks.
+_Avoid_: Report, summary
+
+**Activity**:
+The plain-language view over Events showing what happened in the Record, separate from a Card's own thread.
+_Avoid_: Feed, log
+
 **Session**:
 One agent's ongoing OMP conversation on the Hub, belonging to the Mind or one Drone; its raw transcript lives outside the Record.
 _Avoid_: Chat, thread, conversation
