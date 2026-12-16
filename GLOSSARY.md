@@ -36,6 +36,44 @@ _Avoid_: Proxy, push server
 Any other surface that reads and controls the Hub without keeping a record of its own.
 _Avoid_: Client, mirror, replica
 
+### Work and record
+
+**Record**:
+The Hub's authoritative durable state of Projects, Tasks, Drones, Cards, Sessions, Events, Artifacts, Settings, and Devices.
+_Avoid_: Database, store
+
+**Project**:
+A named scope holding one or more repositories, delivery settings, and Tasks; the personal workspace is a locked Project kind.
+_Avoid_: Workspace, folder
+
+**Task**:
+A durable record of one piece of work in a Project, carrying a key, status, links, and timeline; when linked to Curved it mirrors one Curved issue's identity.
+_Avoid_: Job, ticket, issue
+
+**Card**:
+A durable item addressed to the Citizen: a decision when it carries actions, or a note when it does not; threads, revisions, and read or answered state attach to it.
+_Avoid_: Message, notification, prompt
+
+**Session**:
+One agent's ongoing OMP conversation on the Hub, belonging to the Mind or one Drone; its raw transcript lives outside the Record.
+_Avoid_: Chat, thread, conversation
+
+**Event**:
+An immutable typed fact recording something that happened in the Record; Task timelines and Activity are views over Events.
+_Avoid_: Log line, message, activity item
+
+**Timeline**:
+The ordered history of Events for one Task or other entity.
+_Avoid_: History, log, feed
+
+**Artifact**:
+A durable file produced or attached as evidence, such as an image, report, or check log.
+_Avoid_: Attachment, blob, file
+
+**Device**:
+A paired Neural Lace phone trusted by the Hub to act as a View; browser Views are not Devices.
+_Avoid_: Client, phone, paired client
+
 ### Guidance and delivery
 
 **Standing direction**:
