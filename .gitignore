@@ -1,2 +1,8 @@
 # codegraph index
 .codegraph/
+
+# build outputs and dependencies
+target/
+desktop/ui/node_modules/
+ios/.build/
+.swiftpm/

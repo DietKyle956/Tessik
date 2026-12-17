@@ -102,17 +102,22 @@ TES-<n>-<slug>        one branch per Curved issue
 - Coding standards live in `CODING_STANDARDS.md`; it distills the ADRs into
   reviewable rules for contributors and the code-review Standards axis, and the
   ADRs remain authoritative.
-- The current repository is documentation and specs. `./scripts/init.sh` is the
-  baseline entry point; its Rust workspace commands activate when the workspace
-  lands through TES-22 (`docs/adr/0001-workspace-and-process-architecture.md`).
-- When the Rust workspace exists: format with `cargo fmt --all`; lint with
+- The Rust workspace exists in `crates/` and `xtask/` (see
+  `docs/architecture/workspace.md` and
+  `docs/adr/0001-workspace-and-process-architecture.md`). Format with
+  `cargo fmt --all`; lint with
   `cargo clippy --workspace --all-targets -- -D warnings`; test with
-  `cargo test --workspace --all-targets`; toolchains are pinned with mise and
-  TypeScript tooling uses Bun only.
+  `cargo test --workspace --all-targets`; check generated artifacts with
+  `cargo xtask check-gen` and regenerate them with `cargo xtask gen`.
+- `./scripts/init.sh` is the baseline entry point and runs dependency install
+  (`mise install`), formatting, linting, cargo tests, `cargo xtask check-gen`,
+  Bun tests for `desktop/ui`, Swift package tests under `ios`, and the
+  workspace build. Toolchains are pinned in `.mise.toml`; TypeScript tooling
+  uses Bun only; Swift tests run with `swift test --package-path ios`.
 - Wire types live only in `tessik-contract` and are generated into
   `desktop/ui/src/contract/generated.ts` and
-  `ios/Sources/TessikContract/Generated.swift` by `xtask gen`. Never
-  hand-edit generated files; `xtask check-gen` fails on drift.
+  `ios/Sources/TessikContract/Generated.swift` by `cargo xtask gen`. Never
+  hand-edit generated files; `cargo xtask check-gen` fails on drift.
 - Container tests carry `#[ignore = "requires container runtime"]` and the
   `container_` name prefix; the ordinary test run skips them and CI runs them
   explicitly.
