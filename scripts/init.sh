@@ -5,9 +5,9 @@
 set -euo pipefail
 
 PROJECT_NAME="tessik"
-INSTALL_CMD="true"
-CHECK_CMD="true"
-BUILD_CMD="true"
+INSTALL_CMD="mise install"
+CHECK_CMD='cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --all-targets && cargo xtask check-gen && (cd desktop/ui && bun test) && swift test --package-path ios'
+BUILD_CMD="cargo build --workspace --all-targets"
 START_CMD="true"
 
 BASH_BIN="${BASH:-bash}"
