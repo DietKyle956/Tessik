@@ -1,0 +1,37 @@
+name: Promote working to main
+
+# Every push to `working` (a merged feature PR) opens the `working` -> `main`
+# promotion PR. Merging that PR is the human gate.
+#
+# Pushes made by GITHUB_TOKEN do not trigger workflows, so auto-merge.yml calls
+# scripts/open-promotion-pr.sh directly after a bot merge. workflow_dispatch is
+# the manual retry path.
+
+on:
+  push:
+    branches: [working]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: promote-working
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Open promotion PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Open or refresh the working -> main PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: ./scripts/open-promotion-pr.sh main working
