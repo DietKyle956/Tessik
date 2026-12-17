@@ -76,6 +76,14 @@ _Avoid_: Database, store
 A named scope holding one or more repositories, delivery settings, and Tasks; the personal workspace is a locked Project kind.
 _Avoid_: Workspace, folder
 
+**Project key**:
+The immutable uppercase identifier a Project uses as the prefix for standalone Task keys.
+_Avoid_: Short code, slug
+
+**Repository**:
+A git repository belonging to one Project, either local-only or backed by a GitHub remote.
+_Avoid_: Repo, checkout
+
 **Task**:
 A durable record of one piece of work in a Project, carrying a key, status, links, and timeline; when linked to Curved it mirrors one Curved issue's identity.
 _Avoid_: Job, ticket, issue
@@ -150,6 +158,30 @@ _Avoid_: Standing instruction, policy
 The Project repository branch, default `working`, from which a Drone's branch is cut and into which work integrates.
 _Avoid_: Target branch, base branch
 
+**Release branch**:
+The Project repository branch, default `main`, that receives promotion merges and triggers deployment.
+_Avoid_: Production branch, target branch
+
 **Autonomy level**:
 A Project- or Task-scoped delivery grant — `ask`, `local-merge`, or `open-pr` — that decides which merges and promotions wait for a Citizen Card.
 _Avoid_: Trust level, auto mode
+
+**Delivery**:
+The post-settlement flow that integrates an accepted Drone branch into its integration branch and, when enabled, promotes it to the release branch.
+_Avoid_: Ship, rollout, deploy
+
+**Promotion**:
+The integration of a repository's integration branch into its release branch.
+_Avoid_: Release, deploy
+
+**Check fact**:
+A typed, host-recorded result of one local command or forge check at one commit.
+_Avoid_: Test result, check status
+
+**Risky change**:
+A change touching configured sensitive paths that requires explicit Citizen consent before every merge.
+_Avoid_: Dangerous diff, high-risk change
+
+**Project file**:
+A repository file read from the release branch's git objects that may narrow Project policy or supply guidance, never grant authority.
+_Avoid_: Config override, policy grant
