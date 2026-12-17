@@ -1,0 +1,44 @@
+name: CI
+
+# Required check on every pull request into main and every push to main.
+# Keep this file in step with AGENTS.md and scripts/init.sh.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Baseline
+        run: ./scripts/init.sh --no-install
+      - name: Clean-state gate
+        run: ./scripts/clean-state.sh
+      - name: Lint Markdown
+        run: npx --yes markdownlint-cli2@0.18.1 "**/*.md" "#node_modules"
+      - name: Lint shell scripts
+        run: |
+          docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 \
+            scripts/init.sh scripts/clean-state.sh scripts/check-main-merge.sh
+          docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 -s sh \
+            .githooks/pre-push
+      - name: Lint workflows
+        run: docker run --rm -v "$PWD:/mnt" -w /mnt rhysd/actionlint:1.7.7
+      - name: Scan for secrets
+        run: docker run --rm -v "$PWD:/mnt" zricethezav/gitleaks:v8.24.3 detect --source /mnt --redact --exit-code 1

@@ -1,0 +1,12 @@
+{
+  // Decision records and the product brief use long table rows and paragraphs.
+  // Keep structural rules; drop spacing/wrap style rules that would churn
+  // records without adding signal.
+  "config": {
+    "MD013": false,
+    "MD022": false,
+    "MD031": false,
+    "MD032": false,
+    "MD040": false
+  }
+}
