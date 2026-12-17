@@ -154,6 +154,22 @@ _Avoid_: Client, phone, paired client
 A rule the Citizen states explicitly to guide future work; recorded with its source, scoped to every Task or one Project, and revocable.
 _Avoid_: Standing instruction, policy
 
+**Contingency**:
+A bundled or citizen-provided folder of standing guidance that the Mind reads on demand and Drones draw selected sections from.
+_Avoid_: Runbook, playbook
+
+**Contingency section**:
+A named piece of a Contingency selected into a Drone's prompt by closed typed work facts.
+_Avoid_: Runbook section, prompt fragment
+
+**Skill**:
+A named read-only prose guidance document a Contingency or the Citizen supplies, read on demand and never executable.
+_Avoid_: Plugin, extension
+
+**Personal instructions**:
+The Citizen's own home instruction file and personal Skills, read as guidance below Project and Contingency guidance.
+_Avoid_: User instructions, global config
+
 **Integration branch**:
 The Project repository branch, default `working`, from which a Drone's branch is cut and into which work integrates.
 _Avoid_: Target branch, base branch
