@@ -1,13 +1,16 @@
 name: CI
 
-# Required check on every pull request into main and every push to main.
+# Required check on pull requests and pushes for the integration branch
+# `working` and the release branch `main`. Also dispatchable on the integration
+# head after the bot merges a feature PR, because GITHUB_TOKEN suppress pushes.
 # Keep this file in step with AGENTS.md and scripts/init.sh.
 
 on:
   pull_request:
-    branches: [main]
+    branches: [working, main]
   push:
-    branches: [main]
+    branches: [working, main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -35,7 +38,8 @@ jobs:
       - name: Lint shell scripts
         run: |
           docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 \
-            scripts/init.sh scripts/clean-state.sh scripts/check-main-merge.sh
+            scripts/init.sh scripts/clean-state.sh scripts/check-main-merge.sh \
+            scripts/open-promotion-pr.sh
           docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 -s sh \
             .githooks/pre-push
       - name: Lint workflows
