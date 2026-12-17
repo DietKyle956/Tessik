@@ -29,8 +29,10 @@ cat > "$refs_file"
 status=0
 blocked=0
 
-while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
-  [ -n "${remote_ref:-}" ] || continue
+while IFS=' ' read -r local_ref _local_sha remote_ref remote_sha; do
+  if [ -z "${local_ref:-}" ] || [ -z "${remote_ref:-}" ]; then
+    continue
+  fi
   case "$remote_ref" in
     refs/heads/main|refs/heads/master) ;;
     *) continue ;;
@@ -63,7 +65,12 @@ case "$common_dir" in
   /*) ;;
   *) common_dir="$PWD/$common_dir" ;;
 esac
-local_dir="$(cd -- "$common_dir/hooks" 2>/dev/null && pwd -P || true)"
+local_dir=""
+if [ -d "$common_dir/hooks" ]; then
+  if ! local_dir="$(cd -- "$common_dir/hooks" 2>/dev/null && pwd -P)"; then
+    local_dir=""
+  fi
+fi
 local_hook=""
 if [ -n "$local_dir" ] && [ "$local_dir" != "$hook_dir" ] && [ -x "$local_dir/pre-push" ]; then
   local_hook="$local_dir/pre-push"
