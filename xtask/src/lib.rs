@@ -22,6 +22,10 @@ use typeshare_core::parser::{self, ParsedData};
 
 /// Source directory for `tessik-contract`, relative to the repository root.
 pub const CONTRACT_SOURCE_DIR: &str = "crates/tessik-contract/src";
+/// Crate name reported to typeshare for contract sources.
+const CONTRACT_CRATE_NAME: &str = "tessik_contract";
+/// Virtual file name reported to typeshare for contract sources.
+const GENERATED_FILE_STEM: &str = "generated";
 /// Generated TypeScript contract output, relative to the repository root.
 pub const CONTRACT_TS_OUTPUT: &str = "desktop/ui/src/contract/generated.ts";
 /// Generated Swift contract output, relative to the repository root.
@@ -238,8 +242,8 @@ impl Generator for ContractGenerator {
         }
 
         let mut parsed = ParsedData::new(
-            CrateName::from("tessik_contract"),
-            "generated".to_string(),
+            CrateName::from(CONTRACT_CRATE_NAME),
+            GENERATED_FILE_STEM.to_string(),
             false,
         );
         for relative_path in source_files {
@@ -271,8 +275,8 @@ fn parse_contract_file(
     };
     let file_context = ParseFileContext {
         source_code,
-        crate_name: CrateName::from("tessik_contract"),
-        file_name: "generated".to_string(),
+        crate_name: CrateName::from(CONTRACT_CRATE_NAME),
+        file_name: GENERATED_FILE_STEM.to_string(),
         file_path: relative_path.to_path_buf(),
     };
     let parsed = parser::parse(&parse_context, file_context).map_err(|error| Error::Parse {

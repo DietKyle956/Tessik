@@ -94,7 +94,10 @@ artifacts:
   TypeScript and Swift accessors under `desktop/ui/src/generated/` and
   `ios/Sources/TessikDesign/`.
 
-Both are wired into `xtask gen` and `xtask check-gen` with drift checks.
+Neither is implemented yet. When TES-32 and TES-33 land, both will register
+through the `Generator`/`GeneratorRegistry` extension point, and
+`cargo xtask gen` and `cargo xtask check-gen` will pick them up without CLI
+changes.
 
 ## Toolchains and startup
 
