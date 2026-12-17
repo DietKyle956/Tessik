@@ -51,8 +51,12 @@ The Citizen's companion iPhone app; a view of the Hub that carries cards, activi
 _Avoid_: Phone app, mobile client, companion app
 
 **Relay**:
-A self-hosted service that splices sealed connections and holds only sealed envelopes between a Neural Lace and a Hub.
+A self-hosted service that splices sealed connections, holds only sealed envelopes between a Neural Lace and a Hub, and queues authenticated webhook deliveries.
 _Avoid_: Proxy, push server
+
+**Push gateway**:
+The project-operated APNs sender that delivers sealed notification envelopes to Neural Lace and sees only device tokens, grants, ciphertext, sizes, and timing.
+_Avoid_: Push relay, push server
 
 **View**:
 Any other surface that reads and controls the Hub without keeping a record of its own.
