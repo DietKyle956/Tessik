@@ -14,7 +14,7 @@ Tessik V1 models Projects as the policy and repository scope for Tasks, with Hub
 ## Project files and guidance boundary
 
 - Repository project files are `.tessik/project.json` and `.tessik/instructions/*.md`. They are discovered and read as git objects from the **release branch** of the Hub-managed clone, never from a Drone worktree or working branch, and refresh atomically at dispatch and delivery.
-- TES-17 owns project-file paths, schema, source branch, refresh, validation, and the non-authority rule. TES-18 owns runbook storage, guidance selection, precedence, and how project instruction content enters Mind and Drone prompts.
+- TES-17 owns project-file paths, schema, source branch, refresh, validation, and the non-authority rule. TES-18 owns contingency storage, guidance selection, precedence, and how project instruction content enters Mind and Drone prompts.
 - `project.json` may set `checks[]` (name plus command), `github_required_checks[]`, and `risky_paths[]` globs. It may narrow policy but never grant authority: autonomy, branch names, Curved binding, and repository identity stay Hub-owned Project/Repository settings and are not settable from the file.
 - Validation is atomic and fail-closed. A malformed file, unknown field, invalid glob, or invalid check entry blocks dispatch and delivery for that Repository with typed `project_file_invalid`, naming the path and field, rather than silently dropping narrowed checks or risky paths. A valid release-branch snapshot replaces the previous snapshot atomically.
 
