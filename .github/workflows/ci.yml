@@ -41,5 +41,4 @@ jobs:
       - name: Lint workflows
         run: docker run --rm -v "$PWD:/mnt" -w /mnt rhysd/actionlint:1.7.7
       - name: Scan for secrets
-        run: docker run --rm -v "$PWD:/mnt" zricethezav/gitleaks:v8.24.3 \
-          detect --source /mnt --redact --exit-code 1
+        run: docker run --rm -v "$PWD:/mnt" zricethezav/gitleaks:v8.24.3 detect --source /mnt --redact --exit-code 1
