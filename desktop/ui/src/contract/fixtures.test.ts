@@ -69,34 +69,19 @@ describe("contract fixtures", () => {
   });
 
   test("ErrorCode wire values match the contract", () => {
-    const wireValues: Record<ErrorCode, string> = {
-      [ErrorCode.InvalidCommand]: "invalid_command",
-      [ErrorCode.Unauthorized]: "unauthorized",
-      [ErrorCode.Forbidden]: "forbidden",
-      [ErrorCode.NotFound]: "not_found",
-      [ErrorCode.Conflict]: "conflict",
-      [ErrorCode.ProtocolIncompatible]: "protocol_incompatible",
-      [ErrorCode.RateLimited]: "rate_limited",
-      [ErrorCode.Internal]: "internal",
-    };
+    const wireValues: ReadonlyArray<readonly [ErrorCode, string]> = [
+      [ErrorCode.InvalidCommand, "invalid_command"],
+      [ErrorCode.Unauthorized, "unauthorized"],
+      [ErrorCode.Forbidden, "forbidden"],
+      [ErrorCode.NotFound, "not_found"],
+      [ErrorCode.Conflict, "conflict"],
+      [ErrorCode.ProtocolIncompatible, "protocol_incompatible"],
+      [ErrorCode.RateLimited, "rate_limited"],
+      [ErrorCode.Internal, "internal"],
+    ];
 
-    expect(ErrorCode.InvalidCommand).toBe("invalid_command");
-    expect(ErrorCode.Unauthorized).toBe("unauthorized");
-    expect(ErrorCode.Forbidden).toBe("forbidden");
-    expect(ErrorCode.NotFound).toBe("not_found");
-    expect(ErrorCode.Conflict).toBe("conflict");
-    expect(ErrorCode.ProtocolIncompatible).toBe("protocol_incompatible");
-    expect(ErrorCode.RateLimited).toBe("rate_limited");
-    expect(ErrorCode.Internal).toBe("internal");
-    expect(Object.keys(wireValues)).toEqual([
-      "invalid_command",
-      "unauthorized",
-      "forbidden",
-      "not_found",
-      "conflict",
-      "protocol_incompatible",
-      "rate_limited",
-      "internal",
-    ]);
+    for (const [code, wire] of wireValues) {
+      expect(code).toBe(wire);
+    }
   });
 });

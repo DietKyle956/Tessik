@@ -25,9 +25,9 @@ The workspace root `Cargo.toml` lists `crates/*` and `xtask`. It uses edition
 | `tessik-cli` | `crates/tessik-cli` | Command-line View and operator entry point against the Hub contract. | Depends on `tessik-contract`. |
 | `xtask` | `xtask` | Dev and CI tasks: `xtask gen` and `xtask check-gen` for generated contract, token, and message artifacts. | Dev-only; not a runtime dependency of any crate. |
 
-`desktop/src-tauri` is a separate Cargo package (`tessik-desktop`) outside the
-workspace members; it builds the Tauri shell and consumes the workspace crates
-as needed.
+`desktop/src-tauri` is reserved for the Tauri 2 shell Cargo package
+(`tessik-desktop`) when it lands, outside the workspace members, consistent
+with ADR 0009. Only a placeholder exists today.
 
 ## Repository areas
 
@@ -35,9 +35,10 @@ as needed.
 - `desktop/ui`: shared React and TypeScript Desktop UI, Bun-only toolchain
   (`desktop/ui/node_modules/` is ignored), generated contract types, tokens
   CSS, and message accessors under `desktop/ui/src/`.
-- `desktop/src-tauri`: Tauri 2 shell (`tessik-desktop`): sidecar supervision,
-  single-instance behavior, native menus, window state, OS notifications,
-  `hub.json` token read, and narrow window capabilities.
+- `desktop/src-tauri`: placeholder for the Tauri 2 shell (`tessik-desktop`)
+  once it lands: sidecar supervision, single-instance behavior, native menus,
+  window state, OS notifications, `hub.json` token read, and narrow window
+  capabilities.
 - `ios/`: Swift 6 Swift package for Neural Lace, with `NeuralLace`,
   `NeuralLaceKit`, `NeuralLaceNotificationService`, and the generated
   `TessikContract` and `TessikDesign` modules (`ios/.build/` is ignored).

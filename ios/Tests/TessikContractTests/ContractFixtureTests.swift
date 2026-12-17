@@ -3,13 +3,17 @@ import XCTest
 import TessikContract
 
 final class ContractFixtureTests: XCTestCase {
+    /// Repository root resolved from this source file's fixed layout:
+    /// `ios/Tests/TessikContractTests/ContractFixtureTests.swift` is four
+    /// parent levels below the repository root.
+    private static let repoRoot: URL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // ContractFixtureTests.swift -> TessikContractTests
+        .deletingLastPathComponent() // TessikContractTests -> Tests
+        .deletingLastPathComponent() // Tests -> ios
+        .deletingLastPathComponent() // ios -> repository root
+
     private func loadFixture(_ name: String) throws -> String {
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let url = repoRoot
+        let url = Self.repoRoot
             .appendingPathComponent("contract")
             .appendingPathComponent("fixtures")
             .appendingPathComponent(name)

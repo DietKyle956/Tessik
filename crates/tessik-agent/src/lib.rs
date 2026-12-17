@@ -7,8 +7,3 @@
 //! (ADR 0001, 0004).
 //!
 //! Reserved for later specs; this crate intentionally defines no behavior yet.
-
-/// OMP adapter boundary.
-///
-/// Placeholder for the OMP integration owned by TES-24.
-pub mod adapter {}

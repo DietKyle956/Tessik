@@ -7,8 +7,3 @@
 //!
 //! Reserved for connectivity specs; this crate intentionally defines no
 //! behavior yet.
-
-/// Transport primitives: paired TLS, relay tunnel, and phone auth.
-///
-/// Reserved for connectivity specs.
-pub mod transport {}
