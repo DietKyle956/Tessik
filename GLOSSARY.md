@@ -42,6 +42,10 @@ _Avoid_: Error, crash, quota limit
 The computer that holds the one record, the Mind, and every decision; with nothing added it works alone.
 _Avoid_: Server, backend, host
 
+**Desktop**:
+The primary View: the Tauri application on macOS, Linux, and Windows that shows the Hub's Cards, Tasks, Activity, Conversation, and Settings, and supervises a local Hub when one is not already running.
+_Avoid_: Web UI, browser, desktop client
+
 **Neural Lace**:
 The Citizen's companion iPhone app; a view of the Hub that carries cards, activity, and decisions.
 _Avoid_: Phone app, mobile client, companion app
@@ -53,6 +57,10 @@ _Avoid_: Proxy, push server
 **View**:
 Any other surface that reads and controls the Hub without keeping a record of its own.
 _Avoid_: Client, mirror, replica
+
+**Conversation**:
+The secondary Desktop View showing the Mind's message history and quiet status markers without tool calls or raw machinery.
+_Avoid_: Chat, transcript, log
 
 ### Work and record
 
