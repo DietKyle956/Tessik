@@ -127,12 +127,13 @@ TES-<n>-<slug>        one branch per Curved issue
 `./scripts/init.sh` is the full baseline; `./scripts/init.sh --no-install`
 re-runs checks and build offline. `.github/workflows/ci.yml` runs the baseline,
 the clean-state gate, markdown lint, shell lint, workflow lint, and secret
-scanning on pull requests and pushes for `working` and `main`, and can be
-dispatched on the integration head; the required check is `CI`. The
-`Auto-merge to working` workflow merges green feature PRs into `working` and
-opens the promotion PR; `Promote working to main` refreshes the promotion PR on
-pushes to `working`; the `Main guard` workflow verifies every push to `main` is
-a merge commit.
+scanning on pull requests targeting `working` and on pushes to `working`, and
+can be dispatched on the integration head; the required check is `CI`. `main`
+does not run `CI`; release and deployment actions for the `working` -> `main`
+merge will live separately. The `Auto-merge to working` workflow merges green
+feature PRs into `working` and opens the promotion PR; `Promote working to
+main` refreshes the promotion PR on pushes to `working`; the `Main guard`
+workflow verifies every push to `main` is a merge commit.
 
 Before reporting done, run `./scripts/clean-state.sh`. It re-runs the baseline
 and scans for conflict markers, debug leftovers, skipped tests, temporary
