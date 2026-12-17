@@ -1,15 +1,17 @@
 name: CI
 
-# Required check on pull requests and pushes for the integration branch
-# `working` and the release branch `main`. Also dispatchable on the integration
-# head after the bot merges a feature PR, because GITHUB_TOKEN suppress pushes.
+# Required check on pull requests targeting the integration branch `working`
+# and on pushes to `working`. Also dispatchable on the integration head after
+# the bot merges a feature PR, because GITHUB_TOKEN suppresses pushes.
+# The `working` -> `main` promotion is a separate release gate; `main` does
+# not run this workflow.
 # Keep this file in step with AGENTS.md and scripts/init.sh.
 
 on:
   pull_request:
-    branches: [working, main]
+    branches: [working]
   push:
-    branches: [working, main]
+    branches: [working]
   workflow_dispatch:
 
 permissions:
