@@ -111,6 +111,25 @@ flipped without changing the tracker setup if a remote is added.
 is a planning container for several tickets, create it with `--spec` and attach
 tickets with `--parent`.
 
+## When a skill needs the originating spec (code review)
+
+Work issues are children of their spec issue in Curved. For example, `TES-35`
+has parent `TES-22` (a spec, `isSpec: true`), which has parent `TES-21`.
+
+When `/skill:code-review` or another skill needs the spec behind a diff:
+
+1. Find the Curved issue key in commit messages, branch names, or PR text (for
+   example `(TES-35)`).
+2. Run `curved issue show <KEY> --json` and follow `parentKey` upward
+   (fetching each ancestor with `curved issue show`) until reaching an issue
+   where `isSpec` is `true`. The nearest spec ancestor is the originating spec;
+   use its full `description` as the spec to review against.
+3. If there is no spec ancestor (for example standalone housekeeping), report
+   "no spec available" instead of reviewing against an unrelated roadmap
+   issue. If commits reference multiple issues, use their nearest common spec
+   ancestor when one exists.
+4. Spec issues are human-owned; agents only read them (`curved issue show`).
+
 ## When a skill says "fetch the relevant ticket"
 
 `curved issue show <KEY> --json` and work from the issue, timeline, labels,
