@@ -29,38 +29,59 @@ a broken starting state. Never claim a second issue while one is active.
 
 ## Branch And Merge Workflow
 
-`main` is the released history. All work lands through pull requests.
+`main` is the released history. `working` is the integration branch. All work
+lands through pull requests.
 
 The required loop for every task:
 
-1. Branch from up-to-date `main`, never commit directly to `main`:
-   `git switch main && git pull --ff-only && git switch -c TES-<n>-<slug>`.
+1. Branch from `working`, never from `main` and never commit directly to
+   `working`: `git switch working && git pull --ff-only && git switch -c TES-<n>-<slug>`.
    `curved git-branch TES-<n>` uses the same `<KEY>-<slug>` shape.
 2. Do the work, committing in focused steps. Keep `./scripts/init.sh` green.
 3. Push the feature branch: `git push -u origin TES-<n>-<slug>`.
-4. Open the pull request against `main`:
-   `gh pr create --base main --head TES-<n>-<slug>`.
+4. Open the pull request against `working`:
+   `gh pr create --base working --head TES-<n>-<slug>`.
    The PR body MUST be generated with `/skill:pr`. This is not optional.
-5. CI runs on every PR targeting `main` and every push to `main`. Wait for it
-   to be green before merging. Merge with a merge commit:
-   `gh pr merge --merge`.
-6. After the work is complete and CI and the pull request are green, always
+5. CI runs on every PR targeting `working`. The `Auto-merge to working`
+   workflow waits for the required `CI` check, merges the PR with a merge
+   commit, and opens the promotion PR in the same run. Do not merge the
+   feature PR by hand and do not enable auto-merge manually; a new push
+   supersedes the in-flight auto-merge run.
+6. The promotion PR (`working` -> `main`) is the human gate: never merge it,
+   never approve it, never enable auto-merge on it. A human merges it. If the
+   promotion PR is missing after a merge, run
+   `gh workflow run promote.yml --ref working`.
+7. Submit the Curved issue for review with evidence after the promotion PR
+   exists: `curved review TES-<n> "<summary>"`.
+8. After the work is complete and CI and the pull request are green, always
    switch back to `main` and pull the latest:
    `git switch main && git pull --ff-only`.
-7. Submit the Curved issue for review with evidence:
-   `curved review TES-<n> "<summary>"`.
 
 Hard rules:
 
-- Work on an issue branch, never on `main` or `master`.
-- NEVER push to `main`. `.githooks/pre-push` refuses it, and the `Main guard`
-  workflow still checks the result.
-- `main` accepts merge commits only. `scripts/check-main-merge.sh` runs on
-  every push to `main` and fails on a direct or squashed commit. Never squash
-  or rebase a PR into `main`.
+- Repository-level GitHub auto-merge is disabled. The `Auto-merge to working`
+  workflow owns the merge; `gh pr merge --auto` is not the path and will fail.
+- NEVER push to `main`. `.githooks/pre-push` refuses it, and `CI` still checks
+  the result. Only a human merges `working` into `main`.
+- `main` accepts merge commits only. `scripts/check-main-merge.sh` runs on every
+  push to `main` and fails on a direct or squashed commit. Merge the promotion
+  PR with a merge commit.
+- Never squash or rebase the `working` -> `main` PR. Repository settings allow
+  merge commits only, but a `--no-verify` or API push can still break this.
 - Feature branches are deleted after merge. Do not reuse a merged branch name.
+- Work on an issue branch, never on `main`, `master`, or `working`.
 - After work is complete and CI and the PR are green, always switch back to
   `main`. Never leave the repo on a merged or stale feature branch.
+
+```text
+main                  released history, human-approved merges only
+  ^
+  |  promotion PR (human merges)
+working               integration branch, CI-gated
+  ^
+  |  feature PR (auto-merged when CI is green)
+TES-<n>-<slug>        one branch per Curved issue
+```
 
 ## Working Rules
 
@@ -98,8 +119,12 @@ Hard rules:
 `./scripts/init.sh` is the full baseline; `./scripts/init.sh --no-install`
 re-runs checks and build offline. `.github/workflows/ci.yml` runs the baseline,
 the clean-state gate, markdown lint, shell lint, workflow lint, and secret
-scanning on every pull request and push to `main`; the required check is `CI`.
-The `Main guard` workflow verifies every push to `main` is a merge commit.
+scanning on pull requests and pushes for `working` and `main`, and can be
+dispatched on the integration head; the required check is `CI`. The
+`Auto-merge to working` workflow merges green feature PRs into `working` and
+opens the promotion PR; `Promote working to main` refreshes the promotion PR on
+pushes to `working`; the `Main guard` workflow verifies every push to `main` is
+a merge commit.
 
 Before reporting done, run `./scripts/clean-state.sh`. It re-runs the baseline
 and scans for conflict markers, debug leftovers, skipped tests, temporary
@@ -112,7 +137,8 @@ A task is done only when all of the following are true:
 - the target behavior is implemented and the claimed issue is the only one in
   flight
 - `./scripts/init.sh` and `./scripts/clean-state.sh` pass
-- CI is green and the pull request is merged into `main` with a merge commit
+- the feature PR is merged into `working` through CI and auto-merge
+- the `working` -> `main` promotion PR is open for human review
 - the working tree is back on up-to-date `main`
 - evidence is recorded on the Curved issue and the issue is submitted for
   review
@@ -121,10 +147,12 @@ A task is done only when all of the following are true:
 
 1. Record the verified state, open risks, and next step on the Curved issue.
 2. Commit and push any remaining work on the feature branch.
-3. Ensure the pull request is green and merged when the work is complete, then
-   switch back to `main` and pull.
-4. Run `./scripts/clean-state.sh`.
-5. Leave the repo in a state where the next session can run
+3. Ensure the feature PR is open with green required checks; do not merge it by
+   hand and do not enable auto-merge manually, and confirm the promotion PR
+   exists once `working` has moved.
+4. Switch back to `main` and pull the latest.
+5. Run `./scripts/clean-state.sh`.
+6. Leave the repo in a state where the next session can run
    `./scripts/init.sh` immediately.
 
 ## Agent skills
