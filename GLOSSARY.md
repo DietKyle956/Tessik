@@ -92,6 +92,10 @@ _Avoid_: Feed, log
 One agent's ongoing OMP conversation on the Hub, belonging to the Mind or one Drone; its raw transcript lives outside the Record.
 _Avoid_: Chat, thread, conversation
 
+**Wake**:
+A durable typed message queued in the Hub's inbox for the Mind or a Drone, such as a Drone result or a Card answer, delivered when the recipient is idle and acknowledged only on a clean turn end.
+_Avoid_: Notification, trigger, inbox item
+
 **Event**:
 An immutable typed fact recording something that happened in the Record; Task timelines and Activity are views over Events.
 _Avoid_: Log line, message, activity item
