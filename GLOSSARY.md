@@ -68,6 +68,22 @@ _Avoid_: Workspace, folder
 A durable record of one piece of work in a Project, carrying a key, status, links, and timeline; when linked to Curved it mirrors one Curved issue's identity.
 _Avoid_: Job, ticket, issue
 
+**Task link**:
+A typed relation between two Tasks; only a `blocks` link gates readiness, while the others record context and replacement.
+_Avoid_: Dependency, edge, relation
+
+**Ready**:
+The derived condition that a Task can be dispatched: open, unblocked, unheld, without an active Drone, and with no refusing Curved link.
+_Avoid_: Available, queued
+
+**Blocked**:
+An open Task that is not Ready, carrying typed reasons for what stops it.
+_Avoid_: Stuck, waiting
+
+**Worktree**:
+The isolated git working copy where one Drone attempts one Task for one Project repository.
+_Avoid_: Workspace, checkout, clone
+
 **Card**:
 A durable item addressed to the Citizen: a decision when it carries actions, or a note when it does not; threads, revisions, and read or answered state attach to it.
 _Avoid_: Message, notification, prompt
@@ -117,6 +133,10 @@ _Avoid_: Client, phone, paired client
 **Standing direction**:
 A rule the Citizen states explicitly to guide future work; recorded with its source, scoped to every Task or one Project, and revocable.
 _Avoid_: Standing instruction, policy
+
+**Integration branch**:
+The Project repository branch, default `working`, from which a Drone's branch is cut and into which work integrates.
+_Avoid_: Target branch, base branch
 
 **Autonomy level**:
 A Project- or Task-scoped delivery grant — `ask`, `local-merge`, or `open-pr` — that decides which merges and promotions wait for a Citizen Card.
