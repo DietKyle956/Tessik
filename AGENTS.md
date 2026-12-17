@@ -16,8 +16,8 @@ Before writing code:
 
 1. Confirm the working directory with `pwd` and the branch with
    `git branch --show-current`.
-2. Read this file, `GLOSSARY.md`, and the ADRs relevant to the area you are
-   touching.
+2. Read this file, `CODING_STANDARDS.md`, `GLOSSARY.md`, and the ADRs relevant
+   to the area you are touching.
 3. Pull the next task from Curved: `curved ready TES`, then
    `curved claim TES`. The claim is exclusive; do not work an unclaimed issue.
 4. Review recent commits with `git log --oneline -5`.
@@ -99,6 +99,9 @@ TES-<n>-<slug>        one branch per Curved issue
 
 - Decisions live in `docs/adr/`; use the vocabulary in `GLOSSARY.md`. Surface
   contradictions with an existing ADR instead of silently overriding it.
+- Coding standards live in `CODING_STANDARDS.md`; it distills the ADRs into
+  reviewable rules for contributors and the code-review Standards axis, and the
+  ADRs remain authoritative.
 - The current repository is documentation and specs. `./scripts/init.sh` is the
   baseline entry point; its Rust workspace commands activate when the workspace
   lands through TES-22 (`docs/adr/0001-workspace-and-process-architecture.md`).
