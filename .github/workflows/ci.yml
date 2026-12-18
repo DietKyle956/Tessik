@@ -9,6 +9,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [working]
   push:
     branches: [working]
@@ -278,3 +279,61 @@ jobs:
               exit 1
             fi
           done
+
+  auto-merge:
+    name: Auto-merge
+    needs: [ci]
+    if: >-
+      success() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge and open the promotion PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          state="$(gh pr view "$PR_URL" --json state --jq .state)"
+          if [ "$state" = "MERGED" ]; then
+            echo "PR is already merged."
+            exit 0
+          fi
+          if [ "$state" != "OPEN" ]; then
+            echo "PR is $state; nothing to merge."
+            exit 0
+          fi
+
+          current_sha="$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)"
+          if [ "$current_sha" != "$EXPECTED_SHA" ]; then
+            echo "PR head moved from $EXPECTED_SHA to $current_sha; a newer run owns this merge."
+            exit 0
+          fi
+
+          gh pr merge "$PR_URL" --merge --match-head-commit "$EXPECTED_SHA"
+          gh workflow run ci.yml --ref working
+          ./scripts/open-promotion-pr.sh main working
+      - name: Delete the merged branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if git ls-remote --exit-code --heads origin "$HEAD_REF" >/dev/null 2>&1; then
+            gh api --method DELETE "repos/$GH_REPO/git/refs/heads/$HEAD_REF"
+          else
+            echo "$HEAD_REF is already deleted."
+          fi

@@ -418,7 +418,7 @@ introduce a second vocabulary.
 - One claimed Curved issue at a time. Work on a feature branch cut from
   `working` named `<KEY>-<slug>`; never commit or push directly to `working` or
   `main`. Feature PRs target `working`, use a PR body generated with
-  `/skill:pr`, and land via the auto-merge workflow as merge commits. The
+  `/skill:pr`, and land via the auto-merge job in CI as merge commits. The
   `working` to `main` promotion PR is human-only: never merge, approve, or
   auto-merge it. Return the working tree to up-to-date `main` after the work is
   complete and green (`AGENTS.md`).

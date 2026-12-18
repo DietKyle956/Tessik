@@ -3,9 +3,9 @@ name: Promote working to main
 # Every push to `working` (a merged feature PR) opens the `working` -> `main`
 # promotion PR. Merging that PR is the human gate.
 #
-# Pushes made by GITHUB_TOKEN do not trigger workflows, so auto-merge.yml calls
-# scripts/open-promotion-pr.sh directly after a bot merge. workflow_dispatch is
-# the manual retry path.
+# Pushes made by GITHUB_TOKEN do not trigger workflows, so the Auto-merge job in
+# ci.yml calls scripts/open-promotion-pr.sh directly after a bot merge.
+# workflow_dispatch is the manual retry path.
 
 on:
   push:

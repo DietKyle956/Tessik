@@ -42,11 +42,11 @@ The required loop for every task:
 4. Open the pull request against `working`:
    `gh pr create --base working --head TES-<n>-<slug>`.
    The PR body MUST be generated with `/skill:pr`. This is not optional.
-5. CI runs on every PR targeting `working`. The `Auto-merge to working`
-   workflow waits for the required `CI` check, merges the PR with a merge
-   commit, and opens the promotion PR in the same run. Do not merge the
-   feature PR by hand and do not enable auto-merge manually; a new push
-   supersedes the in-flight auto-merge run.
+5. CI runs on every PR targeting `working`. The `Auto-merge` job in the `CI`
+   workflow runs only after the required `CI` aggregator passes, merges the
+   PR with a merge commit, and opens the promotion PR in the same run. Do not
+   merge the feature PR by hand and do not enable auto-merge manually; a new
+   push cancels the in-flight CI and auto-merge run.
 6. The promotion PR (`working` -> `main`) is the human gate: never merge it,
    never approve it, never enable auto-merge on it. A human merges it. If the
    promotion PR is missing after a merge, run
@@ -59,8 +59,9 @@ The required loop for every task:
 
 Hard rules:
 
-- Repository-level GitHub auto-merge is disabled. The `Auto-merge to working`
-  workflow owns the merge; `gh pr merge --auto` is not the path and will fail.
+- Repository-level GitHub auto-merge is disabled. The `Auto-merge` job in the
+  `CI` workflow owns the merge; `gh pr merge --auto` is not the path and will
+  fail.
 - NEVER push to `main`. `.githooks/pre-push` refuses it, and `CI` still checks
   the result. Only a human merges `working` into `main`.
 - `main` accepts merge commits only. `scripts/check-main-merge.sh` runs on every
@@ -143,10 +144,10 @@ tools are pinned in `.mise.toml`; GitHub Actions are pinned to full commit
 SHAs and updated by grouped Dependabot PRs. `.github/workflows/scheduled.yml`
 runs weekly Cargo advisory and external documentation link checks. `main` does
 not run `CI`; release and deployment actions for the `working` -> `main` merge
-will live separately. The `Auto-merge to working` workflow merges green feature
-PRs into `working` and opens the promotion PR; `Promote working to main`
-refreshes the promotion PR on pushes to `working`; the `Main guard` workflow
-verifies every push to `main` is a merge commit.
+will live separately. The `Auto-merge` job in `CI` merges green feature PRs
+into `working` and opens the promotion PR; `Promote working to main` refreshes
+the promotion PR on pushes to `working`; the `Main guard` workflow verifies
+every push to `main` is a merge commit.
 
 Before reporting done, run `./scripts/clean-state.sh`. It re-runs the baseline
 and scans for conflict markers, debug leftovers, skipped tests, temporary
