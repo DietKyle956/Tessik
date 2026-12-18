@@ -52,6 +52,397 @@ public struct StreamTopicWire: Codable {
 /// requires a non-empty session entity id.
 public typealias StreamTopic = StreamTopicWire
 
+/// Typed effect dispatched by host chrome when the Citizen chooses an
+/// effect-bearing action.
+/// 
+/// Exactly the four ADR 0005 cut-off recovery effects. Unknown effect kinds
+/// are refused; action ids never carry semantics.
+public enum CardEffect: Codable {
+	case openProviderSettings
+	case retryTurn
+	case useOtherProvider
+	case startNewSession
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case openProviderSettings = "open_provider_settings",
+			retryTurn = "retry_turn",
+			useOtherProvider = "use_other_provider",
+			startNewSession = "start_new_session"
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case type, content
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .type) {
+			switch type {
+			case .openProviderSettings:
+				self = .openProviderSettings
+				return
+			case .retryTurn:
+				self = .retryTurn
+				return
+			case .useOtherProvider:
+				self = .useOtherProvider
+				return
+			case .startNewSession:
+				self = .startNewSession
+				return
+			}
+		}
+		throw DecodingError.typeMismatch(CardEffect.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for CardEffect"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .openProviderSettings:
+			try container.encode(CodingKeys.openProviderSettings, forKey: .type)
+		case .retryTurn:
+			try container.encode(CodingKeys.retryTurn, forKey: .type)
+		case .useOtherProvider:
+			try container.encode(CodingKeys.useOtherProvider, forKey: .type)
+		case .startNewSession:
+			try container.encode(CodingKeys.startNewSession, forKey: .type)
+		}
+	}
+}
+
+/// One typed action on a decision Card.
+public struct CardAction: Codable {
+	public let id: String
+	public let label: String
+	public let `default`: Bool?
+	public let danger: Bool?
+	public let declines: Bool?
+	public let effect: CardEffect?
+
+	public init(id: String, label: String, default: Bool?, danger: Bool?, declines: Bool?, effect: CardEffect?) {
+		self.id = id
+		self.label = label
+		self.default = `default`
+		self.danger = danger
+		self.declines = declines
+		self.effect = effect
+	}
+}
+
+/// Author of a Card. Host-stamped, never caller-supplied.
+public enum CardAuthor: String, Codable {
+	case mind
+	case drone
+	case host
+}
+
+/// Lifecycle status of a Card.
+public enum CardStatus: String, Codable {
+	case open
+	case answered
+	case withdrawn
+}
+
+/// Current state of a Card on the wire.
+/// 
+/// Nullable scope references and lifecycle timestamps encode as explicit
+/// `null`, matching [`EventRefs`]. There is no body, evidence, or `kind`
+/// field.
+public struct Card: Codable {
+	public let id: EntityId
+	public let projectId: EntityId?
+	public let taskId: EntityId?
+	public let droneId: EntityId?
+	public let sessionId: EntityId?
+	public let author: CardAuthor
+	public let title: String
+	public let status: CardStatus
+	public let currentRevisionId: EntityId
+	public let actions: [CardAction]
+	public let readAt: Timestamp?
+	public let answeredAt: Timestamp?
+	public let withdrawnAt: Timestamp?
+	public let createdAt: Timestamp
+	public let updatedAt: Timestamp
+
+	public init(id: EntityId, projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, sessionId: EntityId?, author: CardAuthor, title: String, status: CardStatus, currentRevisionId: EntityId, actions: [CardAction], readAt: Timestamp?, answeredAt: Timestamp?, withdrawnAt: Timestamp?, createdAt: Timestamp, updatedAt: Timestamp) {
+		self.id = id
+		self.projectId = projectId
+		self.taskId = taskId
+		self.droneId = droneId
+		self.sessionId = sessionId
+		self.author = author
+		self.title = title
+		self.status = status
+		self.currentRevisionId = currentRevisionId
+		self.actions = actions
+		self.readAt = readAt
+		self.answeredAt = answeredAt
+		self.withdrawnAt = withdrawnAt
+		self.createdAt = createdAt
+		self.updatedAt = updatedAt
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.id, forKey: ContractWireCodingKey("id"))
+		if let value = self.projectId {
+			try container.encode(value, forKey: ContractWireCodingKey("projectId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("projectId"))
+		}
+		if let value = self.taskId {
+			try container.encode(value, forKey: ContractWireCodingKey("taskId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("taskId"))
+		}
+		if let value = self.droneId {
+			try container.encode(value, forKey: ContractWireCodingKey("droneId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("droneId"))
+		}
+		if let value = self.sessionId {
+			try container.encode(value, forKey: ContractWireCodingKey("sessionId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("sessionId"))
+		}
+		try container.encode(self.author, forKey: ContractWireCodingKey("author"))
+		try container.encode(self.title, forKey: ContractWireCodingKey("title"))
+		try container.encode(self.status, forKey: ContractWireCodingKey("status"))
+		try container.encode(self.currentRevisionId, forKey: ContractWireCodingKey("currentRevisionId"))
+		try container.encode(self.actions, forKey: ContractWireCodingKey("actions"))
+		if let value = self.readAt {
+			try container.encode(value, forKey: ContractWireCodingKey("readAt"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("readAt"))
+		}
+		if let value = self.answeredAt {
+			try container.encode(value, forKey: ContractWireCodingKey("answeredAt"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("answeredAt"))
+		}
+		if let value = self.withdrawnAt {
+			try container.encode(value, forKey: ContractWireCodingKey("withdrawnAt"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("withdrawnAt"))
+		}
+		try container.encode(self.createdAt, forKey: ContractWireCodingKey("createdAt"))
+		try container.encode(self.updatedAt, forKey: ContractWireCodingKey("updatedAt"))
+	}
+
+}
+
+/// Immutable body revision of a Card.
+public struct CardRevision: Codable {
+	public let revisionId: EntityId
+	public let cardId: EntityId
+	public let body: String
+	public let sha256: String
+	public let revisionNumber: UInt64
+	public let createdAt: Timestamp
+
+	public init(revisionId: EntityId, cardId: EntityId, body: String, sha256: String, revisionNumber: UInt64, createdAt: Timestamp) {
+		self.revisionId = revisionId
+		self.cardId = cardId
+		self.body = body
+		self.sha256 = sha256
+		self.revisionNumber = revisionNumber
+		self.createdAt = createdAt
+	}
+}
+
+/// Card current-state snapshot entry.
+/// 
+/// Mirrors [`Card`] without bodies or evidence. Nullable scope references
+/// and lifecycle timestamps encode as explicit `null`.
+public struct CardSnapshot: Codable {
+	public let id: EntityId
+	public let projectId: EntityId?
+	public let taskId: EntityId?
+	public let droneId: EntityId?
+	public let sessionId: EntityId?
+	public let author: CardAuthor
+	public let title: String
+	public let status: CardStatus
+	public let currentRevisionId: EntityId
+	public let actions: [CardAction]
+	public let readAt: Timestamp?
+	public let answeredAt: Timestamp?
+	public let withdrawnAt: Timestamp?
+	public let createdAt: Timestamp
+	public let updatedAt: Timestamp
+
+	public init(id: EntityId, projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, sessionId: EntityId?, author: CardAuthor, title: String, status: CardStatus, currentRevisionId: EntityId, actions: [CardAction], readAt: Timestamp?, answeredAt: Timestamp?, withdrawnAt: Timestamp?, createdAt: Timestamp, updatedAt: Timestamp) {
+		self.id = id
+		self.projectId = projectId
+		self.taskId = taskId
+		self.droneId = droneId
+		self.sessionId = sessionId
+		self.author = author
+		self.title = title
+		self.status = status
+		self.currentRevisionId = currentRevisionId
+		self.actions = actions
+		self.readAt = readAt
+		self.answeredAt = answeredAt
+		self.withdrawnAt = withdrawnAt
+		self.createdAt = createdAt
+		self.updatedAt = updatedAt
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.id, forKey: ContractWireCodingKey("id"))
+		if let value = self.projectId {
+			try container.encode(value, forKey: ContractWireCodingKey("projectId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("projectId"))
+		}
+		if let value = self.taskId {
+			try container.encode(value, forKey: ContractWireCodingKey("taskId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("taskId"))
+		}
+		if let value = self.droneId {
+			try container.encode(value, forKey: ContractWireCodingKey("droneId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("droneId"))
+		}
+		if let value = self.sessionId {
+			try container.encode(value, forKey: ContractWireCodingKey("sessionId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("sessionId"))
+		}
+		try container.encode(self.author, forKey: ContractWireCodingKey("author"))
+		try container.encode(self.title, forKey: ContractWireCodingKey("title"))
+		try container.encode(self.status, forKey: ContractWireCodingKey("status"))
+		try container.encode(self.currentRevisionId, forKey: ContractWireCodingKey("currentRevisionId"))
+		try container.encode(self.actions, forKey: ContractWireCodingKey("actions"))
+		if let value = self.readAt {
+			try container.encode(value, forKey: ContractWireCodingKey("readAt"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("readAt"))
+		}
+		if let value = self.answeredAt {
+			try container.encode(value, forKey: ContractWireCodingKey("answeredAt"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("answeredAt"))
+		}
+		if let value = self.withdrawnAt {
+			try container.encode(value, forKey: ContractWireCodingKey("withdrawnAt"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("withdrawnAt"))
+		}
+		try container.encode(self.createdAt, forKey: ContractWireCodingKey("createdAt"))
+		try container.encode(self.updatedAt, forKey: ContractWireCodingKey("updatedAt"))
+	}
+
+}
+
+/// Compact payload carried by the durable `card_created` event.
+/// 
+/// Carries only ids, title, and status; never a body, actions, or evidence.
+public struct CardCreatedPayload: Codable {
+	public let cardId: EntityId
+	public let revisionId: EntityId
+	public let title: String
+	public let status: CardStatus
+
+	public init(cardId: EntityId, revisionId: EntityId, title: String, status: CardStatus) {
+		self.cardId = cardId
+		self.revisionId = revisionId
+		self.title = title
+		self.status = status
+	}
+}
+
+/// Actor kind recorded on an event.
+public enum ActorKind: String, Codable {
+	case host
+	case mind
+	case drone
+}
+
+/// Actor metadata attached to an event.
+public struct EventActor: Codable {
+	public let kind: ActorKind
+
+	public init(kind: ActorKind) {
+		self.kind = kind
+	}
+}
+
+/// Entity references attached to an event.
+public struct EventRefs: Codable {
+	public let projectId: EntityId?
+	public let taskId: EntityId?
+	public let droneId: EntityId?
+	public let cardId: EntityId?
+	public let sessionId: EntityId?
+
+	public init(projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, cardId: EntityId?, sessionId: EntityId?) {
+		self.projectId = projectId
+		self.taskId = taskId
+		self.droneId = droneId
+		self.cardId = cardId
+		self.sessionId = sessionId
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		if let value = self.projectId {
+			try container.encode(value, forKey: ContractWireCodingKey("projectId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("projectId"))
+		}
+		if let value = self.taskId {
+			try container.encode(value, forKey: ContractWireCodingKey("taskId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("taskId"))
+		}
+		if let value = self.droneId {
+			try container.encode(value, forKey: ContractWireCodingKey("droneId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("droneId"))
+		}
+		if let value = self.cardId {
+			try container.encode(value, forKey: ContractWireCodingKey("cardId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("cardId"))
+		}
+		if let value = self.sessionId {
+			try container.encode(value, forKey: ContractWireCodingKey("sessionId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("sessionId"))
+		}
+	}
+
+}
+
+/// Wire shape of the durable `card_created` event.
+/// 
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields through [`crate::EventPayload::from_card_created`]; this
+/// specialized type makes the event schema explicit for clients and
+/// fixtures.
+public struct CardCreatedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: CardCreatedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: CardCreatedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
 /// Unauthenticated protocol metadata returned by `GET /api/meta`.
 public struct MetaResponse: Codable {
 	public let hubName: String
@@ -143,14 +534,6 @@ public struct SessionSnapshot: Codable {
 	public init() {}
 }
 
-/// Placeholder snapshot entity for a card.
-/// 
-/// Populated by the card subsystem specification without changing the
-/// snapshot envelope.
-public struct CardSnapshot: Codable {
-	public init() {}
-}
-
 /// Placeholder snapshot entity for a device.
 /// 
 /// Populated by the device subsystem specification without changing the
@@ -196,69 +579,6 @@ public struct Snapshot: Codable {
 		self.devices = devices
 		self.standingDirections = standingDirections
 	}
-}
-
-/// Actor kind recorded on an event.
-public enum ActorKind: String, Codable {
-	case host
-	case mind
-	case drone
-}
-
-/// Actor metadata attached to an event.
-public struct EventActor: Codable {
-	public let kind: ActorKind
-
-	public init(kind: ActorKind) {
-		self.kind = kind
-	}
-}
-
-/// Entity references attached to an event.
-public struct EventRefs: Codable {
-	public let projectId: EntityId?
-	public let taskId: EntityId?
-	public let droneId: EntityId?
-	public let cardId: EntityId?
-	public let sessionId: EntityId?
-
-	public init(projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, cardId: EntityId?, sessionId: EntityId?) {
-		self.projectId = projectId
-		self.taskId = taskId
-		self.droneId = droneId
-		self.cardId = cardId
-		self.sessionId = sessionId
-	}
-
-	public func encode(to encoder: Encoder) throws {
-		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
-		if let value = self.projectId {
-			try container.encode(value, forKey: ContractWireCodingKey("projectId"))
-		} else {
-			try container.encodeNil(forKey: ContractWireCodingKey("projectId"))
-		}
-		if let value = self.taskId {
-			try container.encode(value, forKey: ContractWireCodingKey("taskId"))
-		} else {
-			try container.encodeNil(forKey: ContractWireCodingKey("taskId"))
-		}
-		if let value = self.droneId {
-			try container.encode(value, forKey: ContractWireCodingKey("droneId"))
-		} else {
-			try container.encodeNil(forKey: ContractWireCodingKey("droneId"))
-		}
-		if let value = self.cardId {
-			try container.encode(value, forKey: ContractWireCodingKey("cardId"))
-		} else {
-			try container.encodeNil(forKey: ContractWireCodingKey("cardId"))
-		}
-		if let value = self.sessionId {
-			try container.encode(value, forKey: ContractWireCodingKey("sessionId"))
-		} else {
-			try container.encodeNil(forKey: ContractWireCodingKey("sessionId"))
-		}
-	}
-
 }
 
 /// Single authenticated record-stored event.
@@ -626,6 +946,38 @@ public func encodeActorKindJSON(_ value: ActorKind) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeCardAuthor(_ data: Data) throws -> CardAuthor {
+	try ContractWire.decode(CardAuthor.self, from: data)
+}
+
+public func decodeCardAuthor(_ json: String) throws -> CardAuthor {
+	try ContractWire.decode(CardAuthor.self, from: json)
+}
+
+public func encodeCardAuthor(_ value: CardAuthor) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardAuthorJSON(_ value: CardAuthor) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardStatus(_ data: Data) throws -> CardStatus {
+	try ContractWire.decode(CardStatus.self, from: data)
+}
+
+public func decodeCardStatus(_ json: String) throws -> CardStatus {
+	try ContractWire.decode(CardStatus.self, from: json)
+}
+
+public func encodeCardStatus(_ value: CardStatus) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardStatusJSON(_ value: CardStatus) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeClientFrameKind(_ data: Data) throws -> ClientFrameKind {
 	try ContractWire.decode(ClientFrameKind.self, from: data)
 }
@@ -703,6 +1055,86 @@ public func encodeStreamTopicKind(_ value: StreamTopicKind) throws -> Data {
 }
 
 public func encodeStreamTopicKindJSON(_ value: StreamTopicKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCard(_ data: Data) throws -> Card {
+	try ContractWire.decode(Card.self, from: data)
+}
+
+public func decodeCard(_ json: String) throws -> Card {
+	try ContractWire.decode(Card.self, from: json)
+}
+
+public func encodeCard(_ value: Card) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardJSON(_ value: Card) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardAction(_ data: Data) throws -> CardAction {
+	try ContractWire.decode(CardAction.self, from: data)
+}
+
+public func decodeCardAction(_ json: String) throws -> CardAction {
+	try ContractWire.decode(CardAction.self, from: json)
+}
+
+public func encodeCardAction(_ value: CardAction) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardActionJSON(_ value: CardAction) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardCreatedEvent(_ data: Data) throws -> CardCreatedEvent {
+	try ContractWire.decode(CardCreatedEvent.self, from: data)
+}
+
+public func decodeCardCreatedEvent(_ json: String) throws -> CardCreatedEvent {
+	try ContractWire.decode(CardCreatedEvent.self, from: json)
+}
+
+public func encodeCardCreatedEvent(_ value: CardCreatedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardCreatedEventJSON(_ value: CardCreatedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardCreatedPayload(_ data: Data) throws -> CardCreatedPayload {
+	try ContractWire.decode(CardCreatedPayload.self, from: data)
+}
+
+public func decodeCardCreatedPayload(_ json: String) throws -> CardCreatedPayload {
+	try ContractWire.decode(CardCreatedPayload.self, from: json)
+}
+
+public func encodeCardCreatedPayload(_ value: CardCreatedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardCreatedPayloadJSON(_ value: CardCreatedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardRevision(_ data: Data) throws -> CardRevision {
+	try ContractWire.decode(CardRevision.self, from: data)
+}
+
+public func decodeCardRevision(_ json: String) throws -> CardRevision {
+	try ContractWire.decode(CardRevision.self, from: json)
+}
+
+public func encodeCardRevision(_ value: CardRevision) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardRevisionJSON(_ value: CardRevision) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -1186,6 +1618,22 @@ public func encodeWelcomeFrameJSON(_ value: WelcomeFrame) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeCardEffect(_ data: Data) throws -> CardEffect {
+	try ContractWire.decode(CardEffect.self, from: data)
+}
+
+public func decodeCardEffect(_ json: String) throws -> CardEffect {
+	try ContractWire.decode(CardEffect.self, from: json)
+}
+
+public func encodeCardEffect(_ value: CardEffect) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardEffectJSON(_ value: CardEffect) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeCommand(_ data: Data) throws -> Command {
 	try ContractWire.decode(Command.self, from: data)
 }
@@ -1271,11 +1719,14 @@ public func dispatchErrorObject(_ object: [String: Any]) -> ContractErrorOutcome
 
 
 public enum ContractEventOutcome {
+	case cardCreated(CardCreatedEvent)
 	case hubNameSet(HubNameSetEvent)
 	case snapshotResync(reason: String)
 
 	public var eventType: String? {
 		switch self {
+		case .cardCreated:
+			return "card_created"
 		case .hubNameSet:
 			return "hub_name_set"
 		case .snapshotResync:
@@ -1300,6 +1751,13 @@ public func dispatchEventObject(_ object: [String: Any]) -> ContractEventOutcome
 		return .snapshotResync(reason: "missing_or_invalid_event_type")
 	}
 	switch eventType {
+	case "card_created":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(CardCreatedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .cardCreated(event)
 	case "hub_name_set":
 		guard let eventData = ContractWire.data(from: object),
 			let event = try? ContractWire.decode(HubNameSetEvent.self, from: eventData)

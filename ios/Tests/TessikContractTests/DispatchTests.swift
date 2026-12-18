@@ -77,6 +77,27 @@ final class DispatchTests: XCTestCase {
         XCTAssertNil(event.refs.sessionId)
     }
 
+    func testDispatchServerCardCreatedEventFrame() throws {
+        let frameJSON = try eventFrameJSON(eventFixture: "card_created_event.json")
+        guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
+            XCTFail("expected event outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "event")
+        XCTAssertEqual(frame.event.seq, 1)
+        XCTAssertEqual(frame.event.type, "card_created")
+
+        guard case .cardCreated(let event) = outcome else {
+            XCTFail("expected card_created event outcome")
+            return
+        }
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.revisionId, "0190d8f0-0000-7000-8000-000000000102")
+        XCTAssertEqual(event.payload.title, "Could not reach DeepSeek")
+        XCTAssertEqual(event.payload.status.rawValue, "open")
+    }
+
     func testDispatchServerEventFrameWithUnrecognizedEventTypeRequestsResync() throws {
         let fixtureText = try loadFixture("ws_event.json")
         guard case .snapshotResync = dispatchServerFrame(json: fixtureText) else {
@@ -161,6 +182,23 @@ final class DispatchTests: XCTestCase {
         XCTAssertEqual(event.payload.hubName, "Studio")
     }
 
+    func testDispatchCardCreatedEventFixture() throws {
+        let fixtureText = try loadFixture("card_created_event.json")
+        guard case .cardCreated(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected cardCreated outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 1)
+        XCTAssertEqual(event.type, "card_created")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.refs.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.revisionId, "0190d8f0-0000-7000-8000-000000000102")
+        XCTAssertEqual(event.payload.title, "Could not reach DeepSeek")
+        XCTAssertEqual(event.payload.status.rawValue, "open")
+    }
+
     func testDispatchUnknownEventTypeRequestsResync() throws {
         let unknownEvent = try mutatedFixture("hub_name_set_event.json") { root in
             root["type"] = "future_event"
@@ -190,6 +228,28 @@ final class DispatchTests: XCTestCase {
         }
         guard case .snapshotResync = dispatchEvent(json: wrongPayloadFieldType) else {
             XCTFail("expected snapshotResync outcome for wrong hubName payload type")
+            return
+        }
+    }
+
+    func testDispatchMalformedCardCreatedEventPayloadRequestsResync() throws {
+        let malformed = try mutatedFixture("card_created_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload.removeValue(forKey: "title")
+            root["payload"] = payload
+        }
+        guard case .snapshotResync = dispatchEvent(json: malformed) else {
+            XCTFail("expected snapshotResync outcome for missing card_created payload field")
+            return
+        }
+
+        let wrongPayloadFieldType = try mutatedFixture("card_created_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["status"] = "future_status"
+            root["payload"] = payload
+        }
+        guard case .snapshotResync = dispatchEvent(json: wrongPayloadFieldType) else {
+            XCTFail("expected snapshotResync outcome for unknown card_created status")
             return
         }
     }

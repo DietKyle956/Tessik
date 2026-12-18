@@ -1,5 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import {
+  CardAuthor,
+  CardStatus,
+  decodeCard,
+  decodeCardAction,
+  decodeCardAuthor,
+  decodeCardCreatedEvent,
+  decodeCardEffect,
+  decodeCardRevision,
+  decodeCardSnapshot,
+  decodeCardStatus,
   decodeCommandRequest,
   decodeCommandResponse,
   decodeErrorEnvelope,
@@ -15,6 +25,14 @@ import {
   decodeSubscribeStreamFrame,
   decodeUnsubscribeStreamFrame,
   decodeWelcomeFrame,
+  encodeCard,
+  encodeCardAction,
+  encodeCardAuthor,
+  encodeCardCreatedEvent,
+  encodeCardEffect,
+  encodeCardRevision,
+  encodeCardSnapshot,
+  encodeCardStatus,
   encodeCommandRequest,
   encodeCommandResponse,
   encodeErrorEnvelope,
@@ -98,6 +116,78 @@ function defineFixture<T>(
 }
 
 const FIXTURES: readonly FixtureCase[] = [
+  defineFixture(
+    "card.json",
+    "card",
+    decodeCard,
+    encodeCard,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(root, "kind");
+      const action = firstItemAt(root, "actions");
+      addUnknownField(action);
+      addUnknownField(objectAt(action, "effect"));
+    },
+  ),
+  defineFixture(
+    "card_note.json",
+    "card",
+    decodeCard,
+    encodeCard,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "card_revision.json",
+    "card-revision",
+    decodeCardRevision,
+    encodeCardRevision,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "card_action.json",
+    "card-action",
+    decodeCardAction,
+    encodeCardAction,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "effect"));
+    },
+  ),
+  defineFixture(
+    "card_effect.json",
+    "card-effect",
+    decodeCardEffect,
+    encodeCardEffect,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "card_snapshot.json",
+    "card-snapshot",
+    decodeCardSnapshot,
+    encodeCardSnapshot,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(firstItemAt(root, "actions"));
+    },
+  ),
+  defineFixture(
+    "card_created_event.json",
+    "event",
+    decodeCardCreatedEvent,
+    encodeCardCreatedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
   defineFixture(
     "meta.json",
     "meta",
@@ -270,9 +360,16 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 16 fixture files and every contract category", () => {
+  test("cover all 23 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
+      "card.json",
+      "card_action.json",
+      "card_created_event.json",
+      "card_effect.json",
+      "card_note.json",
+      "card_revision.json",
+      "card_snapshot.json",
       "command.json",
       "command_response.json",
       "error.json",
@@ -293,10 +390,17 @@ describe("canonical fixtures", () => {
 
     const categories = FIXTURES.map((fixture) => fixture.category).sort();
     expect(categories).toEqual([
+      "card",
+      "card",
+      "card-action",
+      "card-effect",
+      "card-revision",
+      "card-snapshot",
       "command",
       "command-result",
       "error",
       "error",
+      "event",
       "event",
       "events",
       "meta",
@@ -343,4 +447,81 @@ describe("canonical fixtures", () => {
       expect(fixture.roundTrip(mutatedJson)).toBe(raw);
     });
   }
+});
+
+describe("card contract coverage", () => {
+  test("CardAuthor wire values round-trip", () => {
+    const cases: readonly [CardAuthor, string][] = [
+      [CardAuthor.Mind, "mind"],
+      [CardAuthor.Drone, "drone"],
+      [CardAuthor.Host, "host"],
+    ];
+    for (const [value, wire] of cases) {
+      expect(decodeCardAuthor(JSON.stringify(wire))).toBe(value);
+      expect(encodeCardAuthor(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeCardAuthor(JSON.stringify("future_author"))).toThrow();
+  });
+
+  test("CardStatus wire values round-trip", () => {
+    const cases: readonly [CardStatus, string][] = [
+      [CardStatus.Open, "open"],
+      [CardStatus.Answered, "answered"],
+      [CardStatus.Withdrawn, "withdrawn"],
+    ];
+    for (const [value, wire] of cases) {
+      expect(decodeCardStatus(JSON.stringify(wire))).toBe(value);
+      expect(encodeCardStatus(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeCardStatus(JSON.stringify("future_status"))).toThrow();
+  });
+
+  test("CardEffect encodes and decodes all four wire tags", () => {
+    const tags = [
+      "open_provider_settings",
+      "retry_turn",
+      "use_other_provider",
+      "start_new_session",
+    ] as const;
+    for (const tag of tags) {
+      const decoded = decodeCardEffect({ type: tag });
+      expect(decoded).toEqual({ type: tag });
+      expect(encodeCardEffect(decoded)).toBe(
+        `${JSON.stringify({ type: tag })}\n`,
+      );
+    }
+  });
+
+  test("CardEffect rejects unknown tags", () => {
+    expect(() => decodeCardEffect({ type: "future_effect" })).toThrow();
+    expect(() => decodeCardEffect({})).toThrow();
+    expect(() => decodeCardEffect({ type: 1 })).toThrow();
+  });
+
+  test("card fixtures derive decision and note without a kind field", async () => {
+    const decision = decodeCard(await readFixture("card.json"));
+    const note = decodeCard(await readFixture("card_note.json"));
+    const snapshot = decodeCardSnapshot(await readFixture("card_snapshot.json"));
+    const revision = decodeCardRevision(await readFixture("card_revision.json"));
+    const created = decodeCardCreatedEvent(
+      await readFixture("card_created_event.json"),
+    );
+
+    expect(decision.actions.length).toBeGreaterThan(0);
+    expect(note.actions.length).toBe(0);
+    expect(snapshot.actions.length).toBeGreaterThan(0);
+
+    expect(decision).not.toHaveProperty("kind");
+    expect(note).not.toHaveProperty("kind");
+    expect(snapshot).not.toHaveProperty("kind");
+    expect(decision).not.toHaveProperty("body");
+    expect(note).not.toHaveProperty("body");
+    expect(snapshot).not.toHaveProperty("body");
+
+    expect(encodeCard(decision)).not.toContain('"kind"');
+    expect(encodeCard(note)).not.toContain('"kind"');
+    expect(encodeCardSnapshot(snapshot)).not.toContain('"kind"');
+    expect(revision.body).toBe("<p>Try again when ready.</p>");
+    expect(created.type).toBe("card_created");
+  });
 });
