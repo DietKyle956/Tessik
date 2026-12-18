@@ -180,3 +180,57 @@ export interface EventsResponse {
 	events: Event[];
 }
 
+/**
+ * Host command union sent by authenticated clients.
+ * 
+ * Tagged adjacently with `type` (snake_case) and `content`.
+ */
+export type Command = 
+	| { type: "set_hub_name", content: HubNameSet };
+
+/**
+ * Command request correlated with a caller-supplied idempotency id.
+ * 
+ * Repeating a `commandId` with the same command returns the stored result;
+ * reusing it with a conflicting payload is refused with `conflict`.
+ */
+export interface CommandRequest {
+	commandId: EntityId;
+	command: Command;
+}
+
+/** Payload for changing the Hub's displayed name. */
+export interface HubNameSet {
+	hubName: string;
+}
+
+/**
+ * Host command result union.
+ * 
+ * Tagged adjacently with `type` (snake_case) and `content`.
+ */
+export type CommandResult = 
+	| { type: "hub_name_set", content: HubNameSet };
+
+/** Command response correlated with the originating command id. */
+export interface CommandResponse {
+	commandId: EntityId;
+	result: CommandResult;
+}
+
+/**
+ * Wire shape of the durable `hub_name_set` event.
+ * 
+ * The generic [`Event`] wire envelope carries the same flat payload fields;
+ * this specialized type makes the event schema explicit for clients and
+ * fixtures.
+ */
+export interface HubNameSetEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: HubNameSet;
+}
+

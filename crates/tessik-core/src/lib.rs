@@ -15,3 +15,48 @@ pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
 pub const DEFAULT_EVENTS_LIMIT: u32 = 100;
 /// Maximum number of events returned by `GET /api/events`.
 pub const MAX_EVENTS_LIMIT: u32 = 500;
+
+/// Validation failure for an incoming baseline command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandValidationError {
+    /// The command identifier was empty or whitespace-only.
+    EmptyCommandId,
+    /// The hub name was empty or whitespace-only.
+    EmptyHubName,
+}
+
+impl CommandValidationError {
+    /// Human-readable message for this validation failure.
+    pub fn message(self) -> &'static str {
+        match self {
+            CommandValidationError::EmptyCommandId => "commandId must not be empty",
+            CommandValidationError::EmptyHubName => "hub name must not be empty",
+        }
+    }
+}
+
+impl std::fmt::Display for CommandValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for CommandValidationError {}
+
+/// Reject empty or whitespace-only command ids.
+pub fn validate_command_id(command_id: &str) -> Result<(), CommandValidationError> {
+    if command_id.trim().is_empty() {
+        Err(CommandValidationError::EmptyCommandId)
+    } else {
+        Ok(())
+    }
+}
+
+/// Reject empty or whitespace-only hub names.
+pub fn validate_hub_name(hub_name: &str) -> Result<(), CommandValidationError> {
+    if hub_name.trim().is_empty() {
+        Err(CommandValidationError::EmptyHubName)
+    } else {
+        Ok(())
+    }
+}

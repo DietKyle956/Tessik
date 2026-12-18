@@ -5,7 +5,9 @@ use std::thread;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tempfile::tempdir;
-use tessik_contract::{ActorKind, EventActor, EventPayload, EventRefs};
+use tessik_contract::{
+    ActorKind, CommandResult, EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet,
+};
 use tessik_store::{
     EventsQuery, META_CLEAN_SHUTDOWN, NewEvent, SUPPORTED_SCHEMA_VERSION, Store, StoreError,
     StoredEvent,
@@ -844,6 +846,261 @@ fn invalid_inputs_are_rejected_without_writes_and_closed_store_refuses() {
             .err(),
         Some(StoreError::Closed)
     ));
+}
+
+#[test]
+fn set_hub_name_commits_setting_event_and_receipt() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let outcome = store
+        .set_hub_name("cmd-1", "hash-1", "Tessik Hub", 1_000)
+        .expect("set hub name");
+
+    let expected_result = CommandResult::HubNameSet(HubNameSet {
+        hub_name: "Tessik Hub".to_string(),
+    });
+    assert_eq!(outcome.result, expected_result);
+    let mut expected_payload = BTreeMap::new();
+    expected_payload.insert(
+        "hubName".to_string(),
+        serde_json::Value::String("Tessik Hub".to_string()),
+    );
+    let expected_event = StoredEvent {
+        seq: 1,
+        event_type: EVENT_HUB_NAME_SET.to_string(),
+        actor: EventActor {
+            kind: ActorKind::Host,
+        },
+        created_at_ms: 1_000,
+        refs: EventRefs::default(),
+        payload: EventPayload::from_fields(expected_payload),
+    };
+    assert_eq!(outcome.committed_events, vec![expected_event.clone()]);
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.settings.get("hub_name"),
+        Some(&serde_json::json!("Tessik Hub"))
+    );
+    let events = store.events(&query()).expect("events");
+    assert_eq!(events, vec![expected_event]);
+
+    store.close_clean().expect("close clean");
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        let (value_json, updated_at): (String, i64) = conn
+            .query_row(
+                "SELECT value_json, updated_at FROM settings WHERE key = 'hub_name'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("settings row");
+        assert_eq!(value_json, "\"Tessik Hub\"");
+        assert_eq!(updated_at, 1_000);
+        let (payload_hash, result_json): (String, String) = conn
+            .query_row(
+                "SELECT payload_hash, result_json FROM command_receipts WHERE command_id = 'cmd-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("receipt row");
+        assert_eq!(payload_hash, "hash-1");
+        assert_eq!(
+            serde_json::from_str::<CommandResult>(&result_json).expect("stored result"),
+            expected_result
+        );
+    }
+}
+
+#[test]
+fn set_hub_name_replay_returns_stored_result_without_writes() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let first = store
+        .set_hub_name("cmd-replay", "hash-a", "First", 100)
+        .expect("first command");
+    assert_eq!(first.committed_events.len(), 1);
+
+    let replay = store
+        .set_hub_name("cmd-replay", "hash-a", "Different Payload", 999)
+        .expect("replay command");
+    assert_eq!(replay.result, first.result);
+    assert!(replay.committed_events.is_empty());
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.settings.get("hub_name"),
+        Some(&serde_json::json!("First"))
+    );
+    assert_eq!(
+        store.events(&query()).expect("events"),
+        first.committed_events
+    );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn set_hub_name_conflict_leaves_state_unchanged() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    store
+        .set_hub_name("cmd-conflict", "hash-a", "Original", 100)
+        .expect("first command");
+
+    let error = store
+        .set_hub_name("cmd-conflict", "hash-b", "Changed", 200)
+        .expect_err("conflict");
+    assert!(matches!(error, StoreError::Conflict));
+    assert_eq!(error.to_string(), "command id conflict");
+    assert!(!error.to_string().contains('/'));
+    assert!(std::error::Error::source(&error).is_none());
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.settings.get("hub_name"),
+        Some(&serde_json::json!("Original"))
+    );
+    let events = store.events(&query()).expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].seq, 1);
+
+    store.close_clean().expect("close clean");
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        let (value_json, updated_at): (String, i64) = conn
+            .query_row(
+                "SELECT value_json, updated_at FROM settings WHERE key = 'hub_name'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("settings row");
+        assert_eq!(value_json, "\"Original\"");
+        assert_eq!(updated_at, 100);
+        let receipt_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM command_receipts", [], |row| {
+                row.get(0)
+            })
+            .expect("receipt count");
+        assert_eq!(receipt_count, 1);
+    }
+}
+
+#[test]
+fn set_hub_name_second_command_increments_seq() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let first = store
+        .set_hub_name("cmd-1", "hash-1", "One", 100)
+        .expect("first command");
+    let second = store
+        .set_hub_name("cmd-2", "hash-2", "Two", 200)
+        .expect("second command");
+
+    assert_eq!(first.committed_events[0].seq, 1);
+    assert_eq!(second.committed_events[0].seq, 2);
+    assert_eq!(
+        second.result,
+        CommandResult::HubNameSet(HubNameSet {
+            hub_name: "Two".to_string(),
+        })
+    );
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 2);
+    assert_eq!(
+        snapshot.settings.get("hub_name"),
+        Some(&serde_json::json!("Two"))
+    );
+    assert_eq!(seqs(&store, &query()), vec![1, 2]);
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn set_hub_name_receipts_and_sequence_survive_reopen() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let first = store
+        .set_hub_name("cmd-1", "hash-1", "Persisted", 100)
+        .expect("first command");
+    store.close_clean().expect("close clean");
+
+    let reopened = Store::open(&db).expect("reopen store");
+    let snapshot = reopened.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.settings.get("hub_name"),
+        Some(&serde_json::json!("Persisted"))
+    );
+
+    let replay = reopened
+        .set_hub_name("cmd-1", "hash-1", "Persisted", 100)
+        .expect("replay after reopen");
+    assert_eq!(replay.result, first.result);
+    assert!(replay.committed_events.is_empty());
+    assert_eq!(seqs(&reopened, &query()), vec![1]);
+
+    let next = reopened
+        .set_hub_name("cmd-2", "hash-2", "Continued", 200)
+        .expect("next command");
+    assert_eq!(next.committed_events.len(), 1);
+    assert_eq!(next.committed_events[0].seq, 2);
+    assert_eq!(
+        reopened
+            .snapshot()
+            .expect("snapshot")
+            .settings
+            .get("hub_name"),
+        Some(&serde_json::json!("Continued"))
+    );
+    assert_eq!(seqs(&reopened, &query()), vec![1, 2]);
+    reopened.close_clean().expect("close clean");
+}
+
+#[test]
+fn set_hub_name_invalid_inputs_are_rejected_without_writes() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    assert!(matches!(
+        store.set_hub_name("", "hash", "Hub", 100).err(),
+        Some(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.set_hub_name("cmd", "", "Hub", 100).err(),
+        Some(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store
+            .set_hub_name("cmd-reuse", "hash-reuse", "Hub", -1)
+            .err(),
+        Some(StoreError::InvalidInput(_))
+    ));
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 0);
+    assert!(snapshot.settings.is_empty());
+    assert!(store.events(&query()).expect("events").is_empty());
+
+    let outcome = store
+        .set_hub_name("cmd-reuse", "hash-reuse", "Hub", 100)
+        .expect("id reused after rejected attempt");
+    assert_eq!(outcome.committed_events.len(), 1);
+    assert_eq!(outcome.committed_events[0].seq, 1);
+    assert_eq!(store.snapshot().expect("snapshot").seq, 1);
+    store.close_clean().expect("close clean");
 }
 
 #[test]
