@@ -268,13 +268,16 @@ impl Store {
         let mut clauses: Vec<&str> = Vec::with_capacity(8);
         let mut values: Vec<Value> = Vec::with_capacity(8);
 
+        // SQLite seq is i64-backed, so values at or above i64::MAX as an
+        // `after_seq` lower bound match no rows. Clamping to i64::MAX keeps
+        // the read-pool closed check in the normal query path.
         if let Some(after_seq) = query.after_seq {
-            if after_seq > i64::MAX as u64 {
-                return Ok(Vec::new());
-            }
+            let threshold = after_seq.min(i64::MAX as u64) as i64;
             clauses.push("seq > ?");
-            values.push(Value::Integer(after_seq as i64));
+            values.push(Value::Integer(threshold));
         }
+        // Because seq is i64-backed, a `before_seq` above i64::MAX matches
+        // every row, so no upper-bound filter is needed.
         if let Some(before_seq) = query.before_seq
             && before_seq <= i64::MAX as u64
         {
@@ -348,25 +351,7 @@ impl Store {
             ));
         }
 
-        let (reply_tx, reply_rx) = mpsc::channel();
-        {
-            let state = lock_mutex(&self.inner.writer);
-            if state.closed {
-                return Err(StoreError::Closed);
-            }
-            state
-                .sender
-                .send(WriterCommand::Append {
-                    event,
-                    reply: reply_tx,
-                })
-                .map_err(|_| StoreError::WriterStopped)?;
-        }
-
-        match reply_rx.recv() {
-            Ok(result) => result,
-            Err(_) => Err(StoreError::WriterStopped),
-        }
+        self.roundtrip_writer(|reply| WriterCommand::Append { event, reply })
     }
 
     /// Upserts one JSON setting through the writer thread.
@@ -392,6 +377,18 @@ impl Store {
             ));
         }
 
+        self.roundtrip_writer(|reply| WriterCommand::SetSetting {
+            key: key.to_string(),
+            value_json: value_json.to_string(),
+            updated_at_ms,
+            reply,
+        })
+    }
+
+    fn roundtrip_writer<T>(
+        &self,
+        command: impl FnOnce(Sender<Result<T, StoreError>>) -> WriterCommand,
+    ) -> Result<T, StoreError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         {
             let state = lock_mutex(&self.inner.writer);
@@ -400,12 +397,7 @@ impl Store {
             }
             state
                 .sender
-                .send(WriterCommand::SetSetting {
-                    key: key.to_string(),
-                    value_json: value_json.to_string(),
-                    updated_at_ms,
-                    reply: reply_tx,
-                })
+                .send(command(reply_tx))
                 .map_err(|_| StoreError::WriterStopped)?;
         }
 

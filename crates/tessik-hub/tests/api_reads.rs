@@ -20,14 +20,13 @@ use tessik_contract::{
     ActorKind, ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs,
     EventsResponse, PROTOCOL_VERSION, Sequence, Settings, Snapshot,
 };
+use tessik_core::{DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES};
 use tessik_store::{NewEvent, Store};
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
-const BODY_LIMIT: usize = 1_048_576;
-const SEQUENCE_MAX: u64 = 9_007_199_254_740_991;
 
 type Header = (String, String);
 type HeaderList = Vec<Header>;
@@ -804,9 +803,12 @@ fn seeded_events_support_pagination_filters_and_restart_preservation() {
         fetch_events(&info, "projectId=p1&cardId=c1"),
         Vec::<Event>::new()
     );
-    assert_eq!(fetch_events(&info, "limit=500"), expected);
     assert_eq!(
-        fetch_events(&info, &format!("afterSeq={SEQUENCE_MAX}")),
+        fetch_events(&info, &format!("limit={MAX_EVENTS_LIMIT}")),
+        expected
+    );
+    assert_eq!(
+        fetch_events(&info, &format!("afterSeq={}", u64::from(Sequence::MAX))),
         Vec::<Event>::new()
     );
 
@@ -1129,7 +1131,7 @@ fn body_cap_and_content_type_rules_apply_to_mutations_only() {
 
     let mut over_cap_headers = base_headers(&info);
     over_cap_headers.push(header("Content-Type", "application/json"));
-    let over_cap_body = vec![b'a'; BODY_LIMIT + 1];
+    let over_cap_body = vec![b'a'; MAX_HTTP_BODY_BYTES + 1];
     let response = http_request(
         info.port,
         "POST",
@@ -1147,7 +1149,7 @@ fn body_cap_and_content_type_rules_apply_to_mutations_only() {
 
     let mut at_cap_headers = base_headers(&info);
     at_cap_headers.push(header("Content-Type", "application/json"));
-    let at_cap_body = vec![b' '; BODY_LIMIT];
+    let at_cap_body = vec![b' '; MAX_HTTP_BODY_BYTES];
     let response = http_request(
         info.port,
         "POST",
@@ -1345,18 +1347,21 @@ fn unknown_routes_and_bad_queries_return_uniform_envelopes() {
         );
     }
 
+    let over_limit = format!("limit={}", MAX_EVENTS_LIMIT + 1);
+    let after_over_max = format!("afterSeq={}", u64::from(Sequence::MAX) + 1);
+    let before_over_max = format!("beforeSeq={}", u64::from(Sequence::MAX) + 1);
     let bad_queries = [
         ("foo=1", "invalid query"),
         ("after_seq=1", "invalid query"),
         ("limit=2&limit=3", "invalid query"),
         ("afterSeq=abc", "invalid query"),
         ("afterSeq=-1", "invalid query"),
-        ("afterSeq=9007199254740992", "invalid query"),
-        ("beforeSeq=9007199254740992", "invalid query"),
+        (after_over_max.as_str(), "invalid query"),
+        (before_over_max.as_str(), "invalid query"),
         ("afterSeq=1&afterSeq=2", "invalid query"),
         ("projectId=p1&projectId=p2", "invalid query"),
         ("limit=0", "invalid limit"),
-        ("limit=501", "invalid limit"),
+        (over_limit.as_str(), "invalid limit"),
         ("limit=abc", "invalid limit"),
         ("limit=-1", "invalid limit"),
         ("limit=", "invalid limit"),
@@ -1379,9 +1384,12 @@ fn unknown_routes_and_bad_queries_return_uniform_envelopes() {
         assert!(!body.contains("hub.db"), "error leaked db name: {body}");
     }
 
-    assert_eq!(fetch_events(&info, "limit=500"), Vec::<Event>::new());
     assert_eq!(
-        fetch_events(&info, &format!("afterSeq={SEQUENCE_MAX}")),
+        fetch_events(&info, &format!("limit={MAX_EVENTS_LIMIT}")),
+        Vec::<Event>::new()
+    );
+    assert_eq!(
+        fetch_events(&info, &format!("afterSeq={}", u64::from(Sequence::MAX))),
         Vec::<Event>::new()
     );
     assert_eq!(fetch_events(&info, "beforeSeq=0"), Vec::<Event>::new());
@@ -1481,4 +1489,11 @@ fn settings_map_string_and_bad_setting_type_returns_internal() {
     assert_eq!(meta.status, 200);
 
     drop(guard);
+}
+
+#[test]
+fn core_limit_constants_match_documented_values() {
+    assert_eq!(MAX_HTTP_BODY_BYTES, 1_048_576);
+    assert_eq!(DEFAULT_EVENTS_LIMIT, 100);
+    assert_eq!(MAX_EVENTS_LIMIT, 500);
 }

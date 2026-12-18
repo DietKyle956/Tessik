@@ -650,6 +650,28 @@ fn append_event_and_query_events_with_ordering_and_filters() {
         ),
         Vec::<u64>::new()
     );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                after_seq: Some(i64::MAX as u64 + 1),
+                project_id: Some("p1".to_string()),
+                ..query()
+            }
+        ),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                before_seq: Some(u64::MAX),
+                task_id: Some("t2".to_string()),
+                ..query()
+            }
+        ),
+        vec![2]
+    );
 
     store.close_clean().expect("close clean");
     let reopened = Store::open(&db).expect("reopen store");
@@ -796,6 +818,15 @@ fn invalid_inputs_are_rejected_without_writes_and_closed_store_refuses() {
     assert!(matches!(store.snapshot().err(), Some(StoreError::Closed)));
     assert!(matches!(
         store.events(&query()).err(),
+        Some(StoreError::Closed)
+    ));
+    assert!(matches!(
+        store
+            .events(&EventsQuery {
+                after_seq: Some(u64::MAX),
+                ..query()
+            })
+            .err(),
         Some(StoreError::Closed)
     ));
     assert!(matches!(

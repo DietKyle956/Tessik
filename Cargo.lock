@@ -894,6 +894,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tessik-contract",
+ "tessik-core",
  "tessik-store",
  "time",
  "tokio",

@@ -22,16 +22,11 @@ use tessik_contract::{
     ErrorBody, ErrorCode, ErrorEnvelope, Event, EventsResponse, MetaResponse, PROTOCOL_VERSION,
     Sequence, Settings, Snapshot,
 };
+use tessik_core::{DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES};
 use tessik_store::{EventsQuery, Store, StoredEvent};
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
 
-/// Maximum HTTP request body size accepted by the Hub (1 MiB).
-const BODY_LIMIT_BYTES: usize = 1_048_576;
-/// Default number of events returned by `GET /api/events`.
-const DEFAULT_EVENTS_LIMIT: u32 = 100;
-/// Maximum number of events returned by `GET /api/events`.
-const MAX_EVENTS_LIMIT: u32 = 500;
 /// Exact production Tauri origins accepted in addition to a configured dev
 /// origin.
 const PRODUCTION_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
@@ -397,7 +392,7 @@ async fn enforce_auth(State(state): State<AppState>, req: Request, next: Next) -
 
 async fn limit_body(req: Request, next: Next) -> Response {
     let (parts, body) = req.into_parts();
-    let bytes = match axum::body::to_bytes(body, BODY_LIMIT_BYTES).await {
+    let bytes = match axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(_) => {
             return error_response(ErrorCode::InvalidCommand, "request body too large");

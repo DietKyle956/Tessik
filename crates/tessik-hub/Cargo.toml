@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 tessik-contract = { path = "../tessik-contract" }
+tessik-core = { path = "../tessik-core" }
 tessik-store = { path = "../tessik-store" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 axum = "0.8"
