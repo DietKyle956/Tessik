@@ -6,8 +6,8 @@ set -euo pipefail
 
 PROJECT_NAME="tessik"
 INSTALL_CMD="mise install"
-CHECK_CMD='cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --all-targets && cargo xtask check-gen && (cd desktop/ui && bun test) && swift test --package-path ios'
-BUILD_CMD="cargo build --workspace --all-targets"
+CHECK_CMD='cargo fmt --all -- --check && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings && cargo nextest run --workspace --all-targets --locked && cargo test --workspace --doc --locked && RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked && cargo xtask check-gen && (cd desktop/ui && bun install --frozen-lockfile && bun test) && swift test --package-path ios'
+BUILD_CMD='RUSTFLAGS="-D warnings" cargo build --workspace --all-targets --locked'
 START_CMD="true"
 
 BASH_BIN="${BASH:-bash}"

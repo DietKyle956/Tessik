@@ -2,6 +2,12 @@
   // Decision records and the product brief use long table rows and paragraphs.
   // Keep structural rules; drop spacing/wrap style rules that would churn
   // records without adding signal.
+  "ignores": [
+    "node_modules",
+    "target",
+    "ios/.build",
+    ".codegraph"
+  ],
   "config": {
     "MD013": false,
     "MD022": false,
