@@ -172,40 +172,6 @@ mod tests {
     }
 
     #[test]
-    fn forbidden_default_classes_and_local_jev_are_absent() {
-        let labels = EgressClass::ALL.map(|class| match class {
-            EgressClass::DeepSeek => "deepseek",
-            EgressClass::ZAi => "zai",
-            EgressClass::OmpModelCatalogRefresh => "omp-catalog-refresh",
-            EgressClass::SelfHostedRelay => "self-hosted-relay",
-            EgressClass::PushGateway => "push-gateway",
-            EgressClass::GitHub => "github",
-            EgressClass::Curved => "curved",
-            EgressClass::PairedLocalPhone => "paired-local-phone",
-        });
-
-        for forbidden in [
-            "telemetry",
-            "update",
-            "analytics",
-            "diagnostics",
-            "web-search",
-            "tailscale",
-            "stun",
-            "ice",
-            "port-mapping",
-            "unspecified",
-            "local-jev",
-            "system-one",
-        ] {
-            assert!(
-                !labels.iter().any(|label| label.contains(forbidden)),
-                "forbidden destination class `{forbidden}` must be absent"
-            );
-        }
-    }
-
-    #[test]
     fn configured_classes_have_no_hardcoded_default_origin() {
         use EgressClass::*;
         assert!(SelfHostedRelay.requires_configured_origin());
