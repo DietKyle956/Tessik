@@ -23,6 +23,21 @@ pub enum HubError {
     TokenGeneration(String),
     /// The durable record store failed to open, operate, or close.
     Store(String),
+    /// Artifact input failed validation.
+    ArtifactInvalid(&'static str),
+    /// Artifact metadata or blob was not found.
+    ArtifactNotFound(&'static str),
+    /// Artifact content conflicts with immutable existing content.
+    ArtifactConflict(&'static str),
+    /// Artifact bytes failed integrity verification.
+    ArtifactCorrupt(&'static str),
+    /// An artifact storage path is a symlink or wrong file type.
+    ArtifactUnsafePath,
+    /// Artifact storage I/O failed.
+    ArtifactIo {
+        context: &'static str,
+        source: std::io::Error,
+    },
 }
 
 impl HubError {
@@ -35,6 +50,12 @@ impl HubError {
             Self::Io { .. } => "io_error",
             Self::TokenGeneration(_) => "internal_error",
             Self::Store(_) => "store_error",
+            Self::ArtifactInvalid(_) => "artifact_invalid",
+            Self::ArtifactNotFound(_) => "artifact_not_found",
+            Self::ArtifactConflict(_) => "artifact_conflict",
+            Self::ArtifactCorrupt(_) => "artifact_corrupt",
+            Self::ArtifactUnsafePath => "artifact_unsafe_path",
+            Self::ArtifactIo { .. } => "artifact_io",
         }
     }
 
@@ -67,6 +88,14 @@ impl fmt::Display for HubError {
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::TokenGeneration(message) => f.write_str(message),
             Self::Store(message) => f.write_str(message),
+            Self::ArtifactInvalid(message)
+            | Self::ArtifactNotFound(message)
+            | Self::ArtifactConflict(message)
+            | Self::ArtifactCorrupt(message) => f.write_str(message),
+            Self::ArtifactUnsafePath => {
+                f.write_str("artifact storage path is a symlink or wrong file type")
+            }
+            Self::ArtifactIo { context, .. } => f.write_str(context),
         }
     }
 }
@@ -74,7 +103,7 @@ impl fmt::Display for HubError {
 impl std::error::Error for HubError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::ArtifactIo { source, .. } => Some(source),
             _ => None,
         }
     }

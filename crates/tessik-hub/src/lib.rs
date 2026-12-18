@@ -8,6 +8,7 @@
 //! This crate currently implements the hub foreground lifecycle: home and
 //! lock handling, configuration, bootstrap token, and the loopback server.
 
+pub mod artifacts;
 pub mod config;
 pub mod error;
 pub mod home;

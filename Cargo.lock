@@ -1010,6 +1010,9 @@ dependencies = [
 [[package]]
 name = "tessik-core"
 version = "0.1.0"
+dependencies = [
+ "uuid",
+]
 
 [[package]]
 name = "tessik-hub"
@@ -1048,6 +1051,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tessik-contract",
+ "tessik-core",
  "uuid",
 ]
 
