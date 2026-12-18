@@ -62,8 +62,11 @@ specs:
 - `tessik-agent`: the OMP runtime adapter owned by TES-24.
 - `tessik-relay` and `tessik-push`: relay and push connectivity specs
   (TES-16/TES-19).
-- `tessik-hub` and `tessik-cli`: Hub process wiring and CLI scaffolding land
-  in their later specs.
+- `tessik-hub`: Hub process wiring lands in its later spec.
+- `tessik-cli`: `tessik-cli status` implements Desktop discovery and auth
+  against `hub.json`, `/api/meta`, and authenticated `/api/snapshot`, using the
+  loopback `Host` header and bearer token; remaining CLI commands land in
+  their later specs.
 - `tessik-core` and `tessik-store`: domain and persistence implementations
   land in their later specs.
 
