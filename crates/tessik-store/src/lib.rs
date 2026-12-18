@@ -4,6 +4,964 @@
 //! thread with a read-only pool, commit-then-emit transactions, and embedded
 //! forward-only migrations under `<TESSIK_HOME>/hub.db`. Domain validation
 //! stays in `tessik-core`; store methods execute validated commands and
-//! queries (ADR 0001, 0002).
-//!
-//! Reserved for later specs; this crate intentionally defines no behavior yet.
+//! queries (ADR 0001, 0002, 0003, 0011).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use rusqlite::types::Value;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
+use tessik_contract::{EventActor, EventPayload, EventRefs};
+use uuid::Uuid;
+
+/// Meta key holding the stable record identity generated with the database.
+pub const META_RECORD_ID: &str = "record_id";
+
+/// Meta key holding the clean-shutdown marker.
+pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
+
+/// Latest schema version understood by this binary.
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
+const READ_POOL_SIZE: usize = 4;
+
+struct Migration {
+    version: u32,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    sql: include_str!("../migrations/0001_baseline.sql"),
+}];
+
+/// Atomically read snapshot data from the store.
+#[derive(Debug)]
+pub struct SnapshotData {
+    pub record_id: String,
+    pub seq: u64,
+    pub settings: BTreeMap<String, serde_json::Value>,
+}
+
+/// Event to append to the durable log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewEvent {
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at_ms: i64,
+    pub refs: EventRefs,
+    pub payload: EventPayload,
+}
+
+/// Event read back from the durable log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEvent {
+    pub seq: u64,
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at_ms: i64,
+    pub refs: EventRefs,
+    pub payload: EventPayload,
+}
+
+/// Filters and pagination for event history reads.
+#[derive(Debug, Clone, Default)]
+pub struct EventsQuery {
+    pub after_seq: Option<u64>,
+    pub before_seq: Option<u64>,
+    pub limit: u32,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub drone_id: Option<String>,
+    pub card_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// Store failure with sanitized display text.
+#[derive(Debug)]
+pub enum StoreError {
+    Io(std::io::Error),
+    Sqlite(rusqlite::Error),
+    NewerSchema { found: u32, supported: u32 },
+    Closed,
+    WriterStopped,
+    InvalidInput(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(_) => formatter.write_str("store I/O error"),
+            Self::Sqlite(_) => formatter.write_str("store database error"),
+            Self::NewerSchema { found, supported } => write!(
+                formatter,
+                "database schema version {found} is newer than supported version {supported}"
+            ),
+            Self::Closed => formatter.write_str("store is closed"),
+            Self::WriterStopped => formatter.write_str("store writer is not running"),
+            Self::InvalidInput(reason) => write!(formatter, "invalid store input: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Sqlite(error) => Some(error),
+            Self::NewerSchema { .. }
+            | Self::Closed
+            | Self::WriterStopped
+            | Self::InvalidInput(_) => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+/// Cloneable handle to the single writer thread and read-only pool.
+#[derive(Clone)]
+pub struct Store {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    read_pool: ReadPool,
+    writer: Mutex<WriterState>,
+    prior_clean_shutdown: bool,
+}
+
+struct WriterState {
+    sender: Sender<WriterCommand>,
+    join: Option<JoinHandle<()>>,
+    closed: bool,
+}
+
+enum WriterCommand {
+    Append {
+        event: NewEvent,
+        reply: Sender<Result<u64, StoreError>>,
+    },
+    SetSetting {
+        key: String,
+        value_json: String,
+        updated_at_ms: i64,
+        reply: Sender<Result<(), StoreError>>,
+    },
+    Close {
+        reply: Sender<Result<(), StoreError>>,
+    },
+    Shutdown,
+}
+
+impl Store {
+    /// Opens or creates the database, runs migrations, and starts the store's
+    /// writer thread and read pool.
+    pub fn open(db_path: &Path) -> Result<Store, StoreError> {
+        if db_path.exists() {
+            let probe = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let found = read_user_version(&probe)?;
+            drop(probe);
+            if found > SUPPORTED_SCHEMA_VERSION {
+                return Err(StoreError::NewerSchema {
+                    found,
+                    supported: SUPPORTED_SCHEMA_VERSION,
+                });
+            }
+        }
+
+        let mut writer_conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
+        let found = read_user_version(&writer_conn)?;
+        if found > SUPPORTED_SCHEMA_VERSION {
+            return Err(StoreError::NewerSchema {
+                found,
+                supported: SUPPORTED_SCHEMA_VERSION,
+            });
+        }
+
+        configure_writer_pragmas(&writer_conn)?;
+        apply_migrations(&mut writer_conn, MIGRATIONS)?;
+        let prior_clean_shutdown = initialize_meta(&mut writer_conn)?;
+
+        let read_pool = ReadPool::open(db_path, READ_POOL_SIZE)?;
+        let (sender, receiver) = mpsc::channel();
+        let join = thread::Builder::new()
+            .name("tessik-store-writer".to_string())
+            .spawn(move || writer_loop(writer_conn, receiver))?;
+
+        Ok(Store {
+            inner: Arc::new(Inner {
+                read_pool,
+                writer: Mutex::new(WriterState {
+                    sender,
+                    join: Some(join),
+                    closed: false,
+                }),
+                prior_clean_shutdown,
+            }),
+        })
+    }
+
+    /// Reads record id, current sequence, and settings from one read
+    /// transaction.
+    pub fn snapshot(&self) -> Result<SnapshotData, StoreError> {
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let tx = conn.transaction()?;
+
+        let record_id: String = tx.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![META_RECORD_ID],
+            |row| row.get(0),
+        )?;
+        let seq_raw: i64 = tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+            row.get(0)
+        })?;
+        let seq = u64::try_from(seq_raw)
+            .map_err(|_| StoreError::InvalidInput("invalid event sequence".to_string()))?;
+
+        let mut settings = BTreeMap::new();
+        {
+            let mut stmt = tx.prepare("SELECT key, value_json FROM settings ORDER BY key ASC")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (key, value_json) = row?;
+                let value = serde_json::from_str::<serde_json::Value>(&value_json)
+                    .map_err(|_| StoreError::InvalidInput("invalid setting JSON".to_string()))?;
+                settings.insert(key, value);
+            }
+        }
+        tx.commit()?;
+
+        Ok(SnapshotData {
+            record_id,
+            seq,
+            settings,
+        })
+    }
+
+    /// Reads durable events matching the filters in ascending sequence order.
+    pub fn events(&self, query: &EventsQuery) -> Result<Vec<StoredEvent>, StoreError> {
+        let mut sql = String::from(
+            "SELECT seq, type, actor, created_at, project_id, task_id, drone_id, card_id, \
+             session_id, payload_json FROM events",
+        );
+        let mut clauses: Vec<&str> = Vec::with_capacity(8);
+        let mut values: Vec<Value> = Vec::with_capacity(8);
+
+        if let Some(after_seq) = query.after_seq {
+            if after_seq > i64::MAX as u64 {
+                return Ok(Vec::new());
+            }
+            clauses.push("seq > ?");
+            values.push(Value::Integer(after_seq as i64));
+        }
+        if let Some(before_seq) = query.before_seq
+            && before_seq <= i64::MAX as u64
+        {
+            clauses.push("seq < ?");
+            values.push(Value::Integer(before_seq as i64));
+        }
+        if let Some(project_id) = &query.project_id {
+            clauses.push("project_id = ?");
+            values.push(Value::Text(project_id.clone()));
+        }
+        if let Some(task_id) = &query.task_id {
+            clauses.push("task_id = ?");
+            values.push(Value::Text(task_id.clone()));
+        }
+        if let Some(drone_id) = &query.drone_id {
+            clauses.push("drone_id = ?");
+            values.push(Value::Text(drone_id.clone()));
+        }
+        if let Some(card_id) = &query.card_id {
+            clauses.push("card_id = ?");
+            values.push(Value::Text(card_id.clone()));
+        }
+        if let Some(session_id) = &query.session_id {
+            clauses.push("session_id = ?");
+            values.push(Value::Text(session_id.clone()));
+        }
+
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY seq ASC LIMIT ?");
+        values.push(Value::Integer(i64::from(query.limit)));
+
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), |row| {
+            Ok(RawEventRow {
+                seq: row.get::<_, i64>(0)?,
+                event_type: row.get::<_, String>(1)?,
+                actor: row.get::<_, String>(2)?,
+                created_at_ms: row.get::<_, i64>(3)?,
+                project_id: row.get::<_, Option<String>>(4)?,
+                task_id: row.get::<_, Option<String>>(5)?,
+                drone_id: row.get::<_, Option<String>>(6)?,
+                card_id: row.get::<_, Option<String>>(7)?,
+                session_id: row.get::<_, Option<String>>(8)?,
+                payload_json: row.get::<_, String>(9)?,
+            })
+        })?;
+
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?.into_stored()?);
+        }
+        Ok(events)
+    }
+
+    /// Appends one event through the writer thread and returns its assigned
+    /// sequence number after commit.
+    pub fn append_event(&self, event: NewEvent) -> Result<u64, StoreError> {
+        if event.event_type.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "event type must not be empty".to_string(),
+            ));
+        }
+        if event.created_at_ms < 0 {
+            return Err(StoreError::InvalidInput(
+                "event timestamp must not be negative".to_string(),
+            ));
+        }
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let state = lock_mutex(&self.inner.writer);
+            if state.closed {
+                return Err(StoreError::Closed);
+            }
+            state
+                .sender
+                .send(WriterCommand::Append {
+                    event,
+                    reply: reply_tx,
+                })
+                .map_err(|_| StoreError::WriterStopped)?;
+        }
+
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(StoreError::WriterStopped),
+        }
+    }
+
+    /// Upserts one JSON setting through the writer thread.
+    pub fn set_setting(
+        &self,
+        key: &str,
+        value_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        if key.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "setting key must not be empty".to_string(),
+            ));
+        }
+        if updated_at_ms < 0 {
+            return Err(StoreError::InvalidInput(
+                "setting timestamp must not be negative".to_string(),
+            ));
+        }
+        if serde_json::from_str::<serde_json::Value>(value_json).is_err() {
+            return Err(StoreError::InvalidInput(
+                "setting value must be valid JSON".to_string(),
+            ));
+        }
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        {
+            let state = lock_mutex(&self.inner.writer);
+            if state.closed {
+                return Err(StoreError::Closed);
+            }
+            state
+                .sender
+                .send(WriterCommand::SetSetting {
+                    key: key.to_string(),
+                    value_json: value_json.to_string(),
+                    updated_at_ms,
+                    reply: reply_tx,
+                })
+                .map_err(|_| StoreError::WriterStopped)?;
+        }
+
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(StoreError::WriterStopped),
+        }
+    }
+
+    /// Whether the clean-shutdown marker was present when this store opened.
+    pub fn prior_clean_shutdown(&self) -> bool {
+        self.inner.prior_clean_shutdown
+    }
+
+    /// Marks a clean shutdown, stops the writer thread, and closes the read
+    /// pool. Repeated calls succeed.
+    pub fn close_clean(&self) -> Result<(), StoreError> {
+        let mut state = lock_mutex(&self.inner.writer);
+        if state.closed {
+            return Ok(());
+        }
+        state.closed = true;
+        self.inner.read_pool.close();
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if state
+            .sender
+            .send(WriterCommand::Close { reply: reply_tx })
+            .is_err()
+        {
+            let join = state.join.take();
+            drop(state);
+            if let Some(handle) = join {
+                let _ = handle.join();
+            }
+            return Err(StoreError::WriterStopped);
+        }
+
+        let reply = reply_rx.recv();
+        let joined = match state.join.take() {
+            Some(handle) => handle.join().is_ok(),
+            None => true,
+        };
+        drop(state);
+
+        let result = match reply {
+            Ok(result) => result,
+            Err(_) => Err(StoreError::WriterStopped),
+        };
+        if !joined {
+            return Err(StoreError::WriterStopped);
+        }
+        result
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let join = {
+            let state = self
+                .writer
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !state.closed {
+                state.closed = true;
+                let _ = state.sender.send(WriterCommand::Shutdown);
+            }
+            state.join.take()
+        };
+        self.read_pool.close();
+        if let Some(handle) = join {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct RawEventRow {
+    seq: i64,
+    event_type: String,
+    actor: String,
+    created_at_ms: i64,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    drone_id: Option<String>,
+    card_id: Option<String>,
+    session_id: Option<String>,
+    payload_json: String,
+}
+
+impl RawEventRow {
+    fn into_stored(self) -> Result<StoredEvent, StoreError> {
+        let seq = u64::try_from(self.seq)
+            .map_err(|_| StoreError::InvalidInput("invalid event sequence".to_string()))?;
+        let actor: EventActor = serde_json::from_str(&self.actor)
+            .map_err(|_| StoreError::InvalidInput("invalid event actor".to_string()))?;
+        let payload: EventPayload = serde_json::from_str(&self.payload_json)
+            .map_err(|_| StoreError::InvalidInput("invalid event payload".to_string()))?;
+        Ok(StoredEvent {
+            seq,
+            event_type: self.event_type,
+            actor,
+            created_at_ms: self.created_at_ms,
+            refs: EventRefs {
+                project_id: self.project_id,
+                task_id: self.task_id,
+                drone_id: self.drone_id,
+                card_id: self.card_id,
+                session_id: self.session_id,
+            },
+            payload,
+        })
+    }
+}
+
+struct ReadPool {
+    state: Mutex<ReadPoolState>,
+    available: Condvar,
+}
+
+struct ReadPoolState {
+    connections: Vec<Connection>,
+    closed: bool,
+}
+
+impl ReadPool {
+    fn open(db_path: &Path, size: usize) -> Result<Self, StoreError> {
+        let mut connections = Vec::with_capacity(size);
+        for _ in 0..size {
+            let conn = open_reader_connection(db_path)?;
+            connections.push(conn);
+        }
+        Ok(Self {
+            state: Mutex::new(ReadPoolState {
+                connections,
+                closed: false,
+            }),
+            available: Condvar::new(),
+        })
+    }
+
+    fn checkout(&self) -> Result<PooledConnection<'_>, StoreError> {
+        let mut state = lock_mutex(&self.state);
+        loop {
+            if state.closed {
+                return Err(StoreError::Closed);
+            }
+            if let Some(conn) = state.connections.pop() {
+                drop(state);
+                return Ok(PooledConnection {
+                    pool: self,
+                    conn: Some(conn),
+                });
+            }
+            state = self
+                .available
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn checkin(&self, conn: Connection) {
+        let mut state = lock_mutex(&self.state);
+        if !state.closed {
+            state.connections.push(conn);
+        }
+        drop(state);
+        self.available.notify_all();
+    }
+
+    fn close(&self) {
+        let mut state = lock_mutex(&self.state);
+        state.closed = true;
+        state.connections.clear();
+        drop(state);
+        self.available.notify_all();
+    }
+}
+
+struct PooledConnection<'a> {
+    pool: &'a ReadPool,
+    conn: Option<Connection>,
+}
+
+impl PooledConnection<'_> {
+    fn connection(&mut self) -> &mut Connection {
+        self.conn
+            .as_mut()
+            .expect("pooled connection is held until drop")
+    }
+}
+
+impl Drop for PooledConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.pool.checkin(conn);
+        }
+    }
+}
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn configure_writer_pragmas(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(())
+}
+
+fn configure_reader_pragmas(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(())
+}
+
+fn open_reader_connection(db_path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    configure_reader_pragmas(&conn)?;
+    Ok(conn)
+}
+
+fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
+    let raw: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    u32::try_from(raw).map_err(|_| StoreError::InvalidInput("invalid schema version".to_string()))
+}
+
+fn apply_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<(), StoreError> {
+    for (index, migration) in migrations.iter().enumerate() {
+        let expected = u32::try_from(index + 1)
+            .map_err(|_| StoreError::InvalidInput("too many migrations".to_string()))?;
+        if migration.version != expected {
+            return Err(StoreError::InvalidInput(
+                "migrations must be consecutively numbered from 1".to_string(),
+            ));
+        }
+    }
+
+    let supported = migrations.last().map_or(0, |migration| migration.version);
+    let mut current = read_user_version(conn)?;
+    if current > supported {
+        return Err(StoreError::NewerSchema {
+            found: current,
+            supported,
+        });
+    }
+
+    for migration in migrations {
+        if migration.version <= current {
+            continue;
+        }
+        if migration.version != current + 1 {
+            return Err(StoreError::InvalidInput(
+                "migration sequence gap".to_string(),
+            ));
+        }
+        let tx = conn.transaction()?;
+        tx.execute_batch(migration.sql)?;
+        let version = migration.version;
+        tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+        tx.commit()?;
+        current = version;
+    }
+    Ok(())
+}
+
+fn initialize_meta(conn: &mut Connection) -> Result<bool, StoreError> {
+    let tx = conn.transaction()?;
+    let record_id: Option<String> = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![META_RECORD_ID],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if record_id.is_none() {
+        let generated = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            params![META_RECORD_ID, generated],
+        )?;
+    }
+
+    let clean_shutdown: Option<String> = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![META_CLEAN_SHUTDOWN],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if clean_shutdown.is_some() {
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![META_CLEAN_SHUTDOWN],
+        )?;
+    }
+    tx.commit()?;
+    Ok(clean_shutdown.is_some())
+}
+
+fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
+    let close_reply = loop {
+        match receiver.recv() {
+            Ok(WriterCommand::Append { event, reply }) => {
+                let _ = reply.send(insert_event(&mut conn, event));
+            }
+            Ok(WriterCommand::SetSetting {
+                key,
+                value_json,
+                updated_at_ms,
+                reply,
+            }) => {
+                let _ = reply.send(upsert_setting(&mut conn, &key, &value_json, updated_at_ms));
+            }
+            Ok(WriterCommand::Close { reply }) => {
+                let result = mark_clean_shutdown(&mut conn);
+                break Some((reply, result));
+            }
+            Ok(WriterCommand::Shutdown) | Err(_) => break None,
+        }
+    };
+    drop(conn);
+    if let Some((reply, result)) = close_reply {
+        let _ = reply.send(result);
+    }
+}
+
+fn insert_event(conn: &mut Connection, event: NewEvent) -> Result<u64, StoreError> {
+    let actor_json = serde_json::to_string(&event.actor)
+        .map_err(|_| StoreError::InvalidInput("event actor is not serializable".to_string()))?;
+    let payload_json = serde_json::to_string(&event.payload)
+        .map_err(|_| StoreError::InvalidInput("event payload is not serializable".to_string()))?;
+
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO events (type, actor, project_id, task_id, drone_id, card_id, session_id, \
+         payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            event.event_type,
+            actor_json,
+            event.refs.project_id,
+            event.refs.task_id,
+            event.refs.drone_id,
+            event.refs.card_id,
+            event.refs.session_id,
+            payload_json,
+            event.created_at_ms,
+        ],
+    )?;
+    let seq = tx.last_insert_rowid();
+    tx.commit()?;
+    u64::try_from(seq).map_err(|_| StoreError::InvalidInput("invalid event sequence".to_string()))
+}
+
+fn upsert_setting(
+    conn: &mut Connection,
+    key: &str,
+    value_json: &str,
+    updated_at_ms: i64,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, \
+         updated_at = excluded.updated_at",
+        params![key, value_json, updated_at_ms],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn mark_clean_shutdown(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, '1') \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![META_CLEAN_SHUTDOWN],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn pragma_i64(conn: &Connection, pragma: &str) -> i64 {
+        conn.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
+            .expect("pragma query")
+    }
+
+    fn pragma_text(conn: &Connection, pragma: &str) -> String {
+        conn.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
+            .expect("pragma query")
+    }
+
+    fn table_exists(conn: &Connection, table: &str) -> bool {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                rusqlite::params![table],
+                |row| row.get(0),
+            )
+            .expect("schema query");
+        count == 1
+    }
+
+    #[test]
+    fn writer_connection_sets_required_pragmas() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("hub.db");
+        let conn = Connection::open(&path).expect("open");
+        configure_writer_pragmas(&conn).expect("configure writer");
+
+        assert_eq!(pragma_text(&conn, "journal_mode"), "wal");
+        assert_eq!(pragma_i64(&conn, "synchronous"), 1);
+        assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
+        assert_eq!(pragma_i64(&conn, "busy_timeout"), 5000);
+    }
+
+    #[test]
+    fn reader_connection_is_read_only_with_required_pragmas() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("hub.db");
+        let writer = Connection::open(&path).expect("open writer");
+        configure_writer_pragmas(&writer).expect("configure writer");
+        writer
+            .execute_batch(
+                "CREATE TABLE sample (id INTEGER PRIMARY KEY); INSERT INTO sample VALUES (1);",
+            )
+            .expect("seed");
+
+        let reader = open_reader_connection(&path).expect("open reader");
+        assert_eq!(pragma_i64(&reader, "query_only"), 1);
+        assert_eq!(pragma_i64(&reader, "foreign_keys"), 1);
+        assert_eq!(pragma_i64(&reader, "busy_timeout"), 5000);
+        assert_eq!(pragma_text(&reader, "journal_mode"), "wal");
+        assert!(reader.execute("INSERT INTO sample VALUES (2)", []).is_err());
+        drop(reader);
+        drop(writer);
+    }
+
+    #[test]
+    fn embedded_migrations_match_supported_version() {
+        assert_eq!(
+            MIGRATIONS.last().map(|migration| migration.version),
+            Some(SUPPORTED_SCHEMA_VERSION)
+        );
+        let baseline = MIGRATIONS[0].sql.to_ascii_uppercase();
+        assert!(!baseline.contains("BEGIN"));
+        assert!(!baseline.contains("COMMIT"));
+    }
+
+    #[test]
+    fn migrations_apply_in_order_and_track_user_version() {
+        let mut conn = Connection::open_in_memory().expect("memory");
+        let migrations = [
+            Migration {
+                version: 1,
+                sql: "CREATE TABLE alpha (id INTEGER PRIMARY KEY);",
+            },
+            Migration {
+                version: 2,
+                sql: "CREATE TABLE beta (id INTEGER PRIMARY KEY);",
+            },
+        ];
+
+        apply_migrations(&mut conn, &migrations).expect("migrate");
+
+        assert_eq!(read_user_version(&conn).expect("version"), 2);
+        assert!(table_exists(&conn, "alpha"));
+        assert!(table_exists(&conn, "beta"));
+    }
+
+    #[test]
+    fn failed_migration_rolls_back_and_preserves_previous_version() {
+        let mut conn = Connection::open_in_memory().expect("memory");
+        let migrations = [
+            Migration {
+                version: 1,
+                sql: "CREATE TABLE alpha (id INTEGER PRIMARY KEY);",
+            },
+            Migration {
+                version: 2,
+                sql: "CREATE TABLE beta (id INTEGER PRIMARY KEY); CREATE TABLE broken (;",
+            },
+        ];
+
+        let error = apply_migrations(&mut conn, &migrations).expect_err("migration must fail");
+        assert!(matches!(error, StoreError::Sqlite(_)));
+        assert_eq!(read_user_version(&conn).expect("version"), 1);
+        assert!(table_exists(&conn, "alpha"));
+        assert!(!table_exists(&conn, "beta"));
+    }
+
+    #[test]
+    fn failed_first_migration_leaves_version_zero() {
+        let mut conn = Connection::open_in_memory().expect("memory");
+        let migrations = [Migration {
+            version: 1,
+            sql: "CREATE TABLE alpha (id INTEGER PRIMARY KEY); INVALID SQL",
+        }];
+
+        let error = apply_migrations(&mut conn, &migrations).expect_err("migration must fail");
+        assert!(matches!(error, StoreError::Sqlite(_)));
+        assert_eq!(read_user_version(&conn).expect("version"), 0);
+        assert!(!table_exists(&conn, "alpha"));
+    }
+
+    #[test]
+    fn out_of_order_migrations_are_refused_without_mutation() {
+        let mut conn = Connection::open_in_memory().expect("memory");
+        let migrations = [Migration {
+            version: 2,
+            sql: "CREATE TABLE alpha (id INTEGER PRIMARY KEY);",
+        }];
+
+        let error = apply_migrations(&mut conn, &migrations).expect_err("migration must fail");
+        assert!(matches!(error, StoreError::InvalidInput(_)));
+        assert_eq!(read_user_version(&conn).expect("version"), 0);
+        assert!(!table_exists(&conn, "alpha"));
+    }
+
+    #[test]
+    fn newer_database_version_is_refused_by_runner() {
+        let mut conn = Connection::open_in_memory().expect("memory");
+        conn.execute_batch("PRAGMA user_version = 3;")
+            .expect("set version");
+        let migrations = [
+            Migration {
+                version: 1,
+                sql: "CREATE TABLE alpha (id INTEGER PRIMARY KEY);",
+            },
+            Migration {
+                version: 2,
+                sql: "CREATE TABLE beta (id INTEGER PRIMARY KEY);",
+            },
+        ];
+
+        let error = apply_migrations(&mut conn, &migrations).expect_err("must refuse newer schema");
+        match error {
+            StoreError::NewerSchema { found, supported } => {
+                assert_eq!(found, 3);
+                assert_eq!(supported, 2);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(read_user_version(&conn).expect("version"), 3);
+        assert!(!table_exists(&conn, "alpha"));
+        assert!(!table_exists(&conn, "beta"));
+    }
+}
