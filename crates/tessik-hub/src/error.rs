@@ -14,6 +14,8 @@ pub enum HubError {
     InvalidConfig(String),
     /// A managed path is a symlink or has the wrong file type.
     UnsafePath { path: PathBuf, reason: &'static str },
+    /// Owner-only filesystem permission enforcement is unavailable.
+    OwnerOnlyUnsupported,
     /// Filesystem or network I/O failed.
     Io {
         context: String,
@@ -53,6 +55,7 @@ impl HubError {
             Self::AlreadyRunning => "already_running",
             Self::InvalidConfig(_) => "config_invalid",
             Self::UnsafePath { .. } => "unsafe_path",
+            Self::OwnerOnlyUnsupported => "owner_only_unsupported",
             Self::Io { .. } => "io_error",
             Self::TokenGeneration(_) => "internal_error",
             Self::Store(_) => "store_error",
@@ -93,6 +96,9 @@ impl fmt::Display for HubError {
             Self::InvalidConfig(message) => f.write_str(message),
             Self::UnsafePath { path, reason } => {
                 write!(f, "{} is {}", path.display(), reason)
+            }
+            Self::OwnerOnlyUnsupported => {
+                f.write_str("owner-only filesystem permission enforcement is unavailable")
             }
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::TokenGeneration(message) => f.write_str(message),

@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 uuid = { version = "1", features = ["v7"] }
+zeroize = "1.9"

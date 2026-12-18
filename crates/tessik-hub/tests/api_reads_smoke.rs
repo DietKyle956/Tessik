@@ -551,14 +551,30 @@ fn assert_error(response: &HttpResponse, status: u16, code: ErrorCode, message: 
     );
     let value = response.json();
     assert_eq!(
-        value,
-        json!({
-            "error": {
-                "code": error_code_str(&code),
-                "message": message,
-                "retryable": false
-            }
-        }),
+        value["error"]["code"],
+        json!(error_code_str(&code)),
+        "unexpected error envelope: {}",
+        response.body_text()
+    );
+    assert_eq!(
+        value["error"]["message"],
+        json!(message),
+        "unexpected error envelope: {}",
+        response.body_text()
+    );
+    assert_eq!(
+        value["error"]["retryable"],
+        json!(false),
+        "unexpected error envelope: {}",
+        response.body_text()
+    );
+    let request_id = value["error"]["requestId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing requestId: {}", response.body_text()));
+    assert!(!request_id.is_empty(), "requestId must be non-empty");
+    assert_eq!(
+        value["error"].as_object().map(|object| object.len()),
+        Some(4),
         "unexpected error envelope: {}",
         response.body_text()
     );
@@ -566,7 +582,7 @@ fn assert_error(response: &HttpResponse, status: u16, code: ErrorCode, message: 
         serde_json::from_slice(&response.body).expect("ErrorEnvelope contract decode");
     assert_eq!(envelope.error.code, code);
     assert_eq!(envelope.error.message, message);
-    assert_eq!(envelope.error.request_id, None);
+    assert_eq!(envelope.error.request_id.as_deref(), Some(request_id));
     assert!(!envelope.error.retryable);
     response.assert_safe_headers();
     response.assert_no_secret(token);
