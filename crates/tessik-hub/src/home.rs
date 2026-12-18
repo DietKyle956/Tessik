@@ -409,17 +409,10 @@ pub(crate) fn enforce_dir_mode(path: &Path, mode: u32) -> Result<(), HubError> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(path).unwrap().permissions().mode() & 0o777
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            0
-        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
