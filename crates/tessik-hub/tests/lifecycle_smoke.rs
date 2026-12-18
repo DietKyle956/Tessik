@@ -93,6 +93,7 @@ impl Sandbox {
     }
 
     /// Command with `TESSIK_HOME` unset (for default-home resolution tests).
+    #[cfg(target_os = "linux")]
     fn base_command(&self) -> Command {
         let mut cmd = Command::new(BIN);
         for var in [

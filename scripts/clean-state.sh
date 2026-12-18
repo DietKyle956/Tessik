@@ -3,10 +3,28 @@
 # Rendered by repo-init from templates/scripts/clean-state.sh; edit the template, not this file.
 # The gate writes nothing; its only side effects are running the project baseline and codegraph status.
 #
-# Usage: ./scripts/clean-state.sh
-# Exit codes: 0 when no check fails, 1 when any check fails, 2 when the repo root cannot be reached.
+# Usage: ./scripts/clean-state.sh [--skip-baseline]
+# Exit codes: 0 when no check fails, 1 when any check fails, 2 when arguments are invalid or the repo root cannot be reached.
 
 set -uo pipefail
+
+SKIP_BASELINE=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --skip-baseline)
+      SKIP_BASELINE=1
+      ;;
+    -h|--help)
+      printf 'Usage: ./scripts/clean-state.sh [--skip-baseline]\n'
+      exit 0
+      ;;
+    *)
+      printf 'Unknown argument: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
@@ -84,7 +102,9 @@ scan_src() {
 }
 
 section "Check 1/6: Baseline ($PROJECT_NAME scripts/init.sh --no-install)"
-if [ ! -f ./scripts/init.sh ]; then
+if [ "$SKIP_BASELINE" -eq 1 ]; then
+  pass "baseline: skipped (--skip-baseline)"
+elif [ ! -f ./scripts/init.sh ]; then
   record_fail "Baseline: ./scripts/init.sh is missing"
 else
   init_out="$(bash ./scripts/init.sh --no-install 2>&1)"

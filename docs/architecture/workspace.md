@@ -50,7 +50,7 @@ with ADR 0009. Only a placeholder exists today.
   response, command, event, error, auth exchange, frame, and accepted or
   refused transition, round-tripped in Rust, Bun, and Swift tests.
 - `docs/`: architecture pages, ADRs, research notes, and agent guidance.
-- `scripts/`: baseline (`init.sh`), clean-state, and workflow helper scripts.
+- `scripts/`: baseline (`init.sh`), clean-state, hygiene, and workflow helper scripts.
 
 ## Reserved seams
 
@@ -257,8 +257,19 @@ or secrets. Status mapping is `invalid_command` 400, `unauthorized` 401,
 
 ## Toolchains and startup
 
-Toolchain versions are pinned in `.mise.toml`: Rust 1.100.1, Bun 1.3.14, and
-Swift 6.4.3. Run `mise install` to install them, then `./scripts/init.sh` to
-run the full baseline: install, formatting check, clippy, workspace tests,
-`cargo xtask check-gen`, Bun tests in `desktop/ui`, Swift tests under `ios`,
-and the workspace build.
+Toolchain and tool versions are pinned in `.mise.toml`: Rust 1.100.1, Bun
+1.3.14, Swift 6.4.3, and the Rust, hygiene, and link-check tools used by local
+and CI checks. Run `mise install` to install them, then `./scripts/init.sh` to
+run the full baseline: formatting check, clippy, nextest, doc tests, rustdoc,
+`cargo xtask check-gen`, frozen Bun install and tests in `desktop/ui`, Swift
+tests under `ios`, and the warnings-denied workspace build. nextest profiles
+and timeouts live in `.config/nextest.toml` with retries disabled.
+
+The test suite is classified by boundary: unit tests live in `src`, integration
+tests are non-smoke `tests/*.rs` targets, and smoke tests end in `_smoke.rs`.
+CI runs those tiers as parallel jobs behind one required `CI` aggregator,
+alongside coverage (`cargo llvm-cov`, 80% workspace line floor), container
+tests, contract/UI/Swift checks, hygiene checks from `./scripts/hygiene.sh`,
+and macOS/Windows unit and integration tests. GitHub Actions are pinned to full
+commit SHAs and updated by grouped Dependabot PRs; a weekly scheduled workflow
+runs Cargo advisory and external documentation link checks.

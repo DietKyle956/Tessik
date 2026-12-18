@@ -123,11 +123,14 @@ impl Drop for HubGuard {
 }
 
 struct ProcessOutput {
+    #[cfg_attr(not(unix), allow(dead_code))]
     status: ExitStatus,
+    #[cfg_attr(not(unix), allow(dead_code))]
     stderr: Vec<u8>,
 }
 
 impl ProcessOutput {
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn stderr_str(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into_owned()
     }
