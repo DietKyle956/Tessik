@@ -1,0 +1,342 @@
+import Foundation
+import XCTest
+import TessikContract
+
+final class DispatchTests: XCTestCase {
+    private static let repoRoot: URL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // DispatchTests.swift -> TessikContractTests
+        .deletingLastPathComponent() // TessikContractTests -> Tests
+        .deletingLastPathComponent() // Tests -> ios
+        .deletingLastPathComponent() // ios -> repository root
+
+    private func loadFixture(_ name: String) throws -> String {
+        let url = Self.repoRoot
+            .appendingPathComponent("contract")
+            .appendingPathComponent("fixtures")
+            .appendingPathComponent(name)
+        let data = try Data(contentsOf: url)
+        return try XCTUnwrap(String(data: data, encoding: .utf8))
+    }
+
+    private func mutatedFixture(
+        _ name: String,
+        mutate: (inout [String: Any]) throws -> Void
+    ) throws -> String {
+        let fixtureText = try loadFixture(name)
+        var object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(fixtureText.utf8)) as? [String: Any]
+        )
+        try mutate(&object)
+        let data = try JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys]
+        )
+        return try XCTUnwrap(String(data: data, encoding: .utf8))
+    }
+
+    private func eventFrameJSON(eventFixture name: String) throws -> String {
+        let eventJSON = try loadFixture(name)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return #"{"event":\#(eventJSON),"kind":"event"}"#
+    }
+
+    func testDispatchServerWelcomeFrame() throws {
+        let fixtureText = try loadFixture("ws_welcome.json")
+        guard case .welcome(let frame) = dispatchServerFrame(json: fixtureText) else {
+            XCTFail("expected welcome outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "welcome")
+        XCTAssertEqual(frame.protocolVersion, "1.0.0")
+        XCTAssertEqual(frame.recordId, "0190d8f0-0000-7000-8000-000000000000")
+        XCTAssertEqual(frame.seq, 1234)
+    }
+
+    func testDispatchServerHubNameSetEventFrame() throws {
+        let frameJSON = try eventFrameJSON(eventFixture: "hub_name_set_event.json")
+        guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
+            XCTFail("expected event outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "event")
+        XCTAssertEqual(frame.event.seq, 1)
+        XCTAssertEqual(frame.event.type, "hub_name_set")
+
+        guard case .hubNameSet(let event) = outcome else {
+            XCTFail("expected hub_name_set event outcome")
+            return
+        }
+        XCTAssertEqual(event.payload.hubName, "Studio")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertNil(event.refs.projectId)
+        XCTAssertNil(event.refs.taskId)
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertNil(event.refs.sessionId)
+    }
+
+    func testDispatchServerEventFrameWithUnrecognizedEventTypeRequestsResync() throws {
+        let fixtureText = try loadFixture("ws_event.json")
+        guard case .snapshotResync = dispatchServerFrame(json: fixtureText) else {
+            XCTFail("expected snapshotResync outcome for unrecognized event type")
+            return
+        }
+    }
+
+    func testDispatchServerErrorMessageFrame() throws {
+        let fixtureText = try loadFixture("ws_error.json")
+        guard case .error(let frame) = dispatchServerFrame(json: fixtureText) else {
+            XCTFail("expected error outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "error")
+        XCTAssertEqual(frame.error.code.rawValue, "protocol_incompatible")
+        XCTAssertEqual(frame.error.message, "protocol version incompatible")
+        XCTAssertEqual(frame.error.requestId, "0190d8f0-0000-7000-8000-000000000000")
+        XCTAssertFalse(frame.error.retryable)
+    }
+
+    func testDispatchServerResyncRequiredFrame() throws {
+        let fixtureText = try loadFixture("ws_resync_required.json")
+        guard case .resyncRequired(let frame) = dispatchServerFrame(json: fixtureText) else {
+            XCTFail("expected resyncRequired outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "resync_required")
+        XCTAssertEqual(frame.reason.rawValue, "record_mismatch")
+    }
+
+    func testDispatchServerStreamFrame() throws {
+        let fixtureText = try loadFixture("ws_stream.json")
+        guard case .stream(let frame) = dispatchServerFrame(json: fixtureText) else {
+            XCTFail("expected stream outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "stream")
+        XCTAssertEqual(frame.streamId, "0190d8f0-0000-7000-8000-000000000001")
+        XCTAssertEqual(frame.streamSeq, 1)
+    }
+
+    func testDispatchUnknownServerFrameKindRequestsResync() {
+        guard case .snapshotResync = dispatchServerFrame(json: #"{"kind":"future_frame"}"#) else {
+            XCTFail("expected snapshotResync outcome for unknown server frame kind")
+            return
+        }
+    }
+
+    func testDispatchMalformedServerFramesRequestResync() {
+        let malformedFrames = [
+            // Missing required seq.
+            #"{"kind":"welcome","protocolVersion":"1.0.0","recordId":"0190d8f0-0000-7000-8000-000000000000"}"#,
+            // Wrong type for required streamSeq.
+            #"{"kind":"stream","payload":{},"streamId":"0190d8f0-0000-7000-8000-000000000001","streamSeq":"one"}"#,
+            // Missing required event object.
+            #"{"kind":"event"}"#,
+            // Invalid resync reason.
+            #"{"kind":"resync_required","reason":"future_reason"}"#,
+        ]
+
+        for frameJSON in malformedFrames {
+            guard case .snapshotResync = dispatchServerFrame(json: frameJSON) else {
+                XCTFail("expected snapshotResync outcome for \(frameJSON)")
+                continue
+            }
+        }
+    }
+
+    func testDispatchHubNameSetEventFixture() throws {
+        let fixtureText = try loadFixture("hub_name_set_event.json")
+        guard case .hubNameSet(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected hubNameSet outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 1)
+        XCTAssertEqual(event.type, "hub_name_set")
+        XCTAssertEqual(event.payload.hubName, "Studio")
+    }
+
+    func testDispatchUnknownEventTypeRequestsResync() throws {
+        let unknownEvent = try mutatedFixture("hub_name_set_event.json") { root in
+            root["type"] = "future_event"
+        }
+
+        guard case .snapshotResync = dispatchEvent(json: unknownEvent) else {
+            XCTFail("expected snapshotResync outcome for unknown event type")
+            return
+        }
+    }
+
+    func testDispatchMalformedKnownEventPayloadRequestsResync() throws {
+        let missingPayloadField = try mutatedFixture("hub_name_set_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload.removeValue(forKey: "hubName")
+            root["payload"] = payload
+        }
+        guard case .snapshotResync = dispatchEvent(json: missingPayloadField) else {
+            XCTFail("expected snapshotResync outcome for missing hubName payload field")
+            return
+        }
+
+        let wrongPayloadFieldType = try mutatedFixture("hub_name_set_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["hubName"] = 42
+            root["payload"] = payload
+        }
+        guard case .snapshotResync = dispatchEvent(json: wrongPayloadFieldType) else {
+            XCTFail("expected snapshotResync outcome for wrong hubName payload type")
+            return
+        }
+    }
+
+    func testDispatchKnownErrorFixtureReturnsTypedError() throws {
+        let fixtureText = try loadFixture("error.json")
+        // error.json is an ErrorEnvelope; dispatchError operates on the
+        // ErrorBody carried inside its "error" field.
+        let envelope = try decodeErrorEnvelope(fixtureText)
+        let bodyJSON = try encodeErrorBodyJSON(envelope.error)
+        guard case .typed(let body) = dispatchError(json: bodyJSON) else {
+            XCTFail("expected typed error outcome")
+            return
+        }
+
+        XCTAssertEqual(body.code.rawValue, "invalid_command")
+        XCTAssertEqual(body.message, "command is invalid")
+        XCTAssertEqual(body.requestId, "0190d8f0-0000-7000-8000-000000000000")
+        XCTAssertFalse(body.retryable)
+    }
+
+    func testDispatchUnknownErrorCodeReturnsGenericFallback() {
+        let errorJSON = #"{"code":"future_error_code","message":"something new","requestId":"0190d8f0-0000-7000-8000-000000000000","retryable":true}"#
+        guard case .generic(let body) = dispatchError(json: errorJSON) else {
+            XCTFail("expected generic error fallback")
+            return
+        }
+
+        XCTAssertEqual(body.code, "future_error_code")
+        XCTAssertEqual(body.message, "something new")
+        XCTAssertEqual(body.requestId, "0190d8f0-0000-7000-8000-000000000000")
+        XCTAssertTrue(body.retryable)
+    }
+
+    func testDispatchUnknownErrorCodeWithoutRequestIdPreservesNil() {
+        let errorJSON = #"{"code":"future_error_code","message":"something new","retryable":false}"#
+        guard case .generic(let body) = dispatchError(json: errorJSON) else {
+            XCTFail("expected generic error fallback")
+            return
+        }
+
+        XCTAssertEqual(body.code, "future_error_code")
+        XCTAssertEqual(body.message, "something new")
+        XCTAssertNil(body.requestId)
+        XCTAssertFalse(body.retryable)
+    }
+
+    func testDispatchServerErrorFrameWithUnknownCodeReturnsGenericError() {
+        let frameJSON = #"{"error":{"code":"future_error_code","message":"something new","requestId":"0190d8f0-0000-7000-8000-000000000000","retryable":true},"kind":"error"}"#
+        guard case .genericError(let body) = dispatchServerFrame(json: frameJSON) else {
+            XCTFail("expected genericError outcome for unknown error code")
+            return
+        }
+
+        XCTAssertEqual(body.code, "future_error_code")
+        XCTAssertEqual(body.message, "something new")
+        XCTAssertEqual(body.requestId, "0190d8f0-0000-7000-8000-000000000000")
+        XCTAssertTrue(body.retryable)
+    }
+
+    func testDispatchCommandFixture() throws {
+        let fixtureText = try loadFixture("command.json")
+        let request = try decodeCommandRequest(fixtureText)
+        let commandJSON = try encodeCommandJSON(request.command)
+
+        guard case .command(let command) = dispatchCommand(json: commandJSON) else {
+            XCTFail("expected command outcome")
+            return
+        }
+        guard case .setHubName(let payload) = command else {
+            XCTFail("expected setHubName command")
+            return
+        }
+        XCTAssertEqual(payload.hubName, "Studio")
+    }
+
+    func testDispatchCommandResultFixture() throws {
+        let fixtureText = try loadFixture("command_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+        let resultJSON = try encodeCommandResultJSON(response.result)
+
+        guard case .result(let result) = dispatchCommandResult(json: resultJSON) else {
+            XCTFail("expected command result outcome")
+            return
+        }
+        guard case .hubNameSet(let payload) = result else {
+            XCTFail("expected hubNameSet result")
+            return
+        }
+        XCTAssertEqual(payload.hubName, "Studio")
+    }
+
+    func testDispatchUnknownCommandAndResultTagsFail() {
+        guard case .failure = dispatchCommand(
+            json: #"{"type":"future_command","content":{}}"#
+        ) else {
+            XCTFail("expected failure outcome for unknown command tag")
+            return
+        }
+
+        guard case .failure = dispatchCommandResult(
+            json: #"{"type":"future_result","content":{}}"#
+        ) else {
+            XCTFail("expected failure outcome for unknown result tag")
+            return
+        }
+    }
+
+    func testDispatchKnownClientFrameFixtures() throws {
+        let helloFixture = try loadFixture("ws_hello.json")
+        guard case .hello(let hello) = dispatchClientFrame(json: helloFixture) else {
+            XCTFail("expected hello outcome")
+            return
+        }
+        XCTAssertEqual(hello.kind.rawValue, "hello")
+        XCTAssertEqual(hello.afterSeq, 1234)
+        XCTAssertEqual(hello.protocolVersion, "1.0.0")
+        XCTAssertEqual(hello.recordId, "0190d8f0-0000-7000-8000-000000000000")
+
+        let subscribeFixture = try loadFixture("ws_subscribe_stream.json")
+        guard case .subscribeStream(let subscribe) = dispatchClientFrame(json: subscribeFixture) else {
+            XCTFail("expected subscribeStream outcome")
+            return
+        }
+        XCTAssertEqual(subscribe.streamId, "0190d8f0-0000-7000-8000-000000000001")
+        XCTAssertEqual(subscribe.topic.kind.rawValue, "session")
+        XCTAssertEqual(subscribe.topic.sessionId, "0190d8f0-0000-7000-8000-000000000002")
+
+        let unsubscribeFixture = try loadFixture("ws_unsubscribe_stream.json")
+        guard case .unsubscribeStream(let unsubscribe) = dispatchClientFrame(json: unsubscribeFixture) else {
+            XCTFail("expected unsubscribeStream outcome")
+            return
+        }
+        XCTAssertEqual(unsubscribe.kind.rawValue, "unsubscribe_stream")
+        XCTAssertEqual(unsubscribe.streamId, "0190d8f0-0000-7000-8000-000000000001")
+    }
+
+    func testDispatchClientFrameUnknownKindAndMalformedPayloadFail() {
+        guard case .failure = dispatchClientFrame(json: #"{"kind":"future_frame"}"#) else {
+            XCTFail("expected failure outcome for unknown client frame kind")
+            return
+        }
+
+        let malformedHello = #"{"kind":"hello","protocolVersion":"1.0.0","recordId":"0190d8f0-0000-7000-8000-000000000000"}"#
+        guard case .failure = dispatchClientFrame(json: malformedHello) else {
+            XCTFail("expected failure outcome for malformed hello frame")
+            return
+        }
+    }
+}

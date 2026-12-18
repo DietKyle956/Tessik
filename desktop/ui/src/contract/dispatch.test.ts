@@ -1,0 +1,614 @@
+import { describe, expect, test } from "bun:test";
+import {
+  decodeCommand,
+  decodeCommandResult,
+  decodeErrorBody,
+  decodeErrorFrame,
+  decodeEventFrame,
+  decodeHelloFrame,
+  decodeHubNameSetEvent,
+  decodeResyncRequiredFrame,
+  decodeStreamFrame,
+  decodeSubscribeStreamFrame,
+  decodeUnsubscribeStreamFrame,
+  decodeWelcomeFrame,
+  dispatchClientFrame,
+  dispatchCommand,
+  dispatchCommandResult,
+  dispatchError,
+  dispatchEvent,
+  dispatchServerFrame,
+} from "./generated";
+
+async function readFixture(name: string): Promise<string> {
+  return Bun.file(
+    new URL(`../../../../contract/fixtures/${name}`, import.meta.url),
+  ).text();
+}
+
+async function readFixtureObject(
+  name: string,
+): Promise<Record<string, unknown>> {
+  return JSON.parse(await readFixture(name)) as Record<string, unknown>;
+}
+
+function objectAt(
+  record: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> {
+  const value = record[key];
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`fixture field ${key} is not an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function expectKind<T extends { kind: string }, K extends T["kind"]>(
+  outcome: T,
+  kind: K,
+): Extract<T, { kind: K }> {
+  expect(outcome.kind).toBe(kind);
+  if (outcome.kind !== kind) {
+    throw new Error(`expected outcome kind ${kind}, got ${outcome.kind}`);
+  }
+  return outcome as Extract<T, { kind: K }>;
+}
+
+describe("server frame dispatch", () => {
+  test("welcome fixture dispatches to typed welcome frame", async () => {
+    const raw = await readFixture("ws_welcome.json");
+    const outcome = expectKind(dispatchServerFrame(raw), "welcome");
+    expect(outcome.frame).toEqual(decodeWelcomeFrame(raw));
+    expect(outcome.frame.kind).toBe("welcome");
+    expect(outcome.frame.protocolVersion).toBe("1.0.0");
+    expect(outcome.frame.recordId).toBe(
+      "0190d8f0-0000-7000-8000-000000000000",
+    );
+    expect(outcome.frame.seq).toBe(1234);
+  });
+
+  test("ws_error fixture dispatches to typed error frame", async () => {
+    const raw = await readFixture("ws_error.json");
+    const outcome = expectKind(dispatchServerFrame(raw), "error");
+    expect(outcome.frame).toEqual(decodeErrorFrame(raw));
+    expect(outcome.frame.kind).toBe("error");
+    expect(outcome.frame.error.code).toBe("protocol_incompatible");
+    expect(outcome.frame.error.message).toBe("protocol version incompatible");
+    expect(outcome.frame.error.requestId).toBe(
+      "0190d8f0-0000-7000-8000-000000000000",
+    );
+    expect(outcome.frame.error.retryable).toBe(false);
+  });
+
+  test("ws_resync_required fixture dispatches to typed resync frame", async () => {
+    const raw = await readFixture("ws_resync_required.json");
+    const outcome = expectKind(dispatchServerFrame(raw), "resync_required");
+    expect(outcome.frame).toEqual(decodeResyncRequiredFrame(raw));
+    expect(outcome.frame.kind).toBe("resync_required");
+    expect(outcome.frame.reason).toBe("record_mismatch");
+  });
+
+  test("ws_stream fixture dispatches to typed stream frame", async () => {
+    const raw = await readFixture("ws_stream.json");
+    const outcome = expectKind(dispatchServerFrame(raw), "stream");
+    expect(outcome.frame).toEqual(decodeStreamFrame(raw));
+    expect(outcome.frame.kind).toBe("stream");
+    expect(outcome.frame.streamId).toBe(
+      "0190d8f0-0000-7000-8000-000000000001",
+    );
+    expect(outcome.frame.streamSeq).toBe(1);
+    expect(outcome.frame.payload).toEqual({});
+  });
+
+  test("event frame wrapping hub_name_set fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("hub_name_set_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("hub_name_set");
+    expect(eventOutcome.event).toEqual(decodeHubNameSetEvent(event));
+    expect(eventOutcome.event.seq).toBe(1);
+    expect(eventOutcome.event.type).toBe("hub_name_set");
+    expect(eventOutcome.event.actor.kind).toBe("host");
+    expect(eventOutcome.event.createdAt).toBe("2026-12-16T16:50:20.617Z");
+    expect(eventOutcome.event.payload.hubName).toBe("Studio");
+  });
+
+  test("ws_event fixture with unknown example_event requests snapshot resync", async () => {
+    const raw = await readFixture("ws_event.json");
+    const outcome = expectKind(dispatchServerFrame(raw), "snapshot_resync");
+    expect(outcome.reason).toBe("unknown_event_type:example_event");
+  });
+
+  test("error frame with unknown error code falls back to generic error", () => {
+    const outcome = expectKind(
+      dispatchServerFrame({
+        kind: "error",
+        error: {
+          code: "future_error_code",
+          message: "future failure",
+          requestId: "req-future",
+          retryable: true,
+        },
+      }),
+      "generic_error",
+    );
+    expect(outcome.error).toEqual({
+      code: "future_error_code",
+      message: "future failure",
+      requestId: "req-future",
+      retryable: true,
+    });
+  });
+
+  const malformedServerFrames: ReadonlyArray<{
+    label: string;
+    input: unknown;
+    reason: string;
+  }> = [
+    {
+      label: "unknown server frame kind",
+      input: { kind: "mystery_frame" },
+      reason: "unknown_server_frame_kind:mystery_frame",
+    },
+    {
+      label: "missing server frame kind",
+      input: { seq: 1 },
+      reason: "missing_or_invalid_server_frame_kind",
+    },
+    {
+      label: "welcome frame missing recordId",
+      input: { kind: "welcome", protocolVersion: "1.0.0", seq: 1 },
+      reason: "frame_decode_failed",
+    },
+    {
+      label: "welcome frame wrong seq type",
+      input: {
+        kind: "welcome",
+        protocolVersion: "1.0.0",
+        recordId: "0190d8f0-0000-7000-8000-000000000000",
+        seq: "1234",
+      },
+      reason: "frame_decode_failed",
+    },
+    {
+      label: "resync_required frame with unknown reason",
+      input: { kind: "resync_required", reason: "future_reason" },
+      reason: "frame_decode_failed",
+    },
+    {
+      label: "stream frame missing streamId",
+      input: { kind: "stream", payload: {}, streamSeq: 1 },
+      reason: "frame_decode_failed",
+    },
+    {
+      label: "error frame with malformed known error body",
+      input: {
+        kind: "error",
+        error: { code: "invalid_command", retryable: false },
+      },
+      reason: "error_body_decode_failed",
+    },
+    {
+      label: "event frame missing event",
+      input: { kind: "event" },
+      reason: "invalid_event",
+    },
+    {
+      label: "event frame with known type and malformed payload",
+      input: {
+        kind: "event",
+        event: {
+          seq: 1,
+          type: "hub_name_set",
+          actor: { kind: "host" },
+          createdAt: "2026-12-16T16:50:20.617Z",
+          refs: {},
+          payload: {},
+        },
+      },
+      reason: "event_payload_decode_failed",
+    },
+    {
+      label: "malformed server frame JSON",
+      input: "{not json",
+      reason: "invalid_frame_json",
+    },
+    {
+      label: "non-object server frame",
+      input: [],
+      reason: "invalid_frame",
+    },
+  ];
+
+  for (const scenario of malformedServerFrames) {
+    test(`${scenario.label} requests snapshot resync`, () => {
+      const outcome = expectKind(
+        dispatchServerFrame(scenario.input),
+        "snapshot_resync",
+      );
+      expect(outcome.reason).toContain(scenario.reason);
+    });
+  }
+});
+
+describe("event dispatch", () => {
+  test("hub_name_set_event fixture dispatches as typed hub_name_set event", async () => {
+    const raw = await readFixture("hub_name_set_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("hub_name_set");
+    expect(outcome.event).toEqual(decodeHubNameSetEvent(raw));
+    expect(outcome.event.payload.hubName).toBe("Studio");
+  });
+
+  test("events fixture example_event requests snapshot resync", async () => {
+    const raw = await readFixture("events.json");
+    const parsed = JSON.parse(raw) as { events: unknown[] };
+    const outcome = expectKind(dispatchEvent(parsed.events[0]), "snapshot_resync");
+    expect(outcome.reason).toBe("unknown_event_type:example_event");
+  });
+
+  test("unknown event type requests snapshot resync", () => {
+    const outcome = expectKind(
+      dispatchEvent({ type: "future_event", seq: 1 }),
+      "snapshot_resync",
+    );
+    expect(outcome.reason).toBe("unknown_event_type:future_event");
+  });
+
+  const malformedEventMutations: ReadonlyArray<{
+    label: string;
+    mutate: (event: Record<string, unknown>) => void;
+    reason: string;
+  }> = [
+    {
+      label: "hub_name_set event missing payload field",
+      mutate: (event) => {
+        delete objectAt(event, "payload").hubName;
+      },
+      reason: "event_payload_decode_failed",
+    },
+    {
+      label: "hub_name_set event with wrong payload field type",
+      mutate: (event) => {
+        objectAt(event, "payload").hubName = 42;
+      },
+      reason: "event_payload_decode_failed",
+    },
+    {
+      label: "event missing type",
+      mutate: (event) => {
+        delete event.type;
+      },
+      reason: "missing_or_invalid_event_type",
+    },
+  ];
+
+  for (const scenario of malformedEventMutations) {
+    test(`${scenario.label} requests snapshot resync`, async () => {
+      const event = await readFixtureObject("hub_name_set_event.json");
+      scenario.mutate(event);
+      const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+      expect(outcome.reason).toContain(scenario.reason);
+    });
+  }
+
+  test("malformed event JSON requests snapshot resync", () => {
+    const outcome = expectKind(dispatchEvent("{bad"), "snapshot_resync");
+    expect(outcome.reason).toContain("invalid_event_json");
+  });
+});
+
+describe("error dispatch", () => {
+  test("error fixture body dispatches as typed error", async () => {
+    const envelope = await readFixtureObject("error.json");
+    const body = objectAt(envelope, "error");
+    const outcome = expectKind(dispatchError(body), "error");
+    expect(outcome.error).toEqual(decodeErrorBody(body));
+    expect(outcome.error.code).toBe("invalid_command");
+    expect(outcome.error.message).toBe("command is invalid");
+    expect(outcome.error.requestId).toBe(
+      "0190d8f0-0000-7000-8000-000000000000",
+    );
+    expect(outcome.error.retryable).toBe(false);
+  });
+
+  test("error_without_request_id fixture body dispatches as typed error", async () => {
+    const envelope = await readFixtureObject("error_without_request_id.json");
+    const body = objectAt(envelope, "error");
+    const outcome = expectKind(dispatchError(body), "error");
+    expect(outcome.error).toEqual(decodeErrorBody(body));
+    expect(outcome.error.code).toBe("rate_limited");
+    expect(outcome.error.message).toBe("too many requests");
+    expect(outcome.error.retryable).toBe(true);
+    expect("requestId" in outcome.error).toBe(false);
+  });
+
+  test("unknown error code falls back to generic error preserving fields", () => {
+    const outcome = expectKind(
+      dispatchError({
+        code: "future_error_code",
+        message: "try again later",
+        requestId: "0190d8f0-0000-7000-8000-0000000000ff",
+        retryable: true,
+        unknownField: "ignored",
+      }),
+      "generic_error",
+    );
+    expect(outcome.error).toEqual({
+      code: "future_error_code",
+      message: "try again later",
+      requestId: "0190d8f0-0000-7000-8000-0000000000ff",
+      retryable: true,
+    });
+    expect("unknownField" in outcome.error).toBe(false);
+  });
+
+  test("unknown error code omits absent requestId", () => {
+    const outcome = expectKind(
+      dispatchError({
+        code: "future_error_code",
+        message: "no request",
+        retryable: false,
+      }),
+      "generic_error",
+    );
+    expect(outcome.error).toEqual({
+      code: "future_error_code",
+      message: "no request",
+      retryable: false,
+    });
+    expect("requestId" in outcome.error).toBe(false);
+  });
+
+  const malformedErrors: ReadonlyArray<{
+    label: string;
+    input: unknown;
+    reason: string;
+  }> = [
+    {
+      label: "unknown error code missing message",
+      input: { code: "future_error_code", retryable: true },
+      reason: "generic_error_decode_failed",
+    },
+    {
+      label: "unknown error code with wrong retryable type",
+      input: { code: "future_error_code", message: "bad", retryable: "yes" },
+      reason: "generic_error_decode_failed",
+    },
+    {
+      label: "known error code missing message",
+      input: { code: "invalid_command", retryable: false },
+      reason: "error_body_decode_failed",
+    },
+    {
+      label: "known error code with invalid retryable type",
+      input: { code: "invalid_command", message: "bad", retryable: 1 },
+      reason: "error_body_decode_failed",
+    },
+    {
+      label: "missing error code",
+      input: { message: "no code", retryable: false },
+      reason: "error_code_decode_failed",
+    },
+    {
+      label: "malformed error JSON",
+      input: "{bad",
+      reason: "invalid_error_json",
+    },
+    {
+      label: "non-object error body",
+      input: [],
+      reason: "invalid_error_body",
+    },
+  ];
+
+  for (const scenario of malformedErrors) {
+    test(`${scenario.label} requests snapshot resync`, () => {
+      const outcome = expectKind(dispatchError(scenario.input), "snapshot_resync");
+      expect(outcome.reason).toContain(scenario.reason);
+    });
+  }
+});
+
+describe("command and result dispatch", () => {
+  test("command fixture payload dispatches as typed set_hub_name command", async () => {
+    const request = await readFixtureObject("command.json");
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("set_hub_name");
+    if (outcome.command.type !== "set_hub_name") {
+      throw new Error("expected set_hub_name command");
+    }
+    expect(outcome.command.content.hubName).toBe("Studio");
+  });
+
+  test("command_response fixture result dispatches as typed hub_name_set result", async () => {
+    const response = await readFixtureObject("command_response.json");
+    const result = objectAt(response, "result");
+    const outcome = expectKind(dispatchCommandResult(result), "result");
+    expect(outcome.result).toEqual(decodeCommandResult(result));
+    expect(outcome.result.type).toBe("hub_name_set");
+    if (outcome.result.type !== "hub_name_set") {
+      throw new Error("expected hub_name_set result");
+    }
+    expect(outcome.result.content.hubName).toBe("Studio");
+  });
+
+  const commandFailures: ReadonlyArray<{
+    label: string;
+    input: unknown;
+    reason: string;
+  }> = [
+    {
+      label: "unknown command tag",
+      input: { type: "delete_everything", content: {} },
+      reason: "unknown_command_type:delete_everything",
+    },
+    {
+      label: "missing command tag",
+      input: { content: {} },
+      reason: "missing_or_invalid_command_type",
+    },
+    {
+      label: "known command tag missing content",
+      input: { type: "set_hub_name" },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "known command tag with wrong hubName type",
+      input: { type: "set_hub_name", content: { hubName: 42 } },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "malformed command JSON",
+      input: "{nope",
+      reason: "invalid_json",
+    },
+    {
+      label: "non-object command",
+      input: [],
+      reason: "invalid_command",
+    },
+  ];
+
+  for (const scenario of commandFailures) {
+    test(`${scenario.label} produces command failure`, () => {
+      const outcome = expectKind(dispatchCommand(scenario.input), "failure");
+      expect(outcome.reason).toContain(scenario.reason);
+    });
+  }
+
+  const resultFailures: ReadonlyArray<{
+    label: string;
+    input: unknown;
+    reason: string;
+  }> = [
+    {
+      label: "unknown result tag",
+      input: { type: "future_result", content: {} },
+      reason: "unknown_commandResult_type:future_result",
+    },
+    {
+      label: "missing result tag",
+      input: { content: {} },
+      reason: "missing_or_invalid_commandResult_type",
+    },
+    {
+      label: "known result tag missing content",
+      input: { type: "hub_name_set" },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "known result tag with wrong hubName type",
+      input: { type: "hub_name_set", content: { hubName: false } },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "malformed result JSON",
+      input: "{nope",
+      reason: "invalid_json",
+    },
+    {
+      label: "non-object result",
+      input: [],
+      reason: "invalid_commandResult",
+    },
+  ];
+
+  for (const scenario of resultFailures) {
+    test(`${scenario.label} produces result failure`, () => {
+      const outcome = expectKind(dispatchCommandResult(scenario.input), "failure");
+      expect(outcome.reason).toContain(scenario.reason);
+    });
+  }
+});
+
+describe("client frame dispatch", () => {
+  test("ws_hello fixture dispatches to typed hello frame", async () => {
+    const raw = await readFixture("ws_hello.json");
+    const outcome = expectKind(dispatchClientFrame(raw), "hello");
+    expect(outcome.frame).toEqual(decodeHelloFrame(raw));
+    expect(outcome.frame.kind).toBe("hello");
+    expect(outcome.frame.afterSeq).toBe(1234);
+    expect(outcome.frame.protocolVersion).toBe("1.0.0");
+    expect(outcome.frame.recordId).toBe(
+      "0190d8f0-0000-7000-8000-000000000000",
+    );
+  });
+
+  test("ws_subscribe_stream fixture dispatches to typed subscribe frame", async () => {
+    const raw = await readFixture("ws_subscribe_stream.json");
+    const outcome = expectKind(dispatchClientFrame(raw), "subscribe_stream");
+    expect(outcome.frame).toEqual(decodeSubscribeStreamFrame(raw));
+    expect(outcome.frame.kind).toBe("subscribe_stream");
+    expect(outcome.frame.streamId).toBe(
+      "0190d8f0-0000-7000-8000-000000000001",
+    );
+    expect(outcome.frame.topic.kind).toBe("session");
+    expect(outcome.frame.topic.sessionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000002",
+    );
+  });
+
+  test("ws_unsubscribe_stream fixture dispatches to typed unsubscribe frame", async () => {
+    const raw = await readFixture("ws_unsubscribe_stream.json");
+    const outcome = expectKind(dispatchClientFrame(raw), "unsubscribe_stream");
+    expect(outcome.frame).toEqual(decodeUnsubscribeStreamFrame(raw));
+    expect(outcome.frame.kind).toBe("unsubscribe_stream");
+    expect(outcome.frame.streamId).toBe(
+      "0190d8f0-0000-7000-8000-000000000001",
+    );
+  });
+
+  const clientFrameFailures: ReadonlyArray<{
+    label: string;
+    input: unknown;
+    reason: string;
+  }> = [
+    {
+      label: "unknown client frame kind",
+      input: { kind: "ping" },
+      reason: "unknown_client_frame_kind:ping",
+    },
+    {
+      label: "hello frame missing recordId",
+      input: { kind: "hello", afterSeq: 0, protocolVersion: "1.0.0" },
+      reason: "frame_decode_failed",
+    },
+    {
+      label: "subscribe_stream frame missing topic",
+      input: {
+        kind: "subscribe_stream",
+        streamId: "0190d8f0-0000-7000-8000-000000000001",
+      },
+      reason: "frame_decode_failed",
+    },
+    {
+      label: "malformed client frame JSON",
+      input: "{oops",
+      reason: "invalid_frame_json",
+    },
+    {
+      label: "non-object client frame",
+      input: "[]",
+      reason: "invalid_frame",
+    },
+    {
+      label: "missing client frame kind",
+      input: { streamId: "x" },
+      reason: "missing_or_invalid_client_frame_kind",
+    },
+  ];
+
+  for (const scenario of clientFrameFailures) {
+    test(`${scenario.label} produces client frame failure`, () => {
+      const outcome = expectKind(dispatchClientFrame(scenario.input), "failure");
+      expect(outcome.reason).toContain(scenario.reason);
+    });
+  }
+});
