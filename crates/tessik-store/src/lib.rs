@@ -96,6 +96,8 @@ pub struct CommandOutcome {
 pub enum StoreError {
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
+    Corrupt,
+    MigrationFailed { version: u32 },
     NewerSchema { found: u32, supported: u32 },
     Closed,
     WriterStopped,
@@ -108,6 +110,10 @@ impl fmt::Display for StoreError {
         match self {
             Self::Io(_) => formatter.write_str("store I/O error"),
             Self::Sqlite(_) => formatter.write_str("store database error"),
+            Self::Corrupt => formatter.write_str("store database is corrupt"),
+            Self::MigrationFailed { version } => {
+                write!(formatter, "database migration {version} failed")
+            }
             Self::NewerSchema { found, supported } => write!(
                 formatter,
                 "database schema version {found} is newer than supported version {supported}"
@@ -125,7 +131,9 @@ impl std::error::Error for StoreError {
         match self {
             Self::Io(error) => Some(error),
             Self::Sqlite(error) => Some(error),
-            Self::NewerSchema { .. }
+            Self::Corrupt
+            | Self::MigrationFailed { .. }
+            | Self::NewerSchema { .. }
             | Self::Closed
             | Self::WriterStopped
             | Self::Conflict
@@ -204,16 +212,8 @@ impl Store {
     /// Opens or creates the database, runs migrations, and starts the store's
     /// writer thread and read pool.
     pub fn open(db_path: &Path) -> Result<Store, StoreError> {
-        if db_path.exists() {
-            let probe = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let found = read_user_version(&probe)?;
-            drop(probe);
-            if found > SUPPORTED_SCHEMA_VERSION {
-                return Err(StoreError::NewerSchema {
-                    found,
-                    supported: SUPPORTED_SCHEMA_VERSION,
-                });
-            }
+        if database_has_content(db_path)? {
+            preflight_existing_database(db_path)?;
         }
 
         let mut writer_conn = Connection::open_with_flags(
@@ -796,6 +796,77 @@ fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
     u32::try_from(raw).map_err(|_| StoreError::InvalidInput("invalid schema version".to_string()))
 }
 
+fn database_has_content(db_path: &Path) -> Result<bool, StoreError> {
+    match std::fs::metadata(db_path) {
+        Ok(metadata) => Ok(metadata.len() > 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StoreError::Io(error)),
+    }
+}
+
+/// Runs all validation on a read-only connection before the writer opens the
+/// database, so corrupt or newer-schema databases are refused with zero
+/// mutation.
+fn preflight_existing_database(db_path: &Path) -> Result<(), StoreError> {
+    let probe = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| StoreError::Corrupt)?;
+    let found = read_user_version(&probe).map_err(|_| StoreError::Corrupt)?;
+    if found > SUPPORTED_SCHEMA_VERSION {
+        return Err(StoreError::NewerSchema {
+            found,
+            supported: SUPPORTED_SCHEMA_VERSION,
+        });
+    }
+
+    if !read_clean_shutdown_marker(&probe)? {
+        check_database_integrity(&probe)?;
+    }
+    Ok(())
+}
+
+fn read_clean_shutdown_marker(conn: &Connection) -> Result<bool, StoreError> {
+    let meta_table_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| StoreError::Corrupt)?;
+    if meta_table_count == 0 {
+        return Ok(false);
+    }
+
+    let marker: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![META_CLEAN_SHUTDOWN],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| StoreError::Corrupt)?;
+    Ok(marker.is_some())
+}
+
+fn check_database_integrity(conn: &Connection) -> Result<(), StoreError> {
+    let mut statement = conn
+        .prepare("PRAGMA integrity_check")
+        .map_err(|_| StoreError::Corrupt)?;
+    let mut rows = statement.query([]).map_err(|_| StoreError::Corrupt)?;
+    let mut saw_result = false;
+    while let Some(row) = rows.next().map_err(|_| StoreError::Corrupt)? {
+        saw_result = true;
+        let result: String = row.get(0).map_err(|_| StoreError::Corrupt)?;
+        if result != "ok" {
+            return Err(StoreError::Corrupt);
+        }
+    }
+    if saw_result {
+        Ok(())
+    } else {
+        Err(StoreError::Corrupt)
+    }
+}
+
 fn apply_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<(), StoreError> {
     for (index, migration) in migrations.iter().enumerate() {
         let expected = u32::try_from(index + 1)
@@ -825,11 +896,17 @@ fn apply_migrations(conn: &mut Connection, migrations: &[Migration]) -> Result<(
                 "migration sequence gap".to_string(),
             ));
         }
-        let tx = conn.transaction()?;
-        tx.execute_batch(migration.sql)?;
         let version = migration.version;
-        tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
-        tx.commit()?;
+        let applied: Result<(), StoreError> = (|| {
+            let tx = conn.transaction()?;
+            tx.execute_batch(migration.sql)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {version};"))?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if applied.is_err() {
+            return Err(StoreError::MigrationFailed { version });
+        }
         current = version;
     }
     Ok(())
@@ -1230,7 +1307,10 @@ mod tests {
         ];
 
         let error = apply_migrations(&mut conn, &migrations).expect_err("migration must fail");
-        assert!(matches!(error, StoreError::Sqlite(_)));
+        match error {
+            StoreError::MigrationFailed { version } => assert_eq!(version, 2),
+            other => panic!("unexpected error: {other:?}"),
+        }
         assert_eq!(read_user_version(&conn).expect("version"), 1);
         assert!(table_exists(&conn, "alpha"));
         assert!(!table_exists(&conn, "beta"));
@@ -1245,7 +1325,10 @@ mod tests {
         }];
 
         let error = apply_migrations(&mut conn, &migrations).expect_err("migration must fail");
-        assert!(matches!(error, StoreError::Sqlite(_)));
+        match error {
+            StoreError::MigrationFailed { version } => assert_eq!(version, 1),
+            other => panic!("unexpected error: {other:?}"),
+        }
         assert_eq!(read_user_version(&conn).expect("version"), 0);
         assert!(!table_exists(&conn, "alpha"));
     }

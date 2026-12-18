@@ -56,6 +56,38 @@ fn directory_entries(path: &Path) -> Vec<String> {
     entries
 }
 
+fn corrupt_events_root_page(path: &Path) {
+    let root_page: u32 = {
+        let conn = Connection::open(path).expect("direct open");
+        conn.query_row(
+            "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'events'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("events root page")
+    };
+    assert!(
+        root_page > 1,
+        "events root page must not be the database header page"
+    );
+    let mut bytes = std::fs::read(path).expect("read database bytes");
+    let page_size_word = u16::from_be_bytes([bytes[16], bytes[17]]);
+    let page_size = if page_size_word == 1 {
+        65_536usize
+    } else {
+        usize::from(page_size_word)
+    };
+    let start = (root_page as usize - 1) * page_size;
+    assert!(
+        start + page_size <= bytes.len(),
+        "events root page must lie inside the database file"
+    );
+    // Damage the whole events root page while leaving the SQLite header
+    // (page 1) and PRAGMA user_version readable.
+    bytes[start..start + page_size].fill(0xFF);
+    std::fs::write(path, bytes).expect("write corrupted database");
+}
+
 #[test]
 fn opens_with_required_schema_indexes_and_pragmas() {
     let dir = tempdir().expect("tempdir");
@@ -405,6 +437,13 @@ fn clean_shutdown_marker_is_cleared_on_open_and_set_on_clean_close() {
 
     let after_clean = Store::open(&db).expect("open after clean");
     assert!(after_clean.prior_clean_shutdown());
+    assert_eq!(
+        after_clean
+            .snapshot()
+            .expect("snapshot after clean reopen")
+            .seq,
+        0
+    );
     {
         let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("read only open");
@@ -1156,4 +1195,292 @@ fn concurrent_readers_see_monotonic_snapshots_while_writer_appends() {
     let expected: Vec<u64> = (1u64..=100).collect();
     assert_eq!(actual, expected);
     store.close_clean().expect("close clean");
+}
+
+#[test]
+fn healthy_database_after_unclean_shutdown_resumes_service() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+
+    let store = Store::open(&db).expect("open store");
+    let record_id = store.snapshot().expect("snapshot").record_id;
+    store
+        .set_hub_name("cmd-before-unclean", "hash-1", "Before", 100)
+        .expect("commit before unclean shutdown");
+    drop(store);
+
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        let marker: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_CLEAN_SHUTDOWN],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("marker read");
+        assert_eq!(marker, None, "unclean shutdown must leave no marker");
+    }
+
+    let reopened = Store::open(&db).expect("healthy unclean database resumes");
+    assert!(!reopened.prior_clean_shutdown());
+    let snapshot = reopened.snapshot().expect("snapshot after recovery");
+    assert_eq!(snapshot.record_id, record_id);
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.settings.get("hub_name"),
+        Some(&serde_json::json!("Before"))
+    );
+    let next = reopened
+        .set_hub_name("cmd-after-unclean", "hash-2", "After", 200)
+        .expect("serve commands after recovery");
+    assert_eq!(next.committed_events[0].seq, 2);
+    assert_eq!(seqs(&reopened, &query()), vec![1, 2]);
+    reopened.close_clean().expect("close clean");
+}
+
+#[test]
+fn corrupt_database_after_unclean_shutdown_is_refused_without_mutation() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    store
+        .append_event(event(
+            "before_corruption",
+            1,
+            EventRefs::default(),
+            EventPayload::default(),
+        ))
+        .expect("append");
+    drop(store);
+
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        conn.execute_batch("PRAGMA journal_mode = DELETE;")
+            .expect("switch to rollback journal");
+    }
+    corrupt_events_root_page(&db);
+    let before_bytes = std::fs::read(&db).expect("read corrupted database");
+
+    let error = Store::open(&db).err().expect("corrupt database must fail");
+    assert!(
+        matches!(error, StoreError::Corrupt),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(error.to_string(), "store database is corrupt");
+    assert!(std::error::Error::source(&error).is_none());
+    assert_eq!(
+        before_bytes,
+        std::fs::read(&db).expect("read database after refusal")
+    );
+}
+
+#[test]
+fn unopenable_database_is_refused_as_corrupt_without_mutation() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let garbage = b"this is not a sqlite database".to_vec();
+    std::fs::write(&db, &garbage).expect("write garbage");
+
+    let error = Store::open(&db)
+        .err()
+        .expect("unopenable database must fail");
+    assert!(
+        matches!(error, StoreError::Corrupt),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(error.to_string(), "store database is corrupt");
+    assert_eq!(
+        std::fs::read(&db).expect("read database after refusal"),
+        garbage
+    );
+}
+
+#[test]
+fn committed_events_and_receipts_survive_unclean_restart_and_replay() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+
+    let store = Store::open(&db).expect("open store");
+    let committed = store
+        .set_hub_name("cmd-crash", "hash-crash", "Durable", 100)
+        .expect("commit command");
+    let extra_seq = store
+        .append_event(event(
+            "after_command",
+            200,
+            EventRefs::default(),
+            EventPayload::default(),
+        ))
+        .expect("append event");
+    assert_eq!(extra_seq, 2);
+    drop(store);
+
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        let marker: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_CLEAN_SHUTDOWN],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("marker read");
+        assert_eq!(marker, None, "unclean restart must observe no marker");
+    }
+
+    let reopened = Store::open(&db).expect("reopen after unclean restart");
+    assert!(!reopened.prior_clean_shutdown());
+    let snapshot = reopened.snapshot().expect("snapshot after restart");
+    assert_eq!(snapshot.seq, 2);
+    assert_eq!(
+        snapshot.settings.get("hub_name"),
+        Some(&serde_json::json!("Durable"))
+    );
+    let events = reopened.events(&query()).expect("events after restart");
+    assert_eq!(
+        events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(events[0], committed.committed_events[0]);
+
+    let replay = reopened
+        .set_hub_name("cmd-crash", "hash-crash", "Durable", 100)
+        .expect("replay after restart");
+    assert_eq!(replay.result, committed.result);
+    assert!(replay.committed_events.is_empty());
+    assert_eq!(reopened.snapshot().expect("snapshot").seq, 2);
+    assert_eq!(seqs(&reopened, &query()), vec![1, 2]);
+
+    let next = reopened
+        .set_hub_name("cmd-next", "hash-next", "Next", 300)
+        .expect("next command after restart");
+    assert_eq!(next.committed_events[0].seq, 3);
+    reopened.close_clean().expect("close clean");
+}
+
+#[test]
+fn concurrent_readers_observe_monotonic_state_while_writer_commits_commands() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Arc::new(Store::open(&db).expect("open store"));
+
+    let command_count = 60u64;
+    let reader_count = 4;
+    let barrier = Arc::new(Barrier::new(reader_count + 1));
+    let mut readers = Vec::new();
+    for _ in 0..reader_count {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        readers.push(thread::spawn(move || {
+            barrier.wait();
+            let mut last_seq = 0u64;
+            for _ in 0..100 {
+                let snapshot = store.snapshot().expect("snapshot");
+                assert!(snapshot.seq >= last_seq);
+                last_seq = snapshot.seq;
+                if snapshot.seq > 0 {
+                    assert!(snapshot.settings.contains_key("hub_name"));
+                }
+                let events = store.events(&query()).expect("events");
+                for pair in events.windows(2) {
+                    assert!(pair[0].seq < pair[1].seq);
+                }
+                if let Some(last) = events.last() {
+                    assert!(last.seq >= snapshot.seq);
+                } else {
+                    assert_eq!(snapshot.seq, 0);
+                }
+            }
+            last_seq
+        }));
+    }
+
+    barrier.wait();
+    for index in 1..=command_count {
+        let command_id = format!("cmd-{index}");
+        let payload_hash = format!("hash-{index}");
+        let hub_name = format!("Hub {index}");
+        let created_at_ms = index as i64 * 100;
+        let outcome = store
+            .set_hub_name(&command_id, &payload_hash, &hub_name, created_at_ms)
+            .expect("command");
+        assert_eq!(outcome.committed_events.len(), 1);
+        assert_eq!(outcome.committed_events[0].seq, index);
+        assert_eq!(
+            outcome.result,
+            CommandResult::HubNameSet(HubNameSet {
+                hub_name: hub_name.clone(),
+            })
+        );
+
+        let replay = store
+            .set_hub_name(&command_id, &payload_hash, &hub_name, created_at_ms)
+            .expect("replay");
+        assert_eq!(replay.result, outcome.result);
+        assert!(replay.committed_events.is_empty());
+    }
+
+    for handle in readers {
+        let last_seq = handle.join().expect("reader thread");
+        assert!(last_seq <= command_count);
+    }
+
+    let snapshot = store.snapshot().expect("final snapshot");
+    assert_eq!(snapshot.seq, command_count);
+    let final_hub_name = serde_json::json!(format!("Hub {command_count}"));
+    assert_eq!(snapshot.settings.get("hub_name"), Some(&final_hub_name));
+    let events = store.events(&query()).expect("final events");
+    let actual: Vec<u64> = events.iter().map(|event| event.seq).collect();
+    let expected: Vec<u64> = (1..=command_count).collect();
+    assert_eq!(actual, expected);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.event_type == EVENT_HUB_NAME_SET)
+    );
+
+    for index in 1..=command_count {
+        let replay = store
+            .set_hub_name(
+                &format!("cmd-{index}"),
+                &format!("hash-{index}"),
+                "Ignored payload",
+                index as i64 * 100,
+            )
+            .expect("receipt replay");
+        assert_eq!(
+            replay.result,
+            CommandResult::HubNameSet(HubNameSet {
+                hub_name: format!("Hub {index}"),
+            })
+        );
+        assert!(replay.committed_events.is_empty());
+    }
+    assert_eq!(
+        store.snapshot().expect("snapshot after replay").seq,
+        command_count
+    );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn typed_store_errors_use_sanitized_display_text() {
+    for error in [
+        StoreError::Corrupt,
+        StoreError::MigrationFailed { version: 2 },
+    ] {
+        let message = error.to_string();
+        assert!(!message.is_empty());
+        assert!(!message.contains('/'));
+        assert!(!message.to_ascii_lowercase().contains("sqlite"));
+        assert!(!message.contains("SELECT"));
+        assert!(!message.contains("PRAGMA"));
+        assert!(std::error::Error::source(&error).is_none());
+    }
+    assert_eq!(StoreError::Corrupt.to_string(), "store database is corrupt");
+    assert_eq!(
+        StoreError::MigrationFailed { version: 2 }.to_string(),
+        "database migration 2 failed"
+    );
 }

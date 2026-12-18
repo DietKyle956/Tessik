@@ -23,6 +23,12 @@ pub enum HubError {
     TokenGeneration(String),
     /// The durable record store failed to open, operate, or close.
     Store(String),
+    /// The database failed integrity verification or could not be opened.
+    StoreCorrupt,
+    /// The database schema version is newer than this binary supports.
+    SchemaTooNew { found: u32, supported: u32 },
+    /// An embedded database migration failed.
+    MigrationFailed { version: u32 },
     /// Artifact input failed validation.
     ArtifactInvalid(&'static str),
     /// Artifact metadata or blob was not found.
@@ -50,6 +56,9 @@ impl HubError {
             Self::Io { .. } => "io_error",
             Self::TokenGeneration(_) => "internal_error",
             Self::Store(_) => "store_error",
+            Self::StoreCorrupt => "store_corrupt",
+            Self::SchemaTooNew { .. } => "schema_too_new",
+            Self::MigrationFailed { .. } => "migration_failed",
             Self::ArtifactInvalid(_) => "artifact_invalid",
             Self::ArtifactNotFound(_) => "artifact_not_found",
             Self::ArtifactConflict(_) => "artifact_conflict",
@@ -88,6 +97,14 @@ impl fmt::Display for HubError {
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::TokenGeneration(message) => f.write_str(message),
             Self::Store(message) => f.write_str(message),
+            Self::StoreCorrupt => f.write_str("hub database failed integrity verification"),
+            Self::SchemaTooNew { found, supported } => write!(
+                f,
+                "database schema version {found} is newer than supported version {supported}"
+            ),
+            Self::MigrationFailed { version } => {
+                write!(f, "database migration to version {version} failed")
+            }
             Self::ArtifactInvalid(message)
             | Self::ArtifactNotFound(message)
             | Self::ArtifactConflict(message)
