@@ -16,9 +16,13 @@ use std::thread::{self, JoinHandle};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use tessik_contract::{
-    ActorKind, CommandResult, EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet,
+    ActorKind, CardAction, CardAuthor, CardAuthoring, CardStatus, CommandResult,
+    EVENT_CARD_CREATED, EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet,
 };
-use tessik_core::{Artifact, ArtifactLink, NewArtifact, validate_artifact, validate_artifact_link};
+use tessik_core::{
+    Artifact, ArtifactLink, CardAuthorScope, CardIds, EmittedCard, NewArtifact,
+    emit_card as core_emit_card, validate_artifact, validate_artifact_link,
+};
 use uuid::Uuid;
 
 /// Meta key holding the stable record identity generated with the database.
@@ -28,7 +32,7 @@ pub const META_RECORD_ID: &str = "record_id";
 pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
 
 /// Latest schema version understood by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -37,10 +41,16 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("../migrations/0001_baseline.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("../migrations/0001_baseline.sql"),
+    },
+    Migration {
+        version: 2,
+        sql: include_str!("../migrations/0002_cards.sql"),
+    },
+];
 
 /// Atomically read snapshot data from the store.
 #[derive(Debug)]
@@ -48,6 +58,7 @@ pub struct SnapshotData {
     pub record_id: String,
     pub seq: u64,
     pub settings: BTreeMap<String, serde_json::Value>,
+    pub cards: Vec<StoredCard>,
 }
 
 /// Event to append to the durable log.
@@ -69,6 +80,45 @@ pub struct StoredEvent {
     pub created_at_ms: i64,
     pub refs: EventRefs,
     pub payload: EventPayload,
+}
+
+/// Current Card state read back from the store, without its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCard {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub drone_id: Option<String>,
+    pub session_id: Option<String>,
+    pub author: CardAuthor,
+    pub title: String,
+    pub status: CardStatus,
+    pub current_revision_id: String,
+    pub actions: Vec<CardAction>,
+    pub read_at_ms: Option<i64>,
+    pub answered_at_ms: Option<i64>,
+    pub withdrawn_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Immutable Card body revision read back from the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCardRevision {
+    pub revision_id: String,
+    pub card_id: String,
+    pub body: String,
+    pub sha256: String,
+    pub revision_number: u64,
+    pub created_at_ms: i64,
+}
+
+/// Result of emitting a Card and its committed durable event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardOutcome {
+    pub card: StoredCard,
+    pub revision: StoredCardRevision,
+    pub committed_events: Vec<StoredEvent>,
 }
 
 /// Filters and pagination for event history reads.
@@ -190,6 +240,10 @@ enum WriterCommand {
         created_at_ms: i64,
         reply: Sender<Result<CommandOutcome, StoreError>>,
     },
+    EmitCard {
+        emitted: Box<EmittedCard>,
+        reply: Sender<Result<CardOutcome, StoreError>>,
+    },
     InsertArtifact {
         artifact: NewArtifact,
         reply: Sender<Result<Artifact, StoreError>>,
@@ -282,12 +336,14 @@ impl Store {
                 settings.insert(key, value);
             }
         }
+        let cards = query_cards(&tx)?;
         tx.commit()?;
 
         Ok(SnapshotData {
             record_id,
             seq,
             settings,
+            cards,
         })
     }
 
@@ -448,6 +504,80 @@ impl Store {
             created_at_ms,
             reply,
         })
+    }
+
+    /// Validates and emits a Card with its immutable first revision and
+    /// durable `card_created` event through the writer thread.
+    pub fn emit_card(
+        &self,
+        author: &CardAuthorScope,
+        authoring: &CardAuthoring,
+        ids: CardIds,
+        created_at_ms: i64,
+    ) -> Result<CardOutcome, StoreError> {
+        let emitted = core_emit_card(author, authoring, ids, created_at_ms)
+            .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
+        self.roundtrip_writer(|reply| WriterCommand::EmitCard {
+            emitted: Box::new(emitted),
+            reply,
+        })
+    }
+
+    /// Reads one Card by id through the read-only pool.
+    pub fn card_by_id(&self, card_id: &str) -> Result<Option<StoredCard>, StoreError> {
+        if card_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "card id must not be empty".to_string(),
+            ));
+        }
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let raw = conn
+            .query_row(
+                "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
+                 current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+                 created_at, updated_at FROM cards WHERE id = ?1",
+                params![card_id],
+                raw_card_from_row,
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(raw.into_stored()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads one immutable body revision scoped to its Card through the
+    /// read-only pool.
+    pub fn card_revision(
+        &self,
+        card_id: &str,
+        revision_id: &str,
+    ) -> Result<Option<StoredCardRevision>, StoreError> {
+        if card_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "card id must not be empty".to_string(),
+            ));
+        }
+        if revision_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "card revision id must not be empty".to_string(),
+            ));
+        }
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let raw = conn
+            .query_row(
+                "SELECT revision_id, card_id, body, sha256, revision_number, created_at \
+                 FROM card_revisions WHERE card_id = ?1 AND revision_id = ?2",
+                params![card_id, revision_id],
+                raw_card_revision_from_row,
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(raw.into_stored()?)),
+            None => Ok(None),
+        }
     }
 
     /// Validates and inserts artifact metadata through the writer thread,
@@ -675,6 +805,156 @@ impl RawEventRow {
             payload,
         })
     }
+}
+
+struct RawCardRow {
+    id: String,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    drone_id: Option<String>,
+    session_id: Option<String>,
+    author: String,
+    title: String,
+    status: String,
+    current_revision_id: String,
+    actions_json: String,
+    read_at_ms: Option<i64>,
+    answered_at_ms: Option<i64>,
+    withdrawn_at_ms: Option<i64>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+fn raw_card_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawCardRow> {
+    Ok(RawCardRow {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        task_id: row.get(2)?,
+        drone_id: row.get(3)?,
+        session_id: row.get(4)?,
+        author: row.get(5)?,
+        title: row.get(6)?,
+        status: row.get(7)?,
+        current_revision_id: row.get(8)?,
+        actions_json: row.get(9)?,
+        read_at_ms: row.get(10)?,
+        answered_at_ms: row.get(11)?,
+        withdrawn_at_ms: row.get(12)?,
+        created_at_ms: row.get(13)?,
+        updated_at_ms: row.get(14)?,
+    })
+}
+
+impl RawCardRow {
+    fn into_stored(self) -> Result<StoredCard, StoreError> {
+        let author = parse_card_author(&self.author)?;
+        let status = parse_card_status(&self.status)?;
+        let actions: Vec<CardAction> =
+            serde_json::from_str(&self.actions_json).map_err(|_| StoreError::Corrupt)?;
+        Ok(StoredCard {
+            id: self.id,
+            project_id: self.project_id,
+            task_id: self.task_id,
+            drone_id: self.drone_id,
+            session_id: self.session_id,
+            author,
+            title: self.title,
+            status,
+            current_revision_id: self.current_revision_id,
+            actions,
+            read_at_ms: self.read_at_ms,
+            answered_at_ms: self.answered_at_ms,
+            withdrawn_at_ms: self.withdrawn_at_ms,
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+        })
+    }
+}
+
+struct RawCardRevisionRow {
+    revision_id: String,
+    card_id: String,
+    body: String,
+    sha256: String,
+    revision_number: i64,
+    created_at_ms: i64,
+}
+
+fn raw_card_revision_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawCardRevisionRow> {
+    Ok(RawCardRevisionRow {
+        revision_id: row.get(0)?,
+        card_id: row.get(1)?,
+        body: row.get(2)?,
+        sha256: row.get(3)?,
+        revision_number: row.get(4)?,
+        created_at_ms: row.get(5)?,
+    })
+}
+
+impl RawCardRevisionRow {
+    fn into_stored(self) -> Result<StoredCardRevision, StoreError> {
+        if self.revision_number < 1 || self.sha256.len() != 64 {
+            return Err(StoreError::Corrupt);
+        }
+        let revision_number =
+            u64::try_from(self.revision_number).map_err(|_| StoreError::Corrupt)?;
+        Ok(StoredCardRevision {
+            revision_id: self.revision_id,
+            card_id: self.card_id,
+            body: self.body,
+            sha256: self.sha256,
+            revision_number,
+            created_at_ms: self.created_at_ms,
+        })
+    }
+}
+
+fn parse_card_author(raw: &str) -> Result<CardAuthor, StoreError> {
+    match raw {
+        "mind" => Ok(CardAuthor::Mind),
+        "drone" => Ok(CardAuthor::Drone),
+        "host" => Ok(CardAuthor::Host),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn parse_card_status(raw: &str) -> Result<CardStatus, StoreError> {
+    match raw {
+        "open" => Ok(CardStatus::Open),
+        "answered" => Ok(CardStatus::Answered),
+        "withdrawn" => Ok(CardStatus::Withdrawn),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn card_author_str(author: CardAuthor) -> &'static str {
+    match author {
+        CardAuthor::Mind => "mind",
+        CardAuthor::Drone => "drone",
+        CardAuthor::Host => "host",
+    }
+}
+
+fn card_status_str(status: CardStatus) -> &'static str {
+    match status {
+        CardStatus::Open => "open",
+        CardStatus::Answered => "answered",
+        CardStatus::Withdrawn => "withdrawn",
+    }
+}
+
+fn query_cards(conn: &Connection) -> Result<Vec<StoredCard>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
+         current_revision_id, actions_json, read_at, answered_at, withdrawn_at, created_at, \
+         updated_at FROM cards ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], raw_card_from_row)?;
+    let mut cards = Vec::new();
+    for row in rows {
+        cards.push(row?.into_stored()?);
+    }
+    Ok(cards)
 }
 
 struct ReadPool {
@@ -975,6 +1255,9 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
                     created_at_ms,
                 ));
             }
+            Ok(WriterCommand::EmitCard { emitted, reply }) => {
+                let _ = reply.send(emit_card_command(&mut conn, *emitted));
+            }
             Ok(WriterCommand::InsertArtifact { artifact, reply }) => {
                 let _ = reply.send(insert_artifact(&mut conn, artifact));
             }
@@ -997,7 +1280,7 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
     }
 }
 
-fn artifact_write_error(error: rusqlite::Error) -> StoreError {
+fn constraint_write_error(error: rusqlite::Error) -> StoreError {
     match error {
         rusqlite::Error::SqliteFailure(err, _)
             if err.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -1032,7 +1315,7 @@ fn insert_artifact(conn: &mut Connection, artifact: NewArtifact) -> Result<Artif
             artifact.created_at_ms,
         ],
     )
-    .map_err(artifact_write_error)?;
+    .map_err(constraint_write_error)?;
     Ok(Artifact {
         id: artifact.id,
         sha256: artifact.sha256,
@@ -1049,7 +1332,7 @@ fn link_artifact(conn: &mut Connection, link: ArtifactLink) -> Result<(), StoreE
          VALUES (?1, ?2, ?3, ?4)",
         params![link.artifact_id, link.owner_type, link.owner_id, link.role],
     )
-    .map_err(artifact_write_error)?;
+    .map_err(constraint_write_error)?;
     Ok(())
 }
 
@@ -1060,8 +1343,128 @@ fn delete_artifact(conn: &mut Connection, id: &str) -> Result<bool, StoreError> 
              AND NOT EXISTS (SELECT 1 FROM artifact_links WHERE artifact_id = artifacts.id)",
             params![id],
         )
-        .map_err(artifact_write_error)?;
+        .map_err(constraint_write_error)?;
     Ok(deleted > 0)
+}
+
+fn emit_card_command(
+    conn: &mut Connection,
+    emitted: EmittedCard,
+) -> Result<CardOutcome, StoreError> {
+    let actor = emitted.event_actor();
+    let refs = emitted.event_refs();
+    let payload = EventPayload::from_card_created(&emitted.event_payload());
+    let EmittedCard {
+        card: new_card,
+        revision: new_revision,
+        ..
+    } = emitted;
+
+    let actions_json = serde_json::to_string(&new_card.actions)
+        .map_err(|_| StoreError::InvalidInput("card actions are not serializable".to_string()))?;
+    let actor_json = serde_json::to_string(&actor)
+        .map_err(|_| StoreError::InvalidInput("event actor is not serializable".to_string()))?;
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|_| StoreError::InvalidInput("event payload is not serializable".to_string()))?;
+    let revision_number_u64 = u64::from(new_revision.revision_number);
+    let revision_number = i64::try_from(revision_number_u64).map_err(|_| {
+        StoreError::InvalidInput("card revision number is out of range".to_string())
+    })?;
+
+    let card = StoredCard {
+        id: new_card.id.clone(),
+        project_id: new_card.project_id.clone(),
+        task_id: new_card.task_id.clone(),
+        drone_id: new_card.drone_id.clone(),
+        session_id: new_card.session_id.clone(),
+        author: new_card.author,
+        title: new_card.title.clone(),
+        status: new_card.status,
+        current_revision_id: new_card.current_revision_id.clone(),
+        actions: new_card.actions,
+        read_at_ms: None,
+        answered_at_ms: None,
+        withdrawn_at_ms: None,
+        created_at_ms: new_card.created_at_ms,
+        updated_at_ms: new_card.updated_at_ms,
+    };
+    let revision = StoredCardRevision {
+        revision_id: new_revision.revision_id.clone(),
+        card_id: new_revision.card_id.clone(),
+        body: new_revision.body.clone(),
+        sha256: new_revision.sha256.clone(),
+        revision_number: revision_number_u64,
+        created_at_ms: new_revision.created_at_ms,
+    };
+
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO cards (id, project_id, task_id, drone_id, session_id, author, title, status, \
+         current_revision_id, actions_json, read_at, answered_at, withdrawn_at, created_at, \
+         updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, NULL, ?11, ?12)",
+        params![
+            card.id,
+            card.project_id,
+            card.task_id,
+            card.drone_id,
+            card.session_id,
+            card_author_str(card.author),
+            card.title,
+            card_status_str(card.status),
+            card.current_revision_id,
+            actions_json,
+            card.created_at_ms,
+            card.updated_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    tx.execute(
+        "INSERT INTO card_revisions (revision_id, card_id, body, sha256, revision_number, \
+         created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            revision.revision_id,
+            revision.card_id,
+            revision.body,
+            revision.sha256,
+            revision_number,
+            revision.created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    tx.execute(
+        "INSERT INTO events (type, actor, project_id, task_id, drone_id, card_id, session_id, \
+         payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            EVENT_CARD_CREATED,
+            actor_json,
+            refs.project_id,
+            refs.task_id,
+            refs.drone_id,
+            refs.card_id,
+            refs.session_id,
+            payload_json,
+            card.created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    let seq_raw = tx.last_insert_rowid();
+    let seq = u64::try_from(seq_raw)
+        .map_err(|_| StoreError::InvalidInput("invalid event sequence".to_string()))?;
+    tx.commit()?;
+
+    let card_created_at_ms = card.created_at_ms;
+    Ok(CardOutcome {
+        card,
+        revision,
+        committed_events: vec![StoredEvent {
+            seq,
+            event_type: EVENT_CARD_CREATED.to_string(),
+            actor,
+            created_at_ms: card_created_at_ms,
+            refs,
+            payload,
+        }],
+    })
 }
 
 fn insert_event(conn: &mut Connection, event: NewEvent) -> Result<u64, StoreError> {

@@ -112,6 +112,8 @@ fn opens_with_required_schema_indexes_and_pragmas() {
         "settings",
         "artifacts",
         "artifact_links",
+        "cards",
+        "card_revisions",
     ] {
         let count: i64 = conn
             .query_row(
@@ -154,7 +156,7 @@ fn opens_with_required_schema_indexes_and_pragmas() {
     assert_eq!(fk.3, "RESTRICT");
     assert_eq!(fk.4, "RESTRICT");
 
-    let expected_indexes: [(&str, &str, &[&str]); 6] = [
+    let expected_indexes: [(&str, &str, &[&str]); 7] = [
         ("idx_events_project_seq", "events", &["project_id", "seq"]),
         ("idx_events_task_seq", "events", &["task_id", "seq"]),
         ("idx_events_drone_seq", "events", &["drone_id", "seq"]),
@@ -165,6 +167,7 @@ fn opens_with_required_schema_indexes_and_pragmas() {
             "artifact_links",
             &["owner_type", "owner_id"],
         ),
+        ("idx_card_revisions_card", "card_revisions", &["card_id"]),
     ];
     for (index_name, table_name, expected_columns) in expected_indexes {
         let owner_table: Option<String> = conn
@@ -361,11 +364,12 @@ fn schema_enforces_constraints_and_foreign_keys() {
 fn newer_schema_is_refused_without_mutation() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
+    let newer = SUPPORTED_SCHEMA_VERSION + 1;
     {
         let conn = Connection::open(&db).expect("direct open");
-        conn.execute_batch(
-            "CREATE TABLE marker (id INTEGER PRIMARY KEY); PRAGMA user_version = 2;",
-        )
+        conn.execute_batch(&format!(
+            "CREATE TABLE marker (id INTEGER PRIMARY KEY); PRAGMA user_version = {newer};"
+        ))
         .expect("seed newer schema");
     }
     let before_bytes = std::fs::read(&db).expect("read before");
@@ -374,7 +378,7 @@ fn newer_schema_is_refused_without_mutation() {
     let error = Store::open(&db).err().expect("newer schema must fail");
     match error {
         StoreError::NewerSchema { found, supported } => {
-            assert_eq!(found, 2);
+            assert_eq!(found, newer);
             assert_eq!(supported, SUPPORTED_SCHEMA_VERSION);
         }
         other => panic!("unexpected error: {other:?}"),
