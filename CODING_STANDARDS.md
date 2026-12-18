@@ -66,9 +66,10 @@ introduce a second vocabulary.
   untrusted input. Panics, `unwrap`, and `expect` are acceptable only for
   proven internal invariants that cannot be triggered by input or state.
 - Format with `cargo fmt --all`; lint with
-  `cargo clippy --workspace --all-targets -- -D warnings`; test with
-  `cargo test --workspace --all-targets`. Toolchains are pinned with mise
-  (`AGENTS.md`).
+  `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`;
+  test with `cargo nextest run --workspace --all-targets --locked` plus
+  `cargo test --workspace --doc --locked`; build and document with warnings
+  denied. Toolchains and tools are pinned with mise (`.mise.toml`, `AGENTS.md`).
 - Comments explain invariants, security boundaries, and non-obvious decisions;
   they do not restate code. Do not leave commented-out code or debug prints.
 
@@ -353,11 +354,26 @@ introduce a second vocabulary.
 
 ## Testing and verification
 
+- Tests are classified by boundary: **unit test** (one crate's pure or
+  isolated logic in `src`, no child process or network), **integration test**
+  (public crate seams and multiple units in-process under non-smoke
+  `tests/*.rs`), and **smoke test** (real binaries or end-to-end surfaces in
+  `*_smoke.rs` targets, such as the Hub binary over HTTP/WS). Preserve
+  highest-seam testing: add unit tests for pure logic, integration tests for
+  cross-unit public seams, and smoke tests for real-process guarantees rather
+  than duplicating behavior across tiers.
 - `./scripts/init.sh` is the baseline; `./scripts/init.sh --no-install` reruns
   checks and build offline. Before reporting done, `./scripts/clean-state.sh`
   must pass (baseline, no conflict markers, debug leftovers, temporary
-  artifacts, or skipped tests, codegraph fresh, clean tree). CI also runs
-  markdown lint, shellcheck, actionlint, and gitleaks (`AGENTS.md`).
+  artifacts, or skipped tests, codegraph fresh, clean tree).
+  `./scripts/hygiene.sh` runs the CI hygiene set locally: markdown lint,
+  shellcheck, actionlint, zizmor, gitleaks, typos, `cargo deny` bans/licenses/
+  sources, cargo-machete, and the clean-state scans. CI splits the baseline
+  into parallel lint/unit/integration/smoke/coverage/container/contract-ui/
+  hygiene/platform jobs behind one required `CI` aggregator check, enforces
+  80% workspace line coverage with `cargo llvm-cov`, runs macOS/Windows unit
+  and integration tests, and runs weekly scheduled advisory and link checks
+  (`AGENTS.md`).
 - Tests must prove observable behavior, boundaries, refusals, transitions, and
   security invariants required by the relevant ADR or spec. Prefer
   deterministic, isolated tests with injected clocks and IDs and temporary Hub
@@ -370,7 +386,8 @@ introduce a second vocabulary.
   0010, 0011).
 - Container tests are marked `#[ignore = "requires container runtime"]` with
   the `container_` name prefix; ordinary test runs skip them and CI runs them
-  explicitly (`AGENTS.md`).
+  explicitly in the Linux container job. nextest runs with retries disabled
+  and per-test slow timeouts (`AGENTS.md`).
 - Do not write tautological tests that merely echo wiring, source text,
   defaults, or mock implementations. Assert behavior and observable outcomes.
   Every behavior change records the exercised evidence (command or scenario and
