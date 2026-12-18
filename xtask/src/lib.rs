@@ -20,6 +20,8 @@ use typeshare_core::context::{ParseContext, ParseFileContext};
 use typeshare_core::language::{CrateName, CrateTypes, Language, Swift, TypeScript};
 use typeshare_core::parser::{self, ParsedData};
 
+mod codegen;
+
 /// Source directory for `tessik-contract`, relative to the repository root.
 pub const CONTRACT_SOURCE_DIR: &str = "crates/tessik-contract/src";
 /// Crate name reported to typeshare for contract sources.
@@ -246,12 +248,14 @@ impl Generator for ContractGenerator {
             GENERATED_FILE_STEM.to_string(),
             false,
         );
+        let mut sources = Vec::new();
         for relative_path in source_files {
             let absolute_path = repo_root.join(&relative_path);
             let source_code = fs::read_to_string(&absolute_path).map_err(|source| Error::Io {
                 path: absolute_path,
                 source,
             })?;
+            sources.push(source_code.clone());
             if let Some(file_data) = parse_contract_file(&relative_path, source_code)? {
                 parsed += file_data;
             }
@@ -260,7 +264,7 @@ impl Generator for ContractGenerator {
             return Err(Error::EmptyContractSource { path: source_dir });
         }
 
-        generate_contract_files(parsed)
+        generate_contract_files(parsed, &sources)
     }
 }
 
@@ -301,9 +305,13 @@ fn parse_contract_file(
     Ok(Some(parsed))
 }
 
-fn generate_contract_files(parsed: ParsedData) -> Result<Vec<GeneratedFile>, Error> {
+fn generate_contract_files(
+    parsed: ParsedData,
+    sources: &[String],
+) -> Result<Vec<GeneratedFile>, Error> {
     let all_types = CrateTypes::new();
     let header = format!("{GENERATED_HEADER}\n\n");
+    let runtime = codegen::build_runtime(&parsed, sources);
 
     let mut typescript = TypeScript {
         no_version_header: true,
@@ -324,6 +332,7 @@ fn generate_contract_files(parsed: ParsedData) -> Result<Vec<GeneratedFile>, Err
             language: "TypeScript",
             source,
         })?;
+    typescript_bytes.extend_from_slice(codegen::generate_ts_runtime(&runtime)?.as_bytes());
 
     let mut swift_bytes = header.as_bytes().to_vec();
     swift
@@ -332,6 +341,13 @@ fn generate_contract_files(parsed: ParsedData) -> Result<Vec<GeneratedFile>, Err
             language: "Swift",
             source,
         })?;
+    let swift_types = String::from_utf8(swift_bytes).map_err(|error| Error::Generate {
+        language: "Swift",
+        source: io::Error::other(error),
+    })?;
+    let mut swift_output = codegen::inject_swift_encoders(swift_types, &runtime);
+    swift_output.push_str(&codegen::generate_swift_runtime(&runtime)?);
+    let swift_bytes = swift_output.into_bytes();
 
     Ok(vec![
         GeneratedFile {
