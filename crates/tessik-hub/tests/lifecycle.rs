@@ -575,7 +575,7 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Vec<u8> {
     body
 }
 
-fn http_get(port: u16, host_header: Option<&str>, path: &str) -> HttpResponse {
+fn http_request(method: &str, port: u16, host_header: Option<&str>, path: &str) -> HttpResponse {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
         .unwrap_or_else(|err| panic!("connect 127.0.0.1:{port}: {err}"));
@@ -586,9 +586,12 @@ fn http_get(port: u16, host_header: Option<&str>, path: &str) -> HttpResponse {
         .set_write_timeout(Some(HTTP_TIMEOUT))
         .expect("set write timeout");
 
-    let mut request = format!("GET {path} HTTP/1.1\r\n");
+    let mut request = format!("{method} {path} HTTP/1.1\r\n");
     if let Some(host) = host_header {
         request.push_str(&format!("Host: {host}\r\n"));
+    }
+    if method != "GET" {
+        request.push_str("Content-Length: 0\r\n");
     }
     request.push_str("Connection: close\r\n\r\n");
     stream
@@ -669,6 +672,10 @@ fn http_get(port: u16, host_header: Option<&str>, path: &str) -> HttpResponse {
         headers,
         body,
     }
+}
+
+fn http_get(port: u16, host_header: Option<&str>, path: &str) -> HttpResponse {
+    http_request("GET", port, host_header, path)
 }
 
 fn host_for(port: u16) -> String {
@@ -973,6 +980,58 @@ fn meta_endpoint_is_unauthenticated_host_checked_and_leak_free() {
 }
 
 #[test]
+fn meta_wrong_method_returns_uniform_invalid_command_envelope() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+    let host = host_for(info.port);
+
+    let mut baseline: Option<Vec<u8>> = None;
+    for method in ["POST", "PUT", "DELETE", "PATCH"] {
+        let response = http_request(method, info.port, Some(&host), "/api/meta");
+        assert_eq!(
+            response.status,
+            400,
+            "{method} /api/meta must return 400, body: {}",
+            response.body_text()
+        );
+        let value = response.json();
+        assert_eq!(
+            value,
+            json!({
+                "error": {
+                    "code": "invalid_command",
+                    "message": "method not allowed",
+                    "retryable": false
+                }
+            }),
+            "unexpected wrong-method envelope for {method}: {}",
+            response.body_text()
+        );
+        let envelope: ErrorEnvelope =
+            serde_json::from_slice(&response.body).expect("ErrorEnvelope contract decode");
+        assert_eq!(envelope.error.code, ErrorCode::InvalidCommand);
+        assert_eq!(envelope.error.message, "method not allowed");
+        assert_eq!(envelope.error.request_id, None);
+        assert!(!envelope.error.retryable);
+        response.assert_no_cors();
+        response.assert_no_secret(&info.token);
+
+        if let Some(previous) = &baseline {
+            assert_eq!(
+                &response.body, previous,
+                "wrong-method envelope must be uniform for {method}"
+            );
+        } else {
+            baseline = Some(response.body.clone());
+        }
+    }
+
+    assert_meta_ok(&get_meta(&info), "Tessik", &info.token);
+    drop(guard);
+}
+
+#[test]
 fn token_is_base64url_rotates_and_never_leaks() {
     let _serial = serial();
     let sandbox = Sandbox::new();
@@ -1027,6 +1086,7 @@ fn second_launch_is_already_running_and_leaves_home_untouched() {
     let home = &sandbox.home;
     let (mut first_guard, info) = spawn_hub(sandbox.command(), home);
     assert_hub_json_exact(home, &info);
+    let hub_json_before = fs::read(home.join("hub.json")).expect("read live hub.json");
     assert_meta_ok(&get_meta(&info), "Tessik", &info.token);
 
     let hub_db = home.join("hub.db");
@@ -1059,6 +1119,12 @@ fn second_launch_is_already_running_and_leaves_home_untouched() {
     assert_eq!(
         before, after,
         "already-running refusal must not modify hub.db, hub.json, logs, config, or other home contents"
+    );
+    let hub_json_after =
+        fs::read(home.join("hub.json")).expect("read live hub.json after refused launch");
+    assert_eq!(
+        hub_json_before, hub_json_after,
+        "already-running refusal must leave the live hub's hub.json bytes untouched"
     );
 
     assert!(
@@ -1312,6 +1378,77 @@ fn bind_in_use_fails_typed_without_hub_json_and_releases_lock() {
         info.port, port,
         "restart after released bind port must bind the configured port"
     );
+    assert_meta_ok(&get_meta(&info), "Tessik", &info.token);
+    drop(guard);
+}
+
+#[test]
+fn stale_hub_json_is_removed_when_invalid_config_fails_after_lock() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+    write_config_at(home, "hub_name = \"\"\n");
+    fs::write(
+        home.join("hub.json"),
+        r#"{"baseUrl":"http://127.0.0.1:1","token":"stale-config-token"}"#,
+    )
+    .expect("write stale hub.json");
+
+    assert_failure(
+        sandbox.command(),
+        home,
+        1,
+        CODE_INVALID_CONFIG,
+        &["stale-config-token"],
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("config.toml")).expect("read config after failure"),
+        "hub_name = \"\"\n",
+        "failed startup must not rewrite invalid config.toml"
+    );
+
+    // Lock must be released so a subsequent valid startup succeeds.
+    write_config_at(home, "hub_name = \"Tessik\"\nport = 0\n");
+    let (guard, info) = spawn_hub(sandbox.command(), home);
+    assert_valid_token(&info.token);
+    assert_hub_json_exact(home, &info);
+    assert_meta_ok(&get_meta(&info), "Tessik", &info.token);
+    drop(guard);
+}
+
+#[test]
+fn stale_hub_json_is_removed_when_bind_fails_after_lock() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+    let blocker = TcpListener::bind(("127.0.0.1", 0)).expect("bind blocker");
+    let port = blocker.local_addr().expect("blocker addr").port();
+    write_config_at(home, &format!("hub_name = \"Tessik\"\nport = {port}\n"));
+    fs::write(
+        home.join("hub.json"),
+        r#"{"baseUrl":"http://127.0.0.1:1","token":"stale-bind-token"}"#,
+    )
+    .expect("write stale hub.json");
+
+    assert_failure(
+        sandbox.command(),
+        home,
+        1,
+        CODE_IO_ERROR,
+        &["stale-bind-token"],
+    );
+    assert!(
+        home.join("config.toml").is_file(),
+        "bind failure must leave config.toml in place"
+    );
+    drop(blocker);
+
+    let (guard, info) = spawn_hub(sandbox.command(), home);
+    assert_eq!(
+        info.port, port,
+        "restart after failed bind must bind the configured port"
+    );
+    assert_hub_json_exact(home, &info);
     assert_meta_ok(&get_meta(&info), "Tessik", &info.token);
     drop(guard);
 }

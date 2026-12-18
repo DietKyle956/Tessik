@@ -118,9 +118,11 @@ to it through `hub.json` and the loopback API fixed by ADR 0003.
   non-directory and symlink paths are refused fail-closed.
 - `<home>/hub.lock` is opened or created `0600` without truncation and locked
   exclusively for the process lifetime. A held lock returns the typed
-  `already_running` error (exit code 2). Only home directory creation happens
-  before the lock; an `already_running` refusal touches no database, config,
-  log, subdirectory, or discovery file.
+  `already_running` error (exit code 2). Before the lock, only creation of a
+  missing home directory happens. Mode enforcement and preparation of owned
+  directories, config, logs, and discovery files happen after the lock; an
+  `already_running` refusal touches no database, config, log, subdirectory, or
+  discovery file.
 
 ### Configuration
 
@@ -139,9 +141,9 @@ resolved defaults and file values.
 
 ### Startup and shutdown
 
-Startup order is: resolve home, ensure it exists, acquire `hub.lock`, prepare
-owned directories and modes, ensure `config.toml`, load the layered config,
-bind `127.0.0.1:<port>`, write `hub.json`, and serve.
+Startup order is: resolve home, create a missing home directory, acquire
+`hub.lock`, enforce modes and prepare owned directories, ensure `config.toml`,
+load the layered config, bind `127.0.0.1:<port>`, write `hub.json`, and serve.
 
 - The 256-bit bootstrap token is 32 random bytes from the OS RNG encoded as
   unpadded base64url (43 characters). It rotates on every start and is never
@@ -149,19 +151,23 @@ bind `127.0.0.1:<port>`, write `hub.json`, and serve.
 - `<home>/hub.json` is written `0600` atomically in the same directory (temp
   file, write, fsync, rename) with `{"baseUrl":"http://127.0.0.1:<port>","token":"<token>"}`
   using the bound port.
-- Every request must carry the exact `Host: 127.0.0.1:<actual_port>` header.
+- Any request must carry the exact `Host: 127.0.0.1:<actual_port>` header.
   A missing or wrong Host returns a uniform `403` JSON error envelope
   `{error:{code:"forbidden",message:"invalid host",retryable:false}}` with no
-  `requestId`. There are no CORS headers.
+  `requestId`. Unknown paths return `404` with code `not_found`; wrong methods
+  return a uniform `400` with code `invalid_command` and message
+  `"method not allowed"`. There are no CORS headers.
 - `GET /api/meta` is unauthenticated and returns the contract's
   `MetaResponse` (`protocolVersion` set to `PROTOCOL_VERSION`, plus `hubName`).
 - `SIGINT` and `SIGTERM` request graceful shutdown: stop accepting new
-  requests, drain in-flight work, and return. Shutdown and startup errors both
-  remove `hub.json` (ignoring `NotFound`) and release the lock.
+  requests, drain in-flight work, and return. Shutdown and startup errors
+  after lock acquisition both remove `hub.json` atomically (ignoring
+  `NotFound`) and release the lock; an `already_running` refusal never removes
+  it.
 
 Failures use a typed `HubError` with a stable code, exit code 2 only for
-`already_running`, and exit code 1 otherwise. Display and Debug output are
-`"{code}: {message}"` and never include tokens or secrets. Errors print to
+`already_running`, and exit code 1 otherwise. `HubError` implements `Display`
+as `"{code}: {message}"` and never includes tokens or secrets. Errors print to
 stderr; there is no logging framework or log files.
 
 ## Toolchains and startup

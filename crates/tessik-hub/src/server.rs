@@ -79,7 +79,7 @@ async fn not_found() -> Response {
 
 async fn method_not_allowed() -> Response {
     error_response(
-        StatusCode::METHOD_NOT_ALLOWED,
+        StatusCode::BAD_REQUEST,
         ErrorCode::InvalidCommand,
         "method not allowed",
     )

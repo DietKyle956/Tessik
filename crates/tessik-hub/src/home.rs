@@ -76,11 +76,14 @@ pub fn prepare_and_lock() -> Result<(PathBuf, HomeLock), HubError> {
     let home = resolve_home()?;
     ensure_home(&home)?;
     let lock = acquire_lock(&home)?;
+    enforce_dir_mode(&home, 0o700)?;
     Ok((home, lock))
 }
 
-/// Ensure `home` exists as a real directory and enforce mode 0700.
+/// Ensure `home` exists as a real directory.
 ///
+/// A freshly created home is created with mode 0700. An existing home is not
+/// chmodded here; mode enforcement happens only after the lock is acquired.
 /// Refuses symlinks and non-directory paths.
 pub fn ensure_home(home: &Path) -> Result<(), HubError> {
     match fs::symlink_metadata(home) {
@@ -97,9 +100,23 @@ pub fn ensure_home(home: &Path) -> Result<(), HubError> {
                     reason: "not a directory",
                 });
             }
+            Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(home).map_err(|err| HubError::io("creating TESSIK_HOME", err))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700).recursive(true);
+                builder
+                    .create(home)
+                    .map_err(|err| HubError::io("creating TESSIK_HOME", err))?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(home)
+                    .map_err(|err| HubError::io("creating TESSIK_HOME", err))?;
+            }
             let meta = fs::symlink_metadata(home)
                 .map_err(|err| HubError::io("inspecting TESSIK_HOME", err))?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -108,15 +125,17 @@ pub fn ensure_home(home: &Path) -> Result<(), HubError> {
                     reason: "not a real directory",
                 });
             }
+            enforce_dir_mode(home, 0o700)
         }
-        Err(err) => return Err(HubError::io("inspecting TESSIK_HOME", err)),
+        Err(err) => Err(HubError::io("inspecting TESSIK_HOME", err)),
     }
-    enforce_dir_mode(home, 0o700)
 }
 
 /// Acquire the exclusive hub lock without truncating or writing the file.
 ///
-/// Only `hub.lock` is created/touched here.
+/// Only `hub.lock` is created/touched here. Mode enforcement on an existing
+/// lock file happens only after the lock is actually acquired, so a refusal
+/// (`AlreadyRunning`) mutates nothing.
 pub fn acquire_lock(home: &Path) -> Result<HomeLock, HubError> {
     let path = home.join("hub.lock");
     let _ = file_exists_check(&path)?;
@@ -130,9 +149,11 @@ pub fn acquire_lock(home: &Path) -> Result<HomeLock, HubError> {
     let file = options
         .open(&path)
         .map_err(|err| HubError::io("opening hub.lock", err))?;
-    enforce_file_mode(&path, 0o600)?;
     match file.try_lock() {
-        Ok(()) => Ok(HomeLock { _file: file }),
+        Ok(()) => {
+            enforce_file_mode(&path, 0o600)?;
+            Ok(HomeLock { _file: file })
+        }
         Err(TryLockError::WouldBlock) => Err(HubError::AlreadyRunning),
         Err(TryLockError::Error(err)) => Err(HubError::io("locking hub.lock", err)),
     }
@@ -251,8 +272,22 @@ pub fn write_hub_json(home: &Path, base_url: &str, token: &str) -> Result<(), Hu
 }
 
 /// Remove `<home>/hub.json`, ignoring NotFound.
+///
+/// Only a regular file is removed; symlinks and other non-regular paths are
+/// left untouched and reported as unsafe.
 pub fn remove_hub_json(home: &Path) -> Result<(), HubError> {
     let path = home.join("hub.json");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(HubError::io("inspecting hub.json", err)),
+    };
+    if !meta.file_type().is_file() {
+        return Err(HubError::UnsafePath {
+            path,
+            reason: "not a regular file",
+        });
+    }
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
