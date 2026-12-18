@@ -158,7 +158,10 @@ load the layered config, bind `127.0.0.1:<port>`, write `hub.json`, and serve.
   return a uniform `400` with code `invalid_command` and message
   `"method not allowed"`. There are no CORS headers.
 - `GET /api/meta` is unauthenticated and returns the contract's
-  `MetaResponse` (`protocolVersion` set to `PROTOCOL_VERSION`, plus `hubName`).
+  `MetaResponse` (`protocolVersion` set to `PROTOCOL_VERSION`, plus `hubName`
+  set to the effective Hub name: the stored `hub_name` setting when present,
+  otherwise the configured boot name; a malformed stored setting returns the
+  uniform `500` `internal` envelope).
 - `SIGINT` and `SIGTERM` request graceful shutdown: stop accepting new
   requests, drain in-flight work, and return. Shutdown and startup errors
   after lock acquisition both remove `hub.json` atomically (ignoring
@@ -172,8 +175,9 @@ stderr; there is no logging framework or log files.
 
 ### Authenticated reads
 
-The baseline loopback API serves `GET /api/meta`, `GET /api/snapshot`, and
-`GET /api/events`. Every request passes these checks in order:
+The baseline loopback API serves `GET /api/meta`, `GET /api/snapshot`,
+`GET /api/events`, and `POST /api/commands`. Every request passes these checks
+in order:
 
 - Exact `Host: 127.0.0.1:<actual_port>`; anything else returns `403` with
   code `forbidden` and message `"invalid host"`, including unknown paths and
@@ -204,11 +208,12 @@ session endpoints.
 
 - `GET /api/snapshot` reads the store's single consistent snapshot transaction
   and returns the contract `Snapshot`: `protocolVersion`, stable `recordId`,
-  `seq` at the read point, configured Hub name, empty domain collections, and
+  `seq` at the read point, effective Hub name (stored `hub_name` setting when
+  present, otherwise configured boot name), empty domain collections, and
   `settings` built from stored settings (`hub_name` maps to `settings.hubName`
   when it is a JSON string; unknown keys are ignored). Store or conversion
-  failures return `500` with code `internal` and message `"internal error"`
-  with no internal detail.
+  failures, including a non-string `hub_name` setting, return `500` with code
+  `internal` and message `"internal error"` with no internal detail.
 - `GET /api/events` accepts only the camelCase query parameters `afterSeq`,
   `beforeSeq`, `limit`, `projectId`, `taskId`, `droneId`, `cardId`, and
   `sessionId`. `limit` defaults to `100` and ranges from `1` to `500`;
@@ -218,6 +223,31 @@ session endpoints.
   `createdAt` formatted as RFC3339 UTC with millisecond precision; filters
   combine with AND, and an explicitly empty filter matches nothing. Store
   failures return the uniform `500` `internal` envelope.
+
+### Baseline commands
+
+`POST /api/commands` accepts a contract `CommandRequest {commandId, command}`
+and returns `CommandResponse {commandId, result}` with status `200`. Malformed
+JSON or a body that does not decode to a known command returns the uniform
+`400` `invalid_command` envelope with message `"invalid command request"`.
+
+The baseline command is `set_hub_name`:
+`{"type":"set_hub_name","content":{"hubName":"..."}}`. Validation is owned by
+`tessik-core` (`commandId` and non-empty hub name); a validation failure
+returns `400` with code `invalid_command` and the validation message, and
+writes no receipt, state, or event. The command payload hash is the lowercase
+hex SHA-256 of the canonical JSON serialization of `command`.
+
+One writer transaction covers the `settings.hub_name` upsert, the durable
+`hub_name_set` event insert (actor `host`, all `refs` null, compact payload
+`{"hubName":"..."}`, monotonic never-reused `seq`), and the `command_receipts`
+row storing the command id, payload hash, and serialized result. Retrying a
+committed `commandId` with the same payload hash returns the stored result
+without re-applying state or appending an event; reusing it with a different
+payload returns `409` `conflict` without mutating state or appending an event.
+Committed events are published to the in-process publisher only after the
+writer transaction commits, so snapshots and event history immediately reflect
+the commit and failed or replayed commands publish nothing.
 
 All errors use the single `ErrorEnvelope` with `requestId` omitted and
 `retryable: false`; messages never include paths, SQL, tokens, query strings,

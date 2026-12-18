@@ -1416,7 +1416,7 @@ fn settings_map_string_and_bad_setting_type_returns_internal() {
 
     let (guard, info) = spawn_hub(sandbox.command(), home);
     let snapshot = fetch_snapshot(&info);
-    assert_eq!(snapshot.hub_name, "Tessik");
+    assert_eq!(snapshot.hub_name, "Store Hub");
     assert_eq!(snapshot.record_id, record_id);
     assert_eq!(
         snapshot.settings,
@@ -1427,6 +1427,9 @@ fn settings_map_string_and_bad_setting_type_returns_internal() {
     let response = http_request(info.port, "GET", "/api/snapshot", &base_headers(&info), &[]);
     assert_eq!(response.status, 200);
     assert_eq!(response.json()["settings"], json!({"hubName": "Store Hub"}));
+    let meta = http_request(info.port, "GET", "/api/meta", &[host_header(&info)], &[]);
+    assert_eq!(meta.status, 200);
+    assert_eq!(meta.json()["hubName"], json!("Store Hub"));
 
     let output = shutdown_process(guard);
     #[cfg(unix)]
@@ -1486,7 +1489,34 @@ fn settings_map_string_and_bad_setting_type_returns_internal() {
         &[host_header(&bad_info)],
         &[],
     );
-    assert_eq!(meta.status, 200);
+    assert_error(
+        &meta,
+        500,
+        ErrorCode::Internal,
+        "internal error",
+        &bad_info.token,
+    );
+    let meta_body = meta.body_text();
+    assert!(
+        !meta_body.contains("42"),
+        "internal error leaked setting value: {meta_body}"
+    );
+    assert!(
+        !meta_body.contains(&home.display().to_string()),
+        "internal error leaked home path: {meta_body}"
+    );
+    assert!(
+        !meta_body.contains("hub.db"),
+        "internal error leaked db name: {meta_body}"
+    );
+    assert!(
+        !meta_body.contains("SQL"),
+        "internal error leaked SQL: {meta_body}"
+    );
+    assert!(
+        !meta_body.contains("setting"),
+        "internal error leaked internal detail: {meta_body}"
+    );
 
     drop(guard);
 }

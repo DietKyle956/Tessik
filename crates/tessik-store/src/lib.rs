@@ -15,7 +15,9 @@ use std::thread::{self, JoinHandle};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
-use tessik_contract::{EventActor, EventPayload, EventRefs};
+use tessik_contract::{
+    ActorKind, CommandResult, EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet,
+};
 use uuid::Uuid;
 
 /// Meta key holding the stable record identity generated with the database.
@@ -81,6 +83,13 @@ pub struct EventsQuery {
     pub session_id: Option<String>,
 }
 
+/// Result of an executed command with any events committed by it.
+#[derive(Debug)]
+pub struct CommandOutcome {
+    pub result: CommandResult,
+    pub committed_events: Vec<StoredEvent>,
+}
+
 /// Store failure with sanitized display text.
 #[derive(Debug)]
 pub enum StoreError {
@@ -89,6 +98,7 @@ pub enum StoreError {
     NewerSchema { found: u32, supported: u32 },
     Closed,
     WriterStopped,
+    Conflict,
     InvalidInput(String),
 }
 
@@ -103,6 +113,7 @@ impl fmt::Display for StoreError {
             ),
             Self::Closed => formatter.write_str("store is closed"),
             Self::WriterStopped => formatter.write_str("store writer is not running"),
+            Self::Conflict => formatter.write_str("command id conflict"),
             Self::InvalidInput(reason) => write!(formatter, "invalid store input: {reason}"),
         }
     }
@@ -116,6 +127,7 @@ impl std::error::Error for StoreError {
             Self::NewerSchema { .. }
             | Self::Closed
             | Self::WriterStopped
+            | Self::Conflict
             | Self::InvalidInput(_) => None,
         }
     }
@@ -161,6 +173,13 @@ enum WriterCommand {
         value_json: String,
         updated_at_ms: i64,
         reply: Sender<Result<(), StoreError>>,
+    },
+    SetHubName {
+        command_id: String,
+        payload_hash: String,
+        hub_name: String,
+        created_at_ms: i64,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
     },
     Close {
         reply: Sender<Result<(), StoreError>>,
@@ -381,6 +400,39 @@ impl Store {
             key: key.to_string(),
             value_json: value_json.to_string(),
             updated_at_ms,
+            reply,
+        })
+    }
+
+    /// Executes a validated `set_hub_name` command through the writer thread.
+    pub fn set_hub_name(
+        &self,
+        command_id: &str,
+        payload_hash: &str,
+        hub_name: &str,
+        created_at_ms: i64,
+    ) -> Result<CommandOutcome, StoreError> {
+        if command_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "command id must not be empty".to_string(),
+            ));
+        }
+        if payload_hash.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "payload hash must not be empty".to_string(),
+            ));
+        }
+        if created_at_ms < 0 {
+            return Err(StoreError::InvalidInput(
+                "command timestamp must not be negative".to_string(),
+            ));
+        }
+
+        self.roundtrip_writer(|reply| WriterCommand::SetHubName {
+            command_id: command_id.to_string(),
+            payload_hash: payload_hash.to_string(),
+            hub_name: hub_name.to_string(),
+            created_at_ms,
             reply,
         })
     }
@@ -718,6 +770,21 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
             }) => {
                 let _ = reply.send(upsert_setting(&mut conn, &key, &value_json, updated_at_ms));
             }
+            Ok(WriterCommand::SetHubName {
+                command_id,
+                payload_hash,
+                hub_name,
+                created_at_ms,
+                reply,
+            }) => {
+                let _ = reply.send(set_hub_name_command(
+                    &mut conn,
+                    &command_id,
+                    &payload_hash,
+                    &hub_name,
+                    created_at_ms,
+                ));
+            }
             Ok(WriterCommand::Close { reply }) => {
                 let result = mark_clean_shutdown(&mut conn);
                 break Some((reply, result));
@@ -773,6 +840,86 @@ fn upsert_setting(
     )?;
     tx.commit()?;
     Ok(())
+}
+
+fn set_hub_name_command(
+    conn: &mut Connection,
+    command_id: &str,
+    payload_hash: &str,
+    hub_name: &str,
+    created_at_ms: i64,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT payload_hash, result_json FROM command_receipts WHERE command_id = ?1",
+            params![command_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((stored_hash, result_json)) = existing {
+        if stored_hash != payload_hash {
+            return Err(StoreError::Conflict);
+        }
+        let result: CommandResult = serde_json::from_str(&result_json)
+            .map_err(|_| StoreError::InvalidInput("invalid command result JSON".to_string()))?;
+        return Ok(CommandOutcome {
+            result,
+            committed_events: Vec::new(),
+        });
+    }
+
+    let hub_name_set = HubNameSet {
+        hub_name: hub_name.to_string(),
+    };
+    let result = CommandResult::HubNameSet(hub_name_set.clone());
+    let result_json = serde_json::to_string(&result)
+        .map_err(|_| StoreError::InvalidInput("command result is not serializable".to_string()))?;
+    let setting_json = serde_json::to_string(hub_name)
+        .map_err(|_| StoreError::InvalidInput("hub name is not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, \
+         updated_at = excluded.updated_at",
+        params!["hub_name", setting_json, created_at_ms],
+    )?;
+
+    let actor = EventActor {
+        kind: ActorKind::Host,
+    };
+    let actor_json = serde_json::to_string(&actor)
+        .map_err(|_| StoreError::InvalidInput("event actor is not serializable".to_string()))?;
+    let payload = EventPayload::from_hub_name_set(&hub_name_set);
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|_| StoreError::InvalidInput("event payload is not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO events (type, actor, project_id, task_id, drone_id, card_id, session_id, \
+         payload_json, created_at) VALUES (?1, ?2, NULL, NULL, NULL, NULL, NULL, ?3, ?4)",
+        params![EVENT_HUB_NAME_SET, actor_json, payload_json, created_at_ms],
+    )?;
+    let seq_raw = tx.last_insert_rowid();
+    let seq = u64::try_from(seq_raw)
+        .map_err(|_| StoreError::InvalidInput("invalid event sequence".to_string()))?;
+
+    tx.execute(
+        "INSERT INTO command_receipts (command_id, payload_hash, result_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![command_id, payload_hash, result_json, created_at_ms],
+    )?;
+    tx.commit()?;
+
+    Ok(CommandOutcome {
+        result,
+        committed_events: vec![StoredEvent {
+            seq,
+            event_type: EVENT_HUB_NAME_SET.to_string(),
+            actor,
+            created_at_ms,
+            refs: EventRefs::default(),
+            payload,
+        }],
+    })
 }
 
 fn mark_clean_shutdown(conn: &mut Connection) -> Result<(), StoreError> {

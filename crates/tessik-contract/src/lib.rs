@@ -239,6 +239,19 @@ impl EventPayload {
     pub fn from_fields(fields: BTreeMap<String, serde_json::Value>) -> Self {
         Self { fields }
     }
+
+    /// Creates the payload for a `hub_name_set` event.
+    ///
+    /// The payload carries exactly the `hubName` field as a JSON string; the
+    /// event envelope keeps the payload flat alongside the other event fields.
+    pub fn from_hub_name_set(hub_name: &HubNameSet) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "hubName".to_string(),
+            serde_json::Value::String(hub_name.hub_name.clone()),
+        );
+        Self { fields }
+    }
 }
 
 /// Single authenticated record-stored event.
@@ -262,3 +275,73 @@ pub struct Event {
 pub struct EventsResponse {
     pub events: Vec<Event>,
 }
+
+/// Command request correlated with a caller-supplied idempotency id.
+///
+/// Repeating a `commandId` with the same command returns the stored result;
+/// reusing it with a conflicting payload is refused with `conflict`.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandRequest {
+    pub command_id: EntityId,
+    pub command: Command,
+}
+
+/// Host command union sent by authenticated clients.
+///
+/// Tagged adjacently with `type` (snake_case) and `content`.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "content", rename_all = "snake_case")]
+pub enum Command {
+    SetHubName(HubNameSet),
+}
+
+/// Payload for changing the Hub's displayed name.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubNameSet {
+    pub hub_name: String,
+}
+
+/// Command response correlated with the originating command id.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandResponse {
+    pub command_id: EntityId,
+    pub result: CommandResult,
+}
+
+/// Host command result union.
+///
+/// Tagged adjacently with `type` (snake_case) and `content`.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "content", rename_all = "snake_case")]
+pub enum CommandResult {
+    HubNameSet(HubNameSet),
+}
+
+/// Wire shape of the durable `hub_name_set` event.
+///
+/// The generic [`Event`] wire envelope carries the same flat payload fields;
+/// this specialized type makes the event schema explicit for clients and
+/// fixtures.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubNameSetEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: HubNameSet,
+}
+
+/// Wire event type string for the durable `hub_name_set` event.
+pub const EVENT_HUB_NAME_SET: &str = "hub_name_set";

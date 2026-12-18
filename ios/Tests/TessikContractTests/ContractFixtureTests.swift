@@ -182,4 +182,62 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertNil(roundTripped.refs.cardId)
         XCTAssertNil(roundTripped.refs.sessionId)
     }
+
+    func testCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("command.json")
+        let request: CommandRequest = try JSONDecoder().decode(
+            CommandRequest.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        switch request.command {
+        case .setHubName(let payload):
+            XCTAssertEqual(payload.hubName, "Studio")
+        }
+
+        try assertRoundTrip(request, equalsFixture: fixtureText)
+    }
+
+    func testCommandResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("command_response.json")
+        let response: CommandResponse = try JSONDecoder().decode(
+            CommandResponse.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        switch response.result {
+        case .hubNameSet(let payload):
+            XCTAssertEqual(payload.hubName, "Studio")
+        }
+
+        try assertRoundTrip(response, equalsFixture: fixtureText)
+    }
+
+    func testHubNameSetEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("hub_name_set_event.json")
+        let event: HubNameSetEvent = try JSONDecoder().decode(
+            HubNameSetEvent.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(event.seq, 1)
+        XCTAssertEqual(event.type, "hub_name_set")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:50:20.617Z")
+        XCTAssertNil(event.refs.projectId)
+        XCTAssertNil(event.refs.taskId)
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertNil(event.refs.sessionId)
+        XCTAssertEqual(event.payload.hubName, "Studio")
+
+        // Swift's synthesized Codable omits optional fields whose value is
+        // nil, while the wire fixture carries them as explicit nulls. Compare
+        // against the canonical Swift encoding of the decoded value.
+        let expectedEncoded =
+            #"{"actor":{"kind":"host"},"createdAt":"2026-12-16T16:50:20.617Z","payload":{"hubName":"Studio"},"refs":{},"seq":1,"type":"hub_name_set"}"#
+        try assertRoundTrip(event, equalsFixture: expectedEncoded)
+    }
 }
