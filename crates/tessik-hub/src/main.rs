@@ -1,12 +1,15 @@
 //! `tessik-hub` foreground entrypoint.
 
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tessik_core::secret::Secret;
 use tessik_hub::artifacts::ArtifactStore;
 use tessik_hub::config;
 use tessik_hub::error::HubError;
 use tessik_hub::home;
+use tessik_hub::logging::HubLogger;
 use tessik_hub::server;
 use tessik_hub::token;
 
@@ -22,6 +25,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), HubError> {
+    home::restrict_process_umask();
     let (home, lock) = home::prepare_and_lock()?;
     let inner = run_locked(&home).await;
     let cleanup = home::remove_hub_json(&home);
@@ -37,7 +41,8 @@ async fn run() -> Result<(), HubError> {
 }
 
 async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
-    home::prepare_owned_dirs(home)?;
+    home::enforce_home_permissions(home)?;
+    let logger = Arc::new(HubLogger::open(home)?);
     config::ensure_config_file(home)?;
     let boot = config::load_boot_config(home)?;
 
@@ -53,17 +58,21 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
         .await
         .map_err(|err| HubError::io("binding loopback listener", err))?;
     let bootstrap_token = token::generate_bootstrap_token()?;
+    logger.register_secret(Secret::new(bootstrap_token.clone()));
     let base_url = format!("http://127.0.0.1:{actual_port}");
     home::write_hub_json(home, &base_url, &bootstrap_token)?;
 
     let gc_task = spawn_periodic_gc(artifacts);
     let result = server::serve(
         listener,
-        actual_port,
-        boot.hub_name,
-        bootstrap_token,
-        boot.dev_origin,
-        store.clone(),
+        server::ServeParams {
+            port: actual_port,
+            hub_name: boot.hub_name,
+            token: bootstrap_token,
+            dev_origin: boot.dev_origin,
+            store: store.clone(),
+            logger,
+        },
         shutdown_signal(),
     )
     .await

@@ -867,24 +867,37 @@ fn assert_error(response: &HttpResponse, status: u16, code: ErrorCode, message: 
     );
     let value = response.json();
     assert_keys(&value, &["error"]);
-    assert_keys(&value["error"], &["code", "message", "retryable"]);
+    assert_keys(
+        &value["error"],
+        &["code", "message", "requestId", "retryable"],
+    );
     assert_eq!(
-        value,
-        json!({
-            "error": {
-                "code": error_code_str(&code),
-                "message": message,
-                "retryable": false,
-            },
-        }),
+        value["error"]["code"],
+        json!(error_code_str(&code)),
         "unexpected error envelope: {}",
         response.body_text()
     );
+    assert_eq!(
+        value["error"]["message"],
+        json!(message),
+        "unexpected error envelope: {}",
+        response.body_text()
+    );
+    assert_eq!(
+        value["error"]["retryable"],
+        json!(false),
+        "unexpected error envelope: {}",
+        response.body_text()
+    );
+    let request_id = value["error"]["requestId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing requestId: {}", response.body_text()));
+    assert!(!request_id.is_empty(), "requestId must be non-empty");
     let envelope: ErrorEnvelope =
         serde_json::from_slice(&response.body).expect("ErrorEnvelope contract decode");
     assert_eq!(envelope.error.code, code);
     assert_eq!(envelope.error.message, message);
-    assert_eq!(envelope.error.request_id, None);
+    assert_eq!(envelope.error.request_id.as_deref(), Some(request_id));
     assert!(!envelope.error.retryable);
     response.assert_safe_headers();
     response.assert_no_secret(token);
@@ -902,7 +915,10 @@ fn assert_conflict_error(response: &HttpResponse, token: &str) {
 
     let value = response.json();
     assert_keys(&value, &["error"]);
-    assert_keys(&value["error"], &["code", "message", "retryable"]);
+    assert_keys(
+        &value["error"],
+        &["code", "message", "requestId", "retryable"],
+    );
     assert_eq!(value["error"]["code"], json!("conflict"));
     assert_eq!(value["error"]["retryable"], json!(false));
     let message = value["error"]["message"]
@@ -914,12 +930,19 @@ fn assert_conflict_error(response: &HttpResponse, token: &str) {
         !message.contains("Other"),
         "conflict message must not echo the conflicting payload: {message}"
     );
+    let request_id = value["error"]["requestId"]
+        .as_str()
+        .expect("conflict requestId must be a string");
+    assert!(
+        !request_id.is_empty(),
+        "conflict requestId must be non-empty"
+    );
 
     let envelope: ErrorEnvelope =
         serde_json::from_slice(&response.body).expect("ErrorEnvelope contract decode");
     assert_eq!(envelope.error.code, ErrorCode::Conflict);
     assert_eq!(envelope.error.message, message);
-    assert_eq!(envelope.error.request_id, None);
+    assert_eq!(envelope.error.request_id.as_deref(), Some(request_id));
     assert!(!envelope.error.retryable);
 }
 
