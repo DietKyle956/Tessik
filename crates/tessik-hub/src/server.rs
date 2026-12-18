@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{RawQuery, Request, State};
+use axum::extract::{Extension, RawQuery, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -34,6 +34,7 @@ use tessik_store::{EventsQuery, Store, StoreError, StoredEvent};
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
 
+use crate::logging::{HubLogger, RequestId};
 use crate::publisher::EventPublisher;
 
 /// Exact production Tauri origins accepted in addition to a configured dev
@@ -57,6 +58,7 @@ pub(crate) struct AppState {
     pub(crate) expected_host: String,
     pub(crate) store: Store,
     pub(crate) publisher: EventPublisher,
+    pub(crate) logger: Arc<HubLogger>,
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
@@ -70,26 +72,32 @@ pub async fn bind_loopback(port: u16) -> io::Result<(tokio::net::TcpListener, u1
     Ok((listener, actual_port))
 }
 
+/// Configuration for [`serve`].
+pub struct ServeParams {
+    /// Actual port the listener is bound to; used to validate the exact
+    /// `Host` header on every request.
+    pub port: u16,
+    pub hub_name: String,
+    pub token: String,
+    pub dev_origin: Option<String>,
+    pub store: Store,
+    pub logger: Arc<HubLogger>,
+}
+
 /// Serve the Hub HTTP API on `listener` until `shutdown` resolves.
-///
-/// `port` must be the actual port the listener is bound to; it is used to
-/// validate the exact `Host` header on every request.
 pub async fn serve(
     listener: tokio::net::TcpListener,
-    port: u16,
-    hub_name: String,
-    token: String,
-    dev_origin: Option<String>,
-    store: Store,
+    params: ServeParams,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     let state = AppState {
-        boot_hub_name: hub_name,
-        token,
-        dev_origin,
-        expected_host: format!("127.0.0.1:{port}"),
-        store,
+        boot_hub_name: params.hub_name,
+        token: params.token,
+        dev_origin: params.dev_origin,
+        expected_host: format!("127.0.0.1:{}", params.port),
+        store: params.store,
         publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
+        logger: params.logger,
         command_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
@@ -117,6 +125,10 @@ pub async fn serve(
             enforce_origin,
         ))
         .layer(middleware::from_fn_with_state(state.clone(), enforce_host))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request_context,
+        ))
         .with_state(state);
 
     axum::serve(listener, app)
@@ -124,15 +136,39 @@ pub async fn serve(
         .await
 }
 
-async fn meta(State(state): State<AppState>) -> Response {
+async fn request_context(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    let request_id = RequestId::generate();
+    req.extensions_mut().insert(request_id.clone());
+    let method = req.method().as_str().to_owned();
+    // Store only the path; query strings are deliberately never logged.
+    let path = req.uri().path().to_owned();
+    let response = next.run(req).await;
+    let status = response.status().as_u16();
+    let _ = state
+        .logger
+        .log_http_request(&request_id, &method, &path, status);
+    response
+}
+
+fn request_id_from_request(req: &Request) -> RequestId {
+    req.extensions()
+        .get::<RequestId>()
+        .cloned()
+        .unwrap_or_else(RequestId::generate)
+}
+
+async fn meta(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+) -> Response {
     let store = state.store.clone();
     let data = match tokio::task::spawn_blocking(move || store.snapshot()).await {
         Ok(Ok(data)) => data,
-        _ => return error_response(ErrorCode::Internal, "internal error"),
+        _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
     let settings = match settings_from_raw(&data.settings) {
         Ok(settings) => settings,
-        Err(()) => return error_response(ErrorCode::Internal, "internal error"),
+        Err(()) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
 
     Json(MetaResponse {
@@ -142,20 +178,23 @@ async fn meta(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-async fn snapshot(State(state): State<AppState>) -> Response {
+async fn snapshot(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+) -> Response {
     let store = state.store.clone();
     let data = match tokio::task::spawn_blocking(move || store.snapshot()).await {
         Ok(Ok(data)) => data,
-        _ => return error_response(ErrorCode::Internal, "internal error"),
+        _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
 
     let seq = match Sequence::try_from(data.seq) {
         Ok(seq) => seq,
-        Err(_) => return error_response(ErrorCode::Internal, "internal error"),
+        Err(_) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
     let settings = match settings_from_raw(&data.settings) {
         Ok(settings) => settings,
-        Err(()) => return error_response(ErrorCode::Internal, "internal error"),
+        Err(()) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
 
     Json(Snapshot {
@@ -175,23 +214,31 @@ async fn snapshot(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-async fn events(State(state): State<AppState>, RawQuery(raw_query): RawQuery) -> Response {
+async fn events(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
     let query = match parse_events_query(raw_query.as_deref()) {
         Ok(query) => query,
-        Err(message) => return error_response(ErrorCode::InvalidCommand, message),
+        Err(message) => {
+            return error_response(ErrorCode::InvalidCommand, message, &request_id);
+        }
     };
 
     let store = state.store.clone();
     let stored = match tokio::task::spawn_blocking(move || store.events(&query)).await {
         Ok(Ok(stored)) => stored,
-        _ => return error_response(ErrorCode::Internal, "internal error"),
+        _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
 
     let mut events = Vec::with_capacity(stored.len());
     for stored_event in stored {
         match event_from_stored(stored_event) {
             Ok(event) => events.push(event),
-            Err(()) => return error_response(ErrorCode::Internal, "internal error"),
+            Err(()) => {
+                return error_response(ErrorCode::Internal, "internal error", &request_id);
+            }
         }
     }
 
@@ -207,16 +254,23 @@ fn effective_hub_name(boot_hub_name: &str, settings: &Settings) -> String {
 
 async fn commands(
     State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
     payload: Result<Json<CommandRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match payload {
         Ok(payload) => payload,
-        Err(_) => return error_response(ErrorCode::InvalidCommand, "invalid command request"),
+        Err(_) => {
+            return error_response(
+                ErrorCode::InvalidCommand,
+                "invalid command request",
+                &request_id,
+            );
+        }
     };
 
     match execute_command(&state, request).await {
         Ok(response) => Json(response).into_response(),
-        Err((code, message)) => error_response(code, message),
+        Err((code, message)) => error_response(code, message, &request_id),
     }
 }
 
@@ -509,7 +563,8 @@ async fn enforce_host(State(state): State<AppState>, req: Request, next: Next) -
     }
 
     if !host_header_valid(req.headers(), &state.expected_host) {
-        return error_response(ErrorCode::Forbidden, "invalid host");
+        let request_id = request_id_from_request(&req);
+        return error_response(ErrorCode::Forbidden, "invalid host", &request_id);
     }
 
     next.run(req).await
@@ -521,7 +576,8 @@ async fn enforce_origin(State(state): State<AppState>, req: Request, next: Next)
     }
 
     if !origin_header_valid(req.headers(), state.dev_origin.as_deref()) {
-        return error_response(ErrorCode::Forbidden, "invalid origin");
+        let request_id = request_id_from_request(&req);
+        return error_response(ErrorCode::Forbidden, "invalid origin", &request_id);
     }
 
     next.run(req).await
@@ -539,9 +595,10 @@ async fn enforce_protocol_version(req: Request, next: Next) -> Response {
         (Some(_), Some(_)) => false,
     };
     if !compatible {
+        let request_id = request_id_from_request(&req);
         let message =
             format!("protocol version incompatible; Hub protocol version is {PROTOCOL_VERSION}");
-        return error_response(ErrorCode::ProtocolIncompatible, &message);
+        return error_response(ErrorCode::ProtocolIncompatible, &message, &request_id);
     }
 
     next.run(req).await
@@ -553,7 +610,8 @@ async fn enforce_auth(State(state): State<AppState>, req: Request, next: Next) -
     }
 
     if !authorization_header_valid(req.headers(), &state.token) {
-        return error_response(ErrorCode::Unauthorized, "unauthorized");
+        let request_id = request_id_from_request(&req);
+        return error_response(ErrorCode::Unauthorized, "unauthorized", &request_id);
     }
 
     next.run(req).await
@@ -564,11 +622,16 @@ async fn limit_body(req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
 
+    let request_id = request_id_from_request(&req);
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(_) => {
-            return error_response(ErrorCode::InvalidCommand, "request body too large");
+            return error_response(
+                ErrorCode::InvalidCommand,
+                "request body too large",
+                &request_id,
+            );
         }
     };
     let req = Request::from_parts(parts, Body::from(bytes));
@@ -593,9 +656,11 @@ async fn enforce_content_type(req: Request, next: Next) -> Response {
             _ => false,
         };
         if !valid {
+            let request_id = request_id_from_request(&req);
             return error_response(
                 ErrorCode::InvalidCommand,
                 "content-type must be application/json",
+                &request_id,
             );
         }
     }
@@ -610,21 +675,21 @@ fn is_json_media_type(value: &str) -> bool {
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
 }
 
-async fn not_found() -> Response {
-    error_response(ErrorCode::NotFound, "not found")
+async fn not_found(Extension(request_id): Extension<RequestId>) -> Response {
+    error_response(ErrorCode::NotFound, "not found", &request_id)
 }
 
-async fn method_not_allowed() -> Response {
-    error_response(ErrorCode::InvalidCommand, "method not allowed")
+async fn method_not_allowed(Extension(request_id): Extension<RequestId>) -> Response {
+    error_response(ErrorCode::InvalidCommand, "method not allowed", &request_id)
 }
 
-fn error_response(code: ErrorCode, message: &str) -> Response {
+fn error_response(code: ErrorCode, message: &str, request_id: &RequestId) -> Response {
     let status = status_for_code(&code);
     let envelope = ErrorEnvelope {
         error: ErrorBody {
             code,
             message: message.to_string(),
-            request_id: None,
+            request_id: Some(request_id.as_str().to_string()),
             retryable: false,
         },
     };
@@ -663,6 +728,7 @@ mod tests {
 
     fn test_state(dir: &tempfile::TempDir) -> (AppState, Store) {
         let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        let logger = Arc::new(HubLogger::open(dir.path()).expect("open test logger"));
         let state = AppState {
             boot_hub_name: "Tessik".to_string(),
             token: "token".to_string(),
@@ -670,6 +736,7 @@ mod tests {
             expected_host: "127.0.0.1:0".to_string(),
             store: store.clone(),
             publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
+            logger,
             command_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         (state, store)

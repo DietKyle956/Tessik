@@ -13,8 +13,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Extension, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use serde_json::{Map, Value};
@@ -32,6 +32,7 @@ use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Interval, MissedTickBehavior};
 
+use crate::logging::RequestId;
 use crate::server::{
     AppState, authorization_header_valid, event_from_stored, host_header_valid, origin_header_valid,
 };
@@ -59,26 +60,41 @@ fn ping_interval() -> Duration {
 /// Upgrades `/ws` and enforces the configured frame and message caps.
 pub(crate) async fn ws_handler(
     State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     ws.max_frame_size(MAX_WS_FRAME_BYTES)
         .max_message_size(MAX_WS_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            serve_connection(socket, state, headers).await;
+            serve_connection(socket, state, headers, request_id).await;
         })
 }
 
 /// Runs one authenticated WebSocket connection from validation through live
 /// event delivery.
-async fn serve_connection(mut socket: WebSocket, state: AppState, headers: HeaderMap) {
+async fn serve_connection(
+    mut socket: WebSocket,
+    state: AppState,
+    headers: HeaderMap,
+    request_id: RequestId,
+) {
+    let _ = state
+        .logger
+        .log_ws_event(&request_id, "info", "ws_connection", Some("opened"));
     if !host_header_valid(&headers, &state.expected_host)
         || !origin_header_valid(&headers, state.dev_origin.as_deref())
     {
+        let _ = state
+            .logger
+            .log_ws_event(&request_id, "warn", "ws_rejected", Some("forbidden"));
         close_socket(&mut socket, WS_CLOSE_FORBIDDEN, "forbidden").await;
         return;
     }
     if !authorization_header_valid(&headers, &state.token) {
+        let _ = state
+            .logger
+            .log_ws_event(&request_id, "warn", "ws_rejected", Some("unauthorized"));
         close_socket(&mut socket, WS_CLOSE_UNAUTHORIZED, "unauthorized").await;
         return;
     }
@@ -90,13 +106,35 @@ async fn serve_connection(mut socket: WebSocket, state: AppState, headers: Heade
     ping_timer.tick().await;
     let mut keepalive = KeepaliveState::default();
 
-    let Some((live, cursor)) =
-        perform_handshake(&mut socket, &state, &mut ping_timer, &mut keepalive).await
+    let Some((live, cursor)) = perform_handshake(
+        &mut socket,
+        &state,
+        &request_id,
+        &mut ping_timer,
+        &mut keepalive,
+    )
+    .await
     else {
+        let _ =
+            state
+                .logger
+                .log_ws_event(&request_id, "info", "ws_closed", Some("handshake_ended"));
         return;
     };
 
-    run_live(&mut socket, live, cursor, &mut ping_timer, &mut keepalive).await;
+    run_live(
+        &mut socket,
+        &state,
+        &request_id,
+        live,
+        cursor,
+        &mut ping_timer,
+        &mut keepalive,
+    )
+    .await;
+    let _ = state
+        .logger
+        .log_ws_event(&request_id, "info", "ws_closed", Some("ended"));
 }
 
 /// Validates the hello handshake, sends welcome, replays committed events,
@@ -105,6 +143,7 @@ async fn serve_connection(mut socket: WebSocket, state: AppState, headers: Heade
 async fn perform_handshake(
     socket: &mut WebSocket,
     state: &AppState,
+    request_id: &RequestId,
     ping_timer: &mut Interval,
     keepalive: &mut KeepaliveState,
 ) -> Option<(Receiver<Event>, u64)> {
@@ -119,6 +158,12 @@ async fn perform_handshake(
                 let message = match receive_message(incoming) {
                     Incoming::Message(message) => message,
                     Incoming::TooLarge => {
+                        let _ = state.logger.log_ws_event(
+                            request_id,
+                            "warn",
+                            "ws_error",
+                            Some("frame_too_large"),
+                        );
                         close_socket(socket, WS_CLOSE_TOO_LARGE, "frame too large").await;
                         return None;
                     }
@@ -129,9 +174,14 @@ async fn perform_handshake(
                         let value = match serde_json::from_str::<Value>(text.as_str()) {
                             Ok(value) => value,
                             Err(_) => {
-                                if send_error(socket, ErrorCode::InvalidCommand, "invalid frame")
-                                    .await
-                                    .is_err()
+                                if send_error(
+                                    socket,
+                                    request_id,
+                                    ErrorCode::InvalidCommand,
+                                    "invalid frame",
+                                )
+                                .await
+                                .is_err()
                                 {
                                     return None;
                                 }
@@ -139,9 +189,14 @@ async fn perform_handshake(
                             }
                         };
                         let Some(object) = value.as_object() else {
-                            if send_error(socket, ErrorCode::InvalidCommand, "invalid frame")
-                                .await
-                                .is_err()
+                            if send_error(
+                                socket,
+                                request_id,
+                                ErrorCode::InvalidCommand,
+                                "invalid frame",
+                            )
+                            .await
+                            .is_err()
                             {
                                 return None;
                             }
@@ -149,9 +204,14 @@ async fn perform_handshake(
                         };
                         let kind = object.get("kind").and_then(Value::as_str);
                         if kind != Some("hello") {
-                            if send_error(socket, ErrorCode::InvalidCommand, "expected hello frame")
-                                .await
-                                .is_err()
+                            if send_error(
+                                socket,
+                                request_id,
+                                ErrorCode::InvalidCommand,
+                                "expected hello frame",
+                            )
+                            .await
+                            .is_err()
                             {
                                 return None;
                             }
@@ -165,8 +225,19 @@ async fn perform_handshake(
                         let snapshot = match read_snapshot(state).await {
                             Ok(snapshot) => snapshot,
                             Err(()) => {
-                                let _ = send_error(socket, ErrorCode::Internal, "internal error")
-                                    .await;
+                                let _ = state.logger.log_ws_event(
+                                    request_id,
+                                    "warn",
+                                    "ws_error",
+                                    Some("internal"),
+                                );
+                                let _ = send_error(
+                                    socket,
+                                    request_id,
+                                    ErrorCode::Internal,
+                                    "internal error",
+                                )
+                                .await;
                                 close_socket(socket, WS_CLOSE_NORMAL, "internal error").await;
                                 return None;
                             }
@@ -174,8 +245,19 @@ async fn perform_handshake(
                         let current_seq = match Sequence::try_from(snapshot.seq) {
                             Ok(seq) => seq,
                             Err(_) => {
-                                let _ = send_error(socket, ErrorCode::Internal, "internal error")
-                                    .await;
+                                let _ = state.logger.log_ws_event(
+                                    request_id,
+                                    "warn",
+                                    "ws_error",
+                                    Some("internal"),
+                                );
+                                let _ = send_error(
+                                    socket,
+                                    request_id,
+                                    ErrorCode::Internal,
+                                    "internal error",
+                                )
+                                .await;
                                 close_socket(socket, WS_CLOSE_NORMAL, "internal error").await;
                                 return None;
                             }
@@ -187,7 +269,19 @@ async fn perform_handshake(
                         ) {
                             Ok(after_seq) => after_seq,
                             Err(rejection) => {
-                                send_hello_rejection(socket, rejection).await;
+                                let outcome = match rejection {
+                                    HelloRejection::ProtocolIncompatible => {
+                                        "protocol_incompatible"
+                                    }
+                                    HelloRejection::Resync(_) => "resync_required",
+                                };
+                                let _ = state.logger.log_ws_event(
+                                    request_id,
+                                    "warn",
+                                    "ws_rejected",
+                                    Some(outcome),
+                                );
+                                send_hello_rejection(socket, request_id, rejection).await;
                                 return None;
                             }
                         };
@@ -207,16 +301,33 @@ async fn perform_handshake(
                             .await
                             .is_err()
                         {
-                            let _ = send_error(socket, ErrorCode::Internal, "internal error").await;
+                            let _ = state.logger.log_ws_event(
+                                request_id,
+                                "warn",
+                                "ws_error",
+                                Some("internal"),
+                            );
+                            let _ = send_error(
+                                socket,
+                                request_id,
+                                ErrorCode::Internal,
+                                "internal error",
+                            )
+                            .await;
                             close_socket(socket, WS_CLOSE_NORMAL, "internal error").await;
                             return None;
                         }
                         return Some((live, cursor));
                     }
                     Message::Binary(_) => {
-                        if send_error(socket, ErrorCode::InvalidCommand, "invalid frame")
-                            .await
-                            .is_err()
+                        if send_error(
+                            socket,
+                            request_id,
+                            ErrorCode::InvalidCommand,
+                            "invalid frame",
+                        )
+                        .await
+                        .is_err()
                         {
                             return None;
                         }
@@ -233,6 +344,8 @@ async fn perform_handshake(
 /// Delivers live published events and handles post-handshake client frames.
 async fn run_live(
     socket: &mut WebSocket,
+    state: &AppState,
+    request_id: &RequestId,
     mut live: Receiver<Event>,
     mut cursor: u64,
     ping_timer: &mut Interval,
@@ -250,6 +363,12 @@ async fn run_live(
                 let message = match receive_message(incoming) {
                     Incoming::Message(message) => message,
                     Incoming::TooLarge => {
+                        let _ = state.logger.log_ws_event(
+                            request_id,
+                            "warn",
+                            "ws_error",
+                            Some("frame_too_large"),
+                        );
                         close_socket(socket, WS_CLOSE_TOO_LARGE, "frame too large").await;
                         return;
                     }
@@ -257,14 +376,26 @@ async fn run_live(
                 };
                 match message {
                     Message::Text(text) => {
-                        if !handle_live_text(socket, text.as_str(), &mut subscriptions).await {
+                        if !handle_live_text(
+                            socket,
+                            request_id,
+                            text.as_str(),
+                            &mut subscriptions,
+                        )
+                        .await
+                        {
                             return;
                         }
                     }
                     Message::Binary(_) => {
-                        if send_error(socket, ErrorCode::InvalidCommand, "invalid frame")
-                            .await
-                            .is_err()
+                        if send_error(
+                            socket,
+                            request_id,
+                            ErrorCode::InvalidCommand,
+                            "invalid frame",
+                        )
+                        .await
+                        .is_err()
                         {
                             return;
                         }
@@ -281,6 +412,12 @@ async fn run_live(
                         match classify_live_seq(seq, cursor) {
                             LiveSeqDecision::Ignore => {}
                             LiveSeqDecision::Gap => {
+                                let _ = state.logger.log_ws_event(
+                                    request_id,
+                                    "warn",
+                                    "ws_error",
+                                    Some("gap_detected"),
+                                );
                                 let _ = send_resync(socket, ResyncReason::GapDetected).await;
                                 close_socket(socket, WS_CLOSE_NORMAL, "resync required").await;
                                 return;
@@ -289,8 +426,15 @@ async fn run_live(
                                 let frame = match serialize_event_frame(event) {
                                     Ok(frame) => frame,
                                     Err(()) => {
+                                        let _ = state.logger.log_ws_event(
+                                            request_id,
+                                            "warn",
+                                            "ws_error",
+                                            Some("internal"),
+                                        );
                                         let _ = send_error(
                                             socket,
+                                            request_id,
                                             ErrorCode::Internal,
                                             "internal error",
                                         )
@@ -308,6 +452,12 @@ async fn run_live(
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
+                        let _ = state.logger.log_ws_event(
+                            request_id,
+                            "warn",
+                            "ws_error",
+                            Some("lagged"),
+                        );
                         let _ = send_resync(socket, ResyncReason::GapDetected).await;
                         close_socket(socket, WS_CLOSE_NORMAL, "resync required").await;
                         return;
@@ -340,33 +490,55 @@ fn receive_message(incoming: Option<Result<Message, axum::Error>>) -> Incoming {
 /// when the outbound socket failed and the loop must end.
 async fn handle_live_text(
     socket: &mut WebSocket,
+    request_id: &RequestId,
     text: &str,
     subscriptions: &mut BTreeSet<String>,
 ) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return send_error(socket, ErrorCode::InvalidCommand, "invalid frame")
-            .await
-            .is_ok();
+        return send_error(
+            socket,
+            request_id,
+            ErrorCode::InvalidCommand,
+            "invalid frame",
+        )
+        .await
+        .is_ok();
     };
     let Some(object) = value.as_object() else {
-        return send_error(socket, ErrorCode::InvalidCommand, "invalid frame")
-            .await
-            .is_ok();
+        return send_error(
+            socket,
+            request_id,
+            ErrorCode::InvalidCommand,
+            "invalid frame",
+        )
+        .await
+        .is_ok();
     };
     let Some(kind) = object.get("kind").and_then(Value::as_str) else {
-        return send_error(socket, ErrorCode::InvalidCommand, "invalid frame")
-            .await
-            .is_ok();
+        return send_error(
+            socket,
+            request_id,
+            ErrorCode::InvalidCommand,
+            "invalid frame",
+        )
+        .await
+        .is_ok();
     };
 
     match kind {
-        "hello" => send_error(socket, ErrorCode::InvalidCommand, "unexpected hello frame")
-            .await
-            .is_ok(),
-        "subscribe_stream" => handle_subscribe(socket, object, subscriptions).await,
-        "unsubscribe_stream" => handle_unsubscribe(socket, object, subscriptions).await,
+        "hello" => send_error(
+            socket,
+            request_id,
+            ErrorCode::InvalidCommand,
+            "unexpected hello frame",
+        )
+        .await
+        .is_ok(),
+        "subscribe_stream" => handle_subscribe(socket, request_id, object, subscriptions).await,
+        "unsubscribe_stream" => handle_unsubscribe(socket, request_id, object, subscriptions).await,
         _ => send_error(
             socket,
+            request_id,
             ErrorCode::InvalidCommand,
             "unknown client frame kind",
         )
@@ -377,12 +549,14 @@ async fn handle_live_text(
 
 async fn handle_subscribe(
     socket: &mut WebSocket,
+    request_id: &RequestId,
     object: &Map<String, Value>,
     subscriptions: &mut BTreeSet<String>,
 ) -> bool {
     let Some(stream_id) = non_empty_str(object.get("streamId")) else {
         return send_error(
             socket,
+            request_id,
             ErrorCode::InvalidCommand,
             "streamId must not be empty",
         )
@@ -390,13 +564,19 @@ async fn handle_subscribe(
         .is_ok();
     };
     if subscriptions.contains(stream_id) {
-        return send_error(socket, ErrorCode::Conflict, "streamId already subscribed")
-            .await
-            .is_ok();
+        return send_error(
+            socket,
+            request_id,
+            ErrorCode::Conflict,
+            "streamId already subscribed",
+        )
+        .await
+        .is_ok();
     }
     if subscriptions.len() >= MAX_STREAM_SUBSCRIPTIONS {
         return send_error(
             socket,
+            request_id,
             ErrorCode::SubscriptionLimit,
             "stream subscription limit reached",
         )
@@ -406,6 +586,7 @@ async fn handle_subscribe(
     if !valid_session_topic(object.get("topic")) {
         return send_error(
             socket,
+            request_id,
             ErrorCode::UnsupportedTopic,
             "unsupported stream topic",
         )
@@ -418,12 +599,14 @@ async fn handle_subscribe(
 
 async fn handle_unsubscribe(
     socket: &mut WebSocket,
+    request_id: &RequestId,
     object: &Map<String, Value>,
     subscriptions: &mut BTreeSet<String>,
 ) -> bool {
     let Some(stream_id) = non_empty_str(object.get("streamId")) else {
         return send_error(
             socket,
+            request_id,
             ErrorCode::InvalidCommand,
             "streamId must not be empty",
         )
@@ -433,9 +616,14 @@ async fn handle_unsubscribe(
     if subscriptions.remove(stream_id) {
         true
     } else {
-        send_error(socket, ErrorCode::NotFound, "stream subscription not found")
-            .await
-            .is_ok()
+        send_error(
+            socket,
+            request_id,
+            ErrorCode::NotFound,
+            "stream subscription not found",
+        )
+        .await
+        .is_ok()
     }
 }
 
@@ -548,13 +736,17 @@ fn classify_after_seq(value: Option<&Value>, current_seq: u64) -> Result<Sequenc
     Ok(seq)
 }
 
-async fn send_hello_rejection(socket: &mut WebSocket, rejection: HelloRejection) {
+async fn send_hello_rejection(
+    socket: &mut WebSocket,
+    request_id: &RequestId,
+    rejection: HelloRejection,
+) {
     match rejection {
         HelloRejection::ProtocolIncompatible => {
             let message = format!(
                 "protocol version incompatible; Hub protocol version is {PROTOCOL_VERSION}"
             );
-            let _ = send_error(socket, ErrorCode::ProtocolIncompatible, message).await;
+            let _ = send_error(socket, request_id, ErrorCode::ProtocolIncompatible, message).await;
             close_socket(
                 socket,
                 WS_CLOSE_PROTOCOL_INCOMPATIBLE,
@@ -688,6 +880,7 @@ async fn send_server_frame(socket: &mut WebSocket, frame: &ServerFrame) -> Resul
 
 async fn send_error(
     socket: &mut WebSocket,
+    request_id: &RequestId,
     code: ErrorCode,
     message: impl Into<String>,
 ) -> Result<(), ()> {
@@ -696,7 +889,7 @@ async fn send_error(
         error: ErrorBody {
             code,
             message: message.into(),
-            request_id: None,
+            request_id: Some(request_id.as_str().to_string()),
             retryable: false,
         },
     });

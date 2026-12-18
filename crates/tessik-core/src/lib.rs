@@ -8,6 +8,9 @@
 //! process concerns (ADR 0001, 0002, 0004, 0005, 0007, 0008, 0012).
 //!
 mod artifact;
+pub mod egress;
+pub mod keychain;
+pub mod secret;
 
 pub use artifact::{
     Artifact, ArtifactLink, ArtifactValidationError, NewArtifact, new_artifact_id,

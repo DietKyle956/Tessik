@@ -740,26 +740,45 @@ fn assert_forbidden_response(response: &HttpResponse, token: &str) -> Vec<u8> {
     );
     let value = response.json();
     assert_eq!(
-        value,
-        json!({
-            "error": {
-                "code": "forbidden",
-                "message": "invalid host",
-                "retryable": false
-            }
-        }),
+        value["error"]["code"],
+        json!("forbidden"),
         "unexpected forbidden envelope: {}",
         response.body_text()
     );
+    assert_eq!(
+        value["error"]["message"],
+        json!("invalid host"),
+        "unexpected forbidden envelope: {}",
+        response.body_text()
+    );
+    assert_eq!(
+        value["error"]["retryable"],
+        json!(false),
+        "unexpected forbidden envelope: {}",
+        response.body_text()
+    );
+    let request_id = value["error"]["requestId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing requestId: {}", response.body_text()));
+    assert!(!request_id.is_empty(), "requestId must be non-empty");
     let envelope: ErrorEnvelope =
         serde_json::from_slice(&response.body).expect("ErrorEnvelope contract decode");
     assert_eq!(envelope.error.code, ErrorCode::Forbidden);
     assert_eq!(envelope.error.message, "invalid host");
-    assert_eq!(envelope.error.request_id, None);
+    assert_eq!(envelope.error.request_id.as_deref(), Some(request_id));
     assert!(!envelope.error.retryable);
     response.assert_no_cors();
     response.assert_no_secret(token);
-    response.body.clone()
+    // Normalize away the per-request correlation id so envelope shape checks
+    // remain uniform across requests.
+    serde_json::to_vec(&json!({
+        "error": {
+            "code": "forbidden",
+            "message": "invalid host",
+            "retryable": false
+        }
+    }))
+    .expect("encode normalized envelope")
 }
 
 fn assert_failure(
@@ -1001,7 +1020,7 @@ fn meta_wrong_method_returns_uniform_invalid_command_envelope() {
     let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
     let host = host_for(info.port);
 
-    let mut baseline: Option<Vec<u8>> = None;
+    let mut baseline: Option<Value> = None;
     for method in ["POST", "PUT", "DELETE", "PATCH"] {
         let response = http_request(method, info.port, Some(&host), "/api/meta");
         assert_eq!(
@@ -1012,33 +1031,50 @@ fn meta_wrong_method_returns_uniform_invalid_command_envelope() {
         );
         let value = response.json();
         assert_eq!(
-            value,
-            json!({
-                "error": {
-                    "code": "invalid_command",
-                    "message": "method not allowed",
-                    "retryable": false
-                }
-            }),
+            value["error"]["code"],
+            json!("invalid_command"),
             "unexpected wrong-method envelope for {method}: {}",
             response.body_text()
         );
+        assert_eq!(
+            value["error"]["message"],
+            json!("method not allowed"),
+            "unexpected wrong-method envelope for {method}: {}",
+            response.body_text()
+        );
+        assert_eq!(
+            value["error"]["retryable"],
+            json!(false),
+            "unexpected wrong-method envelope for {method}: {}",
+            response.body_text()
+        );
+        let request_id = value["error"]["requestId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing requestId: {}", response.body_text()));
+        assert!(!request_id.is_empty(), "requestId must be non-empty");
         let envelope: ErrorEnvelope =
             serde_json::from_slice(&response.body).expect("ErrorEnvelope contract decode");
         assert_eq!(envelope.error.code, ErrorCode::InvalidCommand);
         assert_eq!(envelope.error.message, "method not allowed");
-        assert_eq!(envelope.error.request_id, None);
+        assert_eq!(envelope.error.request_id.as_deref(), Some(request_id));
         assert!(!envelope.error.retryable);
         response.assert_no_cors();
         response.assert_no_secret(&info.token);
 
+        let normalized = json!({
+            "error": {
+                "code": "invalid_command",
+                "message": "method not allowed",
+                "retryable": false
+            }
+        });
         if let Some(previous) = &baseline {
             assert_eq!(
-                &response.body, previous,
+                &normalized, previous,
                 "wrong-method envelope must be uniform for {method}"
             );
         } else {
-            baseline = Some(response.body.clone());
+            baseline = Some(normalized);
         }
     }
 

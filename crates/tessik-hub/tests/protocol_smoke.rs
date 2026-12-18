@@ -405,7 +405,15 @@ fn assert_protocol_incompatible(response: &HttpResponse, context: &str) {
         "{context}: message must include Hub protocol version: {}",
         envelope.error.message
     );
-    assert_eq!(envelope.error.request_id, None, "{context}");
+    let request_id = envelope
+        .error
+        .request_id
+        .as_deref()
+        .unwrap_or_else(|| panic!("{context}: missing requestId"));
+    assert!(
+        !request_id.is_empty(),
+        "{context}: requestId must be non-empty"
+    );
     assert!(!envelope.error.retryable, "{context}");
 
     let value = response.json();
@@ -422,9 +430,15 @@ fn assert_protocol_incompatible(response: &HttpResponse, context: &str) {
         response.body_text()
     );
     assert_eq!(
+        value["error"]["requestId"].as_str(),
+        Some(request_id),
+        "{context}: unexpected requestId: {}",
+        response.body_text()
+    );
+    assert_eq!(
         value["error"].as_object().map(|object| object.len()),
-        Some(3),
-        "{context}: standard error envelope must carry only code, message, retryable: {}",
+        Some(4),
+        "{context}: standard error envelope must carry code, message, requestId, retryable: {}",
         response.body_text()
     );
     response.assert_safe_headers();

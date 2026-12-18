@@ -18,6 +18,28 @@ pub const OWNED_DIRS: &[&[&str]] = &[
     &["keys"],
 ];
 
+/// Files managed directly beneath the hub home with mode 0600.
+pub const MANAGED_HOME_FILES: &[&str] = &[
+    "config.toml",
+    "hub.json",
+    "hub.lock",
+    "hub.db",
+    "hub.db-wal",
+    "hub.db-shm",
+];
+
+const HUB_DB_FILES: &[&str] = &["hub.db", "hub.db-wal", "hub.db-shm"];
+
+/// Restrict the process umask to 0077 so newly created state is owner-only
+/// from creation. Safe no-op on platforms without POSIX umask semantics.
+pub fn restrict_process_umask() {
+    #[cfg(unix)]
+    {
+        use nix::sys::stat::{Mode, umask};
+        let _ = umask(Mode::from_bits_truncate(0o077));
+    }
+}
+
 /// Exclusive process-lifetime lock on `<home>/hub.lock`.
 #[derive(Debug)]
 pub struct HomeLock {
@@ -76,8 +98,158 @@ pub fn prepare_and_lock() -> Result<(PathBuf, HomeLock), HubError> {
     let home = resolve_home()?;
     ensure_home(&home)?;
     let lock = acquire_lock(&home)?;
-    enforce_dir_mode(&home, 0o700)?;
     Ok((home, lock))
+}
+
+/// Validate the Hub-owned home tree, prepare missing owned directories, and
+/// recursively enforce owner-only modes on every directory and file.
+///
+/// On Unix every managed path must be owned by the current effective uid and
+/// must be a real directory or regular file; symlinks and non-regular entries
+/// anywhere in the tree are refused before any mode is changed. Existing
+/// files are repaired with chmod without altering their contents, and the
+/// resulting mode is verified. On non-Unix owner-only ACL enforcement is
+/// unavailable and startup fails closed with a typed error.
+pub fn enforce_home_permissions(home: &Path) -> Result<(), HubError> {
+    #[cfg(unix)]
+    {
+        enforce_home_permissions_unix(home)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        Err(HubError::OwnerOnlyUnsupported)
+    }
+}
+
+#[cfg(unix)]
+fn enforce_home_permissions_unix(home: &Path) -> Result<(), HubError> {
+    let mut targets: Vec<(PathBuf, bool)> = Vec::new();
+
+    let home_meta =
+        fs::symlink_metadata(home).map_err(|err| HubError::io("inspecting TESSIK_HOME", err))?;
+    if home_meta.file_type().is_symlink() {
+        return Err(HubError::UnsafePath {
+            path: home.to_path_buf(),
+            reason: "a symlink",
+        });
+    }
+    if !home_meta.is_dir() {
+        return Err(HubError::UnsafePath {
+            path: home.to_path_buf(),
+            reason: "not a directory",
+        });
+    }
+    ensure_current_owner(home, &home_meta)?;
+    targets.push((home.to_path_buf(), true));
+
+    for components in OWNED_DIRS {
+        let mut path = home.to_path_buf();
+        for component in *components {
+            path.push(component);
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(HubError::UnsafePath {
+                        path,
+                        reason: "a symlink",
+                    });
+                }
+                if !meta.is_dir() {
+                    return Err(HubError::UnsafePath {
+                        path,
+                        reason: "not a directory",
+                    });
+                }
+                ensure_current_owner(&path, &meta)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(HubError::io("inspecting owned directory", err)),
+        }
+    }
+
+    for name in MANAGED_HOME_FILES {
+        let path = home.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(HubError::UnsafePath {
+                        path,
+                        reason: "a symlink",
+                    });
+                }
+                if !meta.is_file() {
+                    return Err(HubError::UnsafePath {
+                        path,
+                        reason: "not a regular file",
+                    });
+                }
+                ensure_current_owner(&path, &meta)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(HubError::io("inspecting managed file", err)),
+        }
+    }
+
+    collect_managed_tree(home, &mut targets)?;
+
+    // Validation succeeded; create missing owned dirs and repair all modes.
+    prepare_owned_dirs(home)?;
+    for (path, is_dir) in &targets {
+        if *is_dir {
+            enforce_dir_mode(path, 0o700)?;
+        } else {
+            enforce_file_mode(path, 0o600)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn collect_managed_tree(dir: &Path, targets: &mut Vec<(PathBuf, bool)>) -> Result<(), HubError> {
+    let entries =
+        fs::read_dir(dir).map_err(|err| HubError::io("reading managed directory", err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| HubError::io("reading managed directory entry", err))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| HubError::io("inspecting managed path", err))?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            return Err(HubError::UnsafePath {
+                path,
+                reason: "a symlink",
+            });
+        }
+        if file_type.is_dir() {
+            ensure_current_owner(&path, &meta)?;
+            targets.push((path.clone(), true));
+            collect_managed_tree(&path, targets)?;
+        } else if file_type.is_file() {
+            ensure_current_owner(&path, &meta)?;
+            targets.push((path, false));
+        } else {
+            return Err(HubError::UnsafePath {
+                path,
+                reason: "neither a regular file nor a directory",
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn ensure_current_owner(path: &Path, meta: &fs::Metadata) -> Result<(), HubError> {
+    use std::os::unix::fs::MetadataExt;
+    let current = nix::unistd::geteuid().as_raw();
+    if meta.uid() != current {
+        return Err(HubError::UnsafePath {
+            path: path.to_path_buf(),
+            reason: "not owned by the current user",
+        });
+    }
+    Ok(())
 }
 
 /// Ensure `home` exists as a real directory.
@@ -100,6 +272,8 @@ pub fn ensure_home(home: &Path) -> Result<(), HubError> {
                     reason: "not a directory",
                 });
             }
+            #[cfg(unix)]
+            ensure_current_owner(home, &meta)?;
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -133,9 +307,9 @@ pub fn ensure_home(home: &Path) -> Result<(), HubError> {
 
 /// Acquire the exclusive hub lock without truncating or writing the file.
 ///
-/// Only `hub.lock` is created/touched here. Mode enforcement on an existing
-/// lock file happens only after the lock is actually acquired, so a refusal
-/// (`AlreadyRunning`) mutates nothing.
+/// Only `hub.lock` is created/opened here. Mode and ownership enforcement on
+/// an existing lock file happens during home hardening after the lock is
+/// acquired, so a refusal (`AlreadyRunning`) mutates nothing.
 pub fn acquire_lock(home: &Path) -> Result<HomeLock, HubError> {
     let path = home.join("hub.lock");
     let _ = file_exists_check(&path)?;
@@ -150,10 +324,7 @@ pub fn acquire_lock(home: &Path) -> Result<HomeLock, HubError> {
         .open(&path)
         .map_err(|err| HubError::io("opening hub.lock", err))?;
     match file.try_lock() {
-        Ok(()) => {
-            enforce_file_mode(&path, 0o600)?;
-            Ok(HomeLock { _file: file })
-        }
+        Ok(()) => Ok(HomeLock { _file: file }),
         Err(TryLockError::WouldBlock) => Err(HubError::AlreadyRunning),
         Err(TryLockError::Error(err)) => Err(HubError::io("locking hub.lock", err)),
     }
@@ -277,16 +448,8 @@ pub fn write_hub_json(home: &Path, base_url: &str, token: &str) -> Result<(), Hu
 /// left untouched and reported as unsafe.
 pub fn remove_hub_json(home: &Path) -> Result<(), HubError> {
     let path = home.join("hub.json");
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(HubError::io("inspecting hub.json", err)),
-    };
-    if !meta.file_type().is_file() {
-        return Err(HubError::UnsafePath {
-            path,
-            reason: "not a regular file",
-        });
+    if !file_exists_check(&path)? {
+        return Ok(());
     }
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -309,12 +472,18 @@ pub(crate) fn random_suffix() -> Result<String, HubError> {
 
 /// Validate or create `<home>/hub.db` with mode 0600 before SQLite opens it.
 ///
-/// Refuses symlinks and non-regular files. A missing database file is created
+/// Refuses symlinks, non-regular files, and wrong-owner paths. Pre-existing
+/// `hub.db-wal`/`hub.db-shm` sidecars are validated and enforced to 0600
+/// before SQLite can open or follow them. A missing database file is created
 /// without truncation, and an existing file has its mode enforced to 0600.
 pub fn prepare_hub_db(home: &Path) -> Result<PathBuf, HubError> {
+    let existing = existing_hub_db_files(home)?;
+    for path in &existing {
+        enforce_file_mode(path, 0o600)?;
+    }
+
     let path = home.join("hub.db");
-    if file_exists_check(&path)? {
-        enforce_file_mode(&path, 0o600)?;
+    if existing.iter().any(|existing_path| existing_path == &path) {
         return Ok(path);
     }
 
@@ -337,16 +506,25 @@ pub fn prepare_hub_db(home: &Path) -> Result<PathBuf, HubError> {
 
 /// Enforce mode 0600 on `hub.db` and any present `hub.db-wal`/`hub.db-shm`.
 ///
-/// Missing sidecar files are ignored; symlinks and non-regular paths are
-/// refused.
+/// Missing sidecar files are ignored; symlinks, non-regular paths, and paths
+/// not owned by the current user are refused before any mode is changed.
 pub fn enforce_hub_db_modes(home: &Path) -> Result<(), HubError> {
-    for name in ["hub.db", "hub.db-wal", "hub.db-shm"] {
-        let path = home.join(name);
-        if file_exists_check(&path)? {
-            enforce_file_mode(&path, 0o600)?;
-        }
+    let existing = existing_hub_db_files(home)?;
+    for path in &existing {
+        enforce_file_mode(path, 0o600)?;
     }
     Ok(())
+}
+
+fn existing_hub_db_files(home: &Path) -> Result<Vec<PathBuf>, HubError> {
+    let mut existing = Vec::new();
+    for name in HUB_DB_FILES {
+        let path = home.join(name);
+        if file_exists_check(&path)? {
+            existing.push(path);
+        }
+    }
+    Ok(existing)
 }
 
 /// Return whether `path` exists as a regular file, refusing symlinks and
@@ -366,6 +544,8 @@ pub(crate) fn file_exists_check(path: &Path) -> Result<bool, HubError> {
                     reason: "not a regular file",
                 });
             }
+            #[cfg(unix)]
+            ensure_current_owner(path, &meta)?;
             Ok(true)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -373,14 +553,44 @@ pub(crate) fn file_exists_check(path: &Path) -> Result<bool, HubError> {
     }
 }
 
-/// Enforce mode 0600 on a managed file.
+/// Enforce an exact owner-only mode on a managed file and verify the result.
 pub(crate) fn enforce_file_mode(path: &Path, mode: u32) -> Result<(), HubError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let permissions = fs::Permissions::from_mode(mode);
-        fs::set_permissions(path, permissions)
-            .map_err(|err| HubError::io("setting file permissions", err))
+        let meta = fs::symlink_metadata(path)
+            .map_err(|err| HubError::io("inspecting managed file", err))?;
+        if meta.file_type().is_symlink() {
+            return Err(HubError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "a symlink",
+            });
+        }
+        if !meta.is_file() {
+            return Err(HubError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "not a regular file",
+            });
+        }
+        ensure_current_owner(path, &meta)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|err| HubError::io("setting file permissions", err))?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|err| HubError::io("verifying file permissions", err))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(HubError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "not a regular file",
+            });
+        }
+        ensure_current_owner(path, &meta)?;
+        if meta.permissions().mode() & 0o7777 != mode & 0o7777 {
+            return Err(HubError::io(
+                "verifying file permissions",
+                std::io::Error::other("resulting mode does not match owner-only mode"),
+            ));
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -389,14 +599,44 @@ pub(crate) fn enforce_file_mode(path: &Path, mode: u32) -> Result<(), HubError> 
     }
 }
 
-/// Enforce mode 0700 on a managed directory.
+/// Enforce an exact owner-only mode on a managed directory and verify it.
 pub(crate) fn enforce_dir_mode(path: &Path, mode: u32) -> Result<(), HubError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let permissions = fs::Permissions::from_mode(mode);
-        fs::set_permissions(path, permissions)
-            .map_err(|err| HubError::io("setting directory permissions", err))
+        let meta = fs::symlink_metadata(path)
+            .map_err(|err| HubError::io("inspecting managed directory", err))?;
+        if meta.file_type().is_symlink() {
+            return Err(HubError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "a symlink",
+            });
+        }
+        if !meta.is_dir() {
+            return Err(HubError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "not a directory",
+            });
+        }
+        ensure_current_owner(path, &meta)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|err| HubError::io("setting directory permissions", err))?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|err| HubError::io("verifying directory permissions", err))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(HubError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "not a directory",
+            });
+        }
+        ensure_current_owner(path, &meta)?;
+        if meta.permissions().mode() & 0o7777 != mode & 0o7777 {
+            return Err(HubError::io(
+                "verifying directory permissions",
+                std::io::Error::other("resulting mode does not match owner-only mode"),
+            ));
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -413,6 +653,12 @@ mod tests {
     fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
     #[test]
@@ -444,5 +690,222 @@ mod tests {
         remove_hub_json(&home).unwrap();
         assert!(!home.join("hub.json").exists());
         remove_hub_json(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforce_home_permissions_repairs_recursive_modes_without_altering_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        ensure_home(&home).unwrap();
+        set_mode(&home, 0o755);
+
+        let nested_dirs = [
+            "sessions/s1",
+            "omp/sessions/s1/home",
+            "artifacts/ab",
+            "logs/rotated",
+            "keys",
+        ];
+        for rel in nested_dirs {
+            let path = home.join(rel);
+            fs::create_dir_all(&path).unwrap();
+            set_mode(&path, 0o755);
+        }
+        for components in OWNED_DIRS {
+            let mut path = home.clone();
+            for component in *components {
+                path.push(component);
+            }
+            set_mode(&path, 0o755);
+        }
+
+        let files = [
+            ("config.toml", "hub_name = \"Tessik\"\n"),
+            ("hub.json", "{\"baseUrl\":\"x\"}\n"),
+            ("hub.lock", "lock"),
+            ("hub.db", "db"),
+            ("hub.db-wal", "wal"),
+            ("hub.db-shm", "shm"),
+            ("sessions/s1/prompt.txt", "prompt"),
+            ("omp/sessions/s1/home/state.json", "state"),
+            ("omp/sessions/s1/transcript.jsonl", "transcript"),
+            ("artifacts/ab/blob", "blob"),
+            ("logs/rotated/app.log", "log"),
+            ("keys/key.bin", "key"),
+        ];
+        for (rel, contents) in files {
+            let path = home.join(rel);
+            fs::write(&path, contents).unwrap();
+            set_mode(&path, 0o644);
+        }
+
+        enforce_home_permissions(&home).unwrap();
+
+        assert_eq!(mode_of(&home), 0o700);
+        for rel in nested_dirs {
+            assert_eq!(mode_of(&home.join(rel)), 0o700, "{rel}");
+        }
+        for (rel, contents) in files {
+            let path = home.join(rel);
+            assert_eq!(mode_of(&path), 0o600, "{rel}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents, "{rel}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforce_home_permissions_refuses_nested_symlink_before_mutating() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        ensure_home(&home).unwrap();
+        set_mode(&home, 0o755);
+
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("sentinel"), "keep").unwrap();
+
+        let rotated = home.join("logs/rotated");
+        fs::create_dir_all(&rotated).unwrap();
+        set_mode(&rotated, 0o755);
+        symlink(outside.join("sentinel"), rotated.join("leak")).unwrap();
+
+        let config = home.join("config.toml");
+        fs::write(&config, "hub_name = \"Tessik\"\n").unwrap();
+        set_mode(&config, 0o644);
+
+        let err = enforce_home_permissions(&home).unwrap_err();
+        assert!(matches!(err, HubError::UnsafePath { .. }), "{err:?}");
+        assert_eq!(
+            fs::read_to_string(outside.join("sentinel")).unwrap(),
+            "keep"
+        );
+        assert!(
+            fs::symlink_metadata(rotated.join("leak"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(mode_of(&home), 0o755);
+        assert_eq!(mode_of(&rotated), 0o755);
+        assert_eq!(mode_of(&config), 0o644);
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "hub_name = \"Tessik\"\n"
+        );
+        for components in [
+            &["sessions"][..],
+            &["omp"][..],
+            &["artifacts"][..],
+            &["keys"][..],
+        ] {
+            let mut path = home.clone();
+            for component in components {
+                path.push(component);
+            }
+            assert!(!path.exists(), "refusal must not create {}", path.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforce_home_permissions_refuses_non_regular_entry_before_mutating() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        ensure_home(&home).unwrap();
+        set_mode(&home, 0o755);
+        let artifacts = home.join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        set_mode(&artifacts, 0o755);
+        let _listener = UnixListener::bind(artifacts.join("sock")).unwrap();
+
+        let err = enforce_home_permissions(&home).unwrap_err();
+        assert!(
+            matches!(err, HubError::UnsafePath { reason, .. } if reason == "neither a regular file nor a directory"),
+            "{err:?}"
+        );
+        assert_eq!(mode_of(&home), 0o755);
+        assert_eq!(mode_of(&artifacts), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_hub_db_rejects_symlink_sidecar_without_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let outside = dir.path().join("outside-wal");
+        fs::write(&outside, b"keep-wal").unwrap();
+        symlink(&outside, home.join("hub.db-wal")).unwrap();
+
+        let err = prepare_hub_db(&home).unwrap_err();
+        assert!(matches!(err, HubError::UnsafePath { .. }), "{err:?}");
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-wal");
+        assert!(
+            fs::symlink_metadata(home.join("hub.db-wal"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!home.join("hub.db").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_hub_db_rejects_non_regular_sidecar_without_mutating() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let shm = home.join("hub.db-shm");
+        fs::create_dir(&shm).unwrap();
+
+        let err = prepare_hub_db(&home).unwrap_err();
+        assert!(matches!(err, HubError::UnsafePath { .. }), "{err:?}");
+        assert!(shm.is_dir());
+        assert!(!home.join("hub.db").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_hub_db_repairs_existing_db_and_sidecar_modes_without_content_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        for (name, contents) in [
+            ("hub.db", "db-bytes"),
+            ("hub.db-wal", "wal-bytes"),
+            ("hub.db-shm", "shm-bytes"),
+        ] {
+            let path = home.join(name);
+            fs::write(&path, contents).unwrap();
+            set_mode(&path, 0o644);
+        }
+
+        let db = prepare_hub_db(&home).unwrap();
+        assert_eq!(db, home.join("hub.db"));
+        for (name, contents) in [
+            ("hub.db", "db-bytes"),
+            ("hub.db-wal", "wal-bytes"),
+            ("hub.db-shm", "shm-bytes"),
+        ] {
+            let path = home.join(name);
+            assert_eq!(mode_of(&path), 0o600, "{name}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents, "{name}");
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn enforce_home_permissions_refuses_platform_without_owner_only_enforcement() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = enforce_home_permissions(dir.path()).unwrap_err();
+        assert!(matches!(err, HubError::OwnerOnlyUnsupported));
+        assert_eq!(err.code(), "owner_only_unsupported");
     }
 }
