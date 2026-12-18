@@ -533,6 +533,8 @@ fn error_code_str(code: &ErrorCode) -> &'static str {
         ErrorCode::Conflict => "conflict",
         ErrorCode::ProtocolIncompatible => "protocol_incompatible",
         ErrorCode::RateLimited => "rate_limited",
+        ErrorCode::UnsupportedTopic => "unsupported_topic",
+        ErrorCode::SubscriptionLimit => "subscription_limit",
         ErrorCode::Internal => "internal",
     }
 }
