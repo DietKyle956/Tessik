@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  decodeCardCreatedEvent,
   decodeCommand,
   decodeCommandResult,
   decodeErrorBody,
@@ -115,6 +116,22 @@ describe("server frame dispatch", () => {
     expect(eventOutcome.event.actor.kind).toBe("host");
     expect(eventOutcome.event.createdAt).toBe("2026-12-16T16:50:20.617Z");
     expect(eventOutcome.event.payload.hubName).toBe("Studio");
+  });
+
+  test("event frame wrapping card_created fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("card_created_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("card_created");
+    expect(eventOutcome.event).toEqual(decodeCardCreatedEvent(event));
+    expect(eventOutcome.event.type).toBe("card_created");
+    expect(eventOutcome.event.payload.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
   });
 
   test("ws_event fixture with unknown example_event requests snapshot resync", async () => {
@@ -242,6 +259,35 @@ describe("event dispatch", () => {
     expect(outcome.eventType).toBe("hub_name_set");
     expect(outcome.event).toEqual(decodeHubNameSetEvent(raw));
     expect(outcome.event.payload.hubName).toBe("Studio");
+  });
+
+  test("card_created_event fixture dispatches as typed card_created event", async () => {
+    const raw = await readFixture("card_created_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("card_created");
+    expect(outcome.event).toEqual(decodeCardCreatedEvent(raw));
+    expect(outcome.event.seq).toBe(1);
+    expect(outcome.event.type).toBe("card_created");
+    expect(outcome.event.actor.kind).toBe("host");
+    expect(outcome.event.createdAt).toBe("2026-12-16T16:50:20.617Z");
+    expect(outcome.event.refs.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.revisionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000102",
+    );
+    expect(outcome.event.payload.title).toBe("Could not reach DeepSeek");
+    expect(outcome.event.payload.status).toBe("open");
+  });
+
+  test("card_created event missing payload field requests snapshot resync", async () => {
+    const event = await readFixtureObject("card_created_event.json");
+    delete objectAt(event, "payload").title;
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
   });
 
   test("events fixture example_event requests snapshot resync", async () => {

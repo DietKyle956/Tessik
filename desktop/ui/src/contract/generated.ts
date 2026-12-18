@@ -52,6 +52,152 @@ export interface StreamTopicWire {
  */
 export type StreamTopic = StreamTopicWire;
 
+/**
+ * Typed effect dispatched by host chrome when the Citizen chooses an
+ * effect-bearing action.
+ * 
+ * Exactly the four ADR 0005 cut-off recovery effects. Unknown effect kinds
+ * are refused; action ids never carry semantics.
+ */
+export type CardEffect = 
+	| { type: "open_provider_settings", content?: undefined }
+	| { type: "retry_turn", content?: undefined }
+	| { type: "use_other_provider", content?: undefined }
+	| { type: "start_new_session", content?: undefined };
+
+/** One typed action on a decision Card. */
+export interface CardAction {
+	id: string;
+	label: string;
+	default?: boolean;
+	danger?: boolean;
+	declines?: boolean;
+	effect?: CardEffect;
+}
+
+/** Author of a Card. Host-stamped, never caller-supplied. */
+export enum CardAuthor {
+	Mind = "mind",
+	Drone = "drone",
+	Host = "host",
+}
+
+/** Lifecycle status of a Card. */
+export enum CardStatus {
+	Open = "open",
+	Answered = "answered",
+	Withdrawn = "withdrawn",
+}
+
+/**
+ * Current state of a Card on the wire.
+ * 
+ * Nullable scope references and lifecycle timestamps encode as explicit
+ * `null`, matching [`EventRefs`]. There is no body, evidence, or `kind`
+ * field.
+ */
+export interface Card {
+	id: EntityId;
+	projectId?: EntityId;
+	taskId?: EntityId;
+	droneId?: EntityId;
+	sessionId?: EntityId;
+	author: CardAuthor;
+	title: string;
+	status: CardStatus;
+	currentRevisionId: EntityId;
+	actions: CardAction[];
+	readAt?: Timestamp;
+	answeredAt?: Timestamp;
+	withdrawnAt?: Timestamp;
+	createdAt: Timestamp;
+	updatedAt: Timestamp;
+}
+
+/** Immutable body revision of a Card. */
+export interface CardRevision {
+	revisionId: EntityId;
+	cardId: EntityId;
+	body: string;
+	sha256: string;
+	revisionNumber: number;
+	createdAt: Timestamp;
+}
+
+/**
+ * Card current-state snapshot entry.
+ * 
+ * Mirrors [`Card`] without bodies or evidence. Nullable scope references
+ * and lifecycle timestamps encode as explicit `null`.
+ */
+export interface CardSnapshot {
+	id: EntityId;
+	projectId?: EntityId;
+	taskId?: EntityId;
+	droneId?: EntityId;
+	sessionId?: EntityId;
+	author: CardAuthor;
+	title: string;
+	status: CardStatus;
+	currentRevisionId: EntityId;
+	actions: CardAction[];
+	readAt?: Timestamp;
+	answeredAt?: Timestamp;
+	withdrawnAt?: Timestamp;
+	createdAt: Timestamp;
+	updatedAt: Timestamp;
+}
+
+/**
+ * Compact payload carried by the durable `card_created` event.
+ * 
+ * Carries only ids, title, and status; never a body, actions, or evidence.
+ */
+export interface CardCreatedPayload {
+	cardId: EntityId;
+	revisionId: EntityId;
+	title: string;
+	status: CardStatus;
+}
+
+/** Actor kind recorded on an event. */
+export enum ActorKind {
+	Host = "host",
+	Mind = "mind",
+	Drone = "drone",
+}
+
+/** Actor metadata attached to an event. */
+export interface EventActor {
+	kind: ActorKind;
+}
+
+/** Entity references attached to an event. */
+export interface EventRefs {
+	projectId?: EntityId;
+	taskId?: EntityId;
+	droneId?: EntityId;
+	cardId?: EntityId;
+	sessionId?: EntityId;
+}
+
+/**
+ * Wire shape of the durable `card_created` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields through [`crate::EventPayload::from_card_created`]; this
+ * specialized type makes the event schema explicit for clients and
+ * fixtures.
+ */
+export interface CardCreatedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: CardCreatedPayload;
+}
+
 /** Unauthenticated protocol metadata returned by `GET /api/meta`. */
 export interface MetaResponse {
 	hubName: string;
@@ -130,15 +276,6 @@ export interface SessionSnapshot {
 }
 
 /**
- * Placeholder snapshot entity for a card.
- * 
- * Populated by the card subsystem specification without changing the
- * snapshot envelope.
- */
-export interface CardSnapshot {
-}
-
-/**
  * Placeholder snapshot entity for a device.
  * 
  * Populated by the device subsystem specification without changing the
@@ -170,27 +307,6 @@ export interface Snapshot {
 	settings: Settings;
 	devices: DeviceSnapshot[];
 	standingDirections: StandingDirectionSnapshot[];
-}
-
-/** Actor kind recorded on an event. */
-export enum ActorKind {
-	Host = "host",
-	Mind = "mind",
-	Drone = "drone",
-}
-
-/** Actor metadata attached to an event. */
-export interface EventActor {
-	kind: ActorKind;
-}
-
-/** Entity references attached to an event. */
-export interface EventRefs {
-	projectId?: EntityId;
-	taskId?: EntityId;
-	droneId?: EntityId;
-	cardId?: EntityId;
-	sessionId?: EntityId;
 }
 
 /** Single authenticated record-stored event. */
@@ -472,6 +588,42 @@ export function encodeActorKind(value: ActorKind): string {
 	return canonicalJson(decodeActorKindValue(value, "ActorKind")) + "\n";
 }
 
+const CARD_AUTHOR_WIRE_VALUES: ReadonlySet<string> = new Set(["mind", "drone", "host"]);
+
+function decodeCardAuthorValue(input: unknown, path: string): CardAuthor {
+	const value = expectString(input, path);
+	if (!CARD_AUTHOR_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown CardAuthor value ${JSON.stringify(value)}`);
+	}
+	return value as CardAuthor;
+}
+
+export function decodeCardAuthor(input: unknown): CardAuthor {
+	return decodeCardAuthorValue(parseJsonInput(input), "CardAuthor");
+}
+
+export function encodeCardAuthor(value: CardAuthor): string {
+	return canonicalJson(decodeCardAuthorValue(value, "CardAuthor")) + "\n";
+}
+
+const CARD_STATUS_WIRE_VALUES: ReadonlySet<string> = new Set(["open", "answered", "withdrawn"]);
+
+function decodeCardStatusValue(input: unknown, path: string): CardStatus {
+	const value = expectString(input, path);
+	if (!CARD_STATUS_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown CardStatus value ${JSON.stringify(value)}`);
+	}
+	return value as CardStatus;
+}
+
+export function decodeCardStatus(input: unknown): CardStatus {
+	return decodeCardStatusValue(parseJsonInput(input), "CardStatus");
+}
+
+export function encodeCardStatus(value: CardStatus): string {
+	return canonicalJson(decodeCardStatusValue(value, "CardStatus")) + "\n";
+}
+
 const CLIENT_FRAME_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["hello", "subscribe_stream", "unsubscribe_stream"]);
 
 function decodeClientFrameKindValue(input: unknown, path: string): ClientFrameKind {
@@ -616,6 +768,158 @@ export function encodeTimestamp(value: Timestamp): string {
 	return canonicalJson(decodeTimestamp(value)) + "\n";
 }
 
+export function decodeCard(input: unknown): Card {
+	return decodeCardValue(parseJsonInput(input), "Card");
+}
+
+export function encodeCard(value: Card): string {
+	return canonicalJson(decodeCardValue(value, "Card")) + "\n";
+}
+
+function decodeCardValue(input: unknown, path: string): Card {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["projectId"];
+	result["projectId"] = raw1 === undefined || raw1 === null ? null : expectString(raw1, fieldPath(path, "projectId"));
+	const raw2 = value["taskId"];
+	result["taskId"] = raw2 === undefined || raw2 === null ? null : expectString(raw2, fieldPath(path, "taskId"));
+	const raw3 = value["droneId"];
+	result["droneId"] = raw3 === undefined || raw3 === null ? null : expectString(raw3, fieldPath(path, "droneId"));
+	const raw4 = value["sessionId"];
+	result["sessionId"] = raw4 === undefined || raw4 === null ? null : expectString(raw4, fieldPath(path, "sessionId"));
+	const raw5 = value["author"];
+	result["author"] = decodeCardAuthorValue(raw5, fieldPath(path, "author"));
+	const raw6 = value["title"];
+	result["title"] = expectString(raw6, fieldPath(path, "title"));
+	const raw7 = value["status"];
+	result["status"] = decodeCardStatusValue(raw7, fieldPath(path, "status"));
+	const raw8 = value["currentRevisionId"];
+	result["currentRevisionId"] = expectString(raw8, fieldPath(path, "currentRevisionId"));
+	const raw9 = value["actions"];
+	result["actions"] = expectArray(raw9, fieldPath(path, "actions")).map((item, index) => decodeCardActionValue(item, indexPath(fieldPath(path, "actions"), index)));
+	const raw10 = value["readAt"];
+	result["readAt"] = raw10 === undefined || raw10 === null ? null : expectString(raw10, fieldPath(path, "readAt"));
+	const raw11 = value["answeredAt"];
+	result["answeredAt"] = raw11 === undefined || raw11 === null ? null : expectString(raw11, fieldPath(path, "answeredAt"));
+	const raw12 = value["withdrawnAt"];
+	result["withdrawnAt"] = raw12 === undefined || raw12 === null ? null : expectString(raw12, fieldPath(path, "withdrawnAt"));
+	const raw13 = value["createdAt"];
+	result["createdAt"] = expectString(raw13, fieldPath(path, "createdAt"));
+	const raw14 = value["updatedAt"];
+	result["updatedAt"] = expectString(raw14, fieldPath(path, "updatedAt"));
+	return result as unknown as Card;
+}
+
+export function decodeCardAction(input: unknown): CardAction {
+	return decodeCardActionValue(parseJsonInput(input), "CardAction");
+}
+
+export function encodeCardAction(value: CardAction): string {
+	return canonicalJson(decodeCardActionValue(value, "CardAction")) + "\n";
+}
+
+function decodeCardActionValue(input: unknown, path: string): CardAction {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["label"];
+	result["label"] = expectString(raw1, fieldPath(path, "label"));
+	const raw2 = value["default"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["default"] = expectBoolean(raw2, fieldPath(path, "default"));
+	}
+	const raw3 = value["danger"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["danger"] = expectBoolean(raw3, fieldPath(path, "danger"));
+	}
+	const raw4 = value["declines"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["declines"] = expectBoolean(raw4, fieldPath(path, "declines"));
+	}
+	const raw5 = value["effect"];
+	if (raw5 !== undefined && raw5 !== null) {
+		result["effect"] = decodeCardEffectValue(raw5, fieldPath(path, "effect"));
+	}
+	return result as unknown as CardAction;
+}
+
+export function decodeCardCreatedEvent(input: unknown): CardCreatedEvent {
+	return decodeCardCreatedEventValue(parseJsonInput(input), "CardCreatedEvent");
+}
+
+export function encodeCardCreatedEvent(value: CardCreatedEvent): string {
+	return canonicalJson(decodeCardCreatedEventValue(value, "CardCreatedEvent")) + "\n";
+}
+
+function decodeCardCreatedEventValue(input: unknown, path: string): CardCreatedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeCardCreatedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as CardCreatedEvent;
+}
+
+export function decodeCardCreatedPayload(input: unknown): CardCreatedPayload {
+	return decodeCardCreatedPayloadValue(parseJsonInput(input), "CardCreatedPayload");
+}
+
+export function encodeCardCreatedPayload(value: CardCreatedPayload): string {
+	return canonicalJson(decodeCardCreatedPayloadValue(value, "CardCreatedPayload")) + "\n";
+}
+
+function decodeCardCreatedPayloadValue(input: unknown, path: string): CardCreatedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["cardId"];
+	result["cardId"] = expectString(raw0, fieldPath(path, "cardId"));
+	const raw1 = value["revisionId"];
+	result["revisionId"] = expectString(raw1, fieldPath(path, "revisionId"));
+	const raw2 = value["title"];
+	result["title"] = expectString(raw2, fieldPath(path, "title"));
+	const raw3 = value["status"];
+	result["status"] = decodeCardStatusValue(raw3, fieldPath(path, "status"));
+	return result as unknown as CardCreatedPayload;
+}
+
+export function decodeCardRevision(input: unknown): CardRevision {
+	return decodeCardRevisionValue(parseJsonInput(input), "CardRevision");
+}
+
+export function encodeCardRevision(value: CardRevision): string {
+	return canonicalJson(decodeCardRevisionValue(value, "CardRevision")) + "\n";
+}
+
+function decodeCardRevisionValue(input: unknown, path: string): CardRevision {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["revisionId"];
+	result["revisionId"] = expectString(raw0, fieldPath(path, "revisionId"));
+	const raw1 = value["cardId"];
+	result["cardId"] = expectString(raw1, fieldPath(path, "cardId"));
+	const raw2 = value["body"];
+	result["body"] = expectString(raw2, fieldPath(path, "body"));
+	const raw3 = value["sha256"];
+	result["sha256"] = expectString(raw3, fieldPath(path, "sha256"));
+	const raw4 = value["revisionNumber"];
+	result["revisionNumber"] = expectU53(raw4, fieldPath(path, "revisionNumber"));
+	const raw5 = value["createdAt"];
+	result["createdAt"] = expectString(raw5, fieldPath(path, "createdAt"));
+	return result as unknown as CardRevision;
+}
+
 export function decodeCardSnapshot(input: unknown): CardSnapshot {
 	return decodeCardSnapshotValue(parseJsonInput(input), "CardSnapshot");
 }
@@ -626,7 +930,38 @@ export function encodeCardSnapshot(value: CardSnapshot): string {
 
 function decodeCardSnapshotValue(input: unknown, path: string): CardSnapshot {
 	const value = expectRecord(input, path);
-	return {} as unknown as CardSnapshot;
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["projectId"];
+	result["projectId"] = raw1 === undefined || raw1 === null ? null : expectString(raw1, fieldPath(path, "projectId"));
+	const raw2 = value["taskId"];
+	result["taskId"] = raw2 === undefined || raw2 === null ? null : expectString(raw2, fieldPath(path, "taskId"));
+	const raw3 = value["droneId"];
+	result["droneId"] = raw3 === undefined || raw3 === null ? null : expectString(raw3, fieldPath(path, "droneId"));
+	const raw4 = value["sessionId"];
+	result["sessionId"] = raw4 === undefined || raw4 === null ? null : expectString(raw4, fieldPath(path, "sessionId"));
+	const raw5 = value["author"];
+	result["author"] = decodeCardAuthorValue(raw5, fieldPath(path, "author"));
+	const raw6 = value["title"];
+	result["title"] = expectString(raw6, fieldPath(path, "title"));
+	const raw7 = value["status"];
+	result["status"] = decodeCardStatusValue(raw7, fieldPath(path, "status"));
+	const raw8 = value["currentRevisionId"];
+	result["currentRevisionId"] = expectString(raw8, fieldPath(path, "currentRevisionId"));
+	const raw9 = value["actions"];
+	result["actions"] = expectArray(raw9, fieldPath(path, "actions")).map((item, index) => decodeCardActionValue(item, indexPath(fieldPath(path, "actions"), index)));
+	const raw10 = value["readAt"];
+	result["readAt"] = raw10 === undefined || raw10 === null ? null : expectString(raw10, fieldPath(path, "readAt"));
+	const raw11 = value["answeredAt"];
+	result["answeredAt"] = raw11 === undefined || raw11 === null ? null : expectString(raw11, fieldPath(path, "answeredAt"));
+	const raw12 = value["withdrawnAt"];
+	result["withdrawnAt"] = raw12 === undefined || raw12 === null ? null : expectString(raw12, fieldPath(path, "withdrawnAt"));
+	const raw13 = value["createdAt"];
+	result["createdAt"] = expectString(raw13, fieldPath(path, "createdAt"));
+	const raw14 = value["updatedAt"];
+	result["updatedAt"] = expectString(raw14, fieldPath(path, "updatedAt"));
+	return result as unknown as CardSnapshot;
 }
 
 export function decodeCommandRequest(input: unknown): CommandRequest {
@@ -1170,6 +1505,31 @@ function decodeWelcomeFrameValue(input: unknown, path: string): WelcomeFrame {
 	return result as unknown as WelcomeFrame;
 }
 
+export function decodeCardEffect(input: unknown): CardEffect {
+	return decodeCardEffectValue(parseJsonInput(input), "CardEffect");
+}
+
+export function encodeCardEffect(value: CardEffect): string {
+	return canonicalJson(decodeCardEffectValue(value, "CardEffect")) + "\n";
+}
+
+function decodeCardEffectValue(input: unknown, path: string): CardEffect {
+	const value = expectRecord(input, path);
+	const tag = expectString(value["type"], fieldPath(path, "type"));
+	switch (tag) {
+		case "open_provider_settings":
+			return { "type": "open_provider_settings" } as unknown as CardEffect;
+		case "retry_turn":
+			return { "type": "retry_turn" } as unknown as CardEffect;
+		case "use_other_provider":
+			return { "type": "use_other_provider" } as unknown as CardEffect;
+		case "start_new_session":
+			return { "type": "start_new_session" } as unknown as CardEffect;
+		default:
+			throw new ContractDecodeError(`${path}: unknown CardEffect tag ${JSON.stringify(tag)}`);
+	}
+}
+
 export function decodeCommand(input: unknown): Command {
 	return decodeCommandValue(parseJsonInput(input), "Command");
 }
@@ -1323,6 +1683,7 @@ function dispatchErrorObject(object: Record<string, unknown>): ErrorDispatchOutc
 
 
 export type EventDispatchOutcome =
+	| { kind: "event"; eventType: "card_created"; event: CardCreatedEvent }
 	| { kind: "event"; eventType: "hub_name_set"; event: HubNameSetEvent }
 	| { kind: "snapshot_resync"; reason: string };
 
@@ -1344,6 +1705,12 @@ export function dispatchEvent(input: unknown): EventDispatchOutcome {
 		return { kind: "snapshot_resync", reason: "missing_or_invalid_event_type" };
 	}
 	switch (eventTypeValue) {
+		case "card_created":
+			try {
+				return { kind: "event", eventType: "card_created", event: decodeCardCreatedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
 		case "hub_name_set":
 			try {
 				return { kind: "event", eventType: "hub_name_set", event: decodeHubNameSetEventValue(object, "Event") };

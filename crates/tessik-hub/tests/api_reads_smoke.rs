@@ -17,10 +17,14 @@ use nix::sys::signal::Signal;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
-    ActorKind, ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs,
-    EventsResponse, PROTOCOL_VERSION, Sequence, Settings, Snapshot,
+    ActorKind, Card, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring,
+    CardCreatedPayload, CardEffect, CardRevision, CardSnapshot, CardStatus, EVENT_CARD_CREATED,
+    ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs, EventsResponse,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Sequence, Settings, Snapshot,
 };
-use tessik_core::{DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES};
+use tessik_core::{
+    CardAuthorScope, CardIds, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES,
+};
 use tessik_store::{NewEvent, Store};
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
@@ -636,6 +640,291 @@ fn seed_event(
         created_at: created_at.to_string(),
         refs: event_refs,
         payload: payload(fields),
+    }
+}
+
+const HOST_CARD_BODY: &str = "HOST-DECISION-BODY <p>choose wisely</p>";
+const MIND_CARD_BODY: &str = "MIND-NOTE-BODY <p>plain note</p>";
+const HOST_CREATED_MS: i64 = 1_797_439_820_617;
+const HOST_CREATED_AT: &str = "2026-12-16T16:50:20.617Z";
+const MIND_CREATED_MS: i64 = 1_797_439_821_617;
+const MIND_CREATED_AT: &str = "2026-12-16T16:50:21.617Z";
+
+struct SeededCards {
+    host_card_id: String,
+    host_revision_id: String,
+    mind_card_id: String,
+    mind_revision_id: String,
+    host_card: Card,
+    mind_card: Card,
+    host_snapshot: CardSnapshot,
+    mind_snapshot: CardSnapshot,
+    host_revision: CardRevision,
+    mind_revision: CardRevision,
+    host_event: Event,
+    mind_event: Event,
+    record_id: String,
+}
+
+fn entity(n: u128) -> String {
+    format!("018f0000-0000-7000-8000-{n:012x}")
+}
+
+fn card_ids(card: u128, revision: u128) -> CardIds {
+    CardIds {
+        card_id: entity(card),
+        revision_id: entity(revision),
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(text.as_bytes());
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push_str(&format!("{byte:02x}"));
+    }
+    encoded
+}
+
+fn decision_action_authoring(
+    id: &str,
+    label: &str,
+    default: Option<bool>,
+    danger: Option<bool>,
+    declines: Option<bool>,
+    effect: Option<CardEffect>,
+) -> CardActionAuthoring {
+    CardActionAuthoring {
+        id: id.to_string(),
+        label: label.to_string(),
+        default,
+        danger,
+        declines,
+        effect,
+    }
+}
+
+fn seed_cards(sandbox: &Sandbox) -> SeededCards {
+    let store = sandbox.seed_store();
+
+    let host_authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: None,
+        session_id: Some(entity(103)),
+        title: "Ship it".to_string(),
+        body: HOST_CARD_BODY.to_string(),
+        actions: vec![
+            decision_action_authoring(
+                "approve",
+                "Approve",
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(CardEffect::RetryTurn),
+            ),
+            decision_action_authoring(
+                "decline",
+                "Decline",
+                Some(false),
+                Some(true),
+                Some(true),
+                None,
+            ),
+        ],
+    };
+    let mind_authoring = CardAuthoring {
+        project_id: Some(entity(201)),
+        task_id: None,
+        drone_id: None,
+        session_id: None,
+        title: "Mind note".to_string(),
+        body: MIND_CARD_BODY.to_string(),
+        actions: Vec::new(),
+    };
+
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &host_authoring,
+            card_ids(1, 2),
+            HOST_CREATED_MS,
+        )
+        .expect("emit host card");
+    store
+        .emit_card(
+            &CardAuthorScope::Mind,
+            &mind_authoring,
+            card_ids(3, 4),
+            MIND_CREATED_MS,
+        )
+        .expect("emit mind card");
+    let record_id = store.snapshot().expect("snapshot seeded store").record_id;
+    store.close_clean().expect("close seeded store");
+
+    let host_actions = vec![
+        CardAction {
+            id: "approve".to_string(),
+            label: "Approve".to_string(),
+            default: Some(true),
+            danger: Some(false),
+            declines: Some(false),
+            effect: Some(CardEffect::RetryTurn),
+        },
+        CardAction {
+            id: "decline".to_string(),
+            label: "Decline".to_string(),
+            default: Some(false),
+            danger: Some(true),
+            declines: Some(true),
+            effect: None,
+        },
+    ];
+    let host_card_id = entity(1);
+    let host_revision_id = entity(2);
+    let mind_card_id = entity(3);
+    let mind_revision_id = entity(4);
+    let host_card = Card {
+        id: host_card_id.clone(),
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: None,
+        session_id: Some(entity(103)),
+        author: CardAuthor::Host,
+        title: "Ship it".to_string(),
+        status: CardStatus::Open,
+        current_revision_id: host_revision_id.clone(),
+        actions: host_actions.clone(),
+        read_at: None,
+        answered_at: None,
+        withdrawn_at: None,
+        created_at: HOST_CREATED_AT.to_string(),
+        updated_at: HOST_CREATED_AT.to_string(),
+    };
+    let mind_card = Card {
+        id: mind_card_id.clone(),
+        project_id: Some(entity(201)),
+        task_id: None,
+        drone_id: None,
+        session_id: None,
+        author: CardAuthor::Mind,
+        title: "Mind note".to_string(),
+        status: CardStatus::Open,
+        current_revision_id: mind_revision_id.clone(),
+        actions: Vec::new(),
+        read_at: None,
+        answered_at: None,
+        withdrawn_at: None,
+        created_at: MIND_CREATED_AT.to_string(),
+        updated_at: MIND_CREATED_AT.to_string(),
+    };
+    let host_snapshot = CardSnapshot {
+        id: host_card.id.clone(),
+        project_id: host_card.project_id.clone(),
+        task_id: host_card.task_id.clone(),
+        drone_id: host_card.drone_id.clone(),
+        session_id: host_card.session_id.clone(),
+        author: host_card.author,
+        title: host_card.title.clone(),
+        status: host_card.status,
+        current_revision_id: host_card.current_revision_id.clone(),
+        actions: host_card.actions.clone(),
+        read_at: host_card.read_at.clone(),
+        answered_at: host_card.answered_at.clone(),
+        withdrawn_at: host_card.withdrawn_at.clone(),
+        created_at: host_card.created_at.clone(),
+        updated_at: host_card.updated_at.clone(),
+    };
+    let mind_snapshot = CardSnapshot {
+        id: mind_card.id.clone(),
+        project_id: mind_card.project_id.clone(),
+        task_id: mind_card.task_id.clone(),
+        drone_id: mind_card.drone_id.clone(),
+        session_id: mind_card.session_id.clone(),
+        author: mind_card.author,
+        title: mind_card.title.clone(),
+        status: mind_card.status,
+        current_revision_id: mind_card.current_revision_id.clone(),
+        actions: mind_card.actions.clone(),
+        read_at: mind_card.read_at.clone(),
+        answered_at: mind_card.answered_at.clone(),
+        withdrawn_at: mind_card.withdrawn_at.clone(),
+        created_at: mind_card.created_at.clone(),
+        updated_at: mind_card.updated_at.clone(),
+    };
+    let host_revision = CardRevision {
+        revision_id: host_revision_id.clone(),
+        card_id: host_card_id.clone(),
+        body: HOST_CARD_BODY.to_string(),
+        sha256: sha256_hex(HOST_CARD_BODY),
+        revision_number: Sequence::try_from(1u64).expect("one fits U53"),
+        created_at: HOST_CREATED_AT.to_string(),
+    };
+    let mind_revision = CardRevision {
+        revision_id: mind_revision_id.clone(),
+        card_id: mind_card_id.clone(),
+        body: MIND_CARD_BODY.to_string(),
+        sha256: sha256_hex(MIND_CARD_BODY),
+        revision_number: Sequence::try_from(1u64).expect("one fits U53"),
+        created_at: MIND_CREATED_AT.to_string(),
+    };
+    let host_project = entity(101);
+    let host_task = entity(102);
+    let host_session = entity(103);
+    let mind_project = entity(201);
+    let host_event = Event {
+        seq: Sequence::try_from(1u64).expect("one fits U53"),
+        event_type: EVENT_CARD_CREATED.to_string(),
+        actor: EventActor {
+            kind: ActorKind::Host,
+        },
+        created_at: HOST_CREATED_AT.to_string(),
+        refs: refs(
+            Some(&host_project),
+            Some(&host_task),
+            None,
+            Some(&host_card_id),
+            Some(&host_session),
+        ),
+        payload: EventPayload::from_card_created(&CardCreatedPayload {
+            card_id: host_card_id.clone(),
+            revision_id: host_revision_id.clone(),
+            title: "Ship it".to_string(),
+            status: CardStatus::Open,
+        }),
+    };
+    let mind_event = Event {
+        seq: Sequence::try_from(2u64).expect("two fits U53"),
+        event_type: EVENT_CARD_CREATED.to_string(),
+        actor: EventActor {
+            kind: ActorKind::Mind,
+        },
+        created_at: MIND_CREATED_AT.to_string(),
+        refs: refs(Some(&mind_project), None, None, Some(&mind_card_id), None),
+        payload: EventPayload::from_card_created(&CardCreatedPayload {
+            card_id: mind_card_id.clone(),
+            revision_id: mind_revision_id.clone(),
+            title: "Mind note".to_string(),
+            status: CardStatus::Open,
+        }),
+    };
+
+    SeededCards {
+        host_card_id,
+        host_revision_id,
+        mind_card_id,
+        mind_revision_id,
+        host_card,
+        mind_card,
+        host_snapshot,
+        mind_snapshot,
+        host_revision,
+        mind_revision,
+        host_event,
+        mind_event,
+        record_id,
     }
 }
 
@@ -1549,4 +1838,370 @@ fn core_limit_constants_match_documented_values() {
     assert_eq!(MAX_HTTP_BODY_BYTES, 1_048_576);
     assert_eq!(DEFAULT_EVENTS_LIMIT, 100);
     assert_eq!(MAX_EVENTS_LIMIT, 500);
+}
+
+#[test]
+fn card_snapshot_events_and_restart_populate_cards_without_bodies() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let seeded = seed_cards(&sandbox);
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+
+    let response = http_request(info.port, "GET", "/api/snapshot", &base_headers(&info), &[]);
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from /api/snapshot, body: {}",
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(&info.token);
+    let snapshot: Snapshot = serde_json::from_slice(&response.body).expect("Snapshot decode");
+    assert_eq!(snapshot.record_id, seeded.record_id);
+    assert_eq!(
+        snapshot.seq,
+        Sequence::try_from(2u64).expect("two fits U53")
+    );
+    assert_eq!(
+        snapshot.cards,
+        vec![seeded.host_snapshot.clone(), seeded.mind_snapshot.clone()]
+    );
+
+    let value = response.json();
+    let cards = value["cards"].as_array().expect("snapshot cards array");
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0]["id"], json!(seeded.host_card_id));
+    assert_eq!(cards[0]["projectId"], json!(entity(101)));
+    assert_eq!(cards[0]["taskId"], json!(entity(102)));
+    assert_eq!(cards[0]["droneId"], Value::Null);
+    assert_eq!(cards[0]["sessionId"], json!(entity(103)));
+    assert_eq!(cards[0]["author"], json!("host"));
+    assert_eq!(cards[0]["title"], json!("Ship it"));
+    assert_eq!(cards[0]["status"], json!("open"));
+    assert_eq!(
+        cards[0]["currentRevisionId"],
+        json!(seeded.host_revision_id)
+    );
+    assert_eq!(
+        cards[0]["actions"],
+        serde_json::to_value(&seeded.host_snapshot.actions).expect("serialize actions")
+    );
+    assert_eq!(cards[0]["readAt"], Value::Null);
+    assert_eq!(cards[0]["answeredAt"], Value::Null);
+    assert_eq!(cards[0]["withdrawnAt"], Value::Null);
+    assert_eq!(cards[0]["createdAt"], json!(HOST_CREATED_AT));
+    assert_eq!(cards[0]["updatedAt"], json!(HOST_CREATED_AT));
+    assert_eq!(cards[1]["author"], json!("mind"));
+    assert_eq!(cards[1]["taskId"], Value::Null);
+    assert_eq!(cards[1]["droneId"], Value::Null);
+    assert_eq!(cards[1]["sessionId"], Value::Null);
+    assert_eq!(cards[1]["actions"], json!([]));
+
+    let raw = response.body_text();
+    for forbidden in [
+        HOST_CARD_BODY,
+        MIND_CARD_BODY,
+        "\"body\"",
+        "\"html\"",
+        "\"evidence\"",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "snapshot leaked forbidden content {forbidden:?}: {raw}"
+        );
+    }
+
+    let events = fetch_events(&info, "");
+    assert_eq!(
+        events,
+        vec![seeded.host_event.clone(), seeded.mind_event.clone()]
+    );
+    for event in &events {
+        assert_eq!(event.event_type, EVENT_CARD_CREATED);
+        let keys: Vec<&str> = event.payload.fields.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["cardId", "revisionId", "status", "title"]);
+        let payload_json = serde_json::to_string(&event.payload).expect("serialize payload");
+        assert!(!payload_json.contains(HOST_CARD_BODY));
+        assert!(!payload_json.contains(MIND_CARD_BODY));
+        assert!(!event.payload.fields.contains_key("body"));
+        assert!(!event.payload.fields.contains_key("actions"));
+        assert!(!event.payload.fields.contains_key("evidence"));
+    }
+    assert_eq!(
+        fetch_events(&info, &format!("cardId={}", seeded.host_card_id)),
+        vec![seeded.host_event.clone()]
+    );
+
+    let output = shutdown_process(guard);
+    #[cfg(unix)]
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "clean SIGTERM shutdown must exit 0\nstderr: {}",
+        output.stderr_str()
+    );
+    #[cfg(not(unix))]
+    let _ = output;
+
+    let (guard, restarted) = spawn_hub(sandbox.command(), &sandbox.home);
+    let restarted_snapshot = fetch_snapshot(&restarted);
+    assert_eq!(restarted_snapshot.record_id, seeded.record_id);
+    assert_eq!(restarted_snapshot.seq, snapshot.seq);
+    assert_eq!(restarted_snapshot.cards, snapshot.cards);
+    assert_eq!(fetch_events(&restarted, ""), events);
+    let _ = shutdown_process(guard);
+}
+
+#[test]
+fn card_detail_and_revision_reads_return_contract_shapes_and_uniform_404s() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let seeded = seed_cards(&sandbox);
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+
+    let detail_path = format!("/api/cards/{}", seeded.host_card_id);
+    let response = http_request(info.port, "GET", &detail_path, &base_headers(&info), &[]);
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from {detail_path}, body: {}",
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(&info.token);
+    let card: Card = serde_json::from_slice(&response.body).expect("Card decode");
+    assert_eq!(card, seeded.host_card);
+    let value = response.json();
+    assert!(value.get("body").is_none());
+    assert!(value.get("evidence").is_none());
+    assert!(value.get("html").is_none());
+    for forbidden in [
+        HOST_CARD_BODY,
+        MIND_CARD_BODY,
+        "\"body\"",
+        "\"evidence\"",
+        "\"html\"",
+    ] {
+        assert!(
+            !response.body_text().contains(forbidden),
+            "card detail leaked forbidden content {forbidden:?}: {}",
+            response.body_text()
+        );
+    }
+
+    let mind_path = format!("/api/cards/{}", seeded.mind_card_id);
+    let mindset = http_request(info.port, "GET", &mind_path, &base_headers(&info), &[]);
+    assert_eq!(
+        mindset.status,
+        200,
+        "expected 200 from {mind_path}, body: {}",
+        mindset.body_text()
+    );
+    mindset.assert_safe_headers();
+    mindset.assert_no_secret(&info.token);
+    let mind_card: Card = serde_json::from_slice(&mindset.body).expect("Card decode");
+    assert_eq!(mind_card, seeded.mind_card);
+    assert_eq!(mindset.json()["actions"], json!([]));
+
+    let revision_path = format!(
+        "/api/cards/{}/revisions/{}",
+        seeded.host_card_id, seeded.host_revision_id
+    );
+    let response = http_request(info.port, "GET", &revision_path, &base_headers(&info), &[]);
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from {revision_path}, body: {}",
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(&info.token);
+    let revision: CardRevision =
+        serde_json::from_slice(&response.body).expect("CardRevision decode");
+    assert_eq!(revision, seeded.host_revision);
+    let value = response.json();
+    assert_eq!(value["body"], json!(HOST_CARD_BODY));
+    assert_eq!(value["sha256"], json!(seeded.host_revision.sha256));
+    assert_eq!(value["revisionNumber"], json!(1));
+    assert_eq!(value["createdAt"], json!(HOST_CREATED_AT));
+    assert_eq!(value["cardId"], json!(seeded.host_card_id));
+    assert_eq!(value["revisionId"], json!(seeded.host_revision_id));
+
+    let mind_revision_path = format!(
+        "/api/cards/{}/revisions/{}",
+        seeded.mind_card_id, seeded.mind_revision_id
+    );
+    let response = http_request(
+        info.port,
+        "GET",
+        &mind_revision_path,
+        &base_headers(&info),
+        &[],
+    );
+    assert_eq!(response.status, 200, "body: {}", response.body_text());
+    response.assert_safe_headers();
+    response.assert_no_secret(&info.token);
+    let mind_revision: CardRevision =
+        serde_json::from_slice(&response.body).expect("CardRevision decode");
+    assert_eq!(mind_revision, seeded.mind_revision);
+    assert_eq!(response.json()["body"], json!(MIND_CARD_BODY));
+
+    let home_text = sandbox.home.display().to_string();
+    let missing_card = format!("/api/cards/{}", entity(999));
+    let missing_revision = format!(
+        "/api/cards/{}/revisions/{}",
+        seeded.host_card_id,
+        entity(998)
+    );
+    let malformed_revision = format!("/api/cards/{}/revisions/not-a-uuid", seeded.host_card_id);
+    let mismatched_revision = format!(
+        "/api/cards/{}/revisions/{}",
+        seeded.mind_card_id, seeded.host_revision_id
+    );
+    let missing_card_with_revision = format!(
+        "/api/cards/{}/revisions/{}",
+        entity(999),
+        seeded.host_revision_id
+    );
+    let unknown_suffix = format!("/api/cards/{}/nope", seeded.host_card_id);
+    for path in [
+        &missing_card,
+        &missing_revision,
+        &malformed_revision,
+        &mismatched_revision,
+        &missing_card_with_revision,
+        &unknown_suffix,
+    ] {
+        let response = http_request(info.port, "GET", path, &base_headers(&info), &[]);
+        assert_error(
+            &response,
+            404,
+            ErrorCode::NotFound,
+            "not found",
+            &info.token,
+        );
+        let body = response.body_text();
+        assert!(!body.contains(&home_text), "error leaked home path: {body}");
+        assert!(!body.contains("hub.db"), "error leaked db name: {body}");
+        assert!(!body.contains("SQL"), "error leaked SQL: {body}");
+    }
+
+    drop(guard);
+}
+
+#[test]
+fn card_read_routes_enforce_auth_host_method_content_type_and_protocol() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let seeded = seed_cards(&sandbox);
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+
+    let card_path = format!("/api/cards/{}", seeded.host_card_id);
+    let revision_path = format!(
+        "/api/cards/{}/revisions/{}",
+        seeded.host_card_id, seeded.host_revision_id
+    );
+    let routes = [card_path.as_str(), revision_path.as_str()];
+    let host = host_header(&info);
+    let bearer = auth_header(&info);
+
+    for path in routes {
+        let unauthorized_cases: [HeaderList; 5] = [
+            vec![host.clone()],
+            vec![host.clone(), header("Authorization", "Bearer wrong-token")],
+            vec![
+                host.clone(),
+                header("Authorization", &format!("Token {}", info.token)),
+            ],
+            vec![host.clone(), header("Authorization", "Bearer")],
+            vec![host.clone(), bearer.clone(), bearer.clone()],
+        ];
+        for headers in &unauthorized_cases {
+            let response = http_request(info.port, "GET", path, headers, &[]);
+            assert_error(
+                &response,
+                401,
+                ErrorCode::Unauthorized,
+                "unauthorized",
+                &info.token,
+            );
+        }
+        let lowercase_scheme = vec![
+            host.clone(),
+            header("Authorization", &format!("bearer {}", info.token)),
+        ];
+        let response = http_request(info.port, "GET", path, &lowercase_scheme, &[]);
+        assert_error(
+            &response,
+            401,
+            ErrorCode::Unauthorized,
+            "unauthorized",
+            &info.token,
+        );
+
+        let wrong_host = format!("127.0.0.1:{}", info.port.wrapping_add(1));
+        let response = http_request(
+            info.port,
+            "GET",
+            path,
+            &[header("Host", &wrong_host), bearer.clone()],
+            &[],
+        );
+        assert_error(
+            &response,
+            403,
+            ErrorCode::Forbidden,
+            "invalid host",
+            &info.token,
+        );
+
+        let headers = base_headers(&info);
+        let response = http_request(info.port, "GET", path, &headers, &[]);
+        assert_eq!(
+            response.status,
+            200,
+            "expected 200 from {path}, body: {}",
+            response.body_text()
+        );
+        response.assert_safe_headers();
+        response.assert_no_secret(&info.token);
+
+        let mut text_headers = base_headers(&info);
+        text_headers.push(header("Content-Type", "text/plain"));
+        let response = http_request(info.port, "GET", path, &text_headers, &[]);
+        assert_eq!(
+            response.status,
+            200,
+            "GET with text/plain content-type must succeed, body: {}",
+            response.body_text()
+        );
+        response.assert_safe_headers();
+        response.assert_no_secret(&info.token);
+
+        let mut json_headers = base_headers(&info);
+        json_headers.push(header("Content-Type", "application/json"));
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let response = http_request(info.port, method, path, &json_headers, b"{}");
+            assert_error(
+                &response,
+                400,
+                ErrorCode::InvalidCommand,
+                "method not allowed",
+                &info.token,
+            );
+        }
+
+        let mut version_headers = base_headers(&info);
+        version_headers.push(header(PROTOCOL_VERSION_HEADER, "2.0.0"));
+        let response = http_request(info.port, "GET", path, &version_headers, &[]);
+        assert_error(
+            &response,
+            426,
+            ErrorCode::ProtocolIncompatible,
+            &format!("protocol version incompatible; Hub protocol version is {PROTOCOL_VERSION}"),
+            &info.token,
+        );
+    }
+
+    drop(guard);
 }

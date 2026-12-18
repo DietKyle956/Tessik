@@ -1,14 +1,21 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tessik_contract::{
-    ActorKind, ClientFrame, ClientFrameKind, Command, CommandRequest, CommandResponse,
-    CommandResult, EVENT_HUB_NAME_SET, ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame, Event,
-    EventActor, EventFrame, EventPayload, EventRefs, EventsResponse, HelloFrame, HubNameSet,
-    HubNameSetEvent, MetaResponse, PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence,
-    ServerFrame, ServerFrameKind, Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind,
+    ActorKind, CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX, CARD_BODY_MAX_BYTES,
+    CARD_BODY_SCRIPTS_MAX, CARD_BRIDGE_VALUE_MAX_BYTES, CARD_CHECKS_MAX,
+    CARD_EVIDENCE_TEXT_MAX_BYTES, CARD_EXPAND_STATE_MAX_BYTES, CARD_MESSAGE_BODY_MAX_BYTES,
+    CARD_MOUNTED_FRAMES_MAX, CARD_PENDING_READS_MAX, CARD_PICTURES_MAX, CARD_QUESTIONS_MAX,
+    CARD_TITLE_MAX_CHARS, Card, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring,
+    CardCreatedEvent, CardEffect, CardRevision, CardSnapshot, CardStatus, ClientFrame,
+    ClientFrameKind, Command, CommandRequest, CommandResponse, CommandResult, EVENT_CARD_CREATED,
+    EVENT_HUB_NAME_SET, ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame, Event, EventActor,
+    EventFrame, EventPayload, EventRefs, EventsResponse, HelloFrame, HubNameSet, HubNameSetEvent,
+    MetaResponse, PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence, ServerFrame,
+    ServerFrameKind, Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind,
     SubscribeStreamFrame, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
     WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, WelcomeFrame, parse_protocol_major,
     protocol_major_matches,
@@ -29,6 +36,28 @@ fn fixture_trimmed(name: &str) -> String {
     raw.strip_suffix('\n')
         .expect("fixture ends with newline")
         .to_string()
+}
+
+fn invalid_fixture_path(name: &str) -> PathBuf {
+    fixture_path("invalid").join(name)
+}
+
+fn read_invalid_fixture(name: &str) -> String {
+    fs::read_to_string(invalid_fixture_path(name)).expect("invalid fixture must exist")
+}
+
+fn invalid_fixture_names() -> BTreeSet<String> {
+    fs::read_dir(fixture_path("invalid"))
+        .expect("invalid fixture directory must exist")
+        .map(|entry| {
+            entry
+                .expect("invalid fixture entry")
+                .file_name()
+                .into_string()
+                .expect("fixture name is UTF-8")
+        })
+        .filter(|name| name.ends_with(".json"))
+        .collect()
 }
 
 fn fixture_value(name: &str) -> serde_json::Value {
@@ -591,4 +620,607 @@ fn protocol_major_parsing_and_compatibility_match_documented_values() {
     assert!(protocol_major_matches("1.5.2"));
     assert!(!protocol_major_matches("0.9.9"));
     assert!(!protocol_major_matches("2.0.0"));
+}
+
+#[test]
+fn card_fixture_round_trips_and_matches_literals() {
+    let card: Card = assert_canonical_round_trip("card.json");
+    assert_eq!(card.id, "0190d8f0-0000-7000-8000-000000000101");
+    assert_eq!(
+        card.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        card.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(card.drone_id, None);
+    assert_eq!(
+        card.session_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000002")
+    );
+    assert_eq!(card.author, CardAuthor::Host);
+    assert_eq!(card.title, "Could not reach DeepSeek");
+    assert_eq!(card.status, CardStatus::Open);
+    assert_eq!(
+        card.current_revision_id,
+        "0190d8f0-0000-7000-8000-000000000102"
+    );
+    assert_eq!(card.read_at, None);
+    assert_eq!(card.answered_at, None);
+    assert_eq!(card.withdrawn_at, None);
+    assert_eq!(card.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(card.updated_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(card.actions.len(), 2);
+
+    let effect_action = &card.actions[0];
+    assert_eq!(effect_action.id, "action_retry");
+    assert_eq!(effect_action.label, "Try again");
+    assert_eq!(effect_action.default, None);
+    assert_eq!(effect_action.danger, Some(false));
+    assert_eq!(effect_action.declines, Some(false));
+    assert_eq!(effect_action.effect, Some(CardEffect::RetryTurn));
+
+    let reply_action = &card.actions[1];
+    assert_eq!(reply_action.id, "action_wait");
+    assert_eq!(reply_action.label, "Keep waiting");
+    assert_eq!(reply_action.default, Some(true));
+    assert_eq!(reply_action.danger, None);
+    assert_eq!(reply_action.declines, None);
+    assert_eq!(reply_action.effect, None);
+
+    // Non-empty actions make this fixture a decision.
+    assert!(!card.actions.is_empty());
+
+    let value = serde_json::to_value(&card).expect("card must encode");
+    let object = value.as_object().expect("card encodes as object");
+    assert!(!object.contains_key("kind"));
+    assert!(!object.contains_key("body"));
+    assert!(!object.contains_key("evidence"));
+}
+
+#[test]
+fn card_note_fixture_round_trips_and_matches_literals() {
+    let card: Card = assert_canonical_round_trip("card_note.json");
+    assert_eq!(card.id, "0190d8f0-0000-7000-8000-000000000111");
+    assert_eq!(card.author, CardAuthor::Mind);
+    assert_eq!(card.status, CardStatus::Open);
+    assert_eq!(card.title, "Plan ready");
+    assert_eq!(card.read_at.as_deref(), Some("2026-12-16T16:52:00.000Z"));
+    assert_eq!(card.answered_at, None);
+    assert_eq!(card.withdrawn_at, None);
+    assert_eq!(card.drone_id, None);
+    assert_eq!(card.session_id, None);
+    assert!(card.actions.is_empty());
+    // Empty actions make this fixture a note.
+}
+
+#[test]
+fn card_revision_fixture_round_trips_and_matches_literals() {
+    let revision: CardRevision = assert_canonical_round_trip("card_revision.json");
+    assert_eq!(revision.revision_id, "0190d8f0-0000-7000-8000-000000000102");
+    assert_eq!(revision.card_id, "0190d8f0-0000-7000-8000-000000000101");
+    assert_eq!(revision.body, "<p>Try again when ready.</p>");
+    assert_eq!(
+        revision.sha256,
+        "4a8f86f0736c35aa5f61fb30e6f12374fab3bf969893c539e087f499cfa6962a"
+    );
+    assert_eq!(revision.revision_number, sequence(1));
+    assert_eq!(revision.created_at, "2026-12-16T16:50:20.617Z");
+}
+
+#[test]
+fn card_action_fixture_round_trips_and_matches_literals() {
+    let action: CardAction = assert_canonical_round_trip("card_action.json");
+    assert_eq!(action.id, "action_open_settings");
+    assert_eq!(action.label, "Open Settings");
+    assert_eq!(action.default, Some(true));
+    assert_eq!(action.danger, Some(false));
+    assert_eq!(action.declines, Some(false));
+    assert_eq!(action.effect, Some(CardEffect::OpenProviderSettings));
+}
+
+#[test]
+fn card_effect_fixture_round_trips_and_matches_literals() {
+    let effect: CardEffect = assert_canonical_round_trip("card_effect.json");
+    assert_eq!(effect, CardEffect::RetryTurn);
+    assert_eq!(
+        serde_json::to_string(&effect).expect("effect must encode"),
+        r#"{"type":"retry_turn"}"#
+    );
+}
+
+#[test]
+fn card_snapshot_fixture_round_trips_and_matches_literals() {
+    let snapshot: CardSnapshot = assert_canonical_round_trip("card_snapshot.json");
+    assert_eq!(snapshot.id, "0190d8f0-0000-7000-8000-000000000121");
+    assert_eq!(snapshot.project_id, None);
+    assert_eq!(snapshot.task_id, None);
+    assert_eq!(snapshot.drone_id, None);
+    assert_eq!(snapshot.session_id, None);
+    assert_eq!(snapshot.author, CardAuthor::Host);
+    assert_eq!(snapshot.title, "Snapshot card");
+    assert_eq!(snapshot.status, CardStatus::Open);
+    assert_eq!(
+        snapshot.current_revision_id,
+        "0190d8f0-0000-7000-8000-000000000122"
+    );
+    assert_eq!(snapshot.actions.len(), 1);
+    assert_eq!(snapshot.actions[0].id, "action_acknowledge");
+    assert_eq!(snapshot.actions[0].default, Some(true));
+    assert_eq!(snapshot.read_at, None);
+    assert_eq!(snapshot.answered_at, None);
+    assert_eq!(snapshot.withdrawn_at, None);
+    assert_eq!(snapshot.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(snapshot.updated_at, "2026-12-16T16:50:20.617Z");
+
+    let value = serde_json::to_value(&snapshot).expect("snapshot must encode");
+    let object = value.as_object().expect("snapshot encodes as object");
+    assert!(!object.contains_key("kind"));
+    assert!(!object.contains_key("body"));
+    assert!(!object.contains_key("evidence"));
+}
+
+#[test]
+fn card_created_event_fixture_round_trips_and_matches_literals() {
+    let event: CardCreatedEvent = assert_canonical_round_trip("card_created_event.json");
+    assert_eq!(event.seq, sequence(1));
+    assert_eq!(event.event_type, EVENT_CARD_CREATED);
+    assert_eq!(event.event_type, "card_created");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(
+        event.refs.card_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000101")
+    );
+    assert_eq!(
+        event.refs.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        event.refs.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(
+        event.refs.session_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000002")
+    );
+    assert_eq!(event.refs.drone_id, None);
+    assert_eq!(
+        event.payload.card_id,
+        "0190d8f0-0000-7000-8000-000000000101"
+    );
+    assert_eq!(
+        event.payload.revision_id,
+        "0190d8f0-0000-7000-8000-000000000102"
+    );
+    assert_eq!(event.payload.title, "Could not reach DeepSeek");
+    assert_eq!(event.payload.status, CardStatus::Open);
+}
+
+#[test]
+fn card_wire_types_tolerate_unknown_fields_on_decode() {
+    let card_value = fixture_value("card.json");
+    let mut mutated = card_value.clone();
+    mutated["kind"] = serde_json::json!("decision");
+    mutated["body"] = serde_json::json!("ignored");
+    mutated["evidence"] = serde_json::json!({"ignored": true});
+    mutated["futureCardField"] = serde_json::json!({"nested": true});
+    mutated["actions"][0]["futureActionField"] = serde_json::json!(true);
+    mutated["actions"][0]["effect"]["futureEffectField"] = serde_json::json!("ignored");
+    let card: Card = serde_json::from_value(mutated).expect("unknown card fields must be ignored");
+    assert_eq!(
+        card,
+        decode_fixture::<Card>("card.json"),
+        "unknown fields must not change decoded Card"
+    );
+
+    let mut revision_value = fixture_value("card_revision.json");
+    revision_value["futureRevisionField"] = serde_json::json!([1, 2, 3]);
+    let revision: CardRevision =
+        serde_json::from_value(revision_value).expect("unknown revision fields must be ignored");
+    assert_eq!(
+        revision,
+        decode_fixture::<CardRevision>("card_revision.json")
+    );
+
+    let effect: CardEffect =
+        serde_json::from_str(r#"{"type":"retry_turn","futureEffectField":{"ignored":true}}"#)
+            .expect("unknown effect fields must be ignored");
+    assert_eq!(effect, CardEffect::RetryTurn);
+
+    let mut action_value = fixture_value("card_action.json");
+    action_value["futureActionFlag"] = serde_json::json!("ignored");
+    action_value["effect"]["futureEffectField"] = serde_json::json!(1);
+    let action: CardAction =
+        serde_json::from_value(action_value).expect("unknown action fields must be ignored");
+    assert_eq!(action, decode_fixture::<CardAction>("card_action.json"));
+
+    let mut snapshot_value = fixture_value("card_snapshot.json");
+    snapshot_value["futureSnapshotField"] = serde_json::json!(true);
+    snapshot_value["actions"][0]["futureActionField"] = serde_json::json!("ignored");
+    let snapshot: CardSnapshot =
+        serde_json::from_value(snapshot_value).expect("unknown snapshot fields must be ignored");
+    assert_eq!(
+        snapshot,
+        decode_fixture::<CardSnapshot>("card_snapshot.json")
+    );
+
+    let mut event_value = fixture_value("card_created_event.json");
+    event_value["futureEventField"] = serde_json::json!(1);
+    event_value["actor"]["futureActorField"] = serde_json::json!("ignored");
+    event_value["refs"]["futureRefId"] = serde_json::json!("ignored");
+    event_value["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let event: CardCreatedEvent =
+        serde_json::from_value(event_value).expect("unknown event fields must be ignored");
+    assert_eq!(
+        event,
+        decode_fixture::<CardCreatedEvent>("card_created_event.json")
+    );
+}
+
+#[test]
+fn card_has_no_kind_field_and_actions_derive_decision_or_note() {
+    let mut value = fixture_value("card.json");
+    value["kind"] = serde_json::json!("note");
+    let decoded: Card = serde_json::from_value(value).expect("kind field must be ignored");
+    assert_eq!(decoded, decode_fixture::<Card>("card.json"));
+
+    // Exhaustive destructuring proves Card has exactly these wire fields and
+    // no `kind`, `body`, or `evidence` field.
+    let Card {
+        id: _,
+        project_id: _,
+        task_id: _,
+        drone_id: _,
+        session_id: _,
+        author: _,
+        title: _,
+        status: _,
+        current_revision_id: _,
+        actions: _,
+        read_at: _,
+        answered_at: _,
+        withdrawn_at: _,
+        created_at: _,
+        updated_at: _,
+    } = decoded.clone();
+
+    let encoded = serde_json::to_value(&decoded).expect("card must encode");
+    assert!(!encoded.as_object().expect("object").contains_key("kind"));
+
+    let decision = decode_fixture::<Card>("card.json");
+    let note = decode_fixture::<Card>("card_note.json");
+    assert!(!decision.actions.is_empty());
+    assert!(note.actions.is_empty());
+}
+
+#[test]
+fn card_author_and_status_wire_strings_match_documented_values() {
+    let authors = [
+        (CardAuthor::Mind, "mind"),
+        (CardAuthor::Drone, "drone"),
+        (CardAuthor::Host, "host"),
+    ];
+    for (author, wire) in authors {
+        let value = serde_json::to_value(author).expect("author must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: CardAuthor = serde_json::from_value(value).expect("author must deserialize");
+        assert_eq!(decoded, author);
+    }
+
+    let statuses = [
+        (CardStatus::Open, "open"),
+        (CardStatus::Answered, "answered"),
+        (CardStatus::Withdrawn, "withdrawn"),
+    ];
+    for (status, wire) in statuses {
+        let value = serde_json::to_value(status).expect("status must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: CardStatus = serde_json::from_value(value).expect("status must deserialize");
+        assert_eq!(decoded, status);
+    }
+}
+
+#[test]
+fn card_effect_variants_map_between_variant_and_wire_object() {
+    let effects = [
+        (CardEffect::OpenProviderSettings, "open_provider_settings"),
+        (CardEffect::RetryTurn, "retry_turn"),
+        (CardEffect::UseOtherProvider, "use_other_provider"),
+        (CardEffect::StartNewSession, "start_new_session"),
+    ];
+    for (effect, wire) in effects {
+        let value = serde_json::to_value(effect).expect("effect must serialize");
+        assert_eq!(value, serde_json::json!({ "type": wire }));
+        let encoded = serde_json::to_string(&effect).expect("effect must encode");
+        assert_eq!(encoded, format!(r#"{{"type":"{wire}"}}"#));
+        let decoded: CardEffect = serde_json::from_value(value).expect("effect must deserialize");
+        assert_eq!(decoded, effect);
+    }
+
+    for invalid in [
+        r#"{"type":"future_effect"}"#,
+        r#"{"type":"retry_turn_extra"}"#,
+        r#"{"type":1}"#,
+        r#"{}"#,
+        r#"{"content":{}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<CardEffect>(invalid).is_err(),
+            "invalid effect must fail: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn generic_event_decodes_card_created_fixture_preserving_payload() {
+    let event: CardCreatedEvent = decode_fixture("card_created_event.json");
+    let generic: Event = decode_fixture("card_created_event.json");
+    assert_eq!(generic.seq, sequence(1));
+    assert_eq!(generic.event_type, EVENT_CARD_CREATED);
+    assert_eq!(generic.event_type, "card_created");
+    assert_eq!(
+        generic.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(generic.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(generic.refs, event.refs);
+
+    let payload = EventPayload::from_card_created(&event.payload);
+    assert_eq!(payload.fields.len(), 4);
+    assert_eq!(
+        payload.fields.get("cardId"),
+        Some(&serde_json::Value::String(event.payload.card_id.clone()))
+    );
+    assert_eq!(
+        payload.fields.get("revisionId"),
+        Some(&serde_json::Value::String(
+            event.payload.revision_id.clone()
+        ))
+    );
+    assert_eq!(
+        payload.fields.get("title"),
+        Some(&serde_json::Value::String(event.payload.title.clone()))
+    );
+    assert_eq!(
+        payload.fields.get("status"),
+        Some(&serde_json::Value::String("open".to_string()))
+    );
+    assert_eq!(generic.payload, payload);
+    assert_eq!(
+        serde_json::to_string(&generic.payload).expect("payload must encode"),
+        serde_json::to_string(&fixture_value("card_created_event.json")["payload"])
+            .expect("fixture payload must encode")
+    );
+}
+
+#[test]
+fn card_limit_constants_match_documented_values() {
+    assert_eq!(CARD_BODY_MAX_BYTES, 65_536);
+    assert_eq!(CARD_TITLE_MAX_CHARS, 200);
+    assert_eq!(CARD_ACTION_LABEL_MAX_CHARS, 120);
+    assert_eq!(CARD_ACTIONS_MAX, 4);
+    assert_eq!(CARD_PICTURES_MAX, 12);
+    assert_eq!(CARD_CHECKS_MAX, 32);
+    assert_eq!(CARD_MESSAGE_BODY_MAX_BYTES, 8_192);
+    assert_eq!(CARD_EVIDENCE_TEXT_MAX_BYTES, 4_096);
+    assert_eq!(CARD_BODY_SCRIPTS_MAX, 32);
+    assert_eq!(CARD_QUESTIONS_MAX, 64);
+    assert_eq!(CARD_PENDING_READS_MAX, 16);
+    assert_eq!(CARD_BRIDGE_VALUE_MAX_BYTES, 4_096);
+    assert_eq!(CARD_EXPAND_STATE_MAX_BYTES, 4_096);
+    assert_eq!(CARD_MOUNTED_FRAMES_MAX, 8);
+}
+
+#[test]
+fn protocol_version_is_unchanged_and_independent_of_limits() {
+    assert_eq!(PROTOCOL_VERSION, "1.0.0");
+    let parts: Vec<u64> = PROTOCOL_VERSION
+        .split('.')
+        .map(|part| part.parse::<u64>().expect("protocol version part"))
+        .collect();
+    assert_eq!(parts, vec![1, 0, 0]);
+    assert_eq!(parse_protocol_major(PROTOCOL_VERSION), Some(1));
+
+    let limits = [
+        CARD_BODY_MAX_BYTES,
+        CARD_TITLE_MAX_CHARS,
+        CARD_ACTION_LABEL_MAX_CHARS,
+        CARD_ACTIONS_MAX,
+        CARD_PICTURES_MAX,
+        CARD_CHECKS_MAX,
+        CARD_MESSAGE_BODY_MAX_BYTES,
+        CARD_EVIDENCE_TEXT_MAX_BYTES,
+        CARD_BODY_SCRIPTS_MAX,
+        CARD_QUESTIONS_MAX,
+        CARD_PENDING_READS_MAX,
+        CARD_BRIDGE_VALUE_MAX_BYTES,
+        CARD_EXPAND_STATE_MAX_BYTES,
+        CARD_MOUNTED_FRAMES_MAX,
+    ];
+    for limit in limits {
+        let limit_text = limit.to_string();
+        assert!(!PROTOCOL_VERSION.contains(&limit_text));
+        let limit_u64 = u64::try_from(limit).expect("limit fits u64");
+        assert!(!parts.contains(&limit_u64));
+    }
+}
+
+#[test]
+fn card_authoring_accepts_adr_0007_shape_and_refuses_unknown_fields() {
+    let valid = r#"{"projectId":"0190d8f0-0000-7000-8000-000000000003","taskId":"0190d8f0-0000-7000-8000-000000000004","droneId":null,"sessionId":"0190d8f0-0000-7000-8000-000000000002","title":"Check","body":"<p>Body</p>","actions":[{"id":"action_open","label":"Open Settings","default":true,"danger":false,"declines":false,"effect":{"type":"open_provider_settings"}}]}"#;
+    let authoring: CardAuthoring =
+        serde_json::from_str(valid).expect("ADR 0007 emit_card shape must parse");
+    assert_eq!(
+        authoring.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        authoring.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(authoring.drone_id, None);
+    assert_eq!(
+        authoring.session_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000002")
+    );
+    assert_eq!(authoring.title, "Check");
+    assert_eq!(authoring.body, "<p>Body</p>");
+    assert_eq!(authoring.actions.len(), 1);
+    let action: &CardActionAuthoring = &authoring.actions[0];
+    assert_eq!(action.id, "action_open");
+    assert_eq!(action.label, "Open Settings");
+    assert_eq!(action.default, Some(true));
+    assert_eq!(action.danger, Some(false));
+    assert_eq!(action.declines, Some(false));
+    assert_eq!(action.effect, Some(CardEffect::OpenProviderSettings));
+
+    let minimal: CardAuthoring = serde_json::from_str(r#"{"title":"Note","body":"Text"}"#)
+        .expect("actions must default to empty list");
+    assert_eq!(minimal.project_id, None);
+    assert_eq!(minimal.task_id, None);
+    assert_eq!(minimal.drone_id, None);
+    assert_eq!(minimal.session_id, None);
+    assert!(minimal.actions.is_empty());
+
+    // Strict schema boundary: unknown fields (including caller-supplied
+    // author/kind/note and unknown action flags), unknown effect kinds,
+    // missing required fields, wrong types, and malformed JSON all fail here.
+    for invalid in [
+        r#"{"title":"T","body":"B","author":"host"}"#,
+        r#"{"title":"T","body":"B","kind":"note"}"#,
+        r#"{"title":"T","body":"B","note":true}"#,
+        r#"{"title":"T","body":"B","futureField":1}"#,
+        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"urgent":true}]}"#,
+        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"future_effect"}}]}"#,
+        r#"{"body":"B"}"#,
+        r#"{"title":"T"}"#,
+        r#"{"title":"T","body":"B","actions":"nope"}"#,
+        r#"{not json"#,
+    ] {
+        let error = serde_json::from_str::<CardAuthoring>(invalid)
+            .expect_err("strict authoring schema must refuse input");
+        assert!(!error.to_string().is_empty());
+    }
+}
+
+#[test]
+fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
+    // Refused at the strict schema parse boundary by `CardAuthoring` /
+    // `CardActionAuthoring` (missing required field, unknown field, or
+    // unknown effect tag).
+    let schema_refused = [
+        "card_missing_title.json",
+        "card_note_with_actions.json",
+        "card_unknown_effect.json",
+        "card_unknown_flag.json",
+        "card_caller_author.json",
+    ];
+    // Parse cleanly as `CardAuthoring` and are refused by `tessik-core`
+    // semantic validation (bounds, action ids, defaults, effect author gate,
+    // drone scope).
+    let core_refused = [
+        "card_oversized_title.json",
+        "card_oversized_body.json",
+        "card_duplicate_action_ids.json",
+        "card_zero_defaults.json",
+        "card_multiple_defaults.json",
+        "card_too_many_actions.json",
+        "card_oversized_label.json",
+        "card_agent_effect.json",
+        "card_invalid_drone_scope.json",
+    ];
+
+    for name in schema_refused {
+        let raw = read_invalid_fixture(name);
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .unwrap_or_else(|error| panic!("{name} must still be valid JSON: {error}"));
+        let error = serde_json::from_str::<CardAuthoring>(&raw)
+            .expect_err("schema-layer invalid fixture must fail parse");
+        assert!(!error.to_string().is_empty(), "{name}");
+    }
+
+    for name in core_refused {
+        let raw = read_invalid_fixture(name);
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .unwrap_or_else(|error| panic!("{name} must be valid JSON: {error}"));
+        let authoring: CardAuthoring = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{name} must parse for core validation: {error}"));
+        match name {
+            "card_oversized_title.json" => {
+                assert!(authoring.title.chars().count() > CARD_TITLE_MAX_CHARS);
+            }
+            "card_oversized_body.json" => {
+                assert!(authoring.body.len() > CARD_BODY_MAX_BYTES);
+            }
+            "card_duplicate_action_ids.json" => {
+                let ids: BTreeSet<&str> = authoring
+                    .actions
+                    .iter()
+                    .map(|action| action.id.as_str())
+                    .collect();
+                assert!(ids.len() < authoring.actions.len());
+            }
+            "card_zero_defaults.json" => {
+                assert_eq!(
+                    authoring
+                        .actions
+                        .iter()
+                        .filter(|action| action.default == Some(true))
+                        .count(),
+                    0
+                );
+            }
+            "card_multiple_defaults.json" => {
+                assert_eq!(
+                    authoring
+                        .actions
+                        .iter()
+                        .filter(|action| action.default == Some(true))
+                        .count(),
+                    2
+                );
+            }
+            "card_too_many_actions.json" => {
+                assert!(authoring.actions.len() > CARD_ACTIONS_MAX);
+            }
+            "card_oversized_label.json" => {
+                assert!(
+                    authoring
+                        .actions
+                        .iter()
+                        .any(|action| action.label.chars().count() > CARD_ACTION_LABEL_MAX_CHARS)
+                );
+            }
+            "card_agent_effect.json" => {
+                assert!(
+                    authoring
+                        .actions
+                        .iter()
+                        .any(|action| action.effect.is_some())
+                );
+            }
+            "card_invalid_drone_scope.json" => {
+                assert!(authoring.drone_id.is_some());
+                assert!(authoring.task_id.is_none());
+            }
+            other => panic!("unclassified core-refused fixture: {other}"),
+        }
+    }
+
+    let expected: BTreeSet<String> = schema_refused
+        .iter()
+        .chain(core_refused.iter())
+        .map(|name| (*name).to_string())
+        .collect();
+    let actual = invalid_fixture_names();
+    assert_eq!(actual, expected);
 }

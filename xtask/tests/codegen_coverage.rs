@@ -248,6 +248,20 @@ pub struct PingEvent {
 }
 "##;
 
+const UNIT_TAGGED_ENUM_SOURCE: &str = r##"#[typeshare]
+#[serde(tag = "type", content = "content", rename_all = "snake_case")]
+pub enum UnitTaggedEffect {
+    First,
+    Second,
+}
+
+#[typeshare]
+#[serde(rename_all = "camelCase")]
+pub struct EffectHolder {
+    pub effect: UnitTaggedEffect,
+}
+"##;
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -676,6 +690,39 @@ fn type_shapes_and_metadata_drive_runtime_generation() {
     assert!(
         check.status.success(),
         "xtask check-gen failed on type-shape output: {}",
+        stderr_text(&check)
+    );
+}
+
+#[test]
+fn unit_variant_tagged_enums_generate_wire_objects_and_reject_unknown_tags() {
+    let repo = fixture_repo(UNIT_TAGGED_ENUM_SOURCE);
+    let (ts, swift) = gen_and_read(repo.path());
+
+    assert!(!ts.contains("__TypeshareUnitTaggedEnumMarker"));
+    assert!(!swift.contains("__TypeshareUnitTaggedEnumMarker"));
+
+    assert!(ts.contains("export type UnitTaggedEffect ="));
+    assert!(ts.contains("| { type: \"first\", content?: undefined }"));
+    assert!(ts.contains("| { type: \"second\", content?: undefined }"));
+    assert!(ts.contains("return { \"type\": \"first\" } as unknown as UnitTaggedEffect;"));
+    assert!(ts.contains("return { \"type\": \"second\" } as unknown as UnitTaggedEffect;"));
+    assert!(ts.contains("throw new ContractDecodeError(`${path}: unknown UnitTaggedEffect tag"));
+    assert!(ts.contains(
+        "result[\"effect\"] = decodeUnitTaggedEffectValue(raw0, fieldPath(path, \"effect\"));"
+    ));
+
+    assert!(swift.contains("public enum UnitTaggedEffect: Codable {"));
+    assert!(swift.contains("\tcase first\n"));
+    assert!(swift.contains("\tcase second\n"));
+    assert!(swift.contains("try container.encode(CodingKeys.first, forKey: .type)"));
+    assert!(swift.contains("try container.encode(CodingKeys.second, forKey: .type)"));
+    assert!(swift.contains("throw DecodingError.typeMismatch(UnitTaggedEffect.self"));
+
+    let check = run_xtask(repo.path(), &["check-gen"]);
+    assert!(
+        check.status.success(),
+        "xtask check-gen failed on unit-tagged enum output: {}",
         stderr_text(&check)
     );
 }

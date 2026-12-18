@@ -277,8 +277,9 @@ fn parse_contract_file(
         multi_file: false,
         target_os: Vec::new(),
     };
+    let parse_source = inject_unit_tagged_enum_markers(&source_code);
     let file_context = ParseFileContext {
-        source_code,
+        source_code: parse_source,
         crate_name: CrateName::from(CONTRACT_CRATE_NAME),
         file_name: GENERATED_FILE_STEM.to_string(),
         file_path: relative_path.to_path_buf(),
@@ -287,7 +288,7 @@ fn parse_contract_file(
         path: relative_path.to_path_buf(),
         message: error.to_string(),
     })?;
-    let Some(parsed) = parsed else {
+    let Some(mut parsed) = parsed else {
         return Ok(None);
     };
     if !parsed.errors.is_empty() {
@@ -302,7 +303,210 @@ fn parse_contract_file(
             message,
         });
     }
+    strip_unit_tagged_enum_markers(&mut parsed);
     Ok(Some(parsed))
+}
+
+/// Synthetic variant name injected while parsing serde-adjacently-tagged
+/// enums whose Rust variants are all unit variants.
+const UNIT_TAGGED_ENUM_MARKER: &str = "__TypeshareUnitTaggedEnumMarker";
+
+/// typeshare-core 1.13.4 refuses `#[serde(tag = ..., content = ...)]` on
+/// enums whose variants are all unit variants, even though both backends and
+/// the runtime generator handle unit variants in algebraic enums. Insert a
+/// synthetic tuple variant just before parsing and strip it back out after,
+/// so all-unit tagged enums produce `{type: "..."}` wire shapes and strict
+/// unknown-tag rejection.
+fn inject_unit_tagged_enum_markers(source: &str) -> String {
+    let mut insertions = Vec::new();
+    let mut search_from = 0;
+    while let Some(relative) = source[search_from..].find("#[serde") {
+        let attr_start = search_from + relative;
+        let Some(attr_end) = find_matching_delimiter(source, attr_start + 1, b'[', b']') else {
+            break;
+        };
+        let attr = &source[attr_start..=attr_end];
+        search_from = attr_end + 1;
+        if !(serde_attr_has_key(attr, "tag") && serde_attr_has_key(attr, "content")) {
+            continue;
+        }
+        let Some(close_brace) = find_enum_close_brace(source, search_from) else {
+            continue;
+        };
+        insertions.push(close_brace);
+        search_from = close_brace + 1;
+    }
+    if insertions.is_empty() {
+        return source.to_string();
+    }
+    let mut output = String::with_capacity(source.len() + insertions.len() * 48);
+    let mut last = 0;
+    for position in insertions {
+        output.push_str(&source[last..position]);
+        output.push_str(UNIT_TAGGED_ENUM_MARKER);
+        output.push_str("(String),");
+        last = position;
+    }
+    output.push_str(&source[last..]);
+    output
+}
+
+fn strip_unit_tagged_enum_markers(parsed: &mut ParsedData) {
+    for enumeration in &mut parsed.enums {
+        if let typeshare_core::rust_types::RustEnum::Algebraic { shared, .. } = enumeration {
+            shared.variants.retain(|variant| {
+                !matches!(
+                    variant,
+                    typeshare_core::rust_types::RustEnumVariant::Tuple { shared, .. }
+                        if shared.id.original == UNIT_TAGGED_ENUM_MARKER
+                )
+            });
+        }
+    }
+}
+
+fn serde_attr_has_key(attr: &str, key: &str) -> bool {
+    let bytes = attr.as_bytes();
+    let mut search_from = 0;
+    while let Some(relative) = attr[search_from..].find(key) {
+        let start = search_from + relative;
+        let end = start + key.len();
+        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = end;
+    }
+    false
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn keyword_at(source: &str, index: usize, keyword: &str) -> bool {
+    let bytes = source.as_bytes();
+    if !source[index..].starts_with(keyword) {
+        return false;
+    }
+    let end = index + keyword.len();
+    end == bytes.len() || !is_ident_byte(bytes[end])
+}
+
+fn skip_whitespace_and_comments(source: &str, mut index: usize) -> usize {
+    let bytes = source.as_bytes();
+    loop {
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index + 1 < bytes.len() && bytes[index] == b'/' && bytes[index + 1] == b'/' {
+            index += 2;
+            while index < bytes.len() && bytes[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if index + 1 < bytes.len() && bytes[index] == b'/' && bytes[index + 1] == b'*' {
+            index += 2;
+            while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/') {
+                index += 1;
+            }
+            index = (index + 2).min(bytes.len());
+            continue;
+        }
+        return index;
+    }
+}
+
+fn find_matching_delimiter(source: &str, open_index: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(open_index).copied() != Some(open) {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut index = open_index;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        index += 2;
+                    } else if bytes[index] == b'"' {
+                        index += 1;
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+                continue;
+            }
+            b'/' if index + 1 < bytes.len() && bytes[index + 1] == b'/' => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                continue;
+            }
+            b'/' if index + 1 < bytes.len() && bytes[index + 1] == b'*' => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+                continue;
+            }
+            byte if byte == open => depth += 1,
+            byte if byte == close => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn find_enum_close_brace(source: &str, mut index: usize) -> Option<usize> {
+    index = skip_whitespace_and_comments(source, index);
+    while source[index..].starts_with("#[") {
+        let attr_end = find_matching_delimiter(source, index + 1, b'[', b']')?;
+        index = skip_whitespace_and_comments(source, attr_end + 1);
+    }
+    if keyword_at(source, index, "pub") {
+        index = skip_whitespace_and_comments(source, index + 3);
+        if source[index..].starts_with('(') {
+            let end = find_matching_delimiter(source, index, b'(', b')')?;
+            index = skip_whitespace_and_comments(source, end + 1);
+        }
+    }
+    if !keyword_at(source, index, "enum") {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    index += "enum".len();
+    index = skip_whitespace_and_comments(source, index);
+    if index >= bytes.len() || !is_ident_byte(bytes[index]) {
+        return None;
+    }
+    while index < bytes.len() && is_ident_byte(bytes[index]) {
+        index += 1;
+    }
+    loop {
+        index = skip_whitespace_and_comments(source, index);
+        if index >= bytes.len() {
+            return None;
+        }
+        match bytes[index] {
+            b'{' => return find_matching_delimiter(source, index, b'{', b'}'),
+            b';' => return None,
+            _ => index += 1,
+        }
+    }
 }
 
 fn generate_contract_files(

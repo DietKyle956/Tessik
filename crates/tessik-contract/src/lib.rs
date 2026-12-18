@@ -28,6 +28,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use typeshare::{U53, typeshare};
 
+mod card;
+pub use card::*;
+
 fn decode_frame_value<T, E>(value: serde_json::Value) -> Result<T, E>
 where
     T: serde::de::DeserializeOwned,
@@ -192,15 +195,6 @@ pub struct DroneSnapshot {}
 #[serde(rename_all = "camelCase")]
 pub struct SessionSnapshot {}
 
-/// Placeholder snapshot entity for a card.
-///
-/// Populated by the card subsystem specification without changing the
-/// snapshot envelope.
-#[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CardSnapshot {}
-
 /// Placeholder snapshot entity for a device.
 ///
 /// Populated by the device subsystem specification without changing the
@@ -302,6 +296,37 @@ impl EventPayload {
         fields.insert(
             "hubName".to_string(),
             serde_json::Value::String(hub_name.hub_name.clone()),
+        );
+        Self { fields }
+    }
+
+    /// Creates the payload for a `card_created` event.
+    ///
+    /// The payload carries only the compact `cardId`, `revisionId`, `title`,
+    /// and `status` fields; bodies, actions, and evidence never travel in
+    /// event payloads.
+    pub fn from_card_created(payload: &CardCreatedPayload) -> Self {
+        let status = match payload.status {
+            CardStatus::Open => "open",
+            CardStatus::Answered => "answered",
+            CardStatus::Withdrawn => "withdrawn",
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "cardId".to_string(),
+            serde_json::Value::String(payload.card_id.clone()),
+        );
+        fields.insert(
+            "revisionId".to_string(),
+            serde_json::Value::String(payload.revision_id.clone()),
+        );
+        fields.insert(
+            "title".to_string(),
+            serde_json::Value::String(payload.title.clone()),
+        );
+        fields.insert(
+            "status".to_string(),
+            serde_json::Value::String(status.to_string()),
         );
         Self { fields }
     }
