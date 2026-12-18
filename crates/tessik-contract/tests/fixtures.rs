@@ -4,10 +4,14 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tessik_contract::{
-    ActorKind, Command, CommandRequest, CommandResponse, CommandResult, EVENT_HUB_NAME_SET,
-    ErrorBody, ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs,
-    EventsResponse, HubNameSet, HubNameSetEvent, MetaResponse, PROTOCOL_VERSION, Sequence,
-    Settings, Snapshot,
+    ActorKind, ClientFrame, ClientFrameKind, Command, CommandRequest, CommandResponse,
+    CommandResult, EVENT_HUB_NAME_SET, ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame, Event,
+    EventActor, EventFrame, EventPayload, EventRefs, EventsResponse, HelloFrame, HubNameSet,
+    HubNameSetEvent, MetaResponse, PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence,
+    ServerFrame, ServerFrameKind, Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind,
+    SubscribeStreamFrame, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
+    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, WelcomeFrame, parse_protocol_major,
+    protocol_major_matches,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -18,6 +22,25 @@ fn fixture_path(name: &str) -> PathBuf {
 
 fn read_fixture(name: &str) -> String {
     fs::read_to_string(fixture_path(name)).expect("fixture must exist")
+}
+
+fn fixture_trimmed(name: &str) -> String {
+    let raw = read_fixture(name);
+    raw.strip_suffix('\n')
+        .expect("fixture ends with newline")
+        .to_string()
+}
+
+fn fixture_value(name: &str) -> serde_json::Value {
+    serde_json::from_str(&fixture_trimmed(name)).expect("fixture must be valid JSON")
+}
+
+fn decode_fixture<T: DeserializeOwned>(name: &str) -> T {
+    serde_json::from_str(&fixture_trimmed(name)).expect("fixture must decode")
+}
+
+fn sequence(value: u64) -> Sequence {
+    Sequence::try_from(value).expect("seq fits in 53 bits")
 }
 
 fn assert_round_trip<T>(name: &str) -> T
@@ -131,6 +154,8 @@ fn every_error_code_maps_between_variant_and_wire_string() {
         (ErrorCode::Conflict, "conflict"),
         (ErrorCode::ProtocolIncompatible, "protocol_incompatible"),
         (ErrorCode::RateLimited, "rate_limited"),
+        (ErrorCode::UnsupportedTopic, "unsupported_topic"),
+        (ErrorCode::SubscriptionLimit, "subscription_limit"),
         (ErrorCode::Internal, "internal"),
     ];
 
@@ -288,4 +313,282 @@ fn generic_event_decodes_hub_name_set_fixture_preserving_payload() {
             hub_name: "Studio".to_string(),
         })
     );
+}
+
+#[test]
+fn ws_hello_fixture_round_trips_and_matches_literals() {
+    let frame: HelloFrame = assert_canonical_round_trip("ws_hello.json");
+    assert_eq!(frame.kind, ClientFrameKind::Hello);
+    assert_eq!(frame.after_seq, sequence(1234));
+    assert_eq!(frame.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(frame.record_id, "0190d8f0-0000-7000-8000-000000000000");
+
+    let union: ClientFrame = decode_fixture("ws_hello.json");
+    assert_eq!(union, ClientFrame::Hello(frame));
+    assert_eq!(
+        serde_json::to_value(&union).expect("hello frame must encode"),
+        serde_json::json!({
+            "afterSeq": 1234,
+            "kind": "hello",
+            "protocolVersion": "1.0.0",
+            "recordId": "0190d8f0-0000-7000-8000-000000000000",
+        })
+    );
+}
+
+#[test]
+fn ws_welcome_fixture_round_trips_and_matches_literals() {
+    let frame: WelcomeFrame = assert_canonical_round_trip("ws_welcome.json");
+    assert_eq!(frame.kind, ServerFrameKind::Welcome);
+    assert_eq!(frame.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(frame.record_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(frame.seq, sequence(1234));
+
+    let union: ServerFrame = decode_fixture("ws_welcome.json");
+    assert_eq!(union, ServerFrame::Welcome(frame));
+    assert_eq!(
+        serde_json::to_value(&union).expect("welcome frame must encode"),
+        serde_json::json!({
+            "kind": "welcome",
+            "protocolVersion": "1.0.0",
+            "recordId": "0190d8f0-0000-7000-8000-000000000000",
+            "seq": 1234,
+        })
+    );
+}
+
+#[test]
+fn ws_event_fixture_round_trips_and_matches_literals() {
+    let frame: EventFrame = assert_canonical_round_trip("ws_event.json");
+    assert_eq!(frame.kind, ServerFrameKind::Event);
+    assert_eq!(frame.event.seq, sequence(1235));
+    assert_eq!(frame.event.event_type, "example_event");
+    assert_eq!(
+        frame.event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(frame.event.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(
+        frame.event.refs.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        frame.event.refs.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(
+        frame.event.refs.drone_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000005")
+    );
+    assert_eq!(
+        frame.event.refs.card_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000006")
+    );
+    assert_eq!(
+        frame.event.refs.session_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000002")
+    );
+    assert_eq!(frame.event.payload, EventPayload::empty());
+
+    let union: ServerFrame = decode_fixture("ws_event.json");
+    assert_eq!(union, ServerFrame::Event(frame));
+    assert_eq!(
+        serde_json::to_value(&union).expect("event frame must encode"),
+        fixture_value("ws_event.json")
+    );
+}
+
+#[test]
+fn ws_error_fixture_round_trips_and_matches_literals() {
+    let frame: ErrorFrame = assert_canonical_round_trip("ws_error.json");
+    assert_eq!(frame.kind, ServerFrameKind::Error);
+    assert_eq!(frame.error.code, ErrorCode::ProtocolIncompatible);
+    assert_eq!(frame.error.message, "protocol version incompatible");
+    assert_eq!(
+        frame.error.request_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000000")
+    );
+    assert!(!frame.error.retryable);
+
+    let union: ServerFrame = decode_fixture("ws_error.json");
+    assert_eq!(union, ServerFrame::Error(frame));
+    assert_eq!(
+        serde_json::to_value(&union).expect("error frame must encode"),
+        fixture_value("ws_error.json")
+    );
+}
+
+#[test]
+fn ws_resync_required_fixture_round_trips_and_matches_literals() {
+    let frame: ResyncRequiredFrame = assert_canonical_round_trip("ws_resync_required.json");
+    assert_eq!(frame.kind, ServerFrameKind::ResyncRequired);
+    assert_eq!(frame.reason, ResyncReason::RecordMismatch);
+
+    let union: ServerFrame = decode_fixture("ws_resync_required.json");
+    assert_eq!(union, ServerFrame::ResyncRequired(frame));
+    assert_eq!(
+        serde_json::to_value(&union).expect("resync_required frame must encode"),
+        serde_json::json!({
+            "kind": "resync_required",
+            "reason": "record_mismatch",
+        })
+    );
+}
+
+#[test]
+fn ws_subscribe_stream_fixture_round_trips_and_matches_literals() {
+    let frame: SubscribeStreamFrame = assert_canonical_round_trip("ws_subscribe_stream.json");
+    assert_eq!(frame.kind, ClientFrameKind::SubscribeStream);
+    assert_eq!(frame.stream_id, "0190d8f0-0000-7000-8000-000000000001");
+    assert_eq!(
+        frame.topic,
+        StreamTopic::Session {
+            session_id: "0190d8f0-0000-7000-8000-000000000002".to_string(),
+        }
+    );
+
+    let union: ClientFrame = decode_fixture("ws_subscribe_stream.json");
+    assert_eq!(union, ClientFrame::SubscribeStream(frame));
+    assert_eq!(
+        serde_json::to_value(&union).expect("subscribe_stream frame must encode"),
+        serde_json::json!({
+            "kind": "subscribe_stream",
+            "streamId": "0190d8f0-0000-7000-8000-000000000001",
+            "topic": {
+                "kind": "session",
+                "sessionId": "0190d8f0-0000-7000-8000-000000000002",
+            },
+        })
+    );
+}
+
+#[test]
+fn ws_unsubscribe_stream_fixture_round_trips_and_matches_literals() {
+    let frame: UnsubscribeStreamFrame = assert_canonical_round_trip("ws_unsubscribe_stream.json");
+    assert_eq!(frame.kind, ClientFrameKind::UnsubscribeStream);
+    assert_eq!(frame.stream_id, "0190d8f0-0000-7000-8000-000000000001");
+
+    let union: ClientFrame = decode_fixture("ws_unsubscribe_stream.json");
+    assert_eq!(union, ClientFrame::UnsubscribeStream(frame));
+    assert_eq!(
+        serde_json::to_value(&union).expect("unsubscribe_stream frame must encode"),
+        serde_json::json!({
+            "kind": "unsubscribe_stream",
+            "streamId": "0190d8f0-0000-7000-8000-000000000001",
+        })
+    );
+}
+
+#[test]
+fn ws_stream_fixture_round_trips_and_matches_literals() {
+    let frame: StreamFrame = assert_canonical_round_trip("ws_stream.json");
+    assert_eq!(frame.kind, ServerFrameKind::Stream);
+    assert_eq!(frame.stream_id, "0190d8f0-0000-7000-8000-000000000001");
+    assert_eq!(frame.stream_seq, sequence(1));
+    assert_eq!(frame.payload, EventPayload::empty());
+
+    let union: ServerFrame = decode_fixture("ws_stream.json");
+    assert_eq!(union, ServerFrame::Stream(frame));
+    assert_eq!(
+        serde_json::to_value(&union).expect("stream frame must encode"),
+        serde_json::json!({
+            "kind": "stream",
+            "payload": {},
+            "streamId": "0190d8f0-0000-7000-8000-000000000001",
+            "streamSeq": 1,
+        })
+    );
+}
+
+#[test]
+fn ws_frames_tolerate_unknown_fields_on_decode() {
+    let hello: ClientFrame = serde_json::from_str(
+        r#"{"afterSeq":1234,"kind":"hello","protocolVersion":"1.0.0","recordId":"0190d8f0-0000-7000-8000-000000000000","futureField":{"nested":true}}"#,
+    )
+    .expect("unknown fields must be ignored");
+    assert_eq!(
+        hello,
+        ClientFrame::Hello(HelloFrame {
+            after_seq: sequence(1234),
+            kind: ClientFrameKind::Hello,
+            protocol_version: "1.0.0".to_string(),
+            record_id: "0190d8f0-0000-7000-8000-000000000000".to_string(),
+        })
+    );
+
+    let error: ServerFrame = serde_json::from_str(
+        r#"{"error":{"code":"protocol_incompatible","message":"protocol version incompatible","requestId":"0190d8f0-0000-7000-8000-000000000000","retryable":false,"extra":"ignored"},"kind":"error","extraTop":1}"#,
+    )
+    .expect("unknown fields must be ignored");
+    assert_eq!(
+        error,
+        ServerFrame::Error(ErrorFrame {
+            error: ErrorBody {
+                code: ErrorCode::ProtocolIncompatible,
+                message: "protocol version incompatible".to_string(),
+                request_id: Some("0190d8f0-0000-7000-8000-000000000000".to_string()),
+                retryable: false,
+            },
+            kind: ServerFrameKind::Error,
+        })
+    );
+}
+
+#[test]
+fn ws_unknown_frame_kind_is_rejected() {
+    assert!(serde_json::from_str::<ClientFrame>(r#"{"kind":"welcome"}"#).is_err());
+    assert!(serde_json::from_str::<ServerFrame>(r#"{"kind":"hello"}"#).is_err());
+    assert!(serde_json::from_str::<ClientFrame>(r#"{"afterSeq":0}"#).is_err());
+}
+
+#[test]
+fn every_resync_reason_maps_between_variant_and_wire_string() {
+    let table = [
+        (ResyncReason::RecordMismatch, "record_mismatch"),
+        (ResyncReason::InvalidCursor, "invalid_cursor"),
+        (ResyncReason::CursorOutOfRange, "cursor_out_of_range"),
+        (ResyncReason::GapDetected, "gap_detected"),
+    ];
+
+    for (reason, wire) in table {
+        let value = serde_json::to_value(reason).expect("must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: ResyncReason = serde_json::from_value(value).expect("must deserialize");
+        assert_eq!(decoded, reason);
+    }
+
+    assert_eq!(
+        serde_json::to_value(StreamTopicKind::Session).expect("must serialize"),
+        serde_json::Value::String("session".to_string())
+    );
+}
+
+#[test]
+fn ws_close_codes_match_documented_values() {
+    assert_eq!(WS_CLOSE_PROTOCOL_INCOMPATIBLE, 4400);
+    assert_eq!(WS_CLOSE_UNAUTHORIZED, 4401);
+    assert_eq!(WS_CLOSE_FORBIDDEN, 4403);
+}
+
+#[test]
+fn protocol_major_parsing_and_compatibility_match_documented_values() {
+    assert_eq!(parse_protocol_major(PROTOCOL_VERSION), Some(1));
+    assert_eq!(parse_protocol_major("1.0.0"), Some(1));
+    assert_eq!(parse_protocol_major("1.9.9"), Some(1));
+    assert_eq!(parse_protocol_major("2.0.0"), Some(2));
+    assert_eq!(parse_protocol_major("10.2.3"), Some(10));
+
+    for invalid in [
+        "", "1", "1.0", "1.0.0.0", "a.0.0", "1..0", "1.0.x", " 1.0.0", "-1.0.0",
+    ] {
+        assert_eq!(parse_protocol_major(invalid), None, "invalid: {invalid:?}");
+        assert!(!protocol_major_matches(invalid), "invalid: {invalid:?}");
+    }
+
+    assert!(protocol_major_matches("1.0.0"));
+    assert!(protocol_major_matches("1.5.2"));
+    assert!(!protocol_major_matches("0.9.9"));
+    assert!(!protocol_major_matches("2.0.0"));
 }

@@ -9,8 +9,9 @@
 //! Wire conventions:
 //!
 //! - JSON field names are camelCase; event type strings are snake_case.
-//! - Discriminated unions use adjacent `{type, content}` tagging; untagged
-//!   enums and non-string map keys are not used.
+//! - Discriminated unions use adjacent `{type, content}` tagging; flat
+//!   WebSocket frames dispatch on a top-level `kind` field without a content
+//!   wrapper. Untagged enums and non-string map keys are not used.
 //! - Timestamps are RFC3339 UTC strings; entity IDs are UUIDv7 strings;
 //!   keys and signatures are base64url strings.
 //! - Clients ignore unknown JSON fields. Minor protocol versions are
@@ -24,11 +25,58 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use typeshare::{U53, typeshare};
+
+fn decode_frame_value<T, E>(value: serde_json::Value) -> Result<T, E>
+where
+    T: serde::de::DeserializeOwned,
+    E: serde::de::Error,
+{
+    serde_json::from_value(value).map_err(E::custom)
+}
 
 /// Current protocol version as `major.minor.patch`.
 pub const PROTOCOL_VERSION: &str = "1.0.0";
+
+/// WebSocket close code for a protocol major version mismatch.
+pub const WS_CLOSE_PROTOCOL_INCOMPATIBLE: u16 = 4400;
+
+/// WebSocket close code for failed View authentication.
+pub const WS_CLOSE_UNAUTHORIZED: u16 = 4401;
+
+/// WebSocket close code for a forbidden View origin or host.
+pub const WS_CLOSE_FORBIDDEN: u16 = 4403;
+
+/// Parse the major component of a strict `major.minor.patch` version string.
+pub fn parse_protocol_major(version: &str) -> Option<u64> {
+    let mut parts = version.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let patch = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let major = parse_protocol_number(major)?;
+    parse_protocol_number(minor)?;
+    parse_protocol_number(patch)?;
+    Some(major)
+}
+
+/// Returns whether `version` has the same protocol major as [`PROTOCOL_VERSION`].
+pub fn protocol_major_matches(version: &str) -> bool {
+    let Some(expected) = parse_protocol_major(PROTOCOL_VERSION) else {
+        return false;
+    };
+    parse_protocol_major(version) == Some(expected)
+}
+
+fn parse_protocol_number(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
 
 /// Event and snapshot sequence number within the record log.
 ///
@@ -71,6 +119,8 @@ pub enum ErrorCode {
     Conflict,
     ProtocolIncompatible,
     RateLimited,
+    UnsupportedTopic,
+    SubscriptionLimit,
     Internal,
 }
 
@@ -274,6 +324,255 @@ pub struct Event {
 #[serde(rename_all = "camelCase")]
 pub struct EventsResponse {
     pub events: Vec<Event>,
+}
+
+/// Kind discriminator for client-to-Hub WebSocket frames.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFrameKind {
+    Hello,
+    SubscribeStream,
+    UnsubscribeStream,
+}
+
+/// Kind discriminator for Hub-to-client WebSocket frames.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerFrameKind {
+    Welcome,
+    Event,
+    Error,
+    ResyncRequired,
+    Stream,
+}
+
+/// Reason the Hub requires a snapshot resync.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResyncReason {
+    RecordMismatch,
+    InvalidCursor,
+    CursorOutOfRange,
+    GapDetected,
+}
+
+/// Arbitrary JSON object payload carried by an ephemeral stream frame.
+///
+/// Stream payload schemas are defined by the subsystem specifications.
+#[typeshare]
+pub type StreamPayload = EventPayload;
+
+/// Session stream topic wire shape used by generated TypeScript/Swift clients.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTopicWire {
+    pub kind: StreamTopicKind,
+    pub session_id: EntityId,
+}
+
+/// Stream topic kind discriminator.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamTopicKind {
+    Session,
+}
+
+/// Topic selected by `subscribe_stream`.
+///
+/// Serialized as a flat `{kind, ...}` object. The reserved `session` variant
+/// requires a non-empty session entity id.
+#[typeshare(serialized_as = "StreamTopicWire")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamTopic {
+    Session {
+        #[serde(rename = "sessionId")]
+        session_id: EntityId,
+    },
+}
+
+/// Client hello frame sent once after opening `/ws`.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloFrame {
+    pub after_seq: Sequence,
+    pub kind: ClientFrameKind,
+    pub protocol_version: String,
+    pub record_id: EntityId,
+}
+
+/// Client frame requesting an ephemeral live stream subscription.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeStreamFrame {
+    pub kind: ClientFrameKind,
+    pub stream_id: EntityId,
+    pub topic: StreamTopic,
+}
+
+/// Client frame cancelling an ephemeral live stream subscription.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsubscribeStreamFrame {
+    pub kind: ClientFrameKind,
+    pub stream_id: EntityId,
+}
+
+/// Hub welcome frame acknowledging a matching hello frame.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WelcomeFrame {
+    pub kind: ServerFrameKind,
+    pub protocol_version: String,
+    pub record_id: EntityId,
+    pub seq: Sequence,
+}
+
+/// Hub durable event frame.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventFrame {
+    pub event: Event,
+    pub kind: ServerFrameKind,
+}
+
+/// Hub non-fatal error frame.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorFrame {
+    pub error: ErrorBody,
+    pub kind: ServerFrameKind,
+}
+
+/// Hub frame requiring the View to refetch a snapshot and reconnect.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResyncRequiredFrame {
+    pub kind: ServerFrameKind,
+    pub reason: ResyncReason,
+}
+
+/// Hub ephemeral stream frame.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamFrame {
+    pub kind: ServerFrameKind,
+    pub payload: StreamPayload,
+    pub stream_id: EntityId,
+    pub stream_seq: Sequence,
+}
+
+/// Client-to-Hub WebSocket frame union.
+///
+/// Dispatches on the flat `kind` discriminator without wrapping frame fields
+/// in `content`; individual frame structs are typeshared for TS and Swift
+/// because typeshare requires adjacent `tag`/`content` tagging for algebraic
+/// enums.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientFrame {
+    Hello(HelloFrame),
+    SubscribeStream(SubscribeStreamFrame),
+    UnsubscribeStream(UnsubscribeStreamFrame),
+}
+
+impl Serialize for ClientFrame {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Hello(frame) => frame.serialize(serializer),
+            Self::SubscribeStream(frame) => frame.serialize(serializer),
+            Self::UnsubscribeStream(frame) => frame.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ClientFrame {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let kind = value
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| serde::de::Error::custom("missing or invalid frame kind"))?;
+        match kind {
+            "hello" => decode_frame_value(value).map(ClientFrame::Hello),
+            "subscribe_stream" => decode_frame_value(value).map(ClientFrame::SubscribeStream),
+            "unsubscribe_stream" => decode_frame_value(value).map(ClientFrame::UnsubscribeStream),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown client frame kind: {other}"
+            ))),
+        }
+    }
+}
+
+/// Hub-to-client WebSocket frame union.
+///
+/// Dispatches on the flat `kind` discriminator without wrapping frame fields
+/// in `content`; individual frame structs are typeshared for TS and Swift
+/// because typeshare requires adjacent `tag`/`content` tagging for algebraic
+/// enums.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerFrame {
+    Welcome(WelcomeFrame),
+    Event(EventFrame),
+    Error(ErrorFrame),
+    ResyncRequired(ResyncRequiredFrame),
+    Stream(StreamFrame),
+}
+
+impl Serialize for ServerFrame {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Welcome(frame) => frame.serialize(serializer),
+            Self::Event(frame) => frame.serialize(serializer),
+            Self::Error(frame) => frame.serialize(serializer),
+            Self::ResyncRequired(frame) => frame.serialize(serializer),
+            Self::Stream(frame) => frame.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ServerFrame {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let kind = value
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| serde::de::Error::custom("missing or invalid frame kind"))?;
+        match kind {
+            "welcome" => decode_frame_value(value).map(ServerFrame::Welcome),
+            "event" => decode_frame_value(value).map(ServerFrame::Event),
+            "error" => decode_frame_value(value).map(ServerFrame::Error),
+            "resync_required" => decode_frame_value(value).map(ServerFrame::ResyncRequired),
+            "stream" => decode_frame_value(value).map(ServerFrame::Stream),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown server frame kind: {other}"
+            ))),
+        }
+    }
 }
 
 /// Command request correlated with a caller-supplied idempotency id.

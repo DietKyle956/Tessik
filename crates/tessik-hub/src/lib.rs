@@ -14,3 +14,4 @@ pub mod home;
 pub mod publisher;
 pub mod server;
 pub mod token;
+pub mod ws;

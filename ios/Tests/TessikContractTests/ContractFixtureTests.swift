@@ -86,6 +86,8 @@ final class ContractFixtureTests: XCTestCase {
             "conflict",
             "protocol_incompatible",
             "rate_limited",
+            "unsupported_topic",
+            "subscription_limit",
             "internal",
         ]
 
@@ -93,6 +95,21 @@ final class ContractFixtureTests: XCTestCase {
             let code = ErrorCode(rawValue: rawValue)
             XCTAssertNotNil(code, "missing ErrorCode raw value: \(rawValue)")
             XCTAssertEqual(code?.rawValue, rawValue)
+        }
+    }
+
+    func testResyncReasonRawValues() {
+        let rawValues = [
+            "record_mismatch",
+            "invalid_cursor",
+            "cursor_out_of_range",
+            "gap_detected",
+        ]
+
+        for rawValue in rawValues {
+            let reason = ResyncReason(rawValue: rawValue)
+            XCTAssertNotNil(reason, "missing ResyncReason raw value: \(rawValue)")
+            XCTAssertEqual(reason?.rawValue, rawValue)
         }
     }
 
@@ -239,5 +256,158 @@ final class ContractFixtureTests: XCTestCase {
         let expectedEncoded =
             #"{"actor":{"kind":"host"},"createdAt":"2026-12-16T16:50:20.617Z","payload":{"hubName":"Studio"},"refs":{},"seq":1,"type":"hub_name_set"}"#
         try assertRoundTrip(event, equalsFixture: expectedEncoded)
+    }
+
+    func testWsHelloFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("ws_hello.json")
+        let frame: HelloFrame = try JSONDecoder().decode(
+            HelloFrame.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(frame.kind.rawValue, "hello")
+        XCTAssertEqual(frame.afterSeq, 1234)
+        XCTAssertEqual(frame.protocolVersion, "1.0.0")
+        XCTAssertEqual(frame.recordId, "0190d8f0-0000-7000-8000-000000000000")
+
+        try assertRoundTrip(frame, equalsFixture: fixtureText)
+    }
+
+    func testWsWelcomeFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("ws_welcome.json")
+        let frame: WelcomeFrame = try JSONDecoder().decode(
+            WelcomeFrame.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(frame.kind.rawValue, "welcome")
+        XCTAssertEqual(frame.protocolVersion, "1.0.0")
+        XCTAssertEqual(frame.recordId, "0190d8f0-0000-7000-8000-000000000000")
+        XCTAssertEqual(frame.seq, 1234)
+
+        try assertRoundTrip(frame, equalsFixture: fixtureText)
+    }
+
+    func testWsEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("ws_event.json")
+        let frame: EventFrame = try JSONDecoder().decode(
+            EventFrame.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(frame.kind.rawValue, "event")
+        XCTAssertEqual(frame.event.seq, 1235)
+        XCTAssertEqual(frame.event.type, "example_event")
+        XCTAssertEqual(frame.event.actor.kind.rawValue, "host")
+        XCTAssertEqual(frame.event.createdAt, "2026-12-16T16:50:20.617Z")
+        XCTAssertEqual(
+            frame.event.refs.projectId,
+            "0190d8f0-0000-7000-8000-000000000003"
+        )
+        XCTAssertEqual(
+            frame.event.refs.taskId,
+            "0190d8f0-0000-7000-8000-000000000004"
+        )
+        XCTAssertEqual(
+            frame.event.refs.droneId,
+            "0190d8f0-0000-7000-8000-000000000005"
+        )
+        XCTAssertEqual(
+            frame.event.refs.cardId,
+            "0190d8f0-0000-7000-8000-000000000006"
+        )
+        XCTAssertEqual(
+            frame.event.refs.sessionId,
+            "0190d8f0-0000-7000-8000-000000000002"
+        )
+        let payloadData = try JSONEncoder().encode(frame.event.payload)
+        XCTAssertEqual(
+            try XCTUnwrap(String(data: payloadData, encoding: .utf8)),
+            "{}"
+        )
+
+        try assertRoundTrip(frame, equalsFixture: fixtureText)
+    }
+
+    func testWsErrorFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("ws_error.json")
+        let frame: ErrorFrame = try JSONDecoder().decode(
+            ErrorFrame.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(frame.kind.rawValue, "error")
+        XCTAssertEqual(frame.error.code.rawValue, "protocol_incompatible")
+        XCTAssertEqual(frame.error.message, "protocol version incompatible")
+        XCTAssertEqual(
+            frame.error.requestId,
+            "0190d8f0-0000-7000-8000-000000000000"
+        )
+        XCTAssertFalse(frame.error.retryable)
+
+        try assertRoundTrip(frame, equalsFixture: fixtureText)
+    }
+
+    func testWsResyncRequiredFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("ws_resync_required.json")
+        let frame: ResyncRequiredFrame = try JSONDecoder().decode(
+            ResyncRequiredFrame.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(frame.kind.rawValue, "resync_required")
+        XCTAssertEqual(frame.reason.rawValue, "record_mismatch")
+
+        try assertRoundTrip(frame, equalsFixture: fixtureText)
+    }
+
+    func testWsSubscribeStreamFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("ws_subscribe_stream.json")
+        let frame: SubscribeStreamFrame = try JSONDecoder().decode(
+            SubscribeStreamFrame.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(frame.kind.rawValue, "subscribe_stream")
+        XCTAssertEqual(frame.streamId, "0190d8f0-0000-7000-8000-000000000001")
+        XCTAssertEqual(frame.topic.kind.rawValue, "session")
+        XCTAssertEqual(
+            frame.topic.sessionId,
+            "0190d8f0-0000-7000-8000-000000000002"
+        )
+
+        try assertRoundTrip(frame, equalsFixture: fixtureText)
+    }
+
+    func testWsUnsubscribeStreamFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("ws_unsubscribe_stream.json")
+        let frame: UnsubscribeStreamFrame = try JSONDecoder().decode(
+            UnsubscribeStreamFrame.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(frame.kind.rawValue, "unsubscribe_stream")
+        XCTAssertEqual(frame.streamId, "0190d8f0-0000-7000-8000-000000000001")
+
+        try assertRoundTrip(frame, equalsFixture: fixtureText)
+    }
+
+    func testWsStreamFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("ws_stream.json")
+        let frame: StreamFrame = try JSONDecoder().decode(
+            StreamFrame.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(frame.kind.rawValue, "stream")
+        XCTAssertEqual(frame.streamId, "0190d8f0-0000-7000-8000-000000000001")
+        XCTAssertEqual(frame.streamSeq, 1)
+        let payloadData = try JSONEncoder().encode(frame.payload)
+        XCTAssertEqual(
+            try XCTUnwrap(String(data: payloadData, encoding: .utf8)),
+            "{}"
+        )
+
+        try assertRoundTrip(frame, equalsFixture: fixtureText)
     }
 }
