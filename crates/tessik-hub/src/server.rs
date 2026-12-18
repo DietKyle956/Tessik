@@ -1,9 +1,10 @@
 //! Loopback HTTP API server for the Tessik Hub.
 //!
 //! The server binds exclusively to `127.0.0.1` and enforces, in order, an
-//! exact `Host` header, the exact `Origin` allowlist, bearer authentication
-//! (except `GET /api/meta`), the 1 MiB body cap, and JSON-only mutation
-//! content types. No CORS headers, cookies, or query-string tokens exist.
+//! exact `Host` header, the exact `Origin` allowlist, an optional protocol
+//! major-version match on HTTP requests, bearer authentication (except
+//! `GET /api/meta`), the 1 MiB body cap, and JSON-only mutation content types.
+//! No CORS headers, cookies, or query-string tokens exist.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -22,7 +23,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tessik_contract::{
     Command, CommandRequest, CommandResponse, ErrorBody, ErrorCode, ErrorEnvelope, Event,
-    EventsResponse, HubNameSet, MetaResponse, PROTOCOL_VERSION, Sequence, Settings, Snapshot,
+    EventsResponse, HubNameSet, MetaResponse, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Sequence,
+    Settings, Snapshot, protocol_major_matches,
 };
 use tessik_core::{
     DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, validate_command_id,
@@ -106,6 +108,10 @@ pub async fn serve(
         ))
         .layer(middleware::from_fn_with_state(state.clone(), limit_body))
         .layer(middleware::from_fn_with_state(state.clone(), enforce_auth))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_protocol_version,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_origin,
@@ -516,6 +522,26 @@ async fn enforce_origin(State(state): State<AppState>, req: Request, next: Next)
 
     if !origin_header_valid(req.headers(), state.dev_origin.as_deref()) {
         return error_response(ErrorCode::Forbidden, "invalid origin");
+    }
+
+    next.run(req).await
+}
+
+async fn enforce_protocol_version(req: Request, next: Next) -> Response {
+    if is_ws_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+
+    let mut values = req.headers().get_all(PROTOCOL_VERSION_HEADER).iter();
+    let compatible = match (values.next(), values.next()) {
+        (None, _) => true,
+        (Some(value), None) => value.to_str().is_ok_and(protocol_major_matches),
+        (Some(_), Some(_)) => false,
+    };
+    if !compatible {
+        let message =
+            format!("protocol version incompatible; Hub protocol version is {PROTOCOL_VERSION}");
+        return error_response(ErrorCode::ProtocolIncompatible, &message);
     }
 
     next.run(req).await
