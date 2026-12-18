@@ -5,4 +5,11 @@
 //! verification, sync workers, local check execution, relay tunnel, and OMP
 //! child supervision (ADR 0001, 0008, 0009, 0011, 0012).
 //!
-//! Reserved for later specs; this crate intentionally defines no behavior yet.
+//! This crate currently implements the hub foreground lifecycle: home and
+//! lock handling, configuration, bootstrap token, and the loopback server.
+
+pub mod config;
+pub mod error;
+pub mod home;
+pub mod server;
+pub mod token;
