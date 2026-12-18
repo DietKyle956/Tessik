@@ -18,6 +18,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_ite
 use tessik_contract::{
     ActorKind, CommandResult, EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet,
 };
+use tessik_core::{Artifact, ArtifactLink, NewArtifact, validate_artifact, validate_artifact_link};
 use uuid::Uuid;
 
 /// Meta key holding the stable record identity generated with the database.
@@ -180,6 +181,18 @@ enum WriterCommand {
         hub_name: String,
         created_at_ms: i64,
         reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    InsertArtifact {
+        artifact: NewArtifact,
+        reply: Sender<Result<Artifact, StoreError>>,
+    },
+    LinkArtifact {
+        link: ArtifactLink,
+        reply: Sender<Result<(), StoreError>>,
+    },
+    DeleteArtifact {
+        id: String,
+        reply: Sender<Result<bool, StoreError>>,
     },
     Close {
         reply: Sender<Result<(), StoreError>>,
@@ -433,6 +446,106 @@ impl Store {
             payload_hash: payload_hash.to_string(),
             hub_name: hub_name.to_string(),
             created_at_ms,
+            reply,
+        })
+    }
+
+    /// Validates and inserts artifact metadata through the writer thread,
+    /// returning the stored record with its caller-supplied id.
+    pub fn insert_artifact(&self, artifact: NewArtifact) -> Result<Artifact, StoreError> {
+        validate_artifact(&artifact)
+            .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
+        self.roundtrip_writer(|reply| WriterCommand::InsertArtifact { artifact, reply })
+    }
+
+    /// Reads one artifact by id through the read-only pool.
+    pub fn artifact_by_id(&self, id: &str) -> Result<Option<Artifact>, StoreError> {
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let artifact = conn
+            .query_row(
+                "SELECT id, sha256, byte_size, media_type, original_filename, created_at \
+                 FROM artifacts WHERE id = ?1",
+                params![id],
+                artifact_from_row,
+            )
+            .optional()?;
+        Ok(artifact)
+    }
+
+    /// Reads one artifact by its sha256 digest through the read-only pool.
+    pub fn artifact_by_sha256(&self, sha256: &str) -> Result<Option<Artifact>, StoreError> {
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let artifact = conn
+            .query_row(
+                "SELECT id, sha256, byte_size, media_type, original_filename, created_at \
+                 FROM artifacts WHERE sha256 = ?1",
+                params![sha256],
+                artifact_from_row,
+            )
+            .optional()?;
+        Ok(artifact)
+    }
+
+    /// Links an artifact to an owning record through the writer thread.
+    pub fn link_artifact(&self, link: ArtifactLink) -> Result<(), StoreError> {
+        validate_artifact_link(&link)
+            .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
+        self.roundtrip_writer(|reply| WriterCommand::LinkArtifact { link, reply })
+    }
+
+    /// Reads the artifact's links in deterministic owner and role order.
+    pub fn artifact_links(&self, artifact_id: &str) -> Result<Vec<ArtifactLink>, StoreError> {
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let mut stmt = conn.prepare(
+            "SELECT artifact_id, owner_type, owner_id, role FROM artifact_links \
+             WHERE artifact_id = ?1 ORDER BY owner_type ASC, owner_id ASC, role ASC",
+        )?;
+        let rows = stmt.query_map(params![artifact_id], |row| {
+            Ok(ArtifactLink {
+                artifact_id: row.get(0)?,
+                owner_type: row.get(1)?,
+                owner_id: row.get(2)?,
+                role: row.get(3)?,
+            })
+        })?;
+        let mut links = Vec::new();
+        for row in rows {
+            links.push(row?);
+        }
+        Ok(links)
+    }
+
+    /// Lists unlinked artifacts created strictly before `cutoff_ms`, ordered
+    /// by creation time then id.
+    pub fn unreferenced_artifacts_before(
+        &self,
+        cutoff_ms: i64,
+    ) -> Result<Vec<Artifact>, StoreError> {
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.sha256, a.byte_size, a.media_type, a.original_filename, a.created_at \
+             FROM artifacts a \
+             WHERE a.created_at < ?1 \
+             AND NOT EXISTS (SELECT 1 FROM artifact_links l WHERE l.artifact_id = a.id) \
+             ORDER BY a.created_at ASC, a.id ASC",
+        )?;
+        let rows = stmt.query_map(params![cutoff_ms], artifact_from_row)?;
+        let mut artifacts = Vec::new();
+        for row in rows {
+            artifacts.push(row?);
+        }
+        Ok(artifacts)
+    }
+
+    /// Deletes artifact metadata only when it has no links, returning whether
+    /// a row was removed.
+    pub fn delete_artifact(&self, id: &str) -> Result<bool, StoreError> {
+        self.roundtrip_writer(|reply| WriterCommand::DeleteArtifact {
+            id: id.to_string(),
             reply,
         })
     }
@@ -785,6 +898,15 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
                     created_at_ms,
                 ));
             }
+            Ok(WriterCommand::InsertArtifact { artifact, reply }) => {
+                let _ = reply.send(insert_artifact(&mut conn, artifact));
+            }
+            Ok(WriterCommand::LinkArtifact { link, reply }) => {
+                let _ = reply.send(link_artifact(&mut conn, link));
+            }
+            Ok(WriterCommand::DeleteArtifact { id, reply }) => {
+                let _ = reply.send(delete_artifact(&mut conn, &id));
+            }
             Ok(WriterCommand::Close { reply }) => {
                 let result = mark_clean_shutdown(&mut conn);
                 break Some((reply, result));
@@ -796,6 +918,73 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
     if let Some((reply, result)) = close_reply {
         let _ = reply.send(result);
     }
+}
+
+fn artifact_write_error(error: rusqlite::Error) -> StoreError {
+    match error {
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            StoreError::Conflict
+        }
+        other => StoreError::Sqlite(other),
+    }
+}
+
+fn artifact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Artifact> {
+    Ok(Artifact {
+        id: row.get(0)?,
+        sha256: row.get(1)?,
+        byte_size: row.get(2)?,
+        media_type: row.get(3)?,
+        original_filename: row.get(4)?,
+        created_at_ms: row.get(5)?,
+    })
+}
+
+fn insert_artifact(conn: &mut Connection, artifact: NewArtifact) -> Result<Artifact, StoreError> {
+    conn.execute(
+        "INSERT INTO artifacts (id, sha256, byte_size, media_type, original_filename, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            artifact.id,
+            artifact.sha256,
+            artifact.byte_size,
+            artifact.media_type,
+            artifact.original_filename,
+            artifact.created_at_ms,
+        ],
+    )
+    .map_err(artifact_write_error)?;
+    Ok(Artifact {
+        id: artifact.id,
+        sha256: artifact.sha256,
+        byte_size: artifact.byte_size,
+        media_type: artifact.media_type,
+        original_filename: artifact.original_filename,
+        created_at_ms: artifact.created_at_ms,
+    })
+}
+
+fn link_artifact(conn: &mut Connection, link: ArtifactLink) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO artifact_links (artifact_id, owner_type, owner_id, role) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![link.artifact_id, link.owner_type, link.owner_id, link.role],
+    )
+    .map_err(artifact_write_error)?;
+    Ok(())
+}
+
+fn delete_artifact(conn: &mut Connection, id: &str) -> Result<bool, StoreError> {
+    let deleted = conn
+        .execute(
+            "DELETE FROM artifacts WHERE id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM artifact_links WHERE artifact_id = artifacts.id)",
+            params![id],
+        )
+        .map_err(artifact_write_error)?;
+    Ok(deleted > 0)
 }
 
 fn insert_event(conn: &mut Connection, event: NewEvent) -> Result<u64, StoreError> {

@@ -1,7 +1,9 @@
 //! `tessik-hub` foreground entrypoint.
 
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tessik_hub::artifacts::ArtifactStore;
 use tessik_hub::config;
 use tessik_hub::error::HubError;
 use tessik_hub::home;
@@ -44,6 +46,10 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
         .map_err(|err| HubError::Store(format!("opening hub store: {err}")))?;
     home::enforce_hub_db_modes(home)?;
 
+    let artifacts = ArtifactStore::new(home.to_path_buf(), store.clone());
+    artifacts.cleanup_orphan_temp_files()?;
+    artifacts.collect_garbage(now_epoch_ms())?;
+
     let (listener, actual_port) = server::bind_loopback(boot.port)
         .await
         .map_err(|err| HubError::io("binding loopback listener", err))?;
@@ -51,6 +57,7 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
     let base_url = format!("http://127.0.0.1:{actual_port}");
     home::write_hub_json(home, &base_url, &bootstrap_token)?;
 
+    let gc_task = spawn_periodic_gc(artifacts);
     let result = server::serve(
         listener,
         actual_port,
@@ -62,6 +69,8 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
     )
     .await
     .map_err(|err| HubError::io("serving HTTP API", err));
+    gc_task.abort();
+    let _ = gc_task.await;
 
     match result {
         Ok(()) => {
@@ -73,6 +82,48 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
         }
         Err(err) => Err(err),
     }
+}
+
+fn now_epoch_ms() -> i64 {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Debug-build-only GC period override used by the real-binary smoke suite.
+/// Production always uses [`tessik_core::ARTIFACT_GC_PERIOD_MS`].
+fn gc_period() -> Duration {
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(raw) = std::env::var("TESSIK_TEST_ARTIFACT_GC_PERIOD_MS")
+            && let Ok(millis) = raw.parse::<u64>()
+            && millis > 0
+        {
+            return Duration::from_millis(millis);
+        }
+    }
+    Duration::from_millis(tessik_core::ARTIFACT_GC_PERIOD_MS)
+}
+
+fn spawn_periodic_gc(artifacts: ArtifactStore) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(gc_period());
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick resolves immediately; consume it so the first GC pass
+        // runs after a full period instead of delaying startup.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let worker = artifacts.clone();
+            let now_ms = now_epoch_ms();
+            match tokio::task::spawn_blocking(move || worker.collect_garbage(now_ms)).await {
+                Ok(Ok(_report)) => {}
+                Ok(Err(err)) => eprintln!("artifact garbage collection failed: {err}"),
+                Err(_) => eprintln!("artifact garbage collection task failed"),
+            }
+        }
+    })
 }
 
 async fn shutdown_signal() {
