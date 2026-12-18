@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, RawQuery, Request, State};
+use axum::extract::{Extension, Path, RawQuery, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -22,15 +22,15 @@ use axum::{Json, Router};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tessik_contract::{
-    Command, CommandRequest, CommandResponse, ErrorBody, ErrorCode, ErrorEnvelope, Event,
-    EventsResponse, HubNameSet, MetaResponse, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Sequence,
-    Settings, Snapshot, protocol_major_matches,
+    Card, CardRevision, CardSnapshot, Command, CommandRequest, CommandResponse, ErrorBody,
+    ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet, MetaResponse, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_HEADER, Sequence, Settings, Snapshot, protocol_major_matches,
 };
 use tessik_core::{
     DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, validate_command_id,
     validate_hub_name,
 };
-use tessik_store::{EventsQuery, Store, StoreError, StoredEvent};
+use tessik_store::{EventsQuery, Store, StoreError, StoredCard, StoredCardRevision, StoredEvent};
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
 
@@ -106,6 +106,11 @@ pub async fn serve(
         .route("/api/meta", get(meta))
         .route("/api/snapshot", get(snapshot))
         .route("/api/events", get(events))
+        .route("/api/cards/{cardId}", get(card_detail))
+        .route(
+            "/api/cards/{cardId}/revisions/{revisionId}",
+            get(card_revision),
+        )
         .route("/api/commands", post(commands))
         .route("/ws", get(crate::ws::ws_handler))
         .fallback(not_found)
@@ -196,6 +201,13 @@ async fn snapshot(
         Ok(settings) => settings,
         Err(()) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
+    let mut cards = Vec::with_capacity(data.cards.len());
+    for stored_card in data.cards {
+        match card_snapshot_from_stored(stored_card) {
+            Ok(card) => cards.push(card),
+            Err(()) => return error_response(ErrorCode::Internal, "internal error", &request_id),
+        }
+    }
 
     Json(Snapshot {
         protocol_version: PROTOCOL_VERSION.to_string(),
@@ -206,7 +218,7 @@ async fn snapshot(
         tasks: Vec::new(),
         drones: Vec::new(),
         sessions: Vec::new(),
-        cards: Vec::new(),
+        cards,
         settings,
         devices: Vec::new(),
         standing_directions: Vec::new(),
@@ -243,6 +255,44 @@ async fn events(
     }
 
     Json(EventsResponse { events }).into_response()
+}
+
+async fn card_detail(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    Path(card_id): Path<String>,
+) -> Response {
+    let store = state.store.clone();
+    let stored = match tokio::task::spawn_blocking(move || store.card_by_id(&card_id)).await {
+        Ok(Ok(Some(card))) => card,
+        Ok(Ok(None)) => return error_response(ErrorCode::NotFound, "not found", &request_id),
+        _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
+    };
+    match card_from_stored(stored) {
+        Ok(card) => Json(card).into_response(),
+        Err(()) => error_response(ErrorCode::Internal, "internal error", &request_id),
+    }
+}
+
+async fn card_revision(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    Path((card_id, revision_id)): Path<(String, String)>,
+) -> Response {
+    let store = state.store.clone();
+    let stored = match tokio::task::spawn_blocking(move || {
+        store.card_revision(&card_id, &revision_id)
+    })
+    .await
+    {
+        Ok(Ok(Some(revision))) => revision,
+        Ok(Ok(None)) => return error_response(ErrorCode::NotFound, "not found", &request_id),
+        _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
+    };
+    match revision_from_stored(stored) {
+        Ok(revision) => Json(revision).into_response(),
+        Err(()) => error_response(ErrorCode::Internal, "internal error", &request_id),
+    }
 }
 
 fn effective_hub_name(boot_hub_name: &str, settings: &Settings) -> String {
@@ -507,6 +557,64 @@ pub(crate) fn event_from_stored(stored: StoredEvent) -> Result<Event, ()> {
         refs: stored.refs,
         payload: stored.payload,
     })
+}
+
+fn card_from_stored(stored: StoredCard) -> Result<Card, ()> {
+    Ok(Card {
+        id: stored.id,
+        project_id: stored.project_id,
+        task_id: stored.task_id,
+        drone_id: stored.drone_id,
+        session_id: stored.session_id,
+        author: stored.author,
+        title: stored.title,
+        status: stored.status,
+        current_revision_id: stored.current_revision_id,
+        actions: stored.actions,
+        read_at: optional_timestamp_ms(stored.read_at_ms)?,
+        answered_at: optional_timestamp_ms(stored.answered_at_ms)?,
+        withdrawn_at: optional_timestamp_ms(stored.withdrawn_at_ms)?,
+        created_at: format_timestamp_ms(stored.created_at_ms).ok_or(())?,
+        updated_at: format_timestamp_ms(stored.updated_at_ms).ok_or(())?,
+    })
+}
+
+fn card_snapshot_from_stored(stored: StoredCard) -> Result<CardSnapshot, ()> {
+    Ok(CardSnapshot {
+        id: stored.id,
+        project_id: stored.project_id,
+        task_id: stored.task_id,
+        drone_id: stored.drone_id,
+        session_id: stored.session_id,
+        author: stored.author,
+        title: stored.title,
+        status: stored.status,
+        current_revision_id: stored.current_revision_id,
+        actions: stored.actions,
+        read_at: optional_timestamp_ms(stored.read_at_ms)?,
+        answered_at: optional_timestamp_ms(stored.answered_at_ms)?,
+        withdrawn_at: optional_timestamp_ms(stored.withdrawn_at_ms)?,
+        created_at: format_timestamp_ms(stored.created_at_ms).ok_or(())?,
+        updated_at: format_timestamp_ms(stored.updated_at_ms).ok_or(())?,
+    })
+}
+
+fn revision_from_stored(stored: StoredCardRevision) -> Result<CardRevision, ()> {
+    Ok(CardRevision {
+        revision_id: stored.revision_id,
+        card_id: stored.card_id,
+        body: stored.body,
+        sha256: stored.sha256,
+        revision_number: Sequence::try_from(stored.revision_number).map_err(|_| ())?,
+        created_at: format_timestamp_ms(stored.created_at_ms).ok_or(())?,
+    })
+}
+
+fn optional_timestamp_ms(millis: Option<i64>) -> Result<Option<String>, ()> {
+    match millis {
+        None => Ok(None),
+        Some(millis) => format_timestamp_ms(millis).map(Some).ok_or(()),
+    }
 }
 
 fn format_timestamp_ms(millis: i64) -> Option<String> {

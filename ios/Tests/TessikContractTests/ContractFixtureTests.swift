@@ -597,6 +597,35 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertThrowsError(try decodeCardEffect(#"{"type":1}"#))
     }
 
+    func testCardEffectUnknownTagRejected() {
+        XCTAssertThrowsError(try decodeCardEffect(#"{"type":"future_effect"}"#))
+        XCTAssertThrowsError(try decodeCardEffect(#"{"type":"open_provider_settings_extra"}"#))
+        XCTAssertThrowsError(try decodeCardEffect("{}"))
+        XCTAssertThrowsError(try decodeCardEffect(#"{"type":1}"#))
+    }
+
+    func testCardDecisionAndNoteDerivationWithoutKind() throws {
+        let decisionText = try loadFixture("card.json")
+        let decision = try decodeCard(decisionText)
+        XCTAssertFalse(decision.actions.isEmpty, "non-empty actions must read as a decision")
+        let decisionEncoded = try encodeCardJSON(decision)
+        XCTAssertFalse(decisionEncoded.contains("\"kind\""))
+        XCTAssertFalse(decisionEncoded.contains("\"body\""))
+
+        let noteText = try loadFixture("card_note.json")
+        let note = try decodeCard(noteText)
+        XCTAssertTrue(note.actions.isEmpty, "empty actions must read as a note")
+        let noteEncoded = try encodeCardJSON(note)
+        XCTAssertFalse(noteEncoded.contains("\"kind\""))
+        XCTAssertFalse(noteEncoded.contains("\"body\""))
+
+        let snapshotText = try loadFixture("card_snapshot.json")
+        let snapshot = try decodeCardSnapshot(snapshotText)
+        let snapshotEncoded = try encodeCardSnapshotJSON(snapshot)
+        XCTAssertFalse(snapshotEncoded.contains("\"kind\""))
+        XCTAssertFalse(snapshotEncoded.contains("\"body\""))
+    }
+
     func testCardFixtureRoundTrip() throws {
         let fixtureText = try loadFixture("card.json")
         let card = try decodeCard(fixtureText)
@@ -773,6 +802,7 @@ final class ContractFixtureTests: XCTestCase {
             decode: { try decodeCard($0) },
             encode: { try encodeCardJSON($0) }
         ) { root in
+            root["kind"] = "note"
             root["futureCardField"] = true
         }
 
@@ -808,6 +838,8 @@ final class ContractFixtureTests: XCTestCase {
             decode: { try decodeCardSnapshot($0) },
             encode: { try encodeCardSnapshotJSON($0) }
         ) { root in
+            root["kind"] = "decision"
+            root["body"] = "ignored"
             root["futureSnapshotField"] = true
             var actions = try XCTUnwrap(root["actions"] as? [[String: Any]])
             var action = try XCTUnwrap(actions.first)
