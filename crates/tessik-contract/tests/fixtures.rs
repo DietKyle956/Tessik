@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tessik_contract::{
-    ActorKind, ErrorBody, ErrorCode, ErrorEnvelope, EventActor, EventPayload, EventRefs,
-    EventsResponse, MetaResponse, PROTOCOL_VERSION, Sequence, Settings, Snapshot,
+    ActorKind, Command, CommandRequest, CommandResponse, CommandResult, EVENT_HUB_NAME_SET,
+    ErrorBody, ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs,
+    EventsResponse, HubNameSet, HubNameSetEvent, MetaResponse, PROTOCOL_VERSION, Sequence,
+    Settings, Snapshot,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -190,4 +192,100 @@ fn events_fixture_round_trips_and_matches_literals() {
     assert_eq!(event.refs.card_id, None);
     assert_eq!(event.refs.session_id, None);
     assert_eq!(event.payload, EventPayload::empty());
+}
+
+#[test]
+fn command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::SetHubName(HubNameSet {
+            hub_name: "Studio".to_string(),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"set_hub_name","content":{"hubName":"Studio"}}"#
+    );
+}
+
+#[test]
+fn command_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("command_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::HubNameSet(HubNameSet {
+            hub_name: "Studio".to_string(),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&response.result).expect("result must encode"),
+        r#"{"type":"hub_name_set","content":{"hubName":"Studio"}}"#
+    );
+}
+
+#[test]
+fn hub_name_set_event_fixture_round_trips_and_matches_literals() {
+    let event: HubNameSetEvent = assert_canonical_round_trip("hub_name_set_event.json");
+    assert_eq!(
+        event.seq,
+        Sequence::try_from(1_u64).expect("seq fits in 53 bits")
+    );
+    assert_eq!(event.event_type, EVENT_HUB_NAME_SET);
+    assert_eq!(event.event_type, "hub_name_set");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(event.refs, EventRefs::default());
+    assert_eq!(event.refs.project_id, None);
+    assert_eq!(event.refs.task_id, None);
+    assert_eq!(event.refs.drone_id, None);
+    assert_eq!(event.refs.card_id, None);
+    assert_eq!(event.refs.session_id, None);
+    assert_eq!(
+        event.payload,
+        HubNameSet {
+            hub_name: "Studio".to_string(),
+        }
+    );
+}
+
+#[test]
+fn event_payload_from_hub_name_set_produces_single_hub_name_field() {
+    let payload = EventPayload::from_hub_name_set(&HubNameSet {
+        hub_name: "Studio".to_string(),
+    });
+    assert_eq!(payload.fields.len(), 1);
+    assert_eq!(
+        payload.fields.get("hubName"),
+        Some(&serde_json::Value::String("Studio".to_string()))
+    );
+    assert_eq!(
+        serde_json::to_string(&payload).expect("payload must encode"),
+        r#"{"hubName":"Studio"}"#
+    );
+}
+
+#[test]
+fn generic_event_decodes_hub_name_set_fixture_preserving_payload() {
+    let raw = read_fixture("hub_name_set_event.json");
+    let trimmed = raw.strip_suffix('\n').expect("fixture ends with newline");
+    let event: Event = serde_json::from_str(trimmed).expect("fixture must decode");
+    assert_eq!(event.event_type, "hub_name_set");
+    assert_eq!(
+        event.payload.fields.get("hubName"),
+        Some(&serde_json::Value::String("Studio".to_string()))
+    );
+    assert_eq!(
+        event.payload,
+        EventPayload::from_hub_name_set(&HubNameSet {
+            hub_name: "Studio".to_string(),
+        })
+    );
 }

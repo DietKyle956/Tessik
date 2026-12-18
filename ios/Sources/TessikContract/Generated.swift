@@ -229,3 +229,136 @@ public struct EventsResponse: Codable {
 		self.events = events
 	}
 }
+
+/// Host command union sent by authenticated clients.
+/// 
+/// Tagged adjacently with `type` (snake_case) and `content`.
+public enum Command: Codable {
+	case setHubName(HubNameSet)
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case setHubName = "set_hub_name"
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case type, content
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .type) {
+			switch type {
+			case .setHubName:
+				if let content = try? container.decode(HubNameSet.self, forKey: .content) {
+					self = .setHubName(content)
+					return
+				}
+			}
+		}
+		throw DecodingError.typeMismatch(Command.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for Command"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .setHubName(let content):
+			try container.encode(CodingKeys.setHubName, forKey: .type)
+			try container.encode(content, forKey: .content)
+		}
+	}
+}
+
+/// Command request correlated with a caller-supplied idempotency id.
+/// 
+/// Repeating a `commandId` with the same command returns the stored result;
+/// reusing it with a conflicting payload is refused with `conflict`.
+public struct CommandRequest: Codable {
+	public let commandId: EntityId
+	public let command: Command
+
+	public init(commandId: EntityId, command: Command) {
+		self.commandId = commandId
+		self.command = command
+	}
+}
+
+/// Payload for changing the Hub's displayed name.
+public struct HubNameSet: Codable {
+	public let hubName: String
+
+	public init(hubName: String) {
+		self.hubName = hubName
+	}
+}
+
+/// Host command result union.
+/// 
+/// Tagged adjacently with `type` (snake_case) and `content`.
+public enum CommandResult: Codable {
+	case hubNameSet(HubNameSet)
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case hubNameSet = "hub_name_set"
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case type, content
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .type) {
+			switch type {
+			case .hubNameSet:
+				if let content = try? container.decode(HubNameSet.self, forKey: .content) {
+					self = .hubNameSet(content)
+					return
+				}
+			}
+		}
+		throw DecodingError.typeMismatch(CommandResult.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for CommandResult"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .hubNameSet(let content):
+			try container.encode(CodingKeys.hubNameSet, forKey: .type)
+			try container.encode(content, forKey: .content)
+		}
+	}
+}
+
+/// Command response correlated with the originating command id.
+public struct CommandResponse: Codable {
+	public let commandId: EntityId
+	public let result: CommandResult
+
+	public init(commandId: EntityId, result: CommandResult) {
+		self.commandId = commandId
+		self.result = result
+	}
+}
+
+/// Wire shape of the durable `hub_name_set` event.
+/// 
+/// The generic [`Event`] wire envelope carries the same flat payload fields;
+/// this specialized type makes the event schema explicit for clients and
+/// fixtures.
+public struct HubNameSetEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: HubNameSet
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: HubNameSet) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}

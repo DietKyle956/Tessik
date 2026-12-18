@@ -10,26 +10,35 @@ use std::io;
 use std::sync::LazyLock;
 
 use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tessik_contract::{
-    ErrorBody, ErrorCode, ErrorEnvelope, Event, EventsResponse, MetaResponse, PROTOCOL_VERSION,
-    Sequence, Settings, Snapshot,
+    Command, CommandRequest, CommandResponse, ErrorBody, ErrorCode, ErrorEnvelope, Event,
+    EventsResponse, HubNameSet, MetaResponse, PROTOCOL_VERSION, Sequence, Settings, Snapshot,
 };
-use tessik_core::{DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES};
-use tessik_store::{EventsQuery, Store, StoredEvent};
+use tessik_core::{
+    DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, validate_command_id,
+    validate_hub_name,
+};
+use tessik_store::{EventsQuery, Store, StoreError, StoredEvent};
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
+
+use crate::publisher::EventPublisher;
 
 /// Exact production Tauri origins accepted in addition to a configured dev
 /// origin.
 const PRODUCTION_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
+/// Broadcast channel capacity for committed event fan-out.
+const EVENT_PUBLISHER_CAPACITY: usize = 1024;
 /// Fixed UTC millisecond format for contract timestamps.
 static TIMESTAMP_FORMAT: LazyLock<Option<OwnedFormatItem>> = LazyLock::new(|| {
     format_description::parse_owned::<2>(
@@ -40,11 +49,12 @@ static TIMESTAMP_FORMAT: LazyLock<Option<OwnedFormatItem>> = LazyLock::new(|| {
 
 #[derive(Clone)]
 struct AppState {
-    hub_name: String,
+    boot_hub_name: String,
     token: String,
     dev_origin: Option<String>,
     expected_host: String,
     store: Store,
+    publisher: EventPublisher,
 }
 
 /// Bind a loopback TCP listener on `127.0.0.1:<port>` and return it together
@@ -69,11 +79,12 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     let state = AppState {
-        hub_name,
+        boot_hub_name: hub_name,
         token,
         dev_origin,
         expected_host: format!("127.0.0.1:{port}"),
         store,
+        publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
     };
 
     // Layers run in reverse registration order: last added is outermost.
@@ -81,6 +92,7 @@ pub async fn serve(
         .route("/api/meta", get(meta))
         .route("/api/snapshot", get(snapshot))
         .route("/api/events", get(events))
+        .route("/api/commands", post(commands))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(
@@ -101,11 +113,22 @@ pub async fn serve(
         .await
 }
 
-async fn meta(State(state): State<AppState>) -> Json<MetaResponse> {
+async fn meta(State(state): State<AppState>) -> Response {
+    let store = state.store.clone();
+    let data = match tokio::task::spawn_blocking(move || store.snapshot()).await {
+        Ok(Ok(data)) => data,
+        _ => return error_response(ErrorCode::Internal, "internal error"),
+    };
+    let settings = match settings_from_raw(&data.settings) {
+        Ok(settings) => settings,
+        Err(()) => return error_response(ErrorCode::Internal, "internal error"),
+    };
+
     Json(MetaResponse {
-        hub_name: state.hub_name.clone(),
+        hub_name: effective_hub_name(&state.boot_hub_name, &settings),
         protocol_version: PROTOCOL_VERSION.to_string(),
     })
+    .into_response()
 }
 
 async fn snapshot(State(state): State<AppState>) -> Response {
@@ -128,7 +151,7 @@ async fn snapshot(State(state): State<AppState>) -> Response {
         protocol_version: PROTOCOL_VERSION.to_string(),
         record_id: data.record_id,
         seq,
-        hub_name: state.hub_name.clone(),
+        hub_name: effective_hub_name(&state.boot_hub_name, &settings),
         projects: Vec::new(),
         tasks: Vec::new(),
         drones: Vec::new(),
@@ -162,6 +185,102 @@ async fn events(State(state): State<AppState>, RawQuery(raw_query): RawQuery) ->
     }
 
     Json(EventsResponse { events }).into_response()
+}
+
+fn effective_hub_name(boot_hub_name: &str, settings: &Settings) -> String {
+    settings
+        .hub_name
+        .clone()
+        .unwrap_or_else(|| boot_hub_name.to_string())
+}
+
+async fn commands(
+    State(state): State<AppState>,
+    payload: Result<Json<CommandRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(_) => return error_response(ErrorCode::InvalidCommand, "invalid command request"),
+    };
+
+    match execute_command(&state, request).await {
+        Ok(response) => Json(response).into_response(),
+        Err((code, message)) => error_response(code, message),
+    }
+}
+
+async fn execute_command(
+    state: &AppState,
+    request: CommandRequest,
+) -> Result<CommandResponse, (ErrorCode, &'static str)> {
+    let command_id = request.command_id;
+    validate_command_id(&command_id)
+        .map_err(|error| (ErrorCode::InvalidCommand, error.message()))?;
+
+    let hub_name = match &request.command {
+        Command::SetHubName(HubNameSet { hub_name }) => hub_name.clone(),
+    };
+    validate_hub_name(&hub_name).map_err(|error| (ErrorCode::InvalidCommand, error.message()))?;
+
+    let payload_hash =
+        payload_hash(&request.command).ok_or((ErrorCode::Internal, "internal error"))?;
+    let created_at_ms = current_epoch_ms().ok_or((ErrorCode::Internal, "internal error"))?;
+
+    let store = state.store.clone();
+    let store_command_id = command_id.clone();
+    let store_hub_name = hub_name;
+    let outcome = match tokio::task::spawn_blocking(move || {
+        store.set_hub_name(
+            &store_command_id,
+            &payload_hash,
+            &store_hub_name,
+            created_at_ms,
+        )
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(StoreError::Conflict)) => {
+            return Err((
+                ErrorCode::Conflict,
+                "commandId already used with a different payload",
+            ));
+        }
+        _ => return Err((ErrorCode::Internal, "internal error")),
+    };
+
+    let mut events = Vec::with_capacity(outcome.committed_events.len());
+    for stored_event in outcome.committed_events {
+        let event = event_from_stored(stored_event)
+            .map_err(|()| (ErrorCode::Internal, "internal error"))?;
+        events.push(event);
+    }
+    for event in events {
+        state.publisher.publish(event);
+    }
+
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+fn payload_hash(command: &Command) -> Option<String> {
+    let canonical = serde_json::to_string(command).ok()?;
+    let digest = Sha256::digest(canonical.as_bytes());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    Some(encoded)
+}
+
+fn current_epoch_ms() -> Option<i64> {
+    let now = OffsetDateTime::now_utc();
+    let millis = now.unix_timestamp_nanos() / 1_000_000;
+    i64::try_from(millis).ok()
 }
 
 fn settings_from_raw(raw: &BTreeMap<String, serde_json::Value>) -> Result<Settings, ()> {
@@ -464,5 +583,139 @@ fn status_for_code(code: &ErrorCode) -> StatusCode {
         ErrorCode::ProtocolIncompatible => StatusCode::UPGRADE_REQUIRED,
         ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+    use tessik_contract::{ActorKind, CommandResult, EVENT_HUB_NAME_SET, EventActor, EventPayload};
+
+    fn test_command(command_id: &str, hub_name: &str) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::SetHubName(HubNameSet {
+                hub_name: hub_name.to_string(),
+            }),
+        }
+    }
+
+    fn test_state(dir: &tempfile::TempDir) -> (AppState, Store) {
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        let state = AppState {
+            boot_hub_name: "Tessik".to_string(),
+            token: "token".to_string(),
+            dev_origin: None,
+            expected_host: "127.0.0.1:0".to_string(),
+            store: store.clone(),
+            publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
+        };
+        (state, store)
+    }
+
+    #[tokio::test]
+    async fn set_hub_name_commits_publishes_and_replays_idempotently() {
+        let dir = tempdir().expect("create tempdir");
+        let (state, store) = test_state(&dir);
+        let mut receiver = state.publisher.subscribe();
+
+        let response = execute_command(&state, test_command("cmd-1", "Studio"))
+            .await
+            .expect("command succeeds");
+        assert_eq!(response.command_id, "cmd-1");
+        assert_eq!(
+            response.result,
+            CommandResult::HubNameSet(HubNameSet {
+                hub_name: "Studio".to_string(),
+            })
+        );
+
+        let event = receiver.try_recv().expect("one committed event published");
+        let snapshot = store.snapshot().expect("snapshot after command");
+        assert_eq!(snapshot.seq, 1);
+        assert_eq!(u64::from(event.seq), snapshot.seq);
+        assert_eq!(event.event_type, EVENT_HUB_NAME_SET);
+        assert_eq!(
+            event.actor,
+            EventActor {
+                kind: ActorKind::Host
+            }
+        );
+        assert_eq!(
+            event.payload,
+            EventPayload::from_hub_name_set(&HubNameSet {
+                hub_name: "Studio".to_string(),
+            })
+        );
+        assert_eq!(
+            snapshot.settings.get("hub_name"),
+            Some(&serde_json::Value::String("Studio".to_string()))
+        );
+        let stored = store
+            .events(&EventsQuery {
+                limit: 10,
+                ..EventsQuery::default()
+            })
+            .expect("read committed event");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].seq, 1);
+        assert_eq!(stored[0].event_type, "hub_name_set");
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        let replay = execute_command(&state, test_command("cmd-1", "Studio"))
+            .await
+            .expect("replay returns stored result");
+        assert_eq!(replay, response);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(store.snapshot().expect("snapshot after replay").seq, 1);
+
+        let conflict = execute_command(&state, test_command("cmd-1", "Other"))
+            .await
+            .expect_err("different payload conflicts");
+        assert_eq!(conflict.0, ErrorCode::Conflict);
+        assert_eq!(
+            conflict.1,
+            "commandId already used with a different payload"
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        let snapshot = store.snapshot().expect("snapshot after conflict");
+        assert_eq!(snapshot.seq, 1);
+        assert_eq!(
+            snapshot.settings.get("hub_name"),
+            Some(&serde_json::Value::String("Studio".to_string()))
+        );
+
+        let empty_id = execute_command(&state, test_command("   ", "Other"))
+            .await
+            .expect_err("blank command id rejected");
+        assert_eq!(empty_id.0, ErrorCode::InvalidCommand);
+        assert_eq!(empty_id.1, "commandId must not be empty");
+        let empty_name = execute_command(&state, test_command("cmd-2", "  "))
+            .await
+            .expect_err("blank hub name rejected");
+        assert_eq!(empty_name.0, ErrorCode::InvalidCommand);
+        assert_eq!(empty_name.1, "hub name must not be empty");
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        let snapshot = store
+            .snapshot()
+            .expect("snapshot after validation failures");
+        assert_eq!(snapshot.seq, 1);
+        assert_eq!(
+            snapshot.settings.get("hub_name"),
+            Some(&serde_json::Value::String("Studio".to_string()))
+        );
     }
 }
