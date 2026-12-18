@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
+  decodeCard,
+  decodeCardAction,
+  decodeCardCreatedEvent,
+  decodeCardEffect,
+  decodeCardRevision,
+  decodeCardSnapshot,
   decodeCommandRequest,
   decodeCommandResponse,
   decodeErrorEnvelope,
@@ -15,6 +21,12 @@ import {
   decodeSubscribeStreamFrame,
   decodeUnsubscribeStreamFrame,
   decodeWelcomeFrame,
+  encodeCard,
+  encodeCardAction,
+  encodeCardCreatedEvent,
+  encodeCardEffect,
+  encodeCardRevision,
+  encodeCardSnapshot,
   encodeCommandRequest,
   encodeCommandResponse,
   encodeErrorEnvelope,
@@ -98,6 +110,78 @@ function defineFixture<T>(
 }
 
 const FIXTURES: readonly FixtureCase[] = [
+  defineFixture(
+    "card.json",
+    "card",
+    decodeCard,
+    encodeCard,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(root, "kind");
+      const action = firstItemAt(root, "actions");
+      addUnknownField(action);
+      addUnknownField(objectAt(action, "effect"));
+    },
+  ),
+  defineFixture(
+    "card_note.json",
+    "card",
+    decodeCard,
+    encodeCard,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "card_revision.json",
+    "card-revision",
+    decodeCardRevision,
+    encodeCardRevision,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "card_action.json",
+    "card-action",
+    decodeCardAction,
+    encodeCardAction,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "effect"));
+    },
+  ),
+  defineFixture(
+    "card_effect.json",
+    "card-effect",
+    decodeCardEffect,
+    encodeCardEffect,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "card_snapshot.json",
+    "card-snapshot",
+    decodeCardSnapshot,
+    encodeCardSnapshot,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(firstItemAt(root, "actions"));
+    },
+  ),
+  defineFixture(
+    "card_created_event.json",
+    "event",
+    decodeCardCreatedEvent,
+    encodeCardCreatedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
   defineFixture(
     "meta.json",
     "meta",
@@ -270,9 +354,16 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 16 fixture files and every contract category", () => {
+  test("cover all 23 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
+      "card.json",
+      "card_action.json",
+      "card_created_event.json",
+      "card_effect.json",
+      "card_note.json",
+      "card_revision.json",
+      "card_snapshot.json",
       "command.json",
       "command_response.json",
       "error.json",
@@ -293,10 +384,17 @@ describe("canonical fixtures", () => {
 
     const categories = FIXTURES.map((fixture) => fixture.category).sort();
     expect(categories).toEqual([
+      "card",
+      "card",
+      "card-action",
+      "card-effect",
+      "card-revision",
+      "card-snapshot",
       "command",
       "command-result",
       "error",
       "error",
+      "event",
       "event",
       "events",
       "meta",

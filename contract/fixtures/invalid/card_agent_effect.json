@@ -1,0 +1,1 @@
+{"actions":[{"default":true,"effect":{"type":"retry_turn"},"id":"retry","label":"Try again"}],"body":"Body","title":"Agent effect"}

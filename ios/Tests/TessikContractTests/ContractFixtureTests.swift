@@ -556,4 +556,281 @@ final class ContractFixtureTests: XCTestCase {
             root["topic"] = topic
         }
     }
+
+    func testCardAuthorRawValues() {
+        let rawValues = ["mind", "drone", "host"]
+        for rawValue in rawValues {
+            let author = CardAuthor(rawValue: rawValue)
+            XCTAssertNotNil(author, "missing CardAuthor raw value: \(rawValue)")
+            XCTAssertEqual(author?.rawValue, rawValue)
+        }
+    }
+
+    func testCardStatusRawValues() {
+        let rawValues = ["open", "answered", "withdrawn"]
+        for rawValue in rawValues {
+            let status = CardStatus(rawValue: rawValue)
+            XCTAssertNotNil(status, "missing CardStatus raw value: \(rawValue)")
+            XCTAssertEqual(status?.rawValue, rawValue)
+        }
+    }
+
+    func testCardEffectWireValues() throws {
+        let cases: [(wire: String, matches: (CardEffect) -> Bool)] = [
+            ("open_provider_settings", { if case .openProviderSettings = $0 { return true }; return false }),
+            ("retry_turn", { if case .retryTurn = $0 { return true }; return false }),
+            ("use_other_provider", { if case .useOtherProvider = $0 { return true }; return false }),
+            ("start_new_session", { if case .startNewSession = $0 { return true }; return false }),
+        ]
+
+        for testCase in cases {
+            let effect = try decodeCardEffect(#"{"type":"\#(testCase.wire)"}"#)
+            XCTAssertTrue(testCase.matches(effect), "wrong CardEffect case for \(testCase.wire)")
+            XCTAssertEqual(
+                try encodeCardEffectJSON(effect),
+                #"{"type":"\#(testCase.wire)"}"# + "\n"
+            )
+        }
+
+        XCTAssertThrowsError(try decodeCardEffect(#"{"type":"future_effect"}"#))
+        XCTAssertThrowsError(try decodeCardEffect("{}"))
+        XCTAssertThrowsError(try decodeCardEffect(#"{"type":1}"#))
+    }
+
+    func testCardFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card.json")
+        let card = try decodeCard(fixtureText)
+
+        XCTAssertEqual(card.id, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(card.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(card.taskId, "0190d8f0-0000-7000-8000-000000000004")
+        XCTAssertNil(card.droneId)
+        XCTAssertEqual(card.sessionId, "0190d8f0-0000-7000-8000-000000000002")
+        XCTAssertEqual(card.author.rawValue, "host")
+        XCTAssertEqual(card.title, "Could not reach DeepSeek")
+        XCTAssertEqual(card.status.rawValue, "open")
+        XCTAssertEqual(card.currentRevisionId, "0190d8f0-0000-7000-8000-000000000102")
+        XCTAssertEqual(card.createdAt, "2026-12-16T16:50:20.617Z")
+        XCTAssertEqual(card.updatedAt, "2026-12-16T16:50:20.617Z")
+        XCTAssertNil(card.readAt)
+        XCTAssertNil(card.answeredAt)
+        XCTAssertNil(card.withdrawnAt)
+        XCTAssertEqual(card.actions.count, 2)
+
+        let effectAction = card.actions[0]
+        XCTAssertEqual(effectAction.id, "action_retry")
+        XCTAssertEqual(effectAction.label, "Try again")
+        XCTAssertNil(effectAction.`default`)
+        XCTAssertEqual(effectAction.danger, false)
+        XCTAssertEqual(effectAction.declines, false)
+        if case .some(.retryTurn) = effectAction.effect {
+        } else {
+            XCTFail("expected retry_turn effect")
+        }
+
+        let replyAction = card.actions[1]
+        XCTAssertEqual(replyAction.id, "action_wait")
+        XCTAssertEqual(replyAction.label, "Keep waiting")
+        XCTAssertEqual(replyAction.`default`, true)
+        XCTAssertNil(replyAction.danger)
+        XCTAssertNil(replyAction.declines)
+        XCTAssertNil(replyAction.effect)
+
+        assertFixtureBytes(try encodeCardJSON(card), equalsFixture: fixtureText)
+    }
+
+    func testCardNoteFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_note.json")
+        let card = try decodeCard(fixtureText)
+
+        XCTAssertEqual(card.id, "0190d8f0-0000-7000-8000-000000000111")
+        XCTAssertEqual(card.author.rawValue, "mind")
+        XCTAssertEqual(card.status.rawValue, "open")
+        XCTAssertEqual(card.title, "Plan ready")
+        XCTAssertEqual(card.readAt, "2026-12-16T16:52:00.000Z")
+        XCTAssertNil(card.answeredAt)
+        XCTAssertNil(card.withdrawnAt)
+        XCTAssertNil(card.droneId)
+        XCTAssertNil(card.sessionId)
+        XCTAssertTrue(card.actions.isEmpty)
+
+        assertFixtureBytes(try encodeCardJSON(card), equalsFixture: fixtureText)
+    }
+
+    func testCardRevisionFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_revision.json")
+        let revision = try decodeCardRevision(fixtureText)
+
+        XCTAssertEqual(revision.revisionId, "0190d8f0-0000-7000-8000-000000000102")
+        XCTAssertEqual(revision.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(revision.body, "<p>Try again when ready.</p>")
+        XCTAssertEqual(
+            revision.sha256,
+            "4a8f86f0736c35aa5f61fb30e6f12374fab3bf969893c539e087f499cfa6962a"
+        )
+        XCTAssertEqual(revision.revisionNumber, 1)
+        XCTAssertEqual(revision.createdAt, "2026-12-16T16:50:20.617Z")
+
+        assertFixtureBytes(try encodeCardRevisionJSON(revision), equalsFixture: fixtureText)
+    }
+
+    func testCardActionFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_action.json")
+        let action = try decodeCardAction(fixtureText)
+
+        XCTAssertEqual(action.id, "action_open_settings")
+        XCTAssertEqual(action.label, "Open Settings")
+        XCTAssertEqual(action.`default`, true)
+        XCTAssertEqual(action.danger, false)
+        XCTAssertEqual(action.declines, false)
+        if case .some(.openProviderSettings) = action.effect {
+        } else {
+            XCTFail("expected open_provider_settings effect")
+        }
+
+        assertFixtureBytes(try encodeCardActionJSON(action), equalsFixture: fixtureText)
+    }
+
+    func testCardEffectFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_effect.json")
+        let effect = try decodeCardEffect(fixtureText)
+
+        if case .retryTurn = effect {
+        } else {
+            XCTFail("expected retry_turn effect")
+        }
+        assertFixtureBytes(try encodeCardEffectJSON(effect), equalsFixture: fixtureText)
+    }
+
+    func testCardSnapshotFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_snapshot.json")
+        let snapshot = try decodeCardSnapshot(fixtureText)
+
+        XCTAssertEqual(snapshot.id, "0190d8f0-0000-7000-8000-000000000121")
+        XCTAssertNil(snapshot.projectId)
+        XCTAssertNil(snapshot.taskId)
+        XCTAssertNil(snapshot.droneId)
+        XCTAssertNil(snapshot.sessionId)
+        XCTAssertEqual(snapshot.author.rawValue, "host")
+        XCTAssertEqual(snapshot.title, "Snapshot card")
+        XCTAssertEqual(snapshot.status.rawValue, "open")
+        XCTAssertEqual(snapshot.currentRevisionId, "0190d8f0-0000-7000-8000-000000000122")
+        XCTAssertEqual(snapshot.actions.count, 1)
+        XCTAssertEqual(snapshot.actions[0].id, "action_acknowledge")
+        XCTAssertEqual(snapshot.actions[0].`default`, true)
+        XCTAssertNil(snapshot.readAt)
+        XCTAssertNil(snapshot.answeredAt)
+        XCTAssertNil(snapshot.withdrawnAt)
+        XCTAssertEqual(snapshot.createdAt, "2026-12-16T16:50:20.617Z")
+        XCTAssertEqual(snapshot.updatedAt, "2026-12-16T16:50:20.617Z")
+
+        assertFixtureBytes(try encodeCardSnapshotJSON(snapshot), equalsFixture: fixtureText)
+    }
+
+    func testCardCreatedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_created_event.json")
+        let event = try decodeCardCreatedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 1)
+        XCTAssertEqual(event.type, "card_created")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:50:20.617Z")
+        XCTAssertEqual(event.refs.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.refs.taskId, "0190d8f0-0000-7000-8000-000000000004")
+        XCTAssertEqual(event.refs.sessionId, "0190d8f0-0000-7000-8000-000000000002")
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.revisionId, "0190d8f0-0000-7000-8000-000000000102")
+        XCTAssertEqual(event.payload.title, "Could not reach DeepSeek")
+        XCTAssertEqual(event.payload.status.rawValue, "open")
+
+        assertFixtureBytes(try encodeCardCreatedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testCardUnknownFieldsIgnored() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "card.json",
+            decode: { try decodeCard($0) },
+            encode: { try encodeCardJSON($0) }
+        ) { root in
+            root["kind"] = "decision"
+            root["body"] = "ignored"
+            root["evidence"] = ["ignored": true]
+            root["futureCardField"] = ["nested": true]
+            var actions = try XCTUnwrap(root["actions"] as? [[String: Any]])
+            var action = try XCTUnwrap(actions.first)
+            action["futureActionField"] = true
+            var effect = try XCTUnwrap(action["effect"] as? [String: Any])
+            effect["futureEffectField"] = "ignored"
+            action["effect"] = effect
+            actions[0] = action
+            root["actions"] = actions
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_note.json",
+            decode: { try decodeCard($0) },
+            encode: { try encodeCardJSON($0) }
+        ) { root in
+            root["futureCardField"] = true
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_revision.json",
+            decode: { try decodeCardRevision($0) },
+            encode: { try encodeCardRevisionJSON($0) }
+        ) { root in
+            root["futureRevisionField"] = [1, 2, 3]
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_action.json",
+            decode: { try decodeCardAction($0) },
+            encode: { try encodeCardActionJSON($0) }
+        ) { root in
+            root["futureActionFlag"] = "ignored"
+            var effect = try XCTUnwrap(root["effect"] as? [String: Any])
+            effect["futureEffectField"] = 1
+            root["effect"] = effect
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_effect.json",
+            decode: { try decodeCardEffect($0) },
+            encode: { try encodeCardEffectJSON($0) }
+        ) { root in
+            root["futureEffectField"] = ["ignored": true]
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_snapshot.json",
+            decode: { try decodeCardSnapshot($0) },
+            encode: { try encodeCardSnapshotJSON($0) }
+        ) { root in
+            root["futureSnapshotField"] = true
+            var actions = try XCTUnwrap(root["actions"] as? [[String: Any]])
+            var action = try XCTUnwrap(actions.first)
+            action["futureActionField"] = "ignored"
+            actions[0] = action
+            root["actions"] = actions
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_created_event.json",
+            decode: { try decodeCardCreatedEvent($0) },
+            encode: { try encodeCardCreatedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = 1
+            var actor = try XCTUnwrap(root["actor"] as? [String: Any])
+            actor["futureActorField"] = "ignored"
+            root["actor"] = actor
+            var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+            refs["futureRefId"] = "ignored"
+            root["refs"] = refs
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+    }
 }
