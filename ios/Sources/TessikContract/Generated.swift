@@ -17,6 +17,41 @@ public typealias EntityId = String
 /// Base64url-encoded key or signature bytes.
 public typealias Base64Url = String
 
+/// Arbitrary JSON object payload carried by an event.
+/// 
+/// Payload schemas are defined by the subsystem specifications; the wire
+/// envelope treats the payload as a flat JSON object.
+public struct EventPayload: Codable {
+	public init() {}
+}
+
+/// Arbitrary JSON object payload carried by an ephemeral stream frame.
+/// 
+/// Stream payload schemas are defined by the subsystem specifications.
+public typealias StreamPayload = EventPayload
+
+/// Stream topic kind discriminator.
+public enum StreamTopicKind: String, Codable {
+	case session
+}
+
+/// Session stream topic wire shape used by generated TypeScript/Swift clients.
+public struct StreamTopicWire: Codable {
+	public let kind: StreamTopicKind
+	public let sessionId: EntityId
+
+	public init(kind: StreamTopicKind, sessionId: EntityId) {
+		self.kind = kind
+		self.sessionId = sessionId
+	}
+}
+
+/// Topic selected by `subscribe_stream`.
+/// 
+/// Serialized as a flat `{kind, ...}` object. The reserved `session` variant
+/// requires a non-empty session entity id.
+public typealias StreamTopic = StreamTopicWire
+
 /// Unauthenticated protocol metadata returned by `GET /api/meta`.
 public struct MetaResponse: Codable {
 	public let hubName: String
@@ -38,6 +73,8 @@ public enum ErrorCode: String, Codable {
 	case conflict
 	case protocolIncompatible = "protocol_incompatible"
 	case rateLimited = "rate_limited"
+	case unsupportedTopic = "unsupported_topic"
+	case subscriptionLimit = "subscription_limit"
 	case `internal`
 }
 
@@ -194,14 +231,6 @@ public struct EventRefs: Codable {
 	}
 }
 
-/// Arbitrary JSON object payload carried by an event.
-/// 
-/// Payload schemas are defined by the subsystem specifications; the wire
-/// envelope treats the payload as a flat JSON object.
-public struct EventPayload: Codable {
-	public init() {}
-}
-
 /// Single authenticated record-stored event.
 public struct Event: Codable {
 	public let seq: Sequence
@@ -227,6 +256,132 @@ public struct EventsResponse: Codable {
 
 	public init(events: [Event]) {
 		self.events = events
+	}
+}
+
+/// Kind discriminator for client-to-Hub WebSocket frames.
+public enum ClientFrameKind: String, Codable {
+	case hello
+	case subscribeStream = "subscribe_stream"
+	case unsubscribeStream = "unsubscribe_stream"
+}
+
+/// Client hello frame sent once after opening `/ws`.
+public struct HelloFrame: Codable {
+	public let afterSeq: Sequence
+	public let kind: ClientFrameKind
+	public let protocolVersion: String
+	public let recordId: EntityId
+
+	public init(afterSeq: Sequence, kind: ClientFrameKind, protocolVersion: String, recordId: EntityId) {
+		self.afterSeq = afterSeq
+		self.kind = kind
+		self.protocolVersion = protocolVersion
+		self.recordId = recordId
+	}
+}
+
+/// Client frame requesting an ephemeral live stream subscription.
+public struct SubscribeStreamFrame: Codable {
+	public let kind: ClientFrameKind
+	public let streamId: EntityId
+	public let topic: StreamTopic
+
+	public init(kind: ClientFrameKind, streamId: EntityId, topic: StreamTopic) {
+		self.kind = kind
+		self.streamId = streamId
+		self.topic = topic
+	}
+}
+
+/// Client frame cancelling an ephemeral live stream subscription.
+public struct UnsubscribeStreamFrame: Codable {
+	public let kind: ClientFrameKind
+	public let streamId: EntityId
+
+	public init(kind: ClientFrameKind, streamId: EntityId) {
+		self.kind = kind
+		self.streamId = streamId
+	}
+}
+
+/// Kind discriminator for Hub-to-client WebSocket frames.
+public enum ServerFrameKind: String, Codable {
+	case welcome
+	case event
+	case error
+	case resyncRequired = "resync_required"
+	case stream
+}
+
+/// Hub welcome frame acknowledging a matching hello frame.
+public struct WelcomeFrame: Codable {
+	public let kind: ServerFrameKind
+	public let protocolVersion: String
+	public let recordId: EntityId
+	public let seq: Sequence
+
+	public init(kind: ServerFrameKind, protocolVersion: String, recordId: EntityId, seq: Sequence) {
+		self.kind = kind
+		self.protocolVersion = protocolVersion
+		self.recordId = recordId
+		self.seq = seq
+	}
+}
+
+/// Hub durable event frame.
+public struct EventFrame: Codable {
+	public let event: Event
+	public let kind: ServerFrameKind
+
+	public init(event: Event, kind: ServerFrameKind) {
+		self.event = event
+		self.kind = kind
+	}
+}
+
+/// Hub non-fatal error frame.
+public struct ErrorFrame: Codable {
+	public let error: ErrorBody
+	public let kind: ServerFrameKind
+
+	public init(error: ErrorBody, kind: ServerFrameKind) {
+		self.error = error
+		self.kind = kind
+	}
+}
+
+/// Reason the Hub requires a snapshot resync.
+public enum ResyncReason: String, Codable {
+	case recordMismatch = "record_mismatch"
+	case invalidCursor = "invalid_cursor"
+	case cursorOutOfRange = "cursor_out_of_range"
+	case gapDetected = "gap_detected"
+}
+
+/// Hub frame requiring the View to refetch a snapshot and reconnect.
+public struct ResyncRequiredFrame: Codable {
+	public let kind: ServerFrameKind
+	public let reason: ResyncReason
+
+	public init(kind: ServerFrameKind, reason: ResyncReason) {
+		self.kind = kind
+		self.reason = reason
+	}
+}
+
+/// Hub ephemeral stream frame.
+public struct StreamFrame: Codable {
+	public let kind: ServerFrameKind
+	public let payload: StreamPayload
+	public let streamId: EntityId
+	public let streamSeq: Sequence
+
+	public init(kind: ServerFrameKind, payload: StreamPayload, streamId: EntityId, streamSeq: Sequence) {
+		self.kind = kind
+		self.payload = payload
+		self.streamId = streamId
+		self.streamSeq = streamSeq
 	}
 }
 

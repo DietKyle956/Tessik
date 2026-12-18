@@ -17,6 +17,41 @@ export type EntityId = string;
 /** Base64url-encoded key or signature bytes. */
 export type Base64Url = string;
 
+/**
+ * Arbitrary JSON object payload carried by an event.
+ * 
+ * Payload schemas are defined by the subsystem specifications; the wire
+ * envelope treats the payload as a flat JSON object.
+ */
+export interface EventPayload {
+}
+
+/**
+ * Arbitrary JSON object payload carried by an ephemeral stream frame.
+ * 
+ * Stream payload schemas are defined by the subsystem specifications.
+ */
+export type StreamPayload = EventPayload;
+
+/** Stream topic kind discriminator. */
+export enum StreamTopicKind {
+	Session = "session",
+}
+
+/** Session stream topic wire shape used by generated TypeScript/Swift clients. */
+export interface StreamTopicWire {
+	kind: StreamTopicKind;
+	sessionId: EntityId;
+}
+
+/**
+ * Topic selected by `subscribe_stream`.
+ * 
+ * Serialized as a flat `{kind, ...}` object. The reserved `session` variant
+ * requires a non-empty session entity id.
+ */
+export type StreamTopic = StreamTopicWire;
+
 /** Unauthenticated protocol metadata returned by `GET /api/meta`. */
 export interface MetaResponse {
 	hubName: string;
@@ -35,6 +70,8 @@ export enum ErrorCode {
 	Conflict = "conflict",
 	ProtocolIncompatible = "protocol_incompatible",
 	RateLimited = "rate_limited",
+	UnsupportedTopic = "unsupported_topic",
+	SubscriptionLimit = "subscription_limit",
 	Internal = "internal",
 }
 
@@ -156,15 +193,6 @@ export interface EventRefs {
 	sessionId?: EntityId;
 }
 
-/**
- * Arbitrary JSON object payload carried by an event.
- * 
- * Payload schemas are defined by the subsystem specifications; the wire
- * envelope treats the payload as a flat JSON object.
- */
-export interface EventPayload {
-}
-
 /** Single authenticated record-stored event. */
 export interface Event {
 	seq: Sequence;
@@ -178,6 +206,85 @@ export interface Event {
 /** Event log page returned by the authenticated events endpoint. */
 export interface EventsResponse {
 	events: Event[];
+}
+
+/** Kind discriminator for client-to-Hub WebSocket frames. */
+export enum ClientFrameKind {
+	Hello = "hello",
+	SubscribeStream = "subscribe_stream",
+	UnsubscribeStream = "unsubscribe_stream",
+}
+
+/** Client hello frame sent once after opening `/ws`. */
+export interface HelloFrame {
+	afterSeq: Sequence;
+	kind: ClientFrameKind;
+	protocolVersion: string;
+	recordId: EntityId;
+}
+
+/** Client frame requesting an ephemeral live stream subscription. */
+export interface SubscribeStreamFrame {
+	kind: ClientFrameKind;
+	streamId: EntityId;
+	topic: StreamTopic;
+}
+
+/** Client frame cancelling an ephemeral live stream subscription. */
+export interface UnsubscribeStreamFrame {
+	kind: ClientFrameKind;
+	streamId: EntityId;
+}
+
+/** Kind discriminator for Hub-to-client WebSocket frames. */
+export enum ServerFrameKind {
+	Welcome = "welcome",
+	Event = "event",
+	Error = "error",
+	ResyncRequired = "resync_required",
+	Stream = "stream",
+}
+
+/** Hub welcome frame acknowledging a matching hello frame. */
+export interface WelcomeFrame {
+	kind: ServerFrameKind;
+	protocolVersion: string;
+	recordId: EntityId;
+	seq: Sequence;
+}
+
+/** Hub durable event frame. */
+export interface EventFrame {
+	event: Event;
+	kind: ServerFrameKind;
+}
+
+/** Hub non-fatal error frame. */
+export interface ErrorFrame {
+	error: ErrorBody;
+	kind: ServerFrameKind;
+}
+
+/** Reason the Hub requires a snapshot resync. */
+export enum ResyncReason {
+	RecordMismatch = "record_mismatch",
+	InvalidCursor = "invalid_cursor",
+	CursorOutOfRange = "cursor_out_of_range",
+	GapDetected = "gap_detected",
+}
+
+/** Hub frame requiring the View to refetch a snapshot and reconnect. */
+export interface ResyncRequiredFrame {
+	kind: ServerFrameKind;
+	reason: ResyncReason;
+}
+
+/** Hub ephemeral stream frame. */
+export interface StreamFrame {
+	kind: ServerFrameKind;
+	payload: StreamPayload;
+	streamId: EntityId;
+	streamSeq: Sequence;
 }
 
 /**

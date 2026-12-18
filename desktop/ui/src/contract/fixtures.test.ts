@@ -1,13 +1,28 @@
 import { describe, expect, test } from "bun:test";
-import { ActorKind, ErrorCode } from "./generated";
+import {
+  ActorKind,
+  ClientFrameKind,
+  ErrorCode,
+  ResyncReason,
+  ServerFrameKind,
+  StreamTopicKind,
+} from "./generated";
 import type {
   CommandRequest,
   CommandResponse,
   ErrorEnvelope,
+  ErrorFrame,
+  EventFrame,
   EventsResponse,
+  HelloFrame,
   HubNameSetEvent,
   MetaResponse,
+  ResyncRequiredFrame,
   Snapshot,
+  StreamFrame,
+  SubscribeStreamFrame,
+  UnsubscribeStreamFrame,
+  WelcomeFrame,
 } from "./generated";
 
 describe("contract fixtures", () => {
@@ -85,11 +100,26 @@ describe("contract fixtures", () => {
       [ErrorCode.Conflict, "conflict"],
       [ErrorCode.ProtocolIncompatible, "protocol_incompatible"],
       [ErrorCode.RateLimited, "rate_limited"],
+      [ErrorCode.UnsupportedTopic, "unsupported_topic"],
+      [ErrorCode.SubscriptionLimit, "subscription_limit"],
       [ErrorCode.Internal, "internal"],
     ];
 
     for (const [code, wire] of wireValues) {
       expect(code).toBe(wire);
+    }
+  });
+
+  test("ResyncReason wire values match the contract", () => {
+    const wireValues: ReadonlyArray<readonly [ResyncReason, string]> = [
+      [ResyncReason.RecordMismatch, "record_mismatch"],
+      [ResyncReason.InvalidCursor, "invalid_cursor"],
+      [ResyncReason.CursorOutOfRange, "cursor_out_of_range"],
+      [ResyncReason.GapDetected, "gap_detected"],
+    ];
+
+    for (const [reason, wire] of wireValues) {
+      expect(reason).toBe(wire);
     }
   });
 
@@ -262,6 +292,237 @@ describe("contract fixtures", () => {
     expect(parsed.refs.cardId).toBeNull();
     expect(parsed.refs.sessionId).toBeNull();
     expect(parsed.payload.hubName).toBe("Studio");
+    expect(JSON.stringify(parsed)).toBe(raw.trimEnd());
+    expect(JSON.stringify(expected)).toBe(raw.trimEnd());
+    expect(raw).toBe(`${JSON.stringify(expected)}\n`);
+  });
+
+  test("ws_hello.json round-trips as HelloFrame", async () => {
+    const raw = await Bun.file(
+      new URL("../../../../contract/fixtures/ws_hello.json", import.meta.url),
+    ).text();
+    const parsed = JSON.parse(raw) as HelloFrame;
+    const expected: HelloFrame = {
+      afterSeq: 1234,
+      kind: ClientFrameKind.Hello,
+      protocolVersion: "1.0.0",
+      recordId: "0190d8f0-0000-7000-8000-000000000000",
+    };
+
+    expect(raw.endsWith("\n")).toBe(true);
+    expect(raw.trimEnd()).not.toContain("\n");
+    expect(parsed).toEqual(expected);
+    expect(parsed.afterSeq).toBe(1234);
+    expect(parsed.kind).toBe("hello");
+    expect(parsed.protocolVersion).toBe("1.0.0");
+    expect(parsed.recordId).toBe("0190d8f0-0000-7000-8000-000000000000");
+    expect(JSON.stringify(parsed)).toBe(raw.trimEnd());
+    expect(JSON.stringify(expected)).toBe(raw.trimEnd());
+    expect(raw).toBe(`${JSON.stringify(expected)}\n`);
+  });
+
+  test("ws_welcome.json round-trips as WelcomeFrame", async () => {
+    const raw = await Bun.file(
+      new URL("../../../../contract/fixtures/ws_welcome.json", import.meta.url),
+    ).text();
+    const parsed = JSON.parse(raw) as WelcomeFrame;
+    const expected: WelcomeFrame = {
+      kind: ServerFrameKind.Welcome,
+      protocolVersion: "1.0.0",
+      recordId: "0190d8f0-0000-7000-8000-000000000000",
+      seq: 1234,
+    };
+
+    expect(raw.endsWith("\n")).toBe(true);
+    expect(raw.trimEnd()).not.toContain("\n");
+    expect(parsed).toEqual(expected);
+    expect(parsed.kind).toBe("welcome");
+    expect(parsed.protocolVersion).toBe("1.0.0");
+    expect(parsed.recordId).toBe("0190d8f0-0000-7000-8000-000000000000");
+    expect(parsed.seq).toBe(1234);
+    expect(JSON.stringify(parsed)).toBe(raw.trimEnd());
+    expect(JSON.stringify(expected)).toBe(raw.trimEnd());
+    expect(raw).toBe(`${JSON.stringify(expected)}\n`);
+  });
+
+  test("ws_event.json round-trips as EventFrame", async () => {
+    const raw = await Bun.file(
+      new URL("../../../../contract/fixtures/ws_event.json", import.meta.url),
+    ).text();
+    const parsed = JSON.parse(raw) as EventFrame;
+    const expected: EventFrame = {
+      event: {
+        actor: { kind: ActorKind.Host },
+        createdAt: "2026-12-16T16:50:20.617Z",
+        payload: {},
+        refs: {
+          cardId: "0190d8f0-0000-7000-8000-000000000006",
+          droneId: "0190d8f0-0000-7000-8000-000000000005",
+          projectId: "0190d8f0-0000-7000-8000-000000000003",
+          sessionId: "0190d8f0-0000-7000-8000-000000000002",
+          taskId: "0190d8f0-0000-7000-8000-000000000004",
+        },
+        seq: 1235,
+        type: "example_event",
+      },
+      kind: ServerFrameKind.Event,
+    };
+
+    expect(raw.endsWith("\n")).toBe(true);
+    expect(raw.trimEnd()).not.toContain("\n");
+    expect(parsed).toEqual(expected);
+    expect(parsed.kind).toBe("event");
+    expect(parsed.event.seq).toBe(1235);
+    expect(parsed.event.type).toBe("example_event");
+    expect(parsed.event.actor.kind).toBe(ActorKind.Host);
+    expect(parsed.event.createdAt).toBe("2026-12-16T16:50:20.617Z");
+    expect(parsed.event.payload).toEqual({});
+    expect(parsed.event.refs.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000006",
+    );
+    expect(parsed.event.refs.droneId).toBe(
+      "0190d8f0-0000-7000-8000-000000000005",
+    );
+    expect(parsed.event.refs.projectId).toBe(
+      "0190d8f0-0000-7000-8000-000000000003",
+    );
+    expect(parsed.event.refs.sessionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000002",
+    );
+    expect(parsed.event.refs.taskId).toBe(
+      "0190d8f0-0000-7000-8000-000000000004",
+    );
+    expect(JSON.stringify(parsed)).toBe(raw.trimEnd());
+    expect(JSON.stringify(expected)).toBe(raw.trimEnd());
+    expect(raw).toBe(`${JSON.stringify(expected)}\n`);
+  });
+
+  test("ws_error.json round-trips as ErrorFrame", async () => {
+    const raw = await Bun.file(
+      new URL("../../../../contract/fixtures/ws_error.json", import.meta.url),
+    ).text();
+    const parsed = JSON.parse(raw) as ErrorFrame;
+    const expected: ErrorFrame = {
+      error: {
+        code: ErrorCode.ProtocolIncompatible,
+        message: "protocol version incompatible",
+        requestId: "0190d8f0-0000-7000-8000-000000000000",
+        retryable: false,
+      },
+      kind: ServerFrameKind.Error,
+    };
+
+    expect(raw.endsWith("\n")).toBe(true);
+    expect(raw.trimEnd()).not.toContain("\n");
+    expect(parsed).toEqual(expected);
+    expect(parsed.kind).toBe("error");
+    expect(parsed.error.code).toBe("protocol_incompatible");
+    expect(parsed.error.message).toBe("protocol version incompatible");
+    expect(parsed.error.requestId).toBe(
+      "0190d8f0-0000-7000-8000-000000000000",
+    );
+    expect(parsed.error.retryable).toBe(false);
+    expect(JSON.stringify(parsed)).toBe(raw.trimEnd());
+    expect(JSON.stringify(expected)).toBe(raw.trimEnd());
+    expect(raw).toBe(`${JSON.stringify(expected)}\n`);
+  });
+
+  test("ws_resync_required.json round-trips as ResyncRequiredFrame", async () => {
+    const raw = await Bun.file(
+      new URL(
+        "../../../../contract/fixtures/ws_resync_required.json",
+        import.meta.url,
+      ),
+    ).text();
+    const parsed = JSON.parse(raw) as ResyncRequiredFrame;
+    const expected: ResyncRequiredFrame = {
+      kind: ServerFrameKind.ResyncRequired,
+      reason: ResyncReason.RecordMismatch,
+    };
+
+    expect(raw.endsWith("\n")).toBe(true);
+    expect(raw.trimEnd()).not.toContain("\n");
+    expect(parsed).toEqual(expected);
+    expect(parsed.kind).toBe("resync_required");
+    expect(parsed.reason).toBe("record_mismatch");
+    expect(JSON.stringify(parsed)).toBe(raw.trimEnd());
+    expect(JSON.stringify(expected)).toBe(raw.trimEnd());
+    expect(raw).toBe(`${JSON.stringify(expected)}\n`);
+  });
+
+  test("ws_subscribe_stream.json round-trips as SubscribeStreamFrame", async () => {
+    const raw = await Bun.file(
+      new URL(
+        "../../../../contract/fixtures/ws_subscribe_stream.json",
+        import.meta.url,
+      ),
+    ).text();
+    const parsed = JSON.parse(raw) as SubscribeStreamFrame;
+    const expected: SubscribeStreamFrame = {
+      kind: ClientFrameKind.SubscribeStream,
+      streamId: "0190d8f0-0000-7000-8000-000000000001",
+      topic: {
+        kind: StreamTopicKind.Session,
+        sessionId: "0190d8f0-0000-7000-8000-000000000002",
+      },
+    };
+
+    expect(raw.endsWith("\n")).toBe(true);
+    expect(raw.trimEnd()).not.toContain("\n");
+    expect(parsed).toEqual(expected);
+    expect(parsed.kind).toBe("subscribe_stream");
+    expect(parsed.streamId).toBe("0190d8f0-0000-7000-8000-000000000001");
+    expect(parsed.topic.kind).toBe("session");
+    expect(parsed.topic.sessionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000002",
+    );
+    expect(JSON.stringify(parsed)).toBe(raw.trimEnd());
+    expect(JSON.stringify(expected)).toBe(raw.trimEnd());
+    expect(raw).toBe(`${JSON.stringify(expected)}\n`);
+  });
+
+  test("ws_unsubscribe_stream.json round-trips as UnsubscribeStreamFrame", async () => {
+    const raw = await Bun.file(
+      new URL(
+        "../../../../contract/fixtures/ws_unsubscribe_stream.json",
+        import.meta.url,
+      ),
+    ).text();
+    const parsed = JSON.parse(raw) as UnsubscribeStreamFrame;
+    const expected: UnsubscribeStreamFrame = {
+      kind: ClientFrameKind.UnsubscribeStream,
+      streamId: "0190d8f0-0000-7000-8000-000000000001",
+    };
+
+    expect(raw.endsWith("\n")).toBe(true);
+    expect(raw.trimEnd()).not.toContain("\n");
+    expect(parsed).toEqual(expected);
+    expect(parsed.kind).toBe("unsubscribe_stream");
+    expect(parsed.streamId).toBe("0190d8f0-0000-7000-8000-000000000001");
+    expect(JSON.stringify(parsed)).toBe(raw.trimEnd());
+    expect(JSON.stringify(expected)).toBe(raw.trimEnd());
+    expect(raw).toBe(`${JSON.stringify(expected)}\n`);
+  });
+
+  test("ws_stream.json round-trips as StreamFrame", async () => {
+    const raw = await Bun.file(
+      new URL("../../../../contract/fixtures/ws_stream.json", import.meta.url),
+    ).text();
+    const parsed = JSON.parse(raw) as StreamFrame;
+    const expected: StreamFrame = {
+      kind: ServerFrameKind.Stream,
+      payload: {},
+      streamId: "0190d8f0-0000-7000-8000-000000000001",
+      streamSeq: 1,
+    };
+
+    expect(raw.endsWith("\n")).toBe(true);
+    expect(raw.trimEnd()).not.toContain("\n");
+    expect(parsed).toEqual(expected);
+    expect(parsed.kind).toBe("stream");
+    expect(parsed.payload).toEqual({});
+    expect(parsed.streamId).toBe("0190d8f0-0000-7000-8000-000000000001");
+    expect(parsed.streamSeq).toBe(1);
     expect(JSON.stringify(parsed)).toBe(raw.trimEnd());
     expect(JSON.stringify(expected)).toBe(raw.trimEnd());
     expect(raw).toBe(`${JSON.stringify(expected)}\n`);

@@ -15,6 +15,18 @@ pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
 pub const DEFAULT_EVENTS_LIMIT: u32 = 100;
 /// Maximum number of events returned by `GET /api/events`.
 pub const MAX_EVENTS_LIMIT: u32 = 500;
+/// Maximum WebSocket inbound or outbound frame size (1 MiB).
+pub const MAX_WS_FRAME_BYTES: usize = 1_048_576;
+/// Maximum number of durable events written in one WebSocket replay batch.
+pub const MAX_REPLAY_BATCH_EVENTS: usize = 256;
+/// Maximum serialized bytes written in one WebSocket replay batch (1 MiB).
+pub const MAX_REPLAY_BATCH_BYTES: usize = 1_048_576;
+/// Maximum concurrent ephemeral stream subscriptions per WebSocket connection.
+pub const MAX_STREAM_SUBSCRIPTIONS: usize = 16;
+/// WebSocket server ping interval in seconds.
+pub const WS_PING_INTERVAL_SECONDS: u64 = 20;
+/// Maximum consecutive missed pongs before the Hub closes a WebSocket.
+pub const MAX_MISSED_PONGS: u32 = 2;
 
 /// Validation failure for an incoming baseline command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,5 +70,27 @@ pub fn validate_hub_name(hub_name: &str) -> Result<(), CommandValidationError> {
         Err(CommandValidationError::EmptyHubName)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_limit_constants_match_documented_values() {
+        assert_eq!(MAX_WS_FRAME_BYTES, 1_048_576);
+        assert_eq!(MAX_REPLAY_BATCH_EVENTS, 256);
+        assert_eq!(MAX_REPLAY_BATCH_BYTES, 1_048_576);
+        assert_eq!(MAX_STREAM_SUBSCRIPTIONS, 16);
+        assert_eq!(WS_PING_INTERVAL_SECONDS, 20);
+        assert_eq!(MAX_MISSED_PONGS, 2);
+    }
+
+    #[test]
+    fn baseline_limit_constants_match_documented_values() {
+        assert_eq!(MAX_HTTP_BODY_BYTES, 1_048_576);
+        assert_eq!(DEFAULT_EVENTS_LIMIT, 100);
+        assert_eq!(MAX_EVENTS_LIMIT, 500);
     }
 }
