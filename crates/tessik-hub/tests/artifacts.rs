@@ -2,9 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use tempfile::TempDir;
-use tessik_core::ARTIFACT_GC_GRACE_MS;
+use tessik_core::{ARTIFACT_GC_GRACE_MS, ArtifactLink};
 use tessik_hub::artifacts::{ArtifactStore, GcReport};
-use tessik_store::{ArtifactLink, EventsQuery, Store};
+use tessik_store::{EventsQuery, Store};
 
 const PAYLOAD: &[u8] = b"tessik artifact payload\n";
 const PAYLOAD_SHA: &str = "5e76f73e510a3b7a8bb815d2c5d3b7c1da603a110c7fd96cfd48b32d6d070524";
@@ -49,7 +49,12 @@ fn put_stores_blob_at_content_addressed_path_with_metadata() {
         .put(PAYLOAD, "text/plain", "report.txt", created_at_ms)
         .expect("put artifact");
 
-    assert!(!artifact.id.is_empty());
+    assert_eq!(artifact.id.len(), 36);
+    assert_eq!(artifact.id.as_bytes()[14], b'7');
+    assert!(matches!(
+        artifact.id.as_bytes()[19],
+        b'8' | b'9' | b'a' | b'b'
+    ));
     assert_eq!(artifact.sha256, PAYLOAD_SHA);
     assert_eq!(artifact.byte_size, PAYLOAD.len() as i64);
     assert_eq!(artifact.media_type, "text/plain");

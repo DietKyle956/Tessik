@@ -18,6 +18,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_ite
 use tessik_contract::{
     ActorKind, CommandResult, EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet,
 };
+use tessik_core::{Artifact, ArtifactLink, NewArtifact, validate_artifact, validate_artifact_link};
 use uuid::Uuid;
 
 /// Meta key holding the stable record identity generated with the database.
@@ -57,36 +58,6 @@ pub struct NewEvent {
     pub created_at_ms: i64,
     pub refs: EventRefs,
     pub payload: EventPayload,
-}
-
-/// Artifact metadata to persist in the record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewArtifact {
-    pub sha256: String,
-    pub byte_size: i64,
-    pub media_type: String,
-    pub original_filename: String,
-    pub created_at_ms: i64,
-}
-
-/// Artifact metadata read back from the record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Artifact {
-    pub id: String,
-    pub sha256: String,
-    pub byte_size: i64,
-    pub media_type: String,
-    pub original_filename: String,
-    pub created_at_ms: i64,
-}
-
-/// Link between an artifact and the record that owns it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArtifactLink {
-    pub artifact_id: String,
-    pub owner_type: String,
-    pub owner_id: String,
-    pub role: String,
 }
 
 /// Event read back from the durable log.
@@ -212,7 +183,6 @@ enum WriterCommand {
         reply: Sender<Result<CommandOutcome, StoreError>>,
     },
     InsertArtifact {
-        id: String,
         artifact: NewArtifact,
         reply: Sender<Result<Artifact, StoreError>>,
     },
@@ -480,16 +450,12 @@ impl Store {
         })
     }
 
-    /// Inserts artifact metadata through the writer thread and returns the
-    /// stored record with its generated id.
+    /// Validates and inserts artifact metadata through the writer thread,
+    /// returning the stored record with its caller-supplied id.
     pub fn insert_artifact(&self, artifact: NewArtifact) -> Result<Artifact, StoreError> {
-        validate_artifact(&artifact)?;
-        let id = Uuid::new_v4().to_string();
-        self.roundtrip_writer(|reply| WriterCommand::InsertArtifact {
-            id,
-            artifact,
-            reply,
-        })
+        validate_artifact(&artifact)
+            .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
+        self.roundtrip_writer(|reply| WriterCommand::InsertArtifact { artifact, reply })
     }
 
     /// Reads one artifact by id through the read-only pool.
@@ -524,7 +490,8 @@ impl Store {
 
     /// Links an artifact to an owning record through the writer thread.
     pub fn link_artifact(&self, link: ArtifactLink) -> Result<(), StoreError> {
-        validate_artifact_link(&link)?;
+        validate_artifact_link(&link)
+            .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
         self.roundtrip_writer(|reply| WriterCommand::LinkArtifact { link, reply })
     }
 
@@ -931,12 +898,8 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
                     created_at_ms,
                 ));
             }
-            Ok(WriterCommand::InsertArtifact {
-                id,
-                artifact,
-                reply,
-            }) => {
-                let _ = reply.send(insert_artifact(&mut conn, &id, artifact));
+            Ok(WriterCommand::InsertArtifact { artifact, reply }) => {
+                let _ = reply.send(insert_artifact(&mut conn, artifact));
             }
             Ok(WriterCommand::LinkArtifact { link, reply }) => {
                 let _ = reply.send(link_artifact(&mut conn, link));
@@ -955,40 +918,6 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
     if let Some((reply, result)) = close_reply {
         let _ = reply.send(result);
     }
-}
-
-fn validate_artifact(artifact: &NewArtifact) -> Result<(), StoreError> {
-    let valid_sha256 = artifact.sha256.len() == 64
-        && artifact
-            .sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    if !valid_sha256 {
-        return Err(StoreError::InvalidInput(
-            "artifact sha256 must be 64 lowercase hex characters".to_string(),
-        ));
-    }
-    if artifact.byte_size < 0 {
-        return Err(StoreError::InvalidInput(
-            "artifact byte size must not be negative".to_string(),
-        ));
-    }
-    if artifact.media_type.is_empty() {
-        return Err(StoreError::InvalidInput(
-            "artifact media type must not be empty".to_string(),
-        ));
-    }
-    if artifact.original_filename.is_empty() {
-        return Err(StoreError::InvalidInput(
-            "artifact original filename must not be empty".to_string(),
-        ));
-    }
-    if artifact.created_at_ms < 0 {
-        return Err(StoreError::InvalidInput(
-            "artifact timestamp must not be negative".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn artifact_write_error(error: rusqlite::Error) -> StoreError {
@@ -1013,16 +942,12 @@ fn artifact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Artifact> {
     })
 }
 
-fn insert_artifact(
-    conn: &mut Connection,
-    id: &str,
-    artifact: NewArtifact,
-) -> Result<Artifact, StoreError> {
+fn insert_artifact(conn: &mut Connection, artifact: NewArtifact) -> Result<Artifact, StoreError> {
     conn.execute(
         "INSERT INTO artifacts (id, sha256, byte_size, media_type, original_filename, created_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
-            id,
+            artifact.id,
             artifact.sha256,
             artifact.byte_size,
             artifact.media_type,
@@ -1032,37 +957,13 @@ fn insert_artifact(
     )
     .map_err(artifact_write_error)?;
     Ok(Artifact {
-        id: id.to_string(),
+        id: artifact.id,
         sha256: artifact.sha256,
         byte_size: artifact.byte_size,
         media_type: artifact.media_type,
         original_filename: artifact.original_filename,
         created_at_ms: artifact.created_at_ms,
     })
-}
-
-fn validate_artifact_link(link: &ArtifactLink) -> Result<(), StoreError> {
-    if link.artifact_id.is_empty() {
-        return Err(StoreError::InvalidInput(
-            "artifact link id must not be empty".to_string(),
-        ));
-    }
-    if link.owner_type.is_empty() {
-        return Err(StoreError::InvalidInput(
-            "artifact link owner type must not be empty".to_string(),
-        ));
-    }
-    if link.owner_id.is_empty() {
-        return Err(StoreError::InvalidInput(
-            "artifact link owner id must not be empty".to_string(),
-        ));
-    }
-    if link.role.is_empty() {
-        return Err(StoreError::InvalidInput(
-            "artifact link role must not be empty".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn link_artifact(conn: &mut Connection, link: ArtifactLink) -> Result<(), StoreError> {

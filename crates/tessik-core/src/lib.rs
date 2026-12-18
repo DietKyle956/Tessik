@@ -7,7 +7,12 @@
 //! executes validated commands and queries; `tessik-hub` owns transport and
 //! process concerns (ADR 0001, 0002, 0004, 0005, 0007, 0008, 0012).
 //!
-//! Reserved for later specs; this crate intentionally defines no behavior yet.
+mod artifact;
+
+pub use artifact::{
+    Artifact, ArtifactLink, ArtifactValidationError, NewArtifact, new_artifact_id,
+    validate_artifact, validate_artifact_link,
+};
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576;

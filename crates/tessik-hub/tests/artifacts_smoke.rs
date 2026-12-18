@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tempfile::TempDir;
-use tessik_core::ARTIFACT_GC_GRACE_MS;
+use tessik_core::{ARTIFACT_GC_GRACE_MS, ArtifactLink};
 use tessik_hub::artifacts::ArtifactStore;
-use tessik_store::{ArtifactLink, Store};
+use tessik_store::Store;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);

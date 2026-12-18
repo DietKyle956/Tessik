@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
-use tessik_core::ARTIFACT_GC_GRACE_MS;
-use tessik_store::{Artifact, NewArtifact, Store, StoreError};
+use tessik_core::{
+    ARTIFACT_GC_GRACE_MS, Artifact, NewArtifact, new_artifact_id, validate_artifact,
+};
+use tessik_store::{Store, StoreError};
 
 use crate::error::HubError;
 use crate::home;
@@ -64,37 +66,25 @@ impl ArtifactStore {
         original_filename: &str,
         created_at_ms: i64,
     ) -> Result<Artifact, HubError> {
-        if media_type.is_empty() {
-            return Err(HubError::ArtifactInvalid(
-                "artifact media type must not be empty",
-            ));
-        }
-        if original_filename.is_empty() {
-            return Err(HubError::ArtifactInvalid(
-                "artifact original filename must not be empty",
-            ));
-        }
-        if created_at_ms < 0 {
-            return Err(HubError::ArtifactInvalid(
-                "artifact timestamp must not be negative",
-            ));
-        }
         let sha256 = sha256_hex(bytes);
         let byte_size = i64::try_from(bytes.len())
             .map_err(|_| HubError::ArtifactInvalid("artifact is too large"))?;
+        let artifact = NewArtifact {
+            id: new_artifact_id(),
+            sha256: sha256.clone(),
+            byte_size,
+            media_type: media_type.to_string(),
+            original_filename: original_filename.to_string(),
+            created_at_ms,
+        };
+        validate_artifact(&artifact).map_err(|error| HubError::ArtifactInvalid(error.message()))?;
         self.ensure_prefix_dir(&sha256)?;
         if let Some(existing) = self.artifact_by_sha256(&sha256)? {
             self.ensure_existing_blob(&sha256, bytes)?;
             return Ok(existing);
         }
         let install = self.install_blob(&sha256, bytes)?;
-        match self.store.insert_artifact(NewArtifact {
-            sha256: sha256.clone(),
-            byte_size,
-            media_type: media_type.to_string(),
-            original_filename: original_filename.to_string(),
-            created_at_ms,
-        }) {
+        match self.store.insert_artifact(artifact) {
             Ok(artifact) => Ok(artifact),
             Err(StoreError::Conflict) => self.artifact_by_sha256(&sha256)?.ok_or(HubError::Store(
                 "artifact metadata conflict without existing artifact".to_string(),
@@ -177,6 +167,11 @@ impl ArtifactStore {
                 continue;
             }
             report.removed_metadata += 1;
+            // A concurrent identical put may re-create metadata for the same
+            // digest after deletion; retain its blob in that case.
+            if self.artifact_by_sha256(&artifact.sha256)?.is_some() {
+                continue;
+            }
             let path = self.blob_path(&artifact.sha256);
             if home::file_exists_check(&path).map_err(map_home_error)? {
                 remove_file_if_present(&path, "removing artifact blob", || {

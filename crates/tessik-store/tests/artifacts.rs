@@ -1,5 +1,6 @@
 use tempfile::tempdir;
-use tessik_store::{ArtifactLink, NewArtifact, Store, StoreError};
+use tessik_core::{ArtifactLink, NewArtifact};
+use tessik_store::{Store, StoreError};
 
 fn sha256(ch: char) -> String {
     std::iter::repeat_n(ch, 64).collect()
@@ -7,6 +8,7 @@ fn sha256(ch: char) -> String {
 
 fn new_artifact(sha256: &str, created_at_ms: i64) -> NewArtifact {
     NewArtifact {
+        id: format!("artifact-{}", &sha256[..8]),
         sha256: sha256.to_string(),
         byte_size: 42,
         media_type: "image/png".to_string(),
@@ -25,7 +27,7 @@ fn insert_and_read_artifact_roundtrip_with_conflicts_and_validation() {
     let stored = store
         .insert_artifact(input.clone())
         .expect("insert artifact");
-    assert!(!stored.id.is_empty());
+    assert_eq!(stored.id, input.id);
     assert_eq!(stored.sha256, input.sha256);
     assert_eq!(stored.byte_size, 42);
     assert_eq!(stored.media_type, "image/png");
@@ -80,6 +82,10 @@ fn insert_and_read_artifact_roundtrip_with_conflicts_and_validation() {
     );
 
     for invalid in [
+        NewArtifact {
+            id: String::new(),
+            ..new_artifact(&valid_sha, 100)
+        },
         NewArtifact {
             sha256: "a".repeat(63),
             ..new_artifact(&valid_sha, 100)

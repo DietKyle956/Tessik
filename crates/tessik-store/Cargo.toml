@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 tessik-contract = { path = "../tessik-contract" }
+tessik-core = { path = "../tessik-core" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
