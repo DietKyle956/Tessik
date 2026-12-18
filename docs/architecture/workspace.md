@@ -227,6 +227,18 @@ in order:
   equal to `tauri://localhost`, `http://tauri.localhost`, or the configured
   `dev_origin`. Any other or multiple `Origin` headers return `403` with code
   `forbidden` and message `"invalid origin"`.
+- Protocol version: HTTP requests may carry at most one
+  `X-Tessik-Protocol-Version` header (`PROTOCOL_VERSION_HEADER` in
+  `tessik-contract`). An absent header is accepted for backward compatibility;
+  a present header must be strict `major.minor.patch` with the same major as
+  the Hub's `PROTOCOL_VERSION`, so additive same-major values such as `1.9.9`
+  are accepted alongside `1.0.0`. A differing major, malformed value, or
+  duplicate header returns `426` with code `protocol_incompatible` and message
+  `"protocol version incompatible; Hub protocol version is <PROTOCOL_VERSION>"`
+  (for example
+  `"protocol version incompatible; Hub protocol version is 1.0.0"`). The check
+  runs after `Host` and `Origin` and before authentication, and is skipped for
+  the `/ws` upgrade, whose `hello` frame negotiates the version.
 - Authentication: `GET /api/meta` is unauthenticated; every other path
   requires exactly one `Authorization: Bearer <token>` header compared in
   constant time. Missing, malformed, wrong, or duplicate bearer headers return

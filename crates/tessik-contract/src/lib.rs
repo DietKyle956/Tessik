@@ -39,6 +39,9 @@ where
 /// Current protocol version as `major.minor.patch`.
 pub const PROTOCOL_VERSION: &str = "1.0.0";
 
+/// HTTP request header carrying the client's `major.minor.patch` protocol version.
+pub const PROTOCOL_VERSION_HEADER: &str = "X-Tessik-Protocol-Version";
+
 /// WebSocket close code for a protocol major version mismatch.
 pub const WS_CLOSE_PROTOCOL_INCOMPATIBLE: u16 = 4400;
 

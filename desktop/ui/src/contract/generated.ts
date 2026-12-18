@@ -341,3 +341,1164 @@ export interface HubNameSetEvent {
 	payload: HubNameSet;
 }
 
+
+// MARK: - Generated runtime decoders, encoders, and tag dispatch
+
+export class ContractDecodeError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ContractDecodeError";
+	}
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function parseJsonInput(input: unknown): unknown {
+	if (typeof input === "string") {
+		try {
+			return JSON.parse(input);
+		} catch (error) {
+			throw new ContractDecodeError(`invalid JSON: ${errorMessage(error)}`);
+		}
+	}
+	return input;
+}
+
+function expectRecord(value: unknown, path: string): Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		throw new ContractDecodeError(`${path}: expected object`);
+	}
+	return value as Record<string, unknown>;
+}
+
+function expectArray(value: unknown, path: string): unknown[] {
+	if (!Array.isArray(value)) {
+		throw new ContractDecodeError(`${path}: expected array`);
+	}
+	return value;
+}
+
+function expectString(value: unknown, path: string): string {
+	if (typeof value !== "string") {
+		throw new ContractDecodeError(`${path}: expected string`);
+	}
+	return value;
+}
+
+function expectBoolean(value: unknown, path: string): boolean {
+	if (typeof value !== "boolean") {
+		throw new ContractDecodeError(`${path}: expected boolean`);
+	}
+	return value;
+}
+
+function expectNumber(value: unknown, path: string): number {
+	if (typeof value !== "number" || !Number.isFinite(value)) {
+		throw new ContractDecodeError(`${path}: expected number`);
+	}
+	return value;
+}
+
+function expectU53(value: unknown, path: string): number {
+	if (
+		typeof value !== "number" ||
+		!Number.isInteger(value) ||
+		value < 0 ||
+		value > Number.MAX_SAFE_INTEGER
+	) {
+		throw new ContractDecodeError(`${path}: expected unsigned 53-bit integer`);
+	}
+	return value;
+}
+
+function expectNull(value: unknown, path: string): null {
+	if (value !== null) {
+		throw new ContractDecodeError(`${path}: expected null`);
+	}
+	return null;
+}
+
+function fieldPath(path: string, field: string): string {
+	return path + "." + field;
+}
+
+function indexPath(path: string, index: number): string {
+	return path + "[" + String(index) + "]";
+}
+
+function canonicalize(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map(canonicalize);
+	}
+	if (typeof value === "object" && value !== null) {
+		const record = value as Record<string, unknown>;
+		const result: Record<string, unknown> = {};
+		for (const key of Object.keys(record).sort()) {
+			const item = record[key];
+			if (item !== undefined) {
+				result[key] = canonicalize(item);
+			}
+		}
+		return result;
+	}
+	return value;
+}
+
+function canonicalJson(value: unknown): string {
+	const encoded = JSON.stringify(canonicalize(value));
+	if (encoded === undefined) {
+		throw new ContractDecodeError("cannot encode undefined");
+	}
+	return encoded;
+}
+
+const ACTOR_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["host", "mind", "drone"]);
+
+function decodeActorKindValue(input: unknown, path: string): ActorKind {
+	const value = expectString(input, path);
+	if (!ACTOR_KIND_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ActorKind value ${JSON.stringify(value)}`);
+	}
+	return value as ActorKind;
+}
+
+export function decodeActorKind(input: unknown): ActorKind {
+	return decodeActorKindValue(parseJsonInput(input), "ActorKind");
+}
+
+export function encodeActorKind(value: ActorKind): string {
+	return canonicalJson(decodeActorKindValue(value, "ActorKind")) + "\n";
+}
+
+const CLIENT_FRAME_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["hello", "subscribe_stream", "unsubscribe_stream"]);
+
+function decodeClientFrameKindValue(input: unknown, path: string): ClientFrameKind {
+	const value = expectString(input, path);
+	if (!CLIENT_FRAME_KIND_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ClientFrameKind value ${JSON.stringify(value)}`);
+	}
+	return value as ClientFrameKind;
+}
+
+export function decodeClientFrameKind(input: unknown): ClientFrameKind {
+	return decodeClientFrameKindValue(parseJsonInput(input), "ClientFrameKind");
+}
+
+export function encodeClientFrameKind(value: ClientFrameKind): string {
+	return canonicalJson(decodeClientFrameKindValue(value, "ClientFrameKind")) + "\n";
+}
+
+const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "internal"]);
+
+function decodeErrorCodeValue(input: unknown, path: string): ErrorCode {
+	const value = expectString(input, path);
+	if (!ERROR_CODE_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ErrorCode value ${JSON.stringify(value)}`);
+	}
+	return value as ErrorCode;
+}
+
+export function decodeErrorCode(input: unknown): ErrorCode {
+	return decodeErrorCodeValue(parseJsonInput(input), "ErrorCode");
+}
+
+export function encodeErrorCode(value: ErrorCode): string {
+	return canonicalJson(decodeErrorCodeValue(value, "ErrorCode")) + "\n";
+}
+
+const RESYNC_REASON_WIRE_VALUES: ReadonlySet<string> = new Set(["record_mismatch", "invalid_cursor", "cursor_out_of_range", "gap_detected"]);
+
+function decodeResyncReasonValue(input: unknown, path: string): ResyncReason {
+	const value = expectString(input, path);
+	if (!RESYNC_REASON_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ResyncReason value ${JSON.stringify(value)}`);
+	}
+	return value as ResyncReason;
+}
+
+export function decodeResyncReason(input: unknown): ResyncReason {
+	return decodeResyncReasonValue(parseJsonInput(input), "ResyncReason");
+}
+
+export function encodeResyncReason(value: ResyncReason): string {
+	return canonicalJson(decodeResyncReasonValue(value, "ResyncReason")) + "\n";
+}
+
+const SERVER_FRAME_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["welcome", "event", "error", "resync_required", "stream"]);
+
+function decodeServerFrameKindValue(input: unknown, path: string): ServerFrameKind {
+	const value = expectString(input, path);
+	if (!SERVER_FRAME_KIND_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ServerFrameKind value ${JSON.stringify(value)}`);
+	}
+	return value as ServerFrameKind;
+}
+
+export function decodeServerFrameKind(input: unknown): ServerFrameKind {
+	return decodeServerFrameKindValue(parseJsonInput(input), "ServerFrameKind");
+}
+
+export function encodeServerFrameKind(value: ServerFrameKind): string {
+	return canonicalJson(decodeServerFrameKindValue(value, "ServerFrameKind")) + "\n";
+}
+
+const STREAM_TOPIC_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["session"]);
+
+function decodeStreamTopicKindValue(input: unknown, path: string): StreamTopicKind {
+	const value = expectString(input, path);
+	if (!STREAM_TOPIC_KIND_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown StreamTopicKind value ${JSON.stringify(value)}`);
+	}
+	return value as StreamTopicKind;
+}
+
+export function decodeStreamTopicKind(input: unknown): StreamTopicKind {
+	return decodeStreamTopicKindValue(parseJsonInput(input), "StreamTopicKind");
+}
+
+export function encodeStreamTopicKind(value: StreamTopicKind): string {
+	return canonicalJson(decodeStreamTopicKindValue(value, "StreamTopicKind")) + "\n";
+}
+
+export function decodeBase64Url(input: unknown): Base64Url {
+	const value = parseJsonInput(input);
+	return expectString(value, "Base64Url");
+}
+
+export function encodeBase64Url(value: Base64Url): string {
+	return canonicalJson(decodeBase64Url(value)) + "\n";
+}
+
+export function decodeEntityId(input: unknown): EntityId {
+	const value = parseJsonInput(input);
+	return expectString(value, "EntityId");
+}
+
+export function encodeEntityId(value: EntityId): string {
+	return canonicalJson(decodeEntityId(value)) + "\n";
+}
+
+export function decodeSequence(input: unknown): Sequence {
+	const value = parseJsonInput(input);
+	return expectU53(value, "Sequence");
+}
+
+export function encodeSequence(value: Sequence): string {
+	return canonicalJson(decodeSequence(value)) + "\n";
+}
+
+export function decodeStreamPayload(input: unknown): StreamPayload {
+	const value = parseJsonInput(input);
+	return decodeEventPayloadValue(value, "StreamPayload");
+}
+
+export function encodeStreamPayload(value: StreamPayload): string {
+	return canonicalJson(decodeStreamPayload(value)) + "\n";
+}
+
+export function decodeStreamTopic(input: unknown): StreamTopic {
+	const value = parseJsonInput(input);
+	return decodeStreamTopicWireValue(value, "StreamTopic");
+}
+
+export function encodeStreamTopic(value: StreamTopic): string {
+	return canonicalJson(decodeStreamTopic(value)) + "\n";
+}
+
+export function decodeTimestamp(input: unknown): Timestamp {
+	const value = parseJsonInput(input);
+	return expectString(value, "Timestamp");
+}
+
+export function encodeTimestamp(value: Timestamp): string {
+	return canonicalJson(decodeTimestamp(value)) + "\n";
+}
+
+export function decodeCardSnapshot(input: unknown): CardSnapshot {
+	return decodeCardSnapshotValue(parseJsonInput(input), "CardSnapshot");
+}
+
+export function encodeCardSnapshot(value: CardSnapshot): string {
+	return canonicalJson(decodeCardSnapshotValue(value, "CardSnapshot")) + "\n";
+}
+
+function decodeCardSnapshotValue(input: unknown, path: string): CardSnapshot {
+	const value = expectRecord(input, path);
+	return {} as unknown as CardSnapshot;
+}
+
+export function decodeCommandRequest(input: unknown): CommandRequest {
+	return decodeCommandRequestValue(parseJsonInput(input), "CommandRequest");
+}
+
+export function encodeCommandRequest(value: CommandRequest): string {
+	return canonicalJson(decodeCommandRequestValue(value, "CommandRequest")) + "\n";
+}
+
+function decodeCommandRequestValue(input: unknown, path: string): CommandRequest {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["commandId"];
+	result["commandId"] = expectString(raw0, fieldPath(path, "commandId"));
+	const raw1 = value["command"];
+	result["command"] = decodeCommandValue(raw1, fieldPath(path, "command"));
+	return result as unknown as CommandRequest;
+}
+
+export function decodeCommandResponse(input: unknown): CommandResponse {
+	return decodeCommandResponseValue(parseJsonInput(input), "CommandResponse");
+}
+
+export function encodeCommandResponse(value: CommandResponse): string {
+	return canonicalJson(decodeCommandResponseValue(value, "CommandResponse")) + "\n";
+}
+
+function decodeCommandResponseValue(input: unknown, path: string): CommandResponse {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["commandId"];
+	result["commandId"] = expectString(raw0, fieldPath(path, "commandId"));
+	const raw1 = value["result"];
+	result["result"] = decodeCommandResultValue(raw1, fieldPath(path, "result"));
+	return result as unknown as CommandResponse;
+}
+
+export function decodeDeviceSnapshot(input: unknown): DeviceSnapshot {
+	return decodeDeviceSnapshotValue(parseJsonInput(input), "DeviceSnapshot");
+}
+
+export function encodeDeviceSnapshot(value: DeviceSnapshot): string {
+	return canonicalJson(decodeDeviceSnapshotValue(value, "DeviceSnapshot")) + "\n";
+}
+
+function decodeDeviceSnapshotValue(input: unknown, path: string): DeviceSnapshot {
+	const value = expectRecord(input, path);
+	return {} as unknown as DeviceSnapshot;
+}
+
+export function decodeDroneSnapshot(input: unknown): DroneSnapshot {
+	return decodeDroneSnapshotValue(parseJsonInput(input), "DroneSnapshot");
+}
+
+export function encodeDroneSnapshot(value: DroneSnapshot): string {
+	return canonicalJson(decodeDroneSnapshotValue(value, "DroneSnapshot")) + "\n";
+}
+
+function decodeDroneSnapshotValue(input: unknown, path: string): DroneSnapshot {
+	const value = expectRecord(input, path);
+	return {} as unknown as DroneSnapshot;
+}
+
+export function decodeErrorBody(input: unknown): ErrorBody {
+	return decodeErrorBodyValue(parseJsonInput(input), "ErrorBody");
+}
+
+export function encodeErrorBody(value: ErrorBody): string {
+	return canonicalJson(decodeErrorBodyValue(value, "ErrorBody")) + "\n";
+}
+
+function decodeErrorBodyValue(input: unknown, path: string): ErrorBody {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["code"];
+	result["code"] = decodeErrorCodeValue(raw0, fieldPath(path, "code"));
+	const raw1 = value["message"];
+	result["message"] = expectString(raw1, fieldPath(path, "message"));
+	const raw2 = value["requestId"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["requestId"] = expectString(raw2, fieldPath(path, "requestId"));
+	}
+	const raw3 = value["retryable"];
+	result["retryable"] = expectBoolean(raw3, fieldPath(path, "retryable"));
+	return result as unknown as ErrorBody;
+}
+
+export function decodeErrorEnvelope(input: unknown): ErrorEnvelope {
+	return decodeErrorEnvelopeValue(parseJsonInput(input), "ErrorEnvelope");
+}
+
+export function encodeErrorEnvelope(value: ErrorEnvelope): string {
+	return canonicalJson(decodeErrorEnvelopeValue(value, "ErrorEnvelope")) + "\n";
+}
+
+function decodeErrorEnvelopeValue(input: unknown, path: string): ErrorEnvelope {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["error"];
+	result["error"] = decodeErrorBodyValue(raw0, fieldPath(path, "error"));
+	return result as unknown as ErrorEnvelope;
+}
+
+export function decodeErrorFrame(input: unknown): ErrorFrame {
+	return decodeErrorFrameValue(parseJsonInput(input), "ErrorFrame");
+}
+
+export function encodeErrorFrame(value: ErrorFrame): string {
+	return canonicalJson(decodeErrorFrameValue(value, "ErrorFrame")) + "\n";
+}
+
+function decodeErrorFrameValue(input: unknown, path: string): ErrorFrame {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["error"];
+	result["error"] = decodeErrorBodyValue(raw0, fieldPath(path, "error"));
+	const raw1 = value["kind"];
+	result["kind"] = decodeServerFrameKindValue(raw1, fieldPath(path, "kind"));
+	return result as unknown as ErrorFrame;
+}
+
+export function decodeEvent(input: unknown): Event {
+	return decodeEventValue(parseJsonInput(input), "Event");
+}
+
+export function encodeEvent(value: Event): string {
+	return canonicalJson(decodeEventValue(value, "Event")) + "\n";
+}
+
+function decodeEventValue(input: unknown, path: string): Event {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeEventPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as Event;
+}
+
+export function decodeEventActor(input: unknown): EventActor {
+	return decodeEventActorValue(parseJsonInput(input), "EventActor");
+}
+
+export function encodeEventActor(value: EventActor): string {
+	return canonicalJson(decodeEventActorValue(value, "EventActor")) + "\n";
+}
+
+function decodeEventActorValue(input: unknown, path: string): EventActor {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["kind"];
+	result["kind"] = decodeActorKindValue(raw0, fieldPath(path, "kind"));
+	return result as unknown as EventActor;
+}
+
+export function decodeEventFrame(input: unknown): EventFrame {
+	return decodeEventFrameValue(parseJsonInput(input), "EventFrame");
+}
+
+export function encodeEventFrame(value: EventFrame): string {
+	return canonicalJson(decodeEventFrameValue(value, "EventFrame")) + "\n";
+}
+
+function decodeEventFrameValue(input: unknown, path: string): EventFrame {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["event"];
+	result["event"] = decodeEventValue(raw0, fieldPath(path, "event"));
+	const raw1 = value["kind"];
+	result["kind"] = decodeServerFrameKindValue(raw1, fieldPath(path, "kind"));
+	return result as unknown as EventFrame;
+}
+
+export function decodeEventPayload(input: unknown): EventPayload {
+	return decodeEventPayloadValue(parseJsonInput(input), "EventPayload");
+}
+
+export function encodeEventPayload(value: EventPayload): string {
+	return canonicalJson(decodeEventPayloadValue(value, "EventPayload")) + "\n";
+}
+
+function decodeEventPayloadValue(input: unknown, path: string): EventPayload {
+	const value = expectRecord(input, path);
+	return {} as unknown as EventPayload;
+}
+
+export function decodeEventRefs(input: unknown): EventRefs {
+	return decodeEventRefsValue(parseJsonInput(input), "EventRefs");
+}
+
+export function encodeEventRefs(value: EventRefs): string {
+	return canonicalJson(decodeEventRefsValue(value, "EventRefs")) + "\n";
+}
+
+function decodeEventRefsValue(input: unknown, path: string): EventRefs {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projectId"];
+	result["projectId"] = raw0 === undefined || raw0 === null ? null : expectString(raw0, fieldPath(path, "projectId"));
+	const raw1 = value["taskId"];
+	result["taskId"] = raw1 === undefined || raw1 === null ? null : expectString(raw1, fieldPath(path, "taskId"));
+	const raw2 = value["droneId"];
+	result["droneId"] = raw2 === undefined || raw2 === null ? null : expectString(raw2, fieldPath(path, "droneId"));
+	const raw3 = value["cardId"];
+	result["cardId"] = raw3 === undefined || raw3 === null ? null : expectString(raw3, fieldPath(path, "cardId"));
+	const raw4 = value["sessionId"];
+	result["sessionId"] = raw4 === undefined || raw4 === null ? null : expectString(raw4, fieldPath(path, "sessionId"));
+	return result as unknown as EventRefs;
+}
+
+export function decodeEventsResponse(input: unknown): EventsResponse {
+	return decodeEventsResponseValue(parseJsonInput(input), "EventsResponse");
+}
+
+export function encodeEventsResponse(value: EventsResponse): string {
+	return canonicalJson(decodeEventsResponseValue(value, "EventsResponse")) + "\n";
+}
+
+function decodeEventsResponseValue(input: unknown, path: string): EventsResponse {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["events"];
+	result["events"] = expectArray(raw0, fieldPath(path, "events")).map((item, index) => decodeEventValue(item, indexPath(fieldPath(path, "events"), index)));
+	return result as unknown as EventsResponse;
+}
+
+export function decodeHelloFrame(input: unknown): HelloFrame {
+	return decodeHelloFrameValue(parseJsonInput(input), "HelloFrame");
+}
+
+export function encodeHelloFrame(value: HelloFrame): string {
+	return canonicalJson(decodeHelloFrameValue(value, "HelloFrame")) + "\n";
+}
+
+function decodeHelloFrameValue(input: unknown, path: string): HelloFrame {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["afterSeq"];
+	result["afterSeq"] = expectU53(raw0, fieldPath(path, "afterSeq"));
+	const raw1 = value["kind"];
+	result["kind"] = decodeClientFrameKindValue(raw1, fieldPath(path, "kind"));
+	const raw2 = value["protocolVersion"];
+	result["protocolVersion"] = expectString(raw2, fieldPath(path, "protocolVersion"));
+	const raw3 = value["recordId"];
+	result["recordId"] = expectString(raw3, fieldPath(path, "recordId"));
+	return result as unknown as HelloFrame;
+}
+
+export function decodeHubNameSet(input: unknown): HubNameSet {
+	return decodeHubNameSetValue(parseJsonInput(input), "HubNameSet");
+}
+
+export function encodeHubNameSet(value: HubNameSet): string {
+	return canonicalJson(decodeHubNameSetValue(value, "HubNameSet")) + "\n";
+}
+
+function decodeHubNameSetValue(input: unknown, path: string): HubNameSet {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["hubName"];
+	result["hubName"] = expectString(raw0, fieldPath(path, "hubName"));
+	return result as unknown as HubNameSet;
+}
+
+export function decodeHubNameSetEvent(input: unknown): HubNameSetEvent {
+	return decodeHubNameSetEventValue(parseJsonInput(input), "HubNameSetEvent");
+}
+
+export function encodeHubNameSetEvent(value: HubNameSetEvent): string {
+	return canonicalJson(decodeHubNameSetEventValue(value, "HubNameSetEvent")) + "\n";
+}
+
+function decodeHubNameSetEventValue(input: unknown, path: string): HubNameSetEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeHubNameSetValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as HubNameSetEvent;
+}
+
+export function decodeMetaResponse(input: unknown): MetaResponse {
+	return decodeMetaResponseValue(parseJsonInput(input), "MetaResponse");
+}
+
+export function encodeMetaResponse(value: MetaResponse): string {
+	return canonicalJson(decodeMetaResponseValue(value, "MetaResponse")) + "\n";
+}
+
+function decodeMetaResponseValue(input: unknown, path: string): MetaResponse {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["hubName"];
+	result["hubName"] = expectString(raw0, fieldPath(path, "hubName"));
+	const raw1 = value["protocolVersion"];
+	result["protocolVersion"] = expectString(raw1, fieldPath(path, "protocolVersion"));
+	return result as unknown as MetaResponse;
+}
+
+export function decodeProjectSnapshot(input: unknown): ProjectSnapshot {
+	return decodeProjectSnapshotValue(parseJsonInput(input), "ProjectSnapshot");
+}
+
+export function encodeProjectSnapshot(value: ProjectSnapshot): string {
+	return canonicalJson(decodeProjectSnapshotValue(value, "ProjectSnapshot")) + "\n";
+}
+
+function decodeProjectSnapshotValue(input: unknown, path: string): ProjectSnapshot {
+	const value = expectRecord(input, path);
+	return {} as unknown as ProjectSnapshot;
+}
+
+export function decodeResyncRequiredFrame(input: unknown): ResyncRequiredFrame {
+	return decodeResyncRequiredFrameValue(parseJsonInput(input), "ResyncRequiredFrame");
+}
+
+export function encodeResyncRequiredFrame(value: ResyncRequiredFrame): string {
+	return canonicalJson(decodeResyncRequiredFrameValue(value, "ResyncRequiredFrame")) + "\n";
+}
+
+function decodeResyncRequiredFrameValue(input: unknown, path: string): ResyncRequiredFrame {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["kind"];
+	result["kind"] = decodeServerFrameKindValue(raw0, fieldPath(path, "kind"));
+	const raw1 = value["reason"];
+	result["reason"] = decodeResyncReasonValue(raw1, fieldPath(path, "reason"));
+	return result as unknown as ResyncRequiredFrame;
+}
+
+export function decodeSessionSnapshot(input: unknown): SessionSnapshot {
+	return decodeSessionSnapshotValue(parseJsonInput(input), "SessionSnapshot");
+}
+
+export function encodeSessionSnapshot(value: SessionSnapshot): string {
+	return canonicalJson(decodeSessionSnapshotValue(value, "SessionSnapshot")) + "\n";
+}
+
+function decodeSessionSnapshotValue(input: unknown, path: string): SessionSnapshot {
+	const value = expectRecord(input, path);
+	return {} as unknown as SessionSnapshot;
+}
+
+export function decodeSettings(input: unknown): Settings {
+	return decodeSettingsValue(parseJsonInput(input), "Settings");
+}
+
+export function encodeSettings(value: Settings): string {
+	return canonicalJson(decodeSettingsValue(value, "Settings")) + "\n";
+}
+
+function decodeSettingsValue(input: unknown, path: string): Settings {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["hubName"];
+	if (raw0 !== undefined && raw0 !== null) {
+		result["hubName"] = expectString(raw0, fieldPath(path, "hubName"));
+	}
+	return result as unknown as Settings;
+}
+
+export function decodeSnapshot(input: unknown): Snapshot {
+	return decodeSnapshotValue(parseJsonInput(input), "Snapshot");
+}
+
+export function encodeSnapshot(value: Snapshot): string {
+	return canonicalJson(decodeSnapshotValue(value, "Snapshot")) + "\n";
+}
+
+function decodeSnapshotValue(input: unknown, path: string): Snapshot {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["protocolVersion"];
+	result["protocolVersion"] = expectString(raw0, fieldPath(path, "protocolVersion"));
+	const raw1 = value["recordId"];
+	result["recordId"] = expectString(raw1, fieldPath(path, "recordId"));
+	const raw2 = value["seq"];
+	result["seq"] = expectU53(raw2, fieldPath(path, "seq"));
+	const raw3 = value["hubName"];
+	result["hubName"] = expectString(raw3, fieldPath(path, "hubName"));
+	const raw4 = value["projects"];
+	result["projects"] = expectArray(raw4, fieldPath(path, "projects")).map((item, index) => decodeProjectSnapshotValue(item, indexPath(fieldPath(path, "projects"), index)));
+	const raw5 = value["tasks"];
+	result["tasks"] = expectArray(raw5, fieldPath(path, "tasks")).map((item, index) => decodeTaskSnapshotValue(item, indexPath(fieldPath(path, "tasks"), index)));
+	const raw6 = value["drones"];
+	result["drones"] = expectArray(raw6, fieldPath(path, "drones")).map((item, index) => decodeDroneSnapshotValue(item, indexPath(fieldPath(path, "drones"), index)));
+	const raw7 = value["sessions"];
+	result["sessions"] = expectArray(raw7, fieldPath(path, "sessions")).map((item, index) => decodeSessionSnapshotValue(item, indexPath(fieldPath(path, "sessions"), index)));
+	const raw8 = value["cards"];
+	result["cards"] = expectArray(raw8, fieldPath(path, "cards")).map((item, index) => decodeCardSnapshotValue(item, indexPath(fieldPath(path, "cards"), index)));
+	const raw9 = value["settings"];
+	result["settings"] = decodeSettingsValue(raw9, fieldPath(path, "settings"));
+	const raw10 = value["devices"];
+	result["devices"] = expectArray(raw10, fieldPath(path, "devices")).map((item, index) => decodeDeviceSnapshotValue(item, indexPath(fieldPath(path, "devices"), index)));
+	const raw11 = value["standingDirections"];
+	result["standingDirections"] = expectArray(raw11, fieldPath(path, "standingDirections")).map((item, index) => decodeStandingDirectionSnapshotValue(item, indexPath(fieldPath(path, "standingDirections"), index)));
+	return result as unknown as Snapshot;
+}
+
+export function decodeStandingDirectionSnapshot(input: unknown): StandingDirectionSnapshot {
+	return decodeStandingDirectionSnapshotValue(parseJsonInput(input), "StandingDirectionSnapshot");
+}
+
+export function encodeStandingDirectionSnapshot(value: StandingDirectionSnapshot): string {
+	return canonicalJson(decodeStandingDirectionSnapshotValue(value, "StandingDirectionSnapshot")) + "\n";
+}
+
+function decodeStandingDirectionSnapshotValue(input: unknown, path: string): StandingDirectionSnapshot {
+	const value = expectRecord(input, path);
+	return {} as unknown as StandingDirectionSnapshot;
+}
+
+export function decodeStreamFrame(input: unknown): StreamFrame {
+	return decodeStreamFrameValue(parseJsonInput(input), "StreamFrame");
+}
+
+export function encodeStreamFrame(value: StreamFrame): string {
+	return canonicalJson(decodeStreamFrameValue(value, "StreamFrame")) + "\n";
+}
+
+function decodeStreamFrameValue(input: unknown, path: string): StreamFrame {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["kind"];
+	result["kind"] = decodeServerFrameKindValue(raw0, fieldPath(path, "kind"));
+	const raw1 = value["payload"];
+	result["payload"] = decodeEventPayloadValue(raw1, fieldPath(path, "payload"));
+	const raw2 = value["streamId"];
+	result["streamId"] = expectString(raw2, fieldPath(path, "streamId"));
+	const raw3 = value["streamSeq"];
+	result["streamSeq"] = expectU53(raw3, fieldPath(path, "streamSeq"));
+	return result as unknown as StreamFrame;
+}
+
+export function decodeStreamTopicWire(input: unknown): StreamTopicWire {
+	return decodeStreamTopicWireValue(parseJsonInput(input), "StreamTopicWire");
+}
+
+export function encodeStreamTopicWire(value: StreamTopicWire): string {
+	return canonicalJson(decodeStreamTopicWireValue(value, "StreamTopicWire")) + "\n";
+}
+
+function decodeStreamTopicWireValue(input: unknown, path: string): StreamTopicWire {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["kind"];
+	result["kind"] = decodeStreamTopicKindValue(raw0, fieldPath(path, "kind"));
+	const raw1 = value["sessionId"];
+	result["sessionId"] = expectString(raw1, fieldPath(path, "sessionId"));
+	return result as unknown as StreamTopicWire;
+}
+
+export function decodeSubscribeStreamFrame(input: unknown): SubscribeStreamFrame {
+	return decodeSubscribeStreamFrameValue(parseJsonInput(input), "SubscribeStreamFrame");
+}
+
+export function encodeSubscribeStreamFrame(value: SubscribeStreamFrame): string {
+	return canonicalJson(decodeSubscribeStreamFrameValue(value, "SubscribeStreamFrame")) + "\n";
+}
+
+function decodeSubscribeStreamFrameValue(input: unknown, path: string): SubscribeStreamFrame {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["kind"];
+	result["kind"] = decodeClientFrameKindValue(raw0, fieldPath(path, "kind"));
+	const raw1 = value["streamId"];
+	result["streamId"] = expectString(raw1, fieldPath(path, "streamId"));
+	const raw2 = value["topic"];
+	result["topic"] = decodeStreamTopicWireValue(raw2, fieldPath(path, "topic"));
+	return result as unknown as SubscribeStreamFrame;
+}
+
+export function decodeTaskSnapshot(input: unknown): TaskSnapshot {
+	return decodeTaskSnapshotValue(parseJsonInput(input), "TaskSnapshot");
+}
+
+export function encodeTaskSnapshot(value: TaskSnapshot): string {
+	return canonicalJson(decodeTaskSnapshotValue(value, "TaskSnapshot")) + "\n";
+}
+
+function decodeTaskSnapshotValue(input: unknown, path: string): TaskSnapshot {
+	const value = expectRecord(input, path);
+	return {} as unknown as TaskSnapshot;
+}
+
+export function decodeUnsubscribeStreamFrame(input: unknown): UnsubscribeStreamFrame {
+	return decodeUnsubscribeStreamFrameValue(parseJsonInput(input), "UnsubscribeStreamFrame");
+}
+
+export function encodeUnsubscribeStreamFrame(value: UnsubscribeStreamFrame): string {
+	return canonicalJson(decodeUnsubscribeStreamFrameValue(value, "UnsubscribeStreamFrame")) + "\n";
+}
+
+function decodeUnsubscribeStreamFrameValue(input: unknown, path: string): UnsubscribeStreamFrame {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["kind"];
+	result["kind"] = decodeClientFrameKindValue(raw0, fieldPath(path, "kind"));
+	const raw1 = value["streamId"];
+	result["streamId"] = expectString(raw1, fieldPath(path, "streamId"));
+	return result as unknown as UnsubscribeStreamFrame;
+}
+
+export function decodeWelcomeFrame(input: unknown): WelcomeFrame {
+	return decodeWelcomeFrameValue(parseJsonInput(input), "WelcomeFrame");
+}
+
+export function encodeWelcomeFrame(value: WelcomeFrame): string {
+	return canonicalJson(decodeWelcomeFrameValue(value, "WelcomeFrame")) + "\n";
+}
+
+function decodeWelcomeFrameValue(input: unknown, path: string): WelcomeFrame {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["kind"];
+	result["kind"] = decodeServerFrameKindValue(raw0, fieldPath(path, "kind"));
+	const raw1 = value["protocolVersion"];
+	result["protocolVersion"] = expectString(raw1, fieldPath(path, "protocolVersion"));
+	const raw2 = value["recordId"];
+	result["recordId"] = expectString(raw2, fieldPath(path, "recordId"));
+	const raw3 = value["seq"];
+	result["seq"] = expectU53(raw3, fieldPath(path, "seq"));
+	return result as unknown as WelcomeFrame;
+}
+
+export function decodeCommand(input: unknown): Command {
+	return decodeCommandValue(parseJsonInput(input), "Command");
+}
+
+export function encodeCommand(value: Command): string {
+	return canonicalJson(decodeCommandValue(value, "Command")) + "\n";
+}
+
+function decodeCommandValue(input: unknown, path: string): Command {
+	const value = expectRecord(input, path);
+	const tag = expectString(value["type"], fieldPath(path, "type"));
+	switch (tag) {
+		case "set_hub_name": {
+			const content = decodeHubNameSetValue(value["content"], fieldPath(path, "content"));
+			return { "type": "set_hub_name", "content": content } as unknown as Command;
+		}
+		default:
+			throw new ContractDecodeError(`${path}: unknown Command tag ${JSON.stringify(tag)}`);
+	}
+}
+
+export function decodeCommandResult(input: unknown): CommandResult {
+	return decodeCommandResultValue(parseJsonInput(input), "CommandResult");
+}
+
+export function encodeCommandResult(value: CommandResult): string {
+	return canonicalJson(decodeCommandResultValue(value, "CommandResult")) + "\n";
+}
+
+function decodeCommandResultValue(input: unknown, path: string): CommandResult {
+	const value = expectRecord(input, path);
+	const tag = expectString(value["type"], fieldPath(path, "type"));
+	switch (tag) {
+		case "hub_name_set": {
+			const content = decodeHubNameSetValue(value["content"], fieldPath(path, "content"));
+			return { "type": "hub_name_set", "content": content } as unknown as CommandResult;
+		}
+		default:
+			throw new ContractDecodeError(`${path}: unknown CommandResult tag ${JSON.stringify(tag)}`);
+	}
+}
+
+export type ClientFrame = HelloFrame | SubscribeStreamFrame | UnsubscribeStreamFrame;
+
+export type ClientFrameOutcome =
+	| { kind: "hello"; frame: HelloFrame }
+	| { kind: "subscribe_stream"; frame: SubscribeStreamFrame }
+	| { kind: "unsubscribe_stream"; frame: UnsubscribeStreamFrame }
+	| { kind: "failure"; reason: string };
+
+export function dispatchClientFrame(input: unknown): ClientFrameOutcome {
+	let value: unknown;
+	try {
+		value = parseJsonInput(input);
+	} catch (error) {
+		return { kind: "failure", reason: `invalid_frame_json:${errorMessage(error)}` };
+	}
+	let object: Record<string, unknown>;
+	try {
+		object = expectRecord(value, "ClientFrame");
+	} catch (error) {
+		return { kind: "failure", reason: `invalid_frame:${errorMessage(error)}` };
+	}
+	const kindValue = object["kind"];
+	if (typeof kindValue !== "string") {
+		return { kind: "failure", reason: "missing_or_invalid_client_frame_kind" };
+	}
+	switch (kindValue) {
+		case "hello":
+			try {
+				return { kind: "hello", frame: decodeHelloFrameValue(object, "ClientFrame") };
+			} catch (error) {
+				return { kind: "failure", reason: `frame_decode_failed:${errorMessage(error)}` };
+			}
+		case "subscribe_stream":
+			try {
+				return { kind: "subscribe_stream", frame: decodeSubscribeStreamFrameValue(object, "ClientFrame") };
+			} catch (error) {
+				return { kind: "failure", reason: `frame_decode_failed:${errorMessage(error)}` };
+			}
+		case "unsubscribe_stream":
+			try {
+				return { kind: "unsubscribe_stream", frame: decodeUnsubscribeStreamFrameValue(object, "ClientFrame") };
+			} catch (error) {
+				return { kind: "failure", reason: `frame_decode_failed:${errorMessage(error)}` };
+			}
+		default:
+			return { kind: "failure", reason: `unknown_client_frame_kind:${kindValue}` };
+	}
+}
+
+export interface GenericErrorBody {
+	code: string;
+	message: string;
+	requestId?: string;
+	retryable: boolean;
+}
+
+export type ErrorDispatchOutcome =
+	| { kind: "error"; error: ErrorBody }
+	| { kind: "generic_error"; error: GenericErrorBody }
+	| { kind: "snapshot_resync"; reason: string };
+
+export function dispatchError(input: unknown): ErrorDispatchOutcome {
+	let value: unknown;
+	try {
+		value = parseJsonInput(input);
+	} catch (error) {
+		return { kind: "snapshot_resync", reason: `invalid_error_json:${errorMessage(error)}` };
+	}
+	let object: Record<string, unknown>;
+	try {
+		object = expectRecord(value, "ErrorBody");
+	} catch (error) {
+		return { kind: "snapshot_resync", reason: `invalid_error_body:${errorMessage(error)}` };
+	}
+	return dispatchErrorObject(object);
+}
+
+function dispatchErrorObject(object: Record<string, unknown>): ErrorDispatchOutcome {
+	let code: string;
+	try {
+		code = expectString(object["code"], fieldPath("ErrorBody", "code"));
+	} catch (error) {
+		return { kind: "snapshot_resync", reason: `error_code_decode_failed:${errorMessage(error)}` };
+	}
+	if (ERROR_CODE_WIRE_VALUES.has(code)) {
+		try {
+			return { kind: "error", error: decodeErrorBodyValue(object, "ErrorBody") };
+		} catch (error) {
+			return { kind: "snapshot_resync", reason: `error_body_decode_failed:${errorMessage(error)}` };
+		}
+	}
+	try {
+		const message = expectString(object["message"], fieldPath("ErrorBody", "message"));
+		const retryable = expectBoolean(object["retryable"], fieldPath("ErrorBody", "retryable"));
+		const requestIdValue = object["requestId"];
+		let requestId: string | undefined;
+		if (requestIdValue !== undefined && requestIdValue !== null) {
+			requestId = expectString(requestIdValue, fieldPath("ErrorBody", "requestId"));
+		}
+		const generic: GenericErrorBody = { code, message, retryable };
+		if (requestId !== undefined) {
+			generic.requestId = requestId;
+		}
+		return { kind: "generic_error", error: generic };
+	} catch (error) {
+		return { kind: "snapshot_resync", reason: `generic_error_decode_failed:${errorMessage(error)}` };
+	}
+}
+
+
+export type EventDispatchOutcome =
+	| { kind: "event"; eventType: "hub_name_set"; event: HubNameSetEvent }
+	| { kind: "snapshot_resync"; reason: string };
+
+export function dispatchEvent(input: unknown): EventDispatchOutcome {
+	let value: unknown;
+	try {
+		value = parseJsonInput(input);
+	} catch (error) {
+		return { kind: "snapshot_resync", reason: `invalid_event_json:${errorMessage(error)}` };
+	}
+	let object: Record<string, unknown>;
+	try {
+		object = expectRecord(value, "Event");
+	} catch (error) {
+		return { kind: "snapshot_resync", reason: `invalid_event:${errorMessage(error)}` };
+	}
+	const eventTypeValue = object["type"];
+	if (typeof eventTypeValue !== "string") {
+		return { kind: "snapshot_resync", reason: "missing_or_invalid_event_type" };
+	}
+	switch (eventTypeValue) {
+		case "hub_name_set":
+			try {
+				return { kind: "event", eventType: "hub_name_set", event: decodeHubNameSetEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		default:
+			return { kind: "snapshot_resync", reason: `unknown_event_type:${eventTypeValue}` };
+	}
+}
+
+export type ServerFrame = ErrorFrame | EventFrame | ResyncRequiredFrame | StreamFrame | WelcomeFrame;
+
+export type ServerFrameOutcome =
+	| { kind: "error"; frame: ErrorFrame }
+	| { kind: "event"; frame: EventFrame; event: EventDispatchOutcome }
+	| { kind: "resync_required"; frame: ResyncRequiredFrame }
+	| { kind: "stream"; frame: StreamFrame }
+	| { kind: "welcome"; frame: WelcomeFrame }
+	| { kind: "generic_error"; error: GenericErrorBody }
+	| { kind: "snapshot_resync"; reason: string };
+
+export function dispatchServerFrame(input: unknown): ServerFrameOutcome {
+	let value: unknown;
+	try {
+		value = parseJsonInput(input);
+	} catch (error) {
+		return { kind: "snapshot_resync", reason: `invalid_frame_json:${errorMessage(error)}` };
+	}
+	let object: Record<string, unknown>;
+	try {
+		object = expectRecord(value, "ServerFrame");
+	} catch (error) {
+		return { kind: "snapshot_resync", reason: `invalid_frame:${errorMessage(error)}` };
+	}
+	const kindValue = object["kind"];
+	if (typeof kindValue !== "string") {
+		return { kind: "snapshot_resync", reason: "missing_or_invalid_server_frame_kind" };
+	}
+	switch (kindValue) {
+		case "error": {
+			const errorValue = object["error"];
+			const errorOutcome = dispatchError(errorValue);
+			if (errorOutcome.kind === "snapshot_resync") {
+				return errorOutcome;
+			}
+			if (errorOutcome.kind === "generic_error") {
+				return { kind: "generic_error", error: errorOutcome.error };
+			}
+			try {
+				const frame = decodeErrorFrameValue(object, "ServerFrame");
+				return { kind: "error", frame };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `frame_decode_failed:${errorMessage(error)}` };
+			}
+		}
+		case "event": {
+			const eventValue = object["event"];
+			const eventOutcome = dispatchEvent(eventValue);
+			if (eventOutcome.kind === "snapshot_resync") {
+				return eventOutcome;
+			}
+			try {
+				const frame = decodeEventFrameValue(object, "ServerFrame");
+				return { kind: "event", frame, event: eventOutcome };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `frame_decode_failed:${errorMessage(error)}` };
+			}
+		}
+		case "resync_required":
+			try {
+				return { kind: "resync_required", frame: decodeResyncRequiredFrameValue(object, "ServerFrame") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `frame_decode_failed:${errorMessage(error)}` };
+			}
+		case "stream":
+			try {
+				return { kind: "stream", frame: decodeStreamFrameValue(object, "ServerFrame") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `frame_decode_failed:${errorMessage(error)}` };
+			}
+		case "welcome":
+			try {
+				return { kind: "welcome", frame: decodeWelcomeFrameValue(object, "ServerFrame") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `frame_decode_failed:${errorMessage(error)}` };
+			}
+		default:
+			return { kind: "snapshot_resync", reason: `unknown_server_frame_kind:${kindValue}` };
+	}
+}
+
+export type CommandDispatchOutcome =
+	| { kind: "command"; command: Command }
+	| { kind: "failure"; reason: string };
+
+export function dispatchCommand(input: unknown): CommandDispatchOutcome {
+	let value: unknown;
+	try {
+		value = parseJsonInput(input);
+	} catch (error) {
+		return { kind: "failure", reason: `invalid_json:${errorMessage(error)}` };
+	}
+	let object: Record<string, unknown>;
+	try {
+		object = expectRecord(value, "Command");
+	} catch (error) {
+		return { kind: "failure", reason: `invalid_command:${errorMessage(error)}` };
+	}
+	const tag = object["type"];
+	if (typeof tag !== "string") {
+		return { kind: "failure", reason: "missing_or_invalid_command_type" };
+	}
+	switch (tag) {
+		case "set_hub_name":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		default:
+			return { kind: "failure", reason: `unknown_command_type:${String(tag)}` };
+	}
+}
+
+export type CommandResultDispatchOutcome =
+	| { kind: "result"; result: CommandResult }
+	| { kind: "failure"; reason: string };
+
+export function dispatchCommandResult(input: unknown): CommandResultDispatchOutcome {
+	let value: unknown;
+	try {
+		value = parseJsonInput(input);
+	} catch (error) {
+		return { kind: "failure", reason: `invalid_json:${errorMessage(error)}` };
+	}
+	let object: Record<string, unknown>;
+	try {
+		object = expectRecord(value, "CommandResult");
+	} catch (error) {
+		return { kind: "failure", reason: `invalid_commandResult:${errorMessage(error)}` };
+	}
+	const tag = object["type"];
+	if (typeof tag !== "string") {
+		return { kind: "failure", reason: "missing_or_invalid_commandResult_type" };
+	}
+	switch (tag) {
+		case "hub_name_set":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		default:
+			return { kind: "failure", reason: `unknown_commandResult_type:${String(tag)}` };
+	}
+}
+

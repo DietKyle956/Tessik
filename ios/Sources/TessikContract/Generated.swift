@@ -229,6 +229,36 @@ public struct EventRefs: Codable {
 		self.cardId = cardId
 		self.sessionId = sessionId
 	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		if let value = self.projectId {
+			try container.encode(value, forKey: ContractWireCodingKey("projectId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("projectId"))
+		}
+		if let value = self.taskId {
+			try container.encode(value, forKey: ContractWireCodingKey("taskId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("taskId"))
+		}
+		if let value = self.droneId {
+			try container.encode(value, forKey: ContractWireCodingKey("droneId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("droneId"))
+		}
+		if let value = self.cardId {
+			try container.encode(value, forKey: ContractWireCodingKey("cardId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("cardId"))
+		}
+		if let value = self.sessionId {
+			try container.encode(value, forKey: ContractWireCodingKey("sessionId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("sessionId"))
+		}
+	}
+
 }
 
 /// Single authenticated record-stored event.
@@ -517,3 +547,931 @@ public struct HubNameSetEvent: Codable {
 		self.payload = payload
 	}
 }
+
+// MARK: - Generated runtime decoders, encoders, and tag dispatch
+
+public struct ContractWireCodingKey: CodingKey, Sendable {
+	public var stringValue: String
+	public var intValue: Int?
+
+	public init(_ name: String) {
+		self.stringValue = name
+		self.intValue = nil
+	}
+
+	public init?(stringValue: String) {
+		self.stringValue = stringValue
+		self.intValue = nil
+	}
+
+	public init?(intValue: Int) {
+		self.stringValue = String(intValue)
+		self.intValue = intValue
+	}
+}
+
+public enum ContractWire {
+	public static func makeDecoder() -> JSONDecoder {
+		JSONDecoder()
+	}
+
+	public static func makeEncoder() -> JSONEncoder {
+		let encoder = JSONEncoder()
+		encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+		return encoder
+	}
+
+	public static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+		try makeDecoder().decode(type, from: data)
+	}
+
+	public static func decode<T: Decodable>(_ type: T.Type, from json: String) throws -> T {
+		try decode(type, from: Data(json.utf8))
+	}
+
+	public static func encode<T: Encodable>(_ value: T) throws -> Data {
+		try makeEncoder().encode(value)
+	}
+
+	public static func encodeJSON<T: Encodable>(_ value: T) throws -> String {
+		let data = try encode(value)
+		return String(decoding: data, as: UTF8.self) + "\n"
+	}
+
+	public static func jsonObject(from data: Data) -> [String: Any]? {
+		guard let root = try? JSONSerialization.jsonObject(with: data) else {
+			return nil
+		}
+		return root as? [String: Any]
+	}
+
+	public static func data(from object: [String: Any]) -> Data? {
+		try? JSONSerialization.data(withJSONObject: object)
+	}
+}
+
+public func decodeActorKind(_ data: Data) throws -> ActorKind {
+	try ContractWire.decode(ActorKind.self, from: data)
+}
+
+public func decodeActorKind(_ json: String) throws -> ActorKind {
+	try ContractWire.decode(ActorKind.self, from: json)
+}
+
+public func encodeActorKind(_ value: ActorKind) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeActorKindJSON(_ value: ActorKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeClientFrameKind(_ data: Data) throws -> ClientFrameKind {
+	try ContractWire.decode(ClientFrameKind.self, from: data)
+}
+
+public func decodeClientFrameKind(_ json: String) throws -> ClientFrameKind {
+	try ContractWire.decode(ClientFrameKind.self, from: json)
+}
+
+public func encodeClientFrameKind(_ value: ClientFrameKind) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeClientFrameKindJSON(_ value: ClientFrameKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeErrorCode(_ data: Data) throws -> ErrorCode {
+	try ContractWire.decode(ErrorCode.self, from: data)
+}
+
+public func decodeErrorCode(_ json: String) throws -> ErrorCode {
+	try ContractWire.decode(ErrorCode.self, from: json)
+}
+
+public func encodeErrorCode(_ value: ErrorCode) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeErrorCodeJSON(_ value: ErrorCode) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeResyncReason(_ data: Data) throws -> ResyncReason {
+	try ContractWire.decode(ResyncReason.self, from: data)
+}
+
+public func decodeResyncReason(_ json: String) throws -> ResyncReason {
+	try ContractWire.decode(ResyncReason.self, from: json)
+}
+
+public func encodeResyncReason(_ value: ResyncReason) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeResyncReasonJSON(_ value: ResyncReason) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeServerFrameKind(_ data: Data) throws -> ServerFrameKind {
+	try ContractWire.decode(ServerFrameKind.self, from: data)
+}
+
+public func decodeServerFrameKind(_ json: String) throws -> ServerFrameKind {
+	try ContractWire.decode(ServerFrameKind.self, from: json)
+}
+
+public func encodeServerFrameKind(_ value: ServerFrameKind) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeServerFrameKindJSON(_ value: ServerFrameKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeStreamTopicKind(_ data: Data) throws -> StreamTopicKind {
+	try ContractWire.decode(StreamTopicKind.self, from: data)
+}
+
+public func decodeStreamTopicKind(_ json: String) throws -> StreamTopicKind {
+	try ContractWire.decode(StreamTopicKind.self, from: json)
+}
+
+public func encodeStreamTopicKind(_ value: StreamTopicKind) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeStreamTopicKindJSON(_ value: StreamTopicKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardSnapshot(_ data: Data) throws -> CardSnapshot {
+	try ContractWire.decode(CardSnapshot.self, from: data)
+}
+
+public func decodeCardSnapshot(_ json: String) throws -> CardSnapshot {
+	try ContractWire.decode(CardSnapshot.self, from: json)
+}
+
+public func encodeCardSnapshot(_ value: CardSnapshot) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardSnapshotJSON(_ value: CardSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCommandRequest(_ data: Data) throws -> CommandRequest {
+	try ContractWire.decode(CommandRequest.self, from: data)
+}
+
+public func decodeCommandRequest(_ json: String) throws -> CommandRequest {
+	try ContractWire.decode(CommandRequest.self, from: json)
+}
+
+public func encodeCommandRequest(_ value: CommandRequest) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCommandRequestJSON(_ value: CommandRequest) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCommandResponse(_ data: Data) throws -> CommandResponse {
+	try ContractWire.decode(CommandResponse.self, from: data)
+}
+
+public func decodeCommandResponse(_ json: String) throws -> CommandResponse {
+	try ContractWire.decode(CommandResponse.self, from: json)
+}
+
+public func encodeCommandResponse(_ value: CommandResponse) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCommandResponseJSON(_ value: CommandResponse) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeDeviceSnapshot(_ data: Data) throws -> DeviceSnapshot {
+	try ContractWire.decode(DeviceSnapshot.self, from: data)
+}
+
+public func decodeDeviceSnapshot(_ json: String) throws -> DeviceSnapshot {
+	try ContractWire.decode(DeviceSnapshot.self, from: json)
+}
+
+public func encodeDeviceSnapshot(_ value: DeviceSnapshot) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeDeviceSnapshotJSON(_ value: DeviceSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeDroneSnapshot(_ data: Data) throws -> DroneSnapshot {
+	try ContractWire.decode(DroneSnapshot.self, from: data)
+}
+
+public func decodeDroneSnapshot(_ json: String) throws -> DroneSnapshot {
+	try ContractWire.decode(DroneSnapshot.self, from: json)
+}
+
+public func encodeDroneSnapshot(_ value: DroneSnapshot) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeDroneSnapshotJSON(_ value: DroneSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeErrorBody(_ data: Data) throws -> ErrorBody {
+	try ContractWire.decode(ErrorBody.self, from: data)
+}
+
+public func decodeErrorBody(_ json: String) throws -> ErrorBody {
+	try ContractWire.decode(ErrorBody.self, from: json)
+}
+
+public func encodeErrorBody(_ value: ErrorBody) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeErrorBodyJSON(_ value: ErrorBody) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeErrorEnvelope(_ data: Data) throws -> ErrorEnvelope {
+	try ContractWire.decode(ErrorEnvelope.self, from: data)
+}
+
+public func decodeErrorEnvelope(_ json: String) throws -> ErrorEnvelope {
+	try ContractWire.decode(ErrorEnvelope.self, from: json)
+}
+
+public func encodeErrorEnvelope(_ value: ErrorEnvelope) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeErrorEnvelopeJSON(_ value: ErrorEnvelope) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeErrorFrame(_ data: Data) throws -> ErrorFrame {
+	try ContractWire.decode(ErrorFrame.self, from: data)
+}
+
+public func decodeErrorFrame(_ json: String) throws -> ErrorFrame {
+	try ContractWire.decode(ErrorFrame.self, from: json)
+}
+
+public func encodeErrorFrame(_ value: ErrorFrame) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeErrorFrameJSON(_ value: ErrorFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeEvent(_ data: Data) throws -> Event {
+	try ContractWire.decode(Event.self, from: data)
+}
+
+public func decodeEvent(_ json: String) throws -> Event {
+	try ContractWire.decode(Event.self, from: json)
+}
+
+public func encodeEvent(_ value: Event) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeEventJSON(_ value: Event) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeEventActor(_ data: Data) throws -> EventActor {
+	try ContractWire.decode(EventActor.self, from: data)
+}
+
+public func decodeEventActor(_ json: String) throws -> EventActor {
+	try ContractWire.decode(EventActor.self, from: json)
+}
+
+public func encodeEventActor(_ value: EventActor) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeEventActorJSON(_ value: EventActor) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeEventFrame(_ data: Data) throws -> EventFrame {
+	try ContractWire.decode(EventFrame.self, from: data)
+}
+
+public func decodeEventFrame(_ json: String) throws -> EventFrame {
+	try ContractWire.decode(EventFrame.self, from: json)
+}
+
+public func encodeEventFrame(_ value: EventFrame) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeEventFrameJSON(_ value: EventFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeEventPayload(_ data: Data) throws -> EventPayload {
+	try ContractWire.decode(EventPayload.self, from: data)
+}
+
+public func decodeEventPayload(_ json: String) throws -> EventPayload {
+	try ContractWire.decode(EventPayload.self, from: json)
+}
+
+public func encodeEventPayload(_ value: EventPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeEventPayloadJSON(_ value: EventPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeEventRefs(_ data: Data) throws -> EventRefs {
+	try ContractWire.decode(EventRefs.self, from: data)
+}
+
+public func decodeEventRefs(_ json: String) throws -> EventRefs {
+	try ContractWire.decode(EventRefs.self, from: json)
+}
+
+public func encodeEventRefs(_ value: EventRefs) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeEventRefsJSON(_ value: EventRefs) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeEventsResponse(_ data: Data) throws -> EventsResponse {
+	try ContractWire.decode(EventsResponse.self, from: data)
+}
+
+public func decodeEventsResponse(_ json: String) throws -> EventsResponse {
+	try ContractWire.decode(EventsResponse.self, from: json)
+}
+
+public func encodeEventsResponse(_ value: EventsResponse) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeEventsResponseJSON(_ value: EventsResponse) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeHelloFrame(_ data: Data) throws -> HelloFrame {
+	try ContractWire.decode(HelloFrame.self, from: data)
+}
+
+public func decodeHelloFrame(_ json: String) throws -> HelloFrame {
+	try ContractWire.decode(HelloFrame.self, from: json)
+}
+
+public func encodeHelloFrame(_ value: HelloFrame) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeHelloFrameJSON(_ value: HelloFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeHubNameSet(_ data: Data) throws -> HubNameSet {
+	try ContractWire.decode(HubNameSet.self, from: data)
+}
+
+public func decodeHubNameSet(_ json: String) throws -> HubNameSet {
+	try ContractWire.decode(HubNameSet.self, from: json)
+}
+
+public func encodeHubNameSet(_ value: HubNameSet) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeHubNameSetJSON(_ value: HubNameSet) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeHubNameSetEvent(_ data: Data) throws -> HubNameSetEvent {
+	try ContractWire.decode(HubNameSetEvent.self, from: data)
+}
+
+public func decodeHubNameSetEvent(_ json: String) throws -> HubNameSetEvent {
+	try ContractWire.decode(HubNameSetEvent.self, from: json)
+}
+
+public func encodeHubNameSetEvent(_ value: HubNameSetEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeHubNameSetEventJSON(_ value: HubNameSetEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeMetaResponse(_ data: Data) throws -> MetaResponse {
+	try ContractWire.decode(MetaResponse.self, from: data)
+}
+
+public func decodeMetaResponse(_ json: String) throws -> MetaResponse {
+	try ContractWire.decode(MetaResponse.self, from: json)
+}
+
+public func encodeMetaResponse(_ value: MetaResponse) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeMetaResponseJSON(_ value: MetaResponse) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProjectSnapshot(_ data: Data) throws -> ProjectSnapshot {
+	try ContractWire.decode(ProjectSnapshot.self, from: data)
+}
+
+public func decodeProjectSnapshot(_ json: String) throws -> ProjectSnapshot {
+	try ContractWire.decode(ProjectSnapshot.self, from: json)
+}
+
+public func encodeProjectSnapshot(_ value: ProjectSnapshot) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectSnapshotJSON(_ value: ProjectSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeResyncRequiredFrame(_ data: Data) throws -> ResyncRequiredFrame {
+	try ContractWire.decode(ResyncRequiredFrame.self, from: data)
+}
+
+public func decodeResyncRequiredFrame(_ json: String) throws -> ResyncRequiredFrame {
+	try ContractWire.decode(ResyncRequiredFrame.self, from: json)
+}
+
+public func encodeResyncRequiredFrame(_ value: ResyncRequiredFrame) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeResyncRequiredFrameJSON(_ value: ResyncRequiredFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionSnapshot(_ data: Data) throws -> SessionSnapshot {
+	try ContractWire.decode(SessionSnapshot.self, from: data)
+}
+
+public func decodeSessionSnapshot(_ json: String) throws -> SessionSnapshot {
+	try ContractWire.decode(SessionSnapshot.self, from: json)
+}
+
+public func encodeSessionSnapshot(_ value: SessionSnapshot) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionSnapshotJSON(_ value: SessionSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSettings(_ data: Data) throws -> Settings {
+	try ContractWire.decode(Settings.self, from: data)
+}
+
+public func decodeSettings(_ json: String) throws -> Settings {
+	try ContractWire.decode(Settings.self, from: json)
+}
+
+public func encodeSettings(_ value: Settings) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSettingsJSON(_ value: Settings) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSnapshot(_ data: Data) throws -> Snapshot {
+	try ContractWire.decode(Snapshot.self, from: data)
+}
+
+public func decodeSnapshot(_ json: String) throws -> Snapshot {
+	try ContractWire.decode(Snapshot.self, from: json)
+}
+
+public func encodeSnapshot(_ value: Snapshot) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSnapshotJSON(_ value: Snapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeStandingDirectionSnapshot(_ data: Data) throws -> StandingDirectionSnapshot {
+	try ContractWire.decode(StandingDirectionSnapshot.self, from: data)
+}
+
+public func decodeStandingDirectionSnapshot(_ json: String) throws -> StandingDirectionSnapshot {
+	try ContractWire.decode(StandingDirectionSnapshot.self, from: json)
+}
+
+public func encodeStandingDirectionSnapshot(_ value: StandingDirectionSnapshot) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeStandingDirectionSnapshotJSON(_ value: StandingDirectionSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeStreamFrame(_ data: Data) throws -> StreamFrame {
+	try ContractWire.decode(StreamFrame.self, from: data)
+}
+
+public func decodeStreamFrame(_ json: String) throws -> StreamFrame {
+	try ContractWire.decode(StreamFrame.self, from: json)
+}
+
+public func encodeStreamFrame(_ value: StreamFrame) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeStreamFrameJSON(_ value: StreamFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeStreamTopicWire(_ data: Data) throws -> StreamTopicWire {
+	try ContractWire.decode(StreamTopicWire.self, from: data)
+}
+
+public func decodeStreamTopicWire(_ json: String) throws -> StreamTopicWire {
+	try ContractWire.decode(StreamTopicWire.self, from: json)
+}
+
+public func encodeStreamTopicWire(_ value: StreamTopicWire) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeStreamTopicWireJSON(_ value: StreamTopicWire) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSubscribeStreamFrame(_ data: Data) throws -> SubscribeStreamFrame {
+	try ContractWire.decode(SubscribeStreamFrame.self, from: data)
+}
+
+public func decodeSubscribeStreamFrame(_ json: String) throws -> SubscribeStreamFrame {
+	try ContractWire.decode(SubscribeStreamFrame.self, from: json)
+}
+
+public func encodeSubscribeStreamFrame(_ value: SubscribeStreamFrame) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSubscribeStreamFrameJSON(_ value: SubscribeStreamFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeTaskSnapshot(_ data: Data) throws -> TaskSnapshot {
+	try ContractWire.decode(TaskSnapshot.self, from: data)
+}
+
+public func decodeTaskSnapshot(_ json: String) throws -> TaskSnapshot {
+	try ContractWire.decode(TaskSnapshot.self, from: json)
+}
+
+public func encodeTaskSnapshot(_ value: TaskSnapshot) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeTaskSnapshotJSON(_ value: TaskSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeUnsubscribeStreamFrame(_ data: Data) throws -> UnsubscribeStreamFrame {
+	try ContractWire.decode(UnsubscribeStreamFrame.self, from: data)
+}
+
+public func decodeUnsubscribeStreamFrame(_ json: String) throws -> UnsubscribeStreamFrame {
+	try ContractWire.decode(UnsubscribeStreamFrame.self, from: json)
+}
+
+public func encodeUnsubscribeStreamFrame(_ value: UnsubscribeStreamFrame) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeUnsubscribeStreamFrameJSON(_ value: UnsubscribeStreamFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeWelcomeFrame(_ data: Data) throws -> WelcomeFrame {
+	try ContractWire.decode(WelcomeFrame.self, from: data)
+}
+
+public func decodeWelcomeFrame(_ json: String) throws -> WelcomeFrame {
+	try ContractWire.decode(WelcomeFrame.self, from: json)
+}
+
+public func encodeWelcomeFrame(_ value: WelcomeFrame) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeWelcomeFrameJSON(_ value: WelcomeFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCommand(_ data: Data) throws -> Command {
+	try ContractWire.decode(Command.self, from: data)
+}
+
+public func decodeCommand(_ json: String) throws -> Command {
+	try ContractWire.decode(Command.self, from: json)
+}
+
+public func encodeCommand(_ value: Command) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCommandJSON(_ value: Command) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCommandResult(_ data: Data) throws -> CommandResult {
+	try ContractWire.decode(CommandResult.self, from: data)
+}
+
+public func decodeCommandResult(_ json: String) throws -> CommandResult {
+	try ContractWire.decode(CommandResult.self, from: json)
+}
+
+public func encodeCommandResult(_ value: CommandResult) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCommandResultJSON(_ value: CommandResult) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public struct GenericErrorBody: Codable {
+	public let code: String
+	public let message: String
+	public let requestId: String?
+	public let retryable: Bool
+
+	public init(code: String, message: String, requestId: String?, retryable: Bool) {
+		self.code = code
+		self.message = message
+		self.requestId = requestId
+		self.retryable = retryable
+	}
+}
+
+public enum ContractErrorOutcome {
+	case typed(ErrorBody)
+	case generic(GenericErrorBody)
+	case snapshotResync(reason: String)
+}
+
+public func dispatchError(_ data: Data) -> ContractErrorOutcome {
+	guard let object = ContractWire.jsonObject(from: data) else {
+		return .snapshotResync(reason: "invalid_error_json")
+	}
+	return dispatchErrorObject(object)
+}
+
+public func dispatchError(json: String) -> ContractErrorOutcome {
+	dispatchError(Data(json.utf8))
+}
+
+public func dispatchErrorObject(_ object: [String: Any]) -> ContractErrorOutcome {
+	guard let code = object["code"] as? String else {
+		return .snapshotResync(reason: "missing_or_invalid_error_code")
+	}
+	if ErrorCode(rawValue: code) != nil {
+		guard let errorData = ContractWire.data(from: object),
+			let body = try? ContractWire.decode(ErrorBody.self, from: errorData)
+		else {
+			return .snapshotResync(reason: "error_payload_decode_failed")
+		}
+		return .typed(body)
+	}
+	guard let errorData = ContractWire.data(from: object),
+		let body = try? ContractWire.decode(GenericErrorBody.self, from: errorData)
+	else {
+		return .snapshotResync(reason: "generic_error_decode_failed")
+	}
+	return .generic(body)
+}
+
+
+public enum ContractEventOutcome {
+	case hubNameSet(HubNameSetEvent)
+	case snapshotResync(reason: String)
+
+	public var eventType: String? {
+		switch self {
+		case .hubNameSet:
+			return "hub_name_set"
+		case .snapshotResync:
+			return nil
+		}
+	}
+}
+
+public func dispatchEvent(_ data: Data) -> ContractEventOutcome {
+	guard let object = ContractWire.jsonObject(from: data) else {
+		return .snapshotResync(reason: "invalid_event_json")
+	}
+	return dispatchEventObject(object)
+}
+
+public func dispatchEvent(json: String) -> ContractEventOutcome {
+	dispatchEvent(Data(json.utf8))
+}
+
+public func dispatchEventObject(_ object: [String: Any]) -> ContractEventOutcome {
+	guard let eventType = object["type"] as? String else {
+		return .snapshotResync(reason: "missing_or_invalid_event_type")
+	}
+	switch eventType {
+	case "hub_name_set":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(HubNameSetEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .hubNameSet(event)
+	default:
+		return .snapshotResync(reason: "unknown_event_type:\(eventType)")
+	}
+}
+
+public enum ContractClientFrameOutcome {
+	case hello(HelloFrame)
+	case subscribeStream(SubscribeStreamFrame)
+	case unsubscribeStream(UnsubscribeStreamFrame)
+	case failure(reason: String)
+}
+
+public func dispatchClientFrame(_ data: Data) -> ContractClientFrameOutcome {
+	guard let object = ContractWire.jsonObject(from: data) else {
+		return .failure(reason: "invalid_frame_json")
+	}
+	guard let kind = object["kind"] as? String else {
+		return .failure(reason: "missing_or_invalid_client_frame_kind")
+	}
+	switch kind {
+	case "hello":
+		guard let frame = try? ContractWire.decode(HelloFrame.self, from: data) else {
+			return .failure(reason: "frame_decode_failed:\(kind)")
+		}
+		return .hello(frame)
+	case "subscribe_stream":
+		guard let frame = try? ContractWire.decode(SubscribeStreamFrame.self, from: data) else {
+			return .failure(reason: "frame_decode_failed:\(kind)")
+		}
+		return .subscribeStream(frame)
+	case "unsubscribe_stream":
+		guard let frame = try? ContractWire.decode(UnsubscribeStreamFrame.self, from: data) else {
+			return .failure(reason: "frame_decode_failed:\(kind)")
+		}
+		return .unsubscribeStream(frame)
+	default:
+		return .failure(reason: "unknown_client_frame_kind:\(kind)")
+	}
+}
+
+public func dispatchClientFrame(json: String) -> ContractClientFrameOutcome {
+	dispatchClientFrame(Data(json.utf8))
+}
+
+public enum ContractServerFrameOutcome {
+	case error(ErrorFrame)
+	case event(EventFrame, ContractEventOutcome)
+	case resyncRequired(ResyncRequiredFrame)
+	case stream(StreamFrame)
+	case welcome(WelcomeFrame)
+	case genericError(GenericErrorBody)
+	case snapshotResync(reason: String)
+}
+
+public func dispatchServerFrame(_ data: Data) -> ContractServerFrameOutcome {
+	guard let object = ContractWire.jsonObject(from: data) else {
+		return .snapshotResync(reason: "invalid_frame_json")
+	}
+	guard let kind = object["kind"] as? String else {
+		return .snapshotResync(reason: "missing_or_invalid_server_frame_kind")
+	}
+	switch kind {
+	case "error":
+		guard let errorObject = object["error"] as? [String: Any] else {
+			return .snapshotResync(reason: "missing_or_invalid_error")
+		}
+		let errorOutcome = dispatchErrorObject(errorObject)
+		switch errorOutcome {
+		case .snapshotResync(let reason):
+			return .snapshotResync(reason: reason)
+		case .generic(let body):
+			return .genericError(body)
+		case .typed:
+			guard let frame = try? ContractWire.decode(ErrorFrame.self, from: data) else {
+				return .snapshotResync(reason: "frame_decode_failed:\(kind)")
+			}
+			return .error(frame)
+		}
+	case "event":
+		guard let eventObject = object["event"] as? [String: Any] else {
+			return .snapshotResync(reason: "missing_or_invalid_event")
+		}
+		let eventOutcome = dispatchEventObject(eventObject)
+		if case .snapshotResync(let reason) = eventOutcome {
+			return .snapshotResync(reason: reason)
+		}
+		guard let frame = try? ContractWire.decode(EventFrame.self, from: data) else {
+			return .snapshotResync(reason: "frame_decode_failed:\(kind)")
+		}
+		return .event(frame, eventOutcome)
+	case "resync_required":
+		guard let frame = try? ContractWire.decode(ResyncRequiredFrame.self, from: data) else {
+			return .snapshotResync(reason: "frame_decode_failed:\(kind)")
+		}
+		return .resyncRequired(frame)
+	case "stream":
+		guard let frame = try? ContractWire.decode(StreamFrame.self, from: data) else {
+			return .snapshotResync(reason: "frame_decode_failed:\(kind)")
+		}
+		return .stream(frame)
+	case "welcome":
+		guard let frame = try? ContractWire.decode(WelcomeFrame.self, from: data) else {
+			return .snapshotResync(reason: "frame_decode_failed:\(kind)")
+		}
+		return .welcome(frame)
+	default:
+		return .snapshotResync(reason: "unknown_server_frame_kind:\(kind)")
+	}
+}
+
+public func dispatchServerFrame(json: String) -> ContractServerFrameOutcome {
+	dispatchServerFrame(Data(json.utf8))
+}
+
+public enum ContractCommandOutcome {
+	case command(Command)
+	case failure(reason: String)
+}
+
+public func dispatchCommand(_ data: Data) -> ContractCommandOutcome {
+	guard let object = ContractWire.jsonObject(from: data) else {
+		return .failure(reason: "invalid_json")
+	}
+	guard let tag = object["type"] as? String else {
+		return .failure(reason: "missing_or_invalid_command_type")
+	}
+	switch tag {
+	case "set_hub_name":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	default:
+		return .failure(reason: "unknown_command_type:\(tag)")
+	}
+}
+
+public func dispatchCommand(json: String) -> ContractCommandOutcome {
+	dispatchCommand(Data(json.utf8))
+}
+
+public enum ContractCommandResultOutcome {
+	case result(CommandResult)
+	case failure(reason: String)
+}
+
+public func dispatchCommandResult(_ data: Data) -> ContractCommandResultOutcome {
+	guard let object = ContractWire.jsonObject(from: data) else {
+		return .failure(reason: "invalid_json")
+	}
+	guard let tag = object["type"] as? String else {
+		return .failure(reason: "missing_or_invalid_commandResult_type")
+	}
+	switch tag {
+	case "hub_name_set":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	default:
+		return .failure(reason: "unknown_commandResult_type:\(tag)")
+	}
+}
+
+public func dispatchCommandResult(json: String) -> ContractCommandResultOutcome {
+	dispatchCommandResult(Data(json.utf8))
+}
+
