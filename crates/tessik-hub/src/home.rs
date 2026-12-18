@@ -171,7 +171,7 @@ pub fn prepare_owned_dirs(home: &Path) -> Result<(), HubError> {
     Ok(())
 }
 
-fn ensure_owned_dir(path: &Path) -> Result<(), HubError> {
+pub(crate) fn ensure_owned_dir(path: &Path) -> Result<(), HubError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -295,7 +295,7 @@ pub fn remove_hub_json(home: &Path) -> Result<(), HubError> {
     }
 }
 
-fn random_suffix() -> Result<String, HubError> {
+pub(crate) fn random_suffix() -> Result<String, HubError> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes)
         .map_err(|err| HubError::TokenGeneration(format!("random source failed: {err}")))?;
