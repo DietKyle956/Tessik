@@ -8,7 +8,9 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(unix)]
+use std::process::ExitStatus;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -41,6 +43,9 @@ fn serial() -> MutexGuard<'static, ()> {
 }
 
 struct Sandbox {
+    // Keeps the temporary directory alive for the lifetime of the sandbox;
+    // only the Unix-only startup refusal tests read its path.
+    #[cfg_attr(not(unix), allow(dead_code))]
     dir: TempDir,
     home: PathBuf,
     fake_home: PathBuf,
@@ -58,6 +63,7 @@ impl Sandbox {
         }
     }
 
+    #[cfg(unix)]
     fn root(&self) -> &Path {
         self.dir.path()
     }
@@ -113,12 +119,14 @@ impl Drop for HubGuard {
     }
 }
 
+#[cfg(unix)]
 struct ProcessOutput {
     status: ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
 
+#[cfg(unix)]
 impl ProcessOutput {
     fn stdout_str(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
@@ -137,6 +145,7 @@ fn read_pipe<R: Read>(pipe: Option<R>) -> Vec<u8> {
     out
 }
 
+#[cfg(unix)]
 fn wait_child(child: &mut Child, timeout: Duration) -> ExitStatus {
     let deadline = Instant::now() + timeout;
     loop {
@@ -154,6 +163,7 @@ fn wait_child(child: &mut Child, timeout: Duration) -> ExitStatus {
     }
 }
 
+#[cfg(unix)]
 fn run_to_exit(mut cmd: Command, timeout: Duration) -> ProcessOutput {
     let mut child = cmd
         .spawn()

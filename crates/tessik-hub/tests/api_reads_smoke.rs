@@ -1463,9 +1463,11 @@ fn settings_map_string_and_bad_setting_type_returns_internal() {
     #[cfg(not(unix))]
     let _ = output;
 
+    // Non-hex canary: cannot collide with the hex requestId in the envelope.
+    let bad_setting_value = "42091.73";
     let store = Store::open(&home.join("hub.db")).expect("reopen store");
     store
-        .set_setting("hub_name", "42", 1_797_439_820_618)
+        .set_setting("hub_name", bad_setting_value, 1_797_439_820_618)
         .expect("seed bad hub_name setting");
     store.close_clean().expect("close store");
 
@@ -1486,7 +1488,7 @@ fn settings_map_string_and_bad_setting_type_returns_internal() {
     );
     let body = response.body_text();
     assert!(
-        !body.contains("42"),
+        !body.contains(bad_setting_value),
         "internal error leaked setting value: {body}"
     );
     assert!(
@@ -1519,7 +1521,7 @@ fn settings_map_string_and_bad_setting_type_returns_internal() {
     );
     let meta_body = meta.body_text();
     assert!(
-        !meta_body.contains("42"),
+        !meta_body.contains(bad_setting_value),
         "internal error leaked setting value: {meta_body}"
     );
     assert!(
