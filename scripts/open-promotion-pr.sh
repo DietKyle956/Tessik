@@ -2,7 +2,8 @@
 # Open or refresh the promotion pull request from the integration branch.
 #
 # Called by .github/workflows/promote.yml on a push to the integration branch
-# and by .github/workflows/auto-merge.yml after it merges a feature PR.
+# and by the Auto-merge job in .github/workflows/ci.yml after it merges a
+# feature PR.
 #
 # The promotion PR is never auto-merged. It exists so a human makes the final
 # call on what reaches the released branch.

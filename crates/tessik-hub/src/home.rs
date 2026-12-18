@@ -409,17 +409,10 @@ pub(crate) fn enforce_dir_mode(path: &Path, mode: u32) -> Result<(), HubError> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(path).unwrap().permissions().mode() & 0o777
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            0
-        }
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
     #[test]
@@ -440,8 +433,8 @@ mod tests {
                 }
                 assert_eq!(mode_of(&path), 0o700, "{}", path.display());
             }
+            assert_eq!(mode_of(&home.join("hub.json")), 0o600);
         }
-        assert_eq!(mode_of(&home.join("hub.json")), 0o600);
         let text = fs::read_to_string(home.join("hub.json")).unwrap();
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["baseUrl"], "http://127.0.0.1:1234");

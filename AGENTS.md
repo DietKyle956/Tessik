@@ -42,11 +42,11 @@ The required loop for every task:
 4. Open the pull request against `working`:
    `gh pr create --base working --head TES-<n>-<slug>`.
    The PR body MUST be generated with `/skill:pr`. This is not optional.
-5. CI runs on every PR targeting `working`. The `Auto-merge to working`
-   workflow waits for the required `CI` check, merges the PR with a merge
-   commit, and opens the promotion PR in the same run. Do not merge the
-   feature PR by hand and do not enable auto-merge manually; a new push
-   supersedes the in-flight auto-merge run.
+5. CI runs on every PR targeting `working`. The `Auto-merge` job in the `CI`
+   workflow runs only after the required `CI` aggregator passes, merges the
+   PR with a merge commit, and opens the promotion PR in the same run. Do not
+   merge the feature PR by hand and do not enable auto-merge manually; a new
+   push cancels the in-flight CI and auto-merge run.
 6. The promotion PR (`working` -> `main`) is the human gate: never merge it,
    never approve it, never enable auto-merge on it. A human merges it. If the
    promotion PR is missing after a merge, run
@@ -59,8 +59,9 @@ The required loop for every task:
 
 Hard rules:
 
-- Repository-level GitHub auto-merge is disabled. The `Auto-merge to working`
-  workflow owns the merge; `gh pr merge --auto` is not the path and will fail.
+- Repository-level GitHub auto-merge is disabled. The `Auto-merge` job in the
+  `CI` workflow owns the merge; `gh pr merge --auto` is not the path and will
+  fail.
 - NEVER push to `main`. `.githooks/pre-push` refuses it, and `CI` still checks
   the result. Only a human merges `working` into `main`.
 - `main` accepts merge commits only. `scripts/check-main-merge.sh` runs on every
@@ -106,14 +107,20 @@ TES-<n>-<slug>        one branch per Curved issue
   `docs/architecture/workspace.md` and
   `docs/adr/0001-workspace-and-process-architecture.md`). Format with
   `cargo fmt --all`; lint with
-  `cargo clippy --workspace --all-targets -- -D warnings`; test with
-  `cargo test --workspace --all-targets`; check generated artifacts with
+  `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`;
+  test with `cargo nextest run --workspace --all-targets --locked` plus
+  `cargo test --workspace --doc --locked`; check generated artifacts with
   `cargo xtask check-gen` and regenerate them with `cargo xtask gen`.
-- `./scripts/init.sh` is the baseline entry point and runs dependency install
-  (`mise install`), formatting, linting, cargo tests, `cargo xtask check-gen`,
-  Bun tests for `desktop/ui`, Swift package tests under `ios`, and the
-  workspace build. Toolchains are pinned in `.mise.toml`; TypeScript tooling
-  uses Bun only; Swift tests run with `swift test --package-path ios`.
+- Tests are classified by boundary: unit tests live in `src`, integration
+  tests are non-smoke `tests/*.rs` targets, and smoke tests end in `_smoke.rs`.
+  `./scripts/init.sh` is the baseline entry point and runs dependency install
+  (`mise install`), formatting, clippy, nextest, doc tests, rustdoc, `cargo
+  xtask check-gen`, frozen Bun install and tests for `desktop/ui`, Swift
+  package tests under `ios`, and a warnings-denied workspace build. Toolchains
+  and tools are pinned in `.mise.toml`; TypeScript tooling uses Bun only;
+  Swift tests run with `swift test --package-path ios`. Run
+  `./scripts/hygiene.sh` for the markdown, shell, workflow, secret, spelling,
+  dependency, and clean-state hygiene checks used by CI.
 - Wire types live only in `tessik-contract` and are generated into
   `desktop/ui/src/contract/generated.ts` and
   `ios/Sources/TessikContract/Generated.swift` by `cargo xtask gen`. Never
@@ -125,19 +132,27 @@ TES-<n>-<slug>        one branch per Curved issue
 ## Verification
 
 `./scripts/init.sh` is the full baseline; `./scripts/init.sh --no-install`
-re-runs checks and build offline. `.github/workflows/ci.yml` runs the baseline,
-the clean-state gate, markdown lint, shell lint, workflow lint, and secret
-scanning on pull requests targeting `working` and on pushes to `working`, and
-can be dispatched on the integration head; the required check is `CI`. `main`
-does not run `CI`; release and deployment actions for the `working` -> `main`
-merge will live separately. The `Auto-merge to working` workflow merges green
-feature PRs into `working` and opens the promotion PR; `Promote working to
-main` refreshes the promotion PR on pushes to `working`; the `Main guard`
-workflow verifies every push to `main` is a merge commit.
+re-runs checks and build offline. `.github/workflows/ci.yml` runs on pull
+requests targeting `working`, pushes to `working`, and dispatch, with parallel
+required jobs feeding one `CI` aggregator context: Rust lint/docs, unit tests,
+integration tests, smoke tests, coverage (`cargo llvm-cov`, 80% workspace line
+floor), container tests, contract/UI/Swift checks, hygiene/dependency review,
+and a macOS/Windows platform matrix. Hygiene covers markdown lint, shellcheck,
+actionlint, zizmor, gitleaks, typos, `cargo deny` bans/licenses/sources,
+cargo-machete, dependency review, and the clean-state scans. Toolchains and
+tools are pinned in `.mise.toml`; GitHub Actions are pinned to full commit
+SHAs and updated by grouped Dependabot PRs. `.github/workflows/scheduled.yml`
+runs weekly Cargo advisory and external documentation link checks. `main` does
+not run `CI`; release and deployment actions for the `working` -> `main` merge
+will live separately. The `Auto-merge` job in `CI` merges green feature PRs
+into `working` and opens the promotion PR; `Promote working to main` refreshes
+the promotion PR on pushes to `working`; the `Main guard` workflow verifies
+every push to `main` is a merge commit.
 
 Before reporting done, run `./scripts/clean-state.sh`. It re-runs the baseline
 and scans for conflict markers, debug leftovers, skipped tests, temporary
-artifacts, and a dirty tree; it is safe to run repeatedly.
+artifacts, and a dirty tree; it is safe to run repeatedly. CI hygiene runs the
+same scans with `--skip-baseline`.
 
 ## Definition Of Done
 
