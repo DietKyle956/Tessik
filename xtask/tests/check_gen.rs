@@ -10,6 +10,19 @@ pub struct Greeting {
     pub message: String,
     pub display_name: String,
 }
+
+#[typeshare]
+#[serde(rename_all = "snake_case")]
+pub enum ServerFrameKind {
+    Greeting,
+}
+
+#[typeshare]
+#[serde(rename_all = "camelCase")]
+pub struct GreetingFrame {
+    pub kind: ServerFrameKind,
+    pub message: String,
+}
 "#;
 
 fn run_xtask(root: &Path, args: &[&str]) -> Output {
@@ -55,6 +68,26 @@ fn gen_writes_contract_outputs_and_check_gen_detects_and_recovers_drift() {
         ts.contains("displayName: string;"),
         "TypeScript renamed displayName field missing:\n{ts}"
     );
+    assert!(
+        ts.contains("export function decodeGreeting("),
+        "TypeScript generated decoder missing:\n{ts}"
+    );
+    assert!(
+        ts.contains("export function encodeGreeting("),
+        "TypeScript generated encoder missing:\n{ts}"
+    );
+    assert!(
+        ts.contains("canonicalJson("),
+        "TypeScript canonical JSON runtime missing:\n{ts}"
+    );
+    assert!(
+        ts.contains("export function dispatchServerFrame("),
+        "TypeScript generated server-frame dispatch missing:\n{ts}"
+    );
+    assert!(
+        ts.contains("export type ServerFrameOutcome ="),
+        "TypeScript generated dispatch outcome type missing:\n{ts}"
+    );
     assert!(swift.starts_with(&header), "no Swift header:\n{swift}");
     assert!(
         swift.contains("public struct Greeting: Codable {"),
@@ -63,6 +96,26 @@ fn gen_writes_contract_outputs_and_check_gen_detects_and_recovers_drift() {
     assert!(
         swift.contains("public let displayName: String"),
         "Swift renamed field missing:\n{swift}"
+    );
+    assert!(
+        swift.contains("public func decodeGreeting("),
+        "Swift generated decoder missing:\n{swift}"
+    );
+    assert!(
+        swift.contains("public func encodeGreeting("),
+        "Swift generated encoder missing:\n{swift}"
+    );
+    assert!(
+        swift.contains("public enum ContractWire {"),
+        "Swift generated contract wire runtime missing:\n{swift}"
+    );
+    assert!(
+        swift.contains("public func dispatchServerFrame("),
+        "Swift generated server-frame dispatch missing:\n{swift}"
+    );
+    assert!(
+        swift.contains("public enum ContractServerFrameOutcome {"),
+        "Swift generated dispatch outcome type missing:\n{swift}"
     );
 
     let output = run_xtask(root, &["check-gen"]);

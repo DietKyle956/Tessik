@@ -23,6 +23,17 @@ writes:
 - `desktop/ui/src/contract/generated.ts`
 - `ios/Sources/TessikContract/Generated.swift`
 
+In addition to the typeshare type declarations, the generator appends runtime
+decoders, canonical encoders, and tag-matching dispatch code derived from the
+same parsed contract model: field names and types, serde `tag`/`content`
+keys and enum wire values, event payload types, frame kinds, and
+`skip_serializing_if` null-encoding semantics. Generated dispatch matches
+string tags before decoding payloads, tolerates unknown JSON fields, maps
+unknown event types and payload decode failures to snapshot resync, and maps
+unknown error codes to a generic error body. Swift types with nullable fields
+that do not skip serialization receive generated `encode(to:)` methods so
+canonical fixtures with explicit `null` round-trip byte-identically.
+
 Both files start with the deterministic header below followed by a blank line:
 
 ```text
@@ -54,5 +65,6 @@ writes the new outputs and `check-gen` checks them automatically.
 ## Tests
 
 `tests/check_gen.rs` spawns the real `xtask` binary in a temporary repository
-to verify generation, drift detection without rewriting, missing-file
-detection, and recovery after regeneration.
+to verify generation of the type declarations plus the runtime decoder,
+canonical encoder, and tag-dispatch code, drift detection without rewriting,
+missing-file detection, and recovery after regeneration.
