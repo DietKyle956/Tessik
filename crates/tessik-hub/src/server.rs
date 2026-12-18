@@ -7,13 +7,13 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -48,13 +48,16 @@ static TIMESTAMP_FORMAT: LazyLock<Option<OwnedFormatItem>> = LazyLock::new(|| {
 });
 
 #[derive(Clone)]
-struct AppState {
-    boot_hub_name: String,
-    token: String,
-    dev_origin: Option<String>,
-    expected_host: String,
-    store: Store,
-    publisher: EventPublisher,
+pub(crate) struct AppState {
+    pub(crate) boot_hub_name: String,
+    pub(crate) token: String,
+    pub(crate) dev_origin: Option<String>,
+    pub(crate) expected_host: String,
+    pub(crate) store: Store,
+    pub(crate) publisher: EventPublisher,
+    /// Serializes command commit and broadcast so concurrent commands publish
+    /// in ascending sequence order with gap-free WebSocket handoff.
+    pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Bind a loopback TCP listener on `127.0.0.1:<port>` and return it together
@@ -85,6 +88,7 @@ pub async fn serve(
         expected_host: format!("127.0.0.1:{port}"),
         store,
         publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
+        command_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     // Layers run in reverse registration order: last added is outermost.
@@ -93,6 +97,7 @@ pub async fn serve(
         .route("/api/snapshot", get(snapshot))
         .route("/api/events", get(events))
         .route("/api/commands", post(commands))
+        .route("/ws", get(crate::ws::ws_handler))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(
@@ -221,6 +226,10 @@ async fn execute_command(
         Command::SetHubName(HubNameSet { hub_name }) => hub_name.clone(),
     };
     validate_hub_name(&hub_name).map_err(|error| (ErrorCode::InvalidCommand, error.message()))?;
+
+    // Held across commit and publication so concurrent commands broadcast in
+    // ascending sequence order, keeping WebSocket live handoff gap-free.
+    let _command_guard = state.command_lock.lock().await;
 
     let payload_hash =
         payload_hash(&request.command).ok_or((ErrorCode::Internal, "internal error"))?;
@@ -427,7 +436,7 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn event_from_stored(stored: StoredEvent) -> Result<Event, ()> {
+pub(crate) fn event_from_stored(stored: StoredEvent) -> Result<Event, ()> {
     let seq = Sequence::try_from(stored.seq).map_err(|_| ())?;
     let created_at = format_timestamp_ms(stored.created_at_ms).ok_or(())?;
     Ok(Event {
@@ -450,14 +459,50 @@ fn format_timestamp_ms(millis: i64) -> Option<String> {
     timestamp.format(format).ok()
 }
 
-async fn enforce_host(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let mut hosts = req.headers().get_all(HOST).iter();
-    let valid = match (hosts.next(), hosts.next()) {
-        (Some(value), None) => value.as_bytes() == state.expected_host.as_bytes(),
-        _ => false,
-    };
+fn is_ws_path(path: &str) -> bool {
+    path == "/ws"
+}
 
-    if !valid {
+pub(crate) fn host_header_valid(headers: &HeaderMap, expected_host: &str) -> bool {
+    let mut hosts = headers.get_all(HOST).iter();
+    match (hosts.next(), hosts.next()) {
+        (Some(value), None) => value.as_bytes() == expected_host.as_bytes(),
+        _ => false,
+    }
+}
+
+pub(crate) fn origin_header_valid(headers: &HeaderMap, dev_origin: Option<&str>) -> bool {
+    let mut origins = headers.get_all(ORIGIN).iter();
+    match (origins.next(), origins.next()) {
+        (None, _) => true,
+        (Some(value), None) => {
+            let bytes = value.as_bytes();
+            PRODUCTION_ORIGINS
+                .iter()
+                .any(|allowed| bytes == allowed.as_bytes())
+                || dev_origin.is_some_and(|allowed| bytes == allowed.as_bytes())
+        }
+        (Some(_), Some(_)) => false,
+    }
+}
+
+pub(crate) fn authorization_header_valid(headers: &HeaderMap, token: &str) -> bool {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => match value.as_bytes().strip_prefix(b"Bearer ") {
+            Some(presented) => bool::from(presented.ct_eq(token.as_bytes())),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+async fn enforce_host(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if is_ws_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+
+    if !host_header_valid(req.headers(), &state.expected_host) {
         return error_response(ErrorCode::Forbidden, "invalid host");
     }
 
@@ -465,23 +510,11 @@ async fn enforce_host(State(state): State<AppState>, req: Request, next: Next) -
 }
 
 async fn enforce_origin(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let mut origins = req.headers().get_all(ORIGIN).iter();
-    let valid = match (origins.next(), origins.next()) {
-        (None, _) => true,
-        (Some(value), None) => {
-            let bytes = value.as_bytes();
-            PRODUCTION_ORIGINS
-                .iter()
-                .any(|allowed| bytes == allowed.as_bytes())
-                || state
-                    .dev_origin
-                    .as_deref()
-                    .is_some_and(|allowed| bytes == allowed.as_bytes())
-        }
-        (Some(_), Some(_)) => false,
-    };
+    if is_ws_path(req.uri().path()) {
+        return next.run(req).await;
+    }
 
-    if !valid {
+    if !origin_header_valid(req.headers(), state.dev_origin.as_deref()) {
         return error_response(ErrorCode::Forbidden, "invalid origin");
     }
 
@@ -489,20 +522,11 @@ async fn enforce_origin(State(state): State<AppState>, req: Request, next: Next)
 }
 
 async fn enforce_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if req.uri().path() == "/api/meta" {
+    if is_ws_path(req.uri().path()) || req.uri().path() == "/api/meta" {
         return next.run(req).await;
     }
 
-    let mut values = req.headers().get_all(AUTHORIZATION).iter();
-    let valid = match (values.next(), values.next()) {
-        (Some(value), None) => match value.as_bytes().strip_prefix(b"Bearer ") {
-            Some(presented) => bool::from(presented.ct_eq(state.token.as_bytes())),
-            None => false,
-        },
-        _ => false,
-    };
-
-    if !valid {
+    if !authorization_header_valid(req.headers(), &state.token) {
         return error_response(ErrorCode::Unauthorized, "unauthorized");
     }
 
@@ -510,6 +534,10 @@ async fn enforce_auth(State(state): State<AppState>, req: Request, next: Next) -
 }
 
 async fn limit_body(req: Request, next: Next) -> Response {
+    if is_ws_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -522,6 +550,10 @@ async fn limit_body(req: Request, next: Next) -> Response {
 }
 
 async fn enforce_content_type(req: Request, next: Next) -> Response {
+    if is_ws_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+
     let method = req.method().clone();
     let is_mutation = matches!(
         method,
@@ -582,6 +614,8 @@ fn status_for_code(code: &ErrorCode) -> StatusCode {
         ErrorCode::Conflict => StatusCode::CONFLICT,
         ErrorCode::ProtocolIncompatible => StatusCode::UPGRADE_REQUIRED,
         ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        ErrorCode::UnsupportedTopic => StatusCode::BAD_REQUEST,
+        ErrorCode::SubscriptionLimit => StatusCode::BAD_REQUEST,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -610,6 +644,7 @@ mod tests {
             expected_host: "127.0.0.1:0".to_string(),
             store: store.clone(),
             publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
+            command_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         (state, store)
     }
