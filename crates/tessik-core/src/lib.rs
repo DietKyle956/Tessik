@@ -27,6 +27,10 @@ pub const MAX_STREAM_SUBSCRIPTIONS: usize = 16;
 pub const WS_PING_INTERVAL_SECONDS: u64 = 20;
 /// Maximum consecutive missed pongs before the Hub closes a WebSocket.
 pub const MAX_MISSED_PONGS: u32 = 2;
+/// Grace period before unreferenced Artifact blobs are eligible for garbage collection (24 hours), in milliseconds.
+pub const ARTIFACT_GC_GRACE_MS: i64 = 86_400_000;
+/// Interval between periodic Artifact garbage-collection passes (1 hour), in milliseconds.
+pub const ARTIFACT_GC_PERIOD_MS: u64 = 3_600_000;
 
 /// Validation failure for an incoming baseline command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,5 +96,11 @@ mod tests {
         assert_eq!(MAX_HTTP_BODY_BYTES, 1_048_576);
         assert_eq!(DEFAULT_EVENTS_LIMIT, 100);
         assert_eq!(MAX_EVENTS_LIMIT, 500);
+    }
+
+    #[test]
+    fn artifact_gc_constants_match_documented_values() {
+        assert_eq!(ARTIFACT_GC_GRACE_MS, 86_400_000);
+        assert_eq!(ARTIFACT_GC_PERIOD_MS, 3_600_000);
     }
 }

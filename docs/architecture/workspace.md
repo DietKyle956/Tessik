@@ -119,6 +119,10 @@ to it through `hub.json` and the loopback API fixed by ADR 0003.
   `artifacts/`, `logs/`, and `keys/` are `0700`. Files `config.toml`,
   `hub.json`, and `hub.lock` are `0600`. Existing modes are enforced;
   non-directory and symlink paths are refused fail-closed.
+- Artifact garbage collection deletes unreferenced blobs after a 24-hour grace
+  period (`ARTIFACT_GC_GRACE_MS`, `86_400_000` ms) and runs on startup and
+  periodically every hour (`ARTIFACT_GC_PERIOD_MS`, `3_600_000` ms), both
+  defined in `tessik-core`.
 - `<home>/hub.lock` is opened or created `0600` without truncation and locked
   exclusively for the process lifetime. A held lock returns the typed
   `already_running` error (exit code 2). Before the lock, only creation of a
