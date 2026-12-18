@@ -117,7 +117,8 @@ to it through `hub.json` and the loopback API fixed by ADR 0003.
   overrides this.
 - Home and owned directories `sessions/`, `omp/`, `omp/sessions/`,
   `artifacts/`, `logs/`, and `keys/` are `0700`. Files `config.toml`,
-  `hub.json`, and `hub.lock` are `0600`. Existing modes are enforced;
+  `hub.json`, `hub.lock`, and `hub.db` (with any present `hub.db-wal` and
+  `hub.db-shm` sidecars) are `0600`. Existing modes are enforced;
   non-directory and symlink paths are refused fail-closed.
 - Artifact garbage collection deletes unreferenced blobs after a 24-hour grace
   period (`ARTIFACT_GC_GRACE_MS`, `86_400_000` ms) and runs on startup and
@@ -148,9 +149,34 @@ resolved defaults and file values.
 
 ### Startup and shutdown
 
-Startup order is: resolve home, create a missing home directory, acquire
-`hub.lock`, enforce modes and prepare owned directories, ensure `config.toml`,
-load the layered config, bind `127.0.0.1:<port>`, write `hub.json`, and serve.
+Startup order is:
+
+1. Resolve home and create a missing home directory.
+2. Acquire `<home>/hub.lock`; a held lock refuses immediately with
+   `already_running` (exit code 2) before any other home path is touched.
+3. Enforce modes and prepare owned directories, ensure `config.toml` at
+   `0600`, and validate the layered config.
+4. Validate or create `<home>/hub.db` at `0600` without altering an existing
+   database's content bytes (mode enforcement only), then open the store
+   through `tessik-store`. The store completes read-only preflight before any
+   mutation: it refuses a database whose `user_version` is newer than this
+   binary supports with `schema_too_new`, inspects the `meta.clean_shutdown`
+   marker, and for an existing established database with the marker absent
+   (prior unclean shutdown) runs `PRAGMA integrity_check` read-only before
+   any pragma, migration, meta write, or marker clear, refusing a corrupt or
+   unopenable database with `store_corrupt` and zero mutation. A fresh or
+   absent database is not an unclean shutdown; a clean prior shutdown (marker
+   present) clears the marker without an integrity check. A healthy database
+   then runs embedded migrations in ascending order, one transaction per
+   migration, before the writer accepts commands; a failing migration rolls
+   back fully, leaving no partial schema and no misleading version advance,
+   and returns `migration_failed`. The marker is cleared on open only after
+   recovery checks succeed.
+5. Clean up orphan artifact temp files and run startup artifact garbage
+   collection.
+6. Bind `127.0.0.1:<port>`, generate the bootstrap token, write `hub.json`
+   atomically, and serve. No TCP port is bound and no `hub.json` is written
+   until store open, recovery, and migrations have succeeded.
 
 - The 256-bit bootstrap token is 32 random bytes from the OS RNG encoded as
   unpadded base64url (43 characters). It rotates on every start and is never
@@ -170,15 +196,23 @@ load the layered config, bind `127.0.0.1:<port>`, write `hub.json`, and serve.
   otherwise the configured boot name; a malformed stored setting returns the
   uniform `500` `internal` envelope).
 - `SIGINT` and `SIGTERM` request graceful shutdown: stop accepting new
-  requests, drain in-flight work, and return. Shutdown and startup errors
-  after lock acquisition both remove `hub.json` atomically (ignoring
-  `NotFound`) and release the lock; an `already_running` refusal never removes
-  it.
+  requests, drain in-flight work, and return. Clean shutdown closes the store
+  with the clean-shutdown marker set in `meta`, removes `hub.json` atomically,
+  releases the lock, and stops the listener. A crash or unclean termination
+  leaves the marker clear, so the next start performs the integrity check
+  before serving. Shutdown and startup errors after lock acquisition both
+  remove `hub.json` atomically (ignoring `NotFound`) and release the lock; an
+  `already_running` refusal never removes it, and a startup refusal writes no
+  `hub.json`.
 
 Failures use a typed `HubError` with a stable code, exit code 2 only for
-`already_running`, and exit code 1 otherwise. `HubError` implements `Display`
-as `"{code}: {message}"` and never includes tokens or secrets. Errors print to
-stderr; there is no logging framework or log files.
+`already_running`, and exit code 1 otherwise. Store startup refusals map
+`StoreError::Corrupt` to `store_corrupt`, `StoreError::NewerSchema` to
+`schema_too_new`, and `StoreError::MigrationFailed` to `migration_failed`;
+other store failures use `store_error`. Refusal messages are sanitized and
+never include paths, SQL, SQLite internals, tokens, or secrets. `HubError`
+implements `Display` as `"{code}: {message}"`. Errors print to stderr; there
+is no logging framework or log files.
 
 ### Authenticated reads
 

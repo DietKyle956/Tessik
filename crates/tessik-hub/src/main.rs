@@ -42,8 +42,7 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
     let boot = config::load_boot_config(home)?;
 
     let hub_db = home::prepare_hub_db(home)?;
-    let store = tessik_store::Store::open(&hub_db)
-        .map_err(|err| HubError::Store(format!("opening hub store: {err}")))?;
+    let store = tessik_store::Store::open(&hub_db).map_err(map_store_open_error)?;
     home::enforce_hub_db_modes(home)?;
 
     let artifacts = ArtifactStore::new(home.to_path_buf(), store.clone());
@@ -81,6 +80,19 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
             Ok(())
         }
         Err(err) => Err(err),
+    }
+}
+
+fn map_store_open_error(error: tessik_store::StoreError) -> HubError {
+    match error {
+        tessik_store::StoreError::Corrupt => HubError::StoreCorrupt,
+        tessik_store::StoreError::NewerSchema { found, supported } => {
+            HubError::SchemaTooNew { found, supported }
+        }
+        tessik_store::StoreError::MigrationFailed { version } => {
+            HubError::MigrationFailed { version }
+        }
+        other => HubError::Store(format!("opening hub store: {other}")),
     }
 }
 
