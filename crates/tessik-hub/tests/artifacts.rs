@@ -2,8 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use tempfile::TempDir;
-use tessik_hub::artifacts::ArtifactStore;
-use tessik_store::{EventsQuery, Store};
+use tessik_core::ARTIFACT_GC_GRACE_MS;
+use tessik_hub::artifacts::{ArtifactStore, GcReport};
+use tessik_store::{ArtifactLink, EventsQuery, Store};
 
 const PAYLOAD: &[u8] = b"tessik artifact payload\n";
 const PAYLOAD_SHA: &str = "5e76f73e510a3b7a8bb815d2c5d3b7c1da603a110c7fd96cfd48b32d6d070524";
@@ -514,6 +515,327 @@ fn symlinked_artifact_paths_fail_closed() {
             .artifact_by_sha256(PAYLOAD_SHA)
             .expect("read metadata"),
         None
+    );
+}
+
+#[test]
+fn orphan_temp_cleanup_removes_temp_files_and_preserves_blobs_and_metadata() {
+    let test = TestHome::new();
+    let artifact = test
+        .artifacts
+        .put(PAYLOAD, "text/plain", "report.txt", 10)
+        .expect("put artifact");
+    let artifacts_dir = test.home.join("artifacts");
+    let prefix_dir = artifacts_dir.join(&PAYLOAD_SHA[..2]);
+    let root_temp = artifacts_dir.join(".artifact.tmp-root-abc");
+    let prefix_temp = prefix_dir.join(".artifact.tmp-123-deadbeef");
+    let other_prefix = artifacts_dir.join("zz");
+    fs::create_dir_all(&other_prefix).expect("create other prefix dir");
+    let nested_temp = other_prefix.join(".artifact.tmp-456-cafe");
+    let keep_file = prefix_dir.join("keep.txt");
+    fs::write(&root_temp, b"temp").expect("write root temp");
+    fs::write(&prefix_temp, b"temp").expect("write prefix temp");
+    fs::write(&nested_temp, b"temp").expect("write nested temp");
+    fs::write(&keep_file, b"keep").expect("write non-temp file");
+
+    let removed = test
+        .artifacts
+        .cleanup_orphan_temp_files()
+        .expect("cleanup orphan temp files");
+
+    assert_eq!(removed, 3);
+    assert!(!root_temp.exists());
+    assert!(!prefix_temp.exists());
+    assert!(!nested_temp.exists());
+    assert!(keep_file.exists(), "non-temp files are not removed");
+    assert_eq!(
+        fs::read(test.artifacts.blob_path(PAYLOAD_SHA)).expect("read blob"),
+        PAYLOAD
+    );
+    assert_eq!(
+        test.artifacts
+            .read_by_id(&artifact.id)
+            .expect("read artifact"),
+        PAYLOAD
+    );
+    assert_eq!(
+        test.store
+            .artifact_by_id(&artifact.id)
+            .expect("read metadata"),
+        Some(artifact)
+    );
+}
+
+#[test]
+fn orphan_temp_cleanup_without_artifacts_dir_returns_zero() {
+    let test = TestHome::new();
+    assert!(!test.artifacts.artifacts_dir().exists());
+    assert_eq!(
+        test.artifacts
+            .cleanup_orphan_temp_files()
+            .expect("cleanup missing dir"),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_temp_cleanup_refuses_symlinked_artifacts_dir_and_temp_file() {
+    use std::os::unix::fs::symlink;
+    use tessik_hub::error::HubError;
+
+    let test = TestHome::new();
+    let target_dir = test._dir.path().join("elsewhere");
+    fs::create_dir(&target_dir).expect("create target dir");
+    let target_temp = target_dir.join(".artifact.tmp-target");
+    fs::write(&target_temp, b"target").expect("write target temp");
+    symlink(&target_dir, test.home.join("artifacts")).expect("symlink artifacts dir");
+
+    let err = test
+        .artifacts
+        .cleanup_orphan_temp_files()
+        .expect_err("symlinked artifacts dir must fail closed");
+    assert!(
+        matches!(err, HubError::ArtifactUnsafePath),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(err.code(), "artifact_unsafe_path");
+    assert!(
+        !err.to_string()
+            .contains(&test.home.to_string_lossy().to_string())
+    );
+    assert!(target_temp.exists(), "target must not be touched");
+
+    fs::remove_file(test.home.join("artifacts")).expect("remove artifacts symlink");
+    let artifacts_dir = test.home.join("artifacts");
+    fs::create_dir(&artifacts_dir).expect("create artifacts dir");
+    let source_temp = test._dir.path().join("source-temp");
+    fs::write(&source_temp, b"source").expect("write source temp");
+    symlink(&source_temp, artifacts_dir.join(".artifact.tmp-linked")).expect("symlink temp");
+    let err = test
+        .artifacts
+        .cleanup_orphan_temp_files()
+        .expect_err("symlinked temp file must fail closed");
+    assert!(
+        matches!(err, HubError::ArtifactUnsafePath),
+        "unexpected error: {err:?}"
+    );
+    assert!(source_temp.exists(), "symlink target must not be touched");
+    assert!(
+        fs::symlink_metadata(artifacts_dir.join(".artifact.tmp-linked")).is_ok(),
+        "symlink itself must not be removed"
+    );
+}
+
+fn set_file_mtime_ms(path: &std::path::Path, mtime_ms: i64) {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(mtime_ms as u64);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open file for mtime");
+    file.set_modified(time).expect("set file mtime");
+}
+
+fn write_cas_blob(home: &std::path::Path, sha256: &str, bytes: &[u8], mtime_ms: i64) -> PathBuf {
+    let path = home.join("artifacts").join(&sha256[..2]).join(sha256);
+    fs::create_dir_all(path.parent().expect("blob parent")).expect("create prefix dir");
+    fs::write(&path, bytes).expect("write cas blob");
+    set_file_mtime_ms(&path, mtime_ms);
+    path
+}
+
+#[test]
+fn gc_removes_old_unreferenced_data_and_retains_referenced_or_recent_data() {
+    const OLD_UNLINKED: &[u8] = b"old unlinked artifact\n";
+    const OLD_LINKED: &[u8] = b"old linked artifact\n";
+    const BOUNDARY_UNLINKED: &[u8] = b"boundary unlinked artifact\n";
+    const RECENT_UNLINKED: &[u8] = b"recent unlinked artifact\n";
+
+    let test = TestHome::new();
+    let now_ms = 10_000_000_000_i64;
+    let cutoff = now_ms - ARTIFACT_GC_GRACE_MS;
+
+    let old_unlinked = test
+        .artifacts
+        .put(OLD_UNLINKED, "text/plain", "old.txt", cutoff - 1)
+        .expect("put old unlinked");
+    let old_linked = test
+        .artifacts
+        .put(OLD_LINKED, "text/plain", "linked.txt", cutoff - 1)
+        .expect("put old linked");
+    test.store
+        .link_artifact(ArtifactLink {
+            artifact_id: old_linked.id.clone(),
+            owner_type: "task".to_string(),
+            owner_id: "t1".to_string(),
+            role: "evidence".to_string(),
+        })
+        .expect("link old artifact");
+    let boundary = test
+        .artifacts
+        .put(BOUNDARY_UNLINKED, "text/plain", "boundary.txt", cutoff)
+        .expect("put boundary");
+    let recent = test
+        .artifacts
+        .put(RECENT_UNLINKED, "text/plain", "recent.txt", cutoff + 1)
+        .expect("put recent");
+
+    let old_orphan_sha = format!("aa{}", "0".repeat(62));
+    let old_orphan_path = write_cas_blob(
+        &test.home,
+        &old_orphan_sha,
+        b"old metadata-less",
+        cutoff - 2_000,
+    );
+    let recent_orphan_sha = format!("bb{}", "1".repeat(62));
+    let recent_orphan_path = write_cas_blob(
+        &test.home,
+        &recent_orphan_sha,
+        b"recent metadata-less",
+        cutoff,
+    );
+
+    let non_cas_path = test
+        .home
+        .join("artifacts")
+        .join(&old_unlinked.sha256[..2])
+        .join("not-a-blob.txt");
+    fs::write(&non_cas_path, b"keep me").expect("write non-cas file");
+    set_file_mtime_ms(&non_cas_path, cutoff - 5_000);
+
+    let old_temp = test.home.join("artifacts").join(".artifact.tmp-old-root");
+    fs::write(&old_temp, b"old temp").expect("write old root temp");
+    set_file_mtime_ms(&old_temp, cutoff - 1);
+    let old_prefix_temp = test
+        .home
+        .join("artifacts")
+        .join(&old_linked.sha256[..2])
+        .join(".artifact.tmp-old-prefix");
+    fs::write(&old_prefix_temp, b"old temp").expect("write old prefix temp");
+    set_file_mtime_ms(&old_prefix_temp, cutoff - 1);
+    let recent_temp = test.home.join("artifacts").join(".artifact.tmp-recent");
+    fs::write(&recent_temp, b"recent temp").expect("write recent temp");
+    set_file_mtime_ms(&recent_temp, cutoff);
+
+    let report = test
+        .artifacts
+        .collect_garbage(now_ms)
+        .expect("collect garbage");
+
+    assert_eq!(
+        report,
+        GcReport {
+            removed_blobs: 2,
+            removed_metadata: 1,
+            removed_temp_files: 2,
+        }
+    );
+    assert!(
+        test.store
+            .artifact_by_id(&old_unlinked.id)
+            .expect("read old metadata")
+            .is_none()
+    );
+    assert!(!test.artifacts.blob_path(&old_unlinked.sha256).exists());
+    assert!(!old_orphan_path.exists());
+    assert!(recent_orphan_path.exists());
+    assert!(non_cas_path.exists());
+    assert!(!old_temp.exists());
+    assert!(!old_prefix_temp.exists());
+    assert!(recent_temp.exists());
+
+    assert_eq!(
+        test.store
+            .artifact_by_sha256(&old_linked.sha256)
+            .expect("read linked metadata"),
+        Some(old_linked.clone())
+    );
+    assert!(test.artifacts.blob_path(&old_linked.sha256).exists());
+    assert_eq!(
+        test.artifacts
+            .read_by_id(&old_linked.id)
+            .expect("read linked artifact"),
+        OLD_LINKED
+    );
+    assert_eq!(
+        test.store
+            .artifact_by_id(&boundary.id)
+            .expect("read boundary metadata"),
+        Some(boundary.clone())
+    );
+    assert_eq!(
+        test.artifacts
+            .read_by_id(&boundary.id)
+            .expect("read boundary artifact"),
+        BOUNDARY_UNLINKED
+    );
+    assert_eq!(
+        test.store
+            .artifact_by_id(&recent.id)
+            .expect("read recent metadata"),
+        Some(recent.clone())
+    );
+    assert_eq!(
+        test.artifacts
+            .read_by_id(&recent.id)
+            .expect("read recent artifact"),
+        RECENT_UNLINKED
+    );
+}
+
+#[test]
+fn gc_without_artifacts_dir_and_without_metadata_is_a_noop() {
+    let test = TestHome::new();
+    assert!(!test.artifacts.artifacts_dir().exists());
+    let report = test
+        .artifacts
+        .collect_garbage(10_000_000_000)
+        .expect("collect garbage");
+    assert_eq!(report, GcReport::default());
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_fails_closed_on_symlinked_prefix_without_deleting_metadata_or_target() {
+    use std::os::unix::fs::symlink;
+    use tessik_hub::error::HubError;
+
+    let test = TestHome::new();
+    let now_ms = 10_000_000_000_i64;
+    let cutoff = now_ms - ARTIFACT_GC_GRACE_MS;
+    let artifact = test
+        .artifacts
+        .put(PAYLOAD, "text/plain", "report.txt", cutoff - 1)
+        .expect("put old unlinked artifact");
+    let blob_path = test.artifacts.blob_path(&artifact.sha256);
+    let prefix_dir = blob_path.parent().expect("prefix dir").to_path_buf();
+    let target_dir = test._dir.path().join("elsewhere");
+    fs::create_dir(&target_dir).expect("create target dir");
+    let target_blob = target_dir.join(&artifact.sha256);
+    fs::write(&target_blob, PAYLOAD).expect("write target blob");
+    fs::remove_file(&blob_path).expect("remove original blob");
+    fs::remove_dir(&prefix_dir).expect("remove original prefix dir");
+    symlink(&target_dir, &prefix_dir).expect("symlink prefix dir");
+
+    let err = test
+        .artifacts
+        .collect_garbage(now_ms)
+        .expect_err("symlinked prefix must fail closed");
+    assert!(
+        matches!(err, HubError::ArtifactUnsafePath),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(err.code(), "artifact_unsafe_path");
+    assert!(
+        !err.to_string()
+            .contains(&test.home.to_string_lossy().to_string())
+    );
+    assert!(target_blob.exists(), "target blob must not be removed");
+    assert_eq!(
+        test.store
+            .artifact_by_id(&artifact.id)
+            .expect("read metadata"),
+        Some(artifact)
     );
 }
 
