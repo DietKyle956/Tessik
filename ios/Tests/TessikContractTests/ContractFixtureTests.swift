@@ -95,4 +95,91 @@ final class ContractFixtureTests: XCTestCase {
             XCTAssertEqual(code?.rawValue, rawValue)
         }
     }
+
+    func testSnapshotFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("snapshot.json")
+        let snapshot: Snapshot = try JSONDecoder().decode(
+            Snapshot.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(snapshot.protocolVersion, "1.0.0")
+        XCTAssertEqual(snapshot.recordId, "0190d8f0-0000-7000-8000-000000000000")
+        XCTAssertEqual(snapshot.seq, 0)
+        XCTAssertEqual(snapshot.hubName, "Tessik")
+        XCTAssertTrue(snapshot.projects.isEmpty)
+        XCTAssertTrue(snapshot.tasks.isEmpty)
+        XCTAssertTrue(snapshot.drones.isEmpty)
+        XCTAssertTrue(snapshot.sessions.isEmpty)
+        XCTAssertTrue(snapshot.cards.isEmpty)
+        XCTAssertTrue(snapshot.devices.isEmpty)
+        XCTAssertTrue(snapshot.standingDirections.isEmpty)
+
+        let settings: Settings = snapshot.settings
+        XCTAssertNil(settings.hubName)
+        let settingsData = try JSONEncoder().encode(settings)
+        XCTAssertEqual(
+            try XCTUnwrap(String(data: settingsData, encoding: .utf8)),
+            "{}"
+        )
+
+        try assertRoundTrip(snapshot, equalsFixture: fixtureText)
+    }
+
+    func testEventsFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("events.json")
+        let response: EventsResponse = try JSONDecoder().decode(
+            EventsResponse.self,
+            from: Data(fixtureText.utf8)
+        )
+
+        XCTAssertEqual(response.events.count, 1)
+        let event: Event = try XCTUnwrap(response.events.first)
+        XCTAssertEqual(event.seq, 1)
+        XCTAssertEqual(event.type, "example_event")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:50:20.617Z")
+
+        let actor: EventActor = event.actor
+        let kind: ActorKind = actor.kind
+        XCTAssertEqual(kind.rawValue, "host")
+        XCTAssertEqual(actor.kind.rawValue, "host")
+
+        let refs: EventRefs = event.refs
+        XCTAssertNil(refs.projectId)
+        XCTAssertNil(refs.taskId)
+        XCTAssertNil(refs.droneId)
+        XCTAssertNil(refs.cardId)
+        XCTAssertNil(refs.sessionId)
+
+        let payload: EventPayload = event.payload
+        let payloadData = try JSONEncoder().encode(payload)
+        XCTAssertEqual(
+            try XCTUnwrap(String(data: payloadData, encoding: .utf8)),
+            "{}"
+        )
+
+        // Swift's synthesized Codable omits optional fields whose value is
+        // nil, while the wire fixture carries them as explicit nulls. Compare
+        // against the canonical Swift encoding of the decoded value.
+        let expectedEncoded =
+            #"{"events":[{"actor":{"kind":"host"},"createdAt":"2026-12-16T16:50:20.617Z","payload":{},"refs":{},"seq":1,"type":"example_event"}]}"#
+        try assertRoundTrip(response, equalsFixture: expectedEncoded)
+
+        // Decoding the re-encoded value preserves the same event semantics.
+        let reencoded = try JSONEncoder().encode(response)
+        let redecoded: EventsResponse = try JSONDecoder().decode(
+            EventsResponse.self,
+            from: reencoded
+        )
+        XCTAssertEqual(redecoded.events.count, 1)
+        let roundTripped = try XCTUnwrap(redecoded.events.first)
+        XCTAssertEqual(roundTripped.seq, 1)
+        XCTAssertEqual(roundTripped.type, "example_event")
+        XCTAssertEqual(roundTripped.actor.kind.rawValue, "host")
+        XCTAssertNil(roundTripped.refs.projectId)
+        XCTAssertNil(roundTripped.refs.taskId)
+        XCTAssertNil(roundTripped.refs.droneId)
+        XCTAssertNil(roundTripped.refs.cardId)
+        XCTAssertNil(roundTripped.refs.sessionId)
+    }
 }

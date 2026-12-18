@@ -18,6 +18,8 @@ use nix::sys::signal::Signal;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{ErrorCode, ErrorEnvelope, MetaResponse, PROTOCOL_VERSION};
+#[cfg(unix)]
+use tessik_store::Store;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
 const OWNED_DIRS: &[&str] = &[
@@ -426,6 +428,17 @@ fn assert_mode(path: &Path, expected: u32) {
     }
 }
 
+fn assert_regular_file_0600(path: &Path) {
+    let meta = fs::symlink_metadata(path)
+        .unwrap_or_else(|err| panic!("metadata {}: {err}", path.display()));
+    assert!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "{} must be a regular file",
+        path.display()
+    );
+    assert_mode(path, 0o600);
+}
+
 fn assert_layout_modes(home: &Path) {
     assert_mode(home, 0o700);
     for &rel in OWNED_DIRS {
@@ -440,15 +453,16 @@ fn assert_layout_modes(home: &Path) {
         assert_mode(&path, 0o700);
     }
     for name in ["config.toml", "hub.json", "hub.lock"] {
+        assert_regular_file_0600(&home.join(name));
+    }
+    assert_regular_file_0600(&home.join("hub.db"));
+    for name in ["hub.db-wal", "hub.db-shm"] {
         let path = home.join(name);
-        let meta = fs::symlink_metadata(&path)
-            .unwrap_or_else(|err| panic!("metadata {}: {err}", path.display()));
-        assert!(
-            !meta.file_type().is_symlink() && meta.is_file(),
-            "{} must be a regular file",
-            path.display()
-        );
-        assert_mode(&path, 0o600);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => assert_regular_file_0600(&path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("metadata {}: {err}", path.display()),
+        }
     }
 }
 
@@ -1198,6 +1212,89 @@ fn sigint_gracefully_stops_removes_hub_json_releases_lock_and_kills_endpoint() {
     graceful_shutdown_case(Signal::SIGINT);
 }
 
+#[cfg(unix)]
+#[test]
+fn clean_shutdown_sets_store_clean_marker() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+    let (guard, info) = spawn_hub(sandbox.command(), home);
+    assert_layout_modes(home);
+    assert_meta_ok(&get_meta(&info), "Tessik", &info.token);
+
+    send_signal(&guard, Signal::SIGTERM);
+    let output = guard.stop(EXIT_TIMEOUT);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "clean shutdown must exit 0\nstderr: {}",
+        output.stderr_str()
+    );
+    assert!(!home.join("hub.json").exists());
+    assert_regular_file_0600(&home.join("hub.db"));
+
+    let store = Store::open(&home.join("hub.db")).expect("reopen store after clean shutdown");
+    assert!(
+        store.prior_clean_shutdown(),
+        "clean shutdown must leave the clean-shutdown marker set"
+    );
+    store.close_clean().expect("close store cleanly");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigkill_leaves_store_clean_marker_clear_and_modes_enforced() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+    let (guard, info) = spawn_hub(sandbox.command(), home);
+    assert_meta_ok(&get_meta(&info), "Tessik", &info.token);
+    assert_layout_modes(home);
+
+    send_signal(&guard, Signal::SIGKILL);
+    let output = guard.stop(EXIT_TIMEOUT);
+    assert!(
+        !output.status.success(),
+        "SIGKILL must not exit successfully\nstderr: {}",
+        output.stderr_str()
+    );
+
+    let store = Store::open(&home.join("hub.db")).expect("reopen store after unclean shutdown");
+    assert!(
+        !store.prior_clean_shutdown(),
+        "unclean shutdown must leave the clean-shutdown marker clear"
+    );
+    store.close_clean().expect("close store cleanly");
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_repairs_existing_hub_db_and_sidecar_modes() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+    let (guard, info) = spawn_hub(sandbox.command(), home);
+    assert_meta_ok(&get_meta(&info), "Tessik", &info.token);
+
+    send_signal(&guard, Signal::SIGKILL);
+    let output = guard.stop(EXIT_TIMEOUT);
+    assert!(!output.status.success());
+
+    set_mode(&home.join("hub.db"), 0o644);
+    for name in ["hub.db-wal", "hub.db-shm"] {
+        let path = home.join(name);
+        if path.exists() {
+            set_mode(&path, 0o644);
+        }
+    }
+
+    let (guard, info) = spawn_hub(sandbox.command(), home);
+    assert_layout_modes(home);
+    assert_regular_file_0600(&home.join("hub.db"));
+    assert_meta_ok(&get_meta(&info), "Tessik", &info.token);
+    drop(guard);
+}
+
 #[test]
 fn config_layers_defaults_file_then_env_overrides() {
     let _serial = serial();
@@ -1510,6 +1607,17 @@ fn refuses_non_directory_home_and_managed_non_file_paths() {
         hub_json_dir.is_dir(),
         "hub.json directory must remain untouched"
     );
+
+    // hub.db is a directory instead of a regular file.
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+    let hub_db_dir = home.join("hub.db");
+    fs::create_dir_all(&hub_db_dir).expect("create hub.db dir");
+    assert_failure(sandbox.command(), home, 1, CODE_UNSAFE_PATH, &[]);
+    assert!(
+        hub_db_dir.is_dir(),
+        "hub.db directory must remain untouched"
+    );
 }
 
 #[cfg(unix)]
@@ -1637,6 +1745,28 @@ fn refuses_symlink_home_and_managed_paths() {
     assert!(
         fs::symlink_metadata(home.join("hub.json"))
             .expect("hub.json symlink metadata")
+            .file_type()
+            .is_symlink()
+    );
+
+    // hub.db is a symlink to an outside file.
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+    fs::create_dir_all(home).expect("create home");
+    let outside_db = sandbox.root().join("outside-hub.db");
+    fs::write(&outside_db, b"keep-hub-db").expect("write outside hub.db");
+    symlink(&outside_db, home.join("hub.db")).expect("symlink hub.db");
+    assert_failure(sandbox.command(), home, 1, CODE_UNSAFE_PATH, &[]);
+    assert_eq!(
+        fs::read(&outside_db)
+            .expect("read outside hub.db")
+            .as_slice(),
+        b"keep-hub-db".as_slice(),
+        "hub.db symlink target must not be modified"
+    );
+    assert!(
+        fs::symlink_metadata(home.join("hub.db"))
+            .expect("hub.db symlink metadata")
             .file_type()
             .is_symlink()
     );

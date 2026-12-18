@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tessik_contract::{ErrorBody, ErrorCode, ErrorEnvelope, MetaResponse, PROTOCOL_VERSION};
+use tessik_contract::{
+    ActorKind, ErrorBody, ErrorCode, ErrorEnvelope, EventActor, EventPayload, EventRefs,
+    EventsResponse, MetaResponse, PROTOCOL_VERSION, Sequence, Settings, Snapshot,
+};
 
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -25,6 +28,23 @@ where
     let decoded: T = serde_json::from_str(trimmed).expect("fixture must decode");
     let encoded = serde_json::to_string(&decoded).expect("value must encode");
     assert_eq!(encoded, trimmed, "round-trip mismatch for {name}");
+    decoded
+}
+
+/// Snapshot and event structs do not declare fields in fixture key order, so
+/// canonicalize through `serde_json::Value` (whose object keys are sorted)
+/// before comparing against the sorted-key fixture.
+fn assert_canonical_round_trip<T>(name: &str) -> T
+where
+    T: DeserializeOwned + Serialize,
+{
+    let raw = read_fixture(name);
+    let trimmed = raw.strip_suffix('\n').expect("fixture ends with newline");
+    assert!(!trimmed.contains('\n'), "fixture {name} must be one line");
+    let decoded: T = serde_json::from_str(trimmed).expect("fixture must decode");
+    let value = serde_json::to_value(&decoded).expect("value must encode");
+    let encoded = serde_json::to_string(&value).expect("value must encode");
+    assert_eq!(encoded, trimmed, "canonical round-trip mismatch for {name}");
     decoded
 }
 
@@ -118,4 +138,56 @@ fn every_error_code_maps_between_variant_and_wire_string() {
         let decoded: ErrorCode = serde_json::from_value(value).expect("must deserialize");
         assert_eq!(decoded, code);
     }
+}
+
+#[test]
+fn snapshot_fixture_round_trips_and_matches_literals() {
+    let snapshot: Snapshot = assert_canonical_round_trip("snapshot.json");
+    assert_eq!(snapshot.protocol_version, "1.0.0");
+    assert_eq!(snapshot.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(snapshot.record_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        snapshot.seq,
+        Sequence::try_from(0_u64).expect("seq fits in 53 bits")
+    );
+    assert_eq!(snapshot.hub_name, "Tessik");
+    assert!(snapshot.projects.is_empty());
+    assert!(snapshot.tasks.is_empty());
+    assert!(snapshot.drones.is_empty());
+    assert!(snapshot.sessions.is_empty());
+    assert!(snapshot.cards.is_empty());
+    assert!(snapshot.devices.is_empty());
+    assert!(snapshot.standing_directions.is_empty());
+    assert_eq!(snapshot.settings, Settings::default());
+    assert_eq!(
+        serde_json::to_string(&snapshot.settings).expect("settings must encode"),
+        "{}"
+    );
+}
+
+#[test]
+fn events_fixture_round_trips_and_matches_literals() {
+    let response: EventsResponse = assert_canonical_round_trip("events.json");
+    assert_eq!(response.events.len(), 1);
+    let event = &response.events[0];
+    assert_eq!(
+        event.seq,
+        Sequence::try_from(1_u64).expect("seq fits in 53 bits")
+    );
+    assert_eq!(event.event_type, "example_event");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.actor.kind, ActorKind::Host);
+    assert_eq!(event.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(event.refs, EventRefs::default());
+    assert_eq!(event.refs.project_id, None);
+    assert_eq!(event.refs.task_id, None);
+    assert_eq!(event.refs.drone_id, None);
+    assert_eq!(event.refs.card_id, None);
+    assert_eq!(event.refs.session_id, None);
+    assert_eq!(event.payload, EventPayload::empty());
 }

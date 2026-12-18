@@ -39,6 +39,11 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
     config::ensure_config_file(home)?;
     let boot = config::load_boot_config(home)?;
 
+    let hub_db = home::prepare_hub_db(home)?;
+    let store = tessik_store::Store::open(&hub_db)
+        .map_err(|err| HubError::Store(format!("opening hub store: {err}")))?;
+    home::enforce_hub_db_modes(home)?;
+
     let (listener, actual_port) = server::bind_loopback(boot.port)
         .await
         .map_err(|err| HubError::io("binding loopback listener", err))?;
@@ -46,9 +51,28 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
     let base_url = format!("http://127.0.0.1:{actual_port}");
     home::write_hub_json(home, &base_url, &bootstrap_token)?;
 
-    server::serve(listener, actual_port, boot.hub_name, shutdown_signal())
-        .await
-        .map_err(|err| HubError::io("serving HTTP API", err))
+    let result = server::serve(
+        listener,
+        actual_port,
+        boot.hub_name,
+        bootstrap_token,
+        boot.dev_origin,
+        store.clone(),
+        shutdown_signal(),
+    )
+    .await
+    .map_err(|err| HubError::io("serving HTTP API", err));
+
+    match result {
+        Ok(()) => {
+            store
+                .close_clean()
+                .map_err(|err| HubError::Store(format!("closing hub store: {err}")))?;
+            home::enforce_hub_db_modes(home)?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn shutdown_signal() {

@@ -170,6 +170,61 @@ Failures use a typed `HubError` with a stable code, exit code 2 only for
 as `"{code}: {message}"` and never includes tokens or secrets. Errors print to
 stderr; there is no logging framework or log files.
 
+### Authenticated reads
+
+The baseline loopback API serves `GET /api/meta`, `GET /api/snapshot`, and
+`GET /api/events`. Every request passes these checks in order:
+
+- Exact `Host: 127.0.0.1:<actual_port>`; anything else returns `403` with
+  code `forbidden` and message `"invalid host"`, including unknown paths and
+  methods.
+- Exact `Origin` allowlist: no `Origin` is accepted, or exactly one `Origin`
+  equal to `tauri://localhost`, `http://tauri.localhost`, or the configured
+  `dev_origin`. Any other or multiple `Origin` headers return `403` with code
+  `forbidden` and message `"invalid origin"`.
+- Authentication: `GET /api/meta` is unauthenticated; every other path
+  requires exactly one `Authorization: Bearer <token>` header compared in
+  constant time. Missing, malformed, wrong, or duplicate bearer headers return
+  `401` with code `unauthorized` and message `"unauthorized"`. Query-string
+  tokens are never accepted.
+- Body cap: request bodies are limited to 1 MiB (`1_048_576` bytes); larger
+  bodies return `400` with code `invalid_command` and message
+  `"request body too large"`.
+- Mutation content type: `POST`, `PUT`, `PATCH`, and `DELETE` require a single
+  `Content-Type` whose media type is `application/json` (case-insensitive,
+  optional parameters) on every path except `/api/meta`. Missing, multiple, or
+  other media types return `400` with code `invalid_command` and message
+  `"content-type must be application/json"`.
+
+Unknown paths, including `/api/auth/session`, return `404` with code
+`not_found` and message `"not found"` after auth. Wrong methods on known
+paths return `400` with code `invalid_command` and message `"method not
+allowed"`. There are no CORS headers, cookies, static UI, CSRF path, or
+session endpoints.
+
+- `GET /api/snapshot` reads the store's single consistent snapshot transaction
+  and returns the contract `Snapshot`: `protocolVersion`, stable `recordId`,
+  `seq` at the read point, configured Hub name, empty domain collections, and
+  `settings` built from stored settings (`hub_name` maps to `settings.hubName`
+  when it is a JSON string; unknown keys are ignored). Store or conversion
+  failures return `500` with code `internal` and message `"internal error"`
+  with no internal detail.
+- `GET /api/events` accepts only the camelCase query parameters `afterSeq`,
+  `beforeSeq`, `limit`, `projectId`, `taskId`, `droneId`, `cardId`, and
+  `sessionId`. `limit` defaults to `100` and ranges from `1` to `500`;
+  sequences must fit the contract `Sequence` (`U53`). Unknown, duplicate, or
+  malformed parameters return `400` with `invalid_command` (`"invalid
+  query"` or `"invalid limit"`). Events are returned ascending by `seq` with
+  `createdAt` formatted as RFC3339 UTC with millisecond precision; filters
+  combine with AND, and an explicitly empty filter matches nothing. Store
+  failures return the uniform `500` `internal` envelope.
+
+All errors use the single `ErrorEnvelope` with `requestId` omitted and
+`retryable: false`; messages never include paths, SQL, tokens, query strings,
+or secrets. Status mapping is `invalid_command` 400, `unauthorized` 401,
+`forbidden` 403, `not_found` 404, `conflict` 409, `protocol_incompatible` 426,
+`rate_limited` 429, and `internal` 500.
+
 ## Toolchains and startup
 
 Toolchain versions are pinned in `.mise.toml`: Rust 1.100.1, Bun 1.3.14, and
