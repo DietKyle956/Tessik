@@ -21,6 +21,8 @@ pub enum HubError {
     },
     /// Token generation failed.
     TokenGeneration(String),
+    /// The durable record store failed to open, operate, or close.
+    Store(String),
 }
 
 impl HubError {
@@ -32,6 +34,7 @@ impl HubError {
             Self::UnsafePath { .. } => "unsafe_path",
             Self::Io { .. } => "io_error",
             Self::TokenGeneration(_) => "internal_error",
+            Self::Store(_) => "store_error",
         }
     }
 
@@ -63,6 +66,7 @@ impl fmt::Display for HubError {
             }
             Self::Io { context, source } => write!(f, "{context}: {source}"),
             Self::TokenGeneration(message) => f.write_str(message),
+            Self::Store(message) => f.write_str(message),
         }
     }
 }

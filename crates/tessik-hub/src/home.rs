@@ -307,6 +307,48 @@ fn random_suffix() -> Result<String, HubError> {
     Ok(out)
 }
 
+/// Validate or create `<home>/hub.db` with mode 0600 before SQLite opens it.
+///
+/// Refuses symlinks and non-regular files. A missing database file is created
+/// without truncation, and an existing file has its mode enforced to 0600.
+pub fn prepare_hub_db(home: &Path) -> Result<PathBuf, HubError> {
+    let path = home.join("hub.db");
+    if file_exists_check(&path)? {
+        enforce_file_mode(&path, 0o600)?;
+        return Ok(path);
+    }
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(file) => drop(file),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(HubError::io("creating hub.db", err)),
+    }
+    let _ = file_exists_check(&path)?;
+    enforce_file_mode(&path, 0o600)?;
+    Ok(path)
+}
+
+/// Enforce mode 0600 on `hub.db` and any present `hub.db-wal`/`hub.db-shm`.
+///
+/// Missing sidecar files are ignored; symlinks and non-regular paths are
+/// refused.
+pub fn enforce_hub_db_modes(home: &Path) -> Result<(), HubError> {
+    for name in ["hub.db", "hub.db-wal", "hub.db-shm"] {
+        let path = home.join(name);
+        if file_exists_check(&path)? {
+            enforce_file_mode(&path, 0o600)?;
+        }
+    }
+    Ok(())
+}
+
 /// Return whether `path` exists as a regular file, refusing symlinks and
 /// non-file paths.
 pub(crate) fn file_exists_check(path: &Path) -> Result<bool, HubError> {

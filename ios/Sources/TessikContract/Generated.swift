@@ -2,6 +2,12 @@
 
 import Foundation
 
+/// Event and snapshot sequence number within the record log.
+/// 
+/// A 53-bit unsigned integer so the value is exactly representable by
+/// JavaScript numbers and Swift integers.
+public typealias Sequence = UInt64
+
 /// RFC3339 UTC timestamp string.
 public typealias Timestamp = String
 
@@ -56,5 +62,170 @@ public struct ErrorEnvelope: Codable {
 
 	public init(error: ErrorBody) {
 		self.error = error
+	}
+}
+
+/// Hub-level settings included in an authenticated snapshot.
+public struct Settings: Codable {
+	public let hubName: String?
+
+	public init(hubName: String?) {
+		self.hubName = hubName
+	}
+}
+
+/// Placeholder snapshot entity for a project.
+/// 
+/// Populated by the project subsystem specification without changing the
+/// snapshot envelope.
+public struct ProjectSnapshot: Codable {
+	public init() {}
+}
+
+/// Placeholder snapshot entity for a task.
+/// 
+/// Populated by the task subsystem specification without changing the
+/// snapshot envelope.
+public struct TaskSnapshot: Codable {
+	public init() {}
+}
+
+/// Placeholder snapshot entity for a drone.
+/// 
+/// Populated by the drone subsystem specification without changing the
+/// snapshot envelope.
+public struct DroneSnapshot: Codable {
+	public init() {}
+}
+
+/// Placeholder snapshot entity for a session.
+/// 
+/// Populated by the session subsystem specification without changing the
+/// snapshot envelope.
+public struct SessionSnapshot: Codable {
+	public init() {}
+}
+
+/// Placeholder snapshot entity for a card.
+/// 
+/// Populated by the card subsystem specification without changing the
+/// snapshot envelope.
+public struct CardSnapshot: Codable {
+	public init() {}
+}
+
+/// Placeholder snapshot entity for a device.
+/// 
+/// Populated by the device subsystem specification without changing the
+/// snapshot envelope.
+public struct DeviceSnapshot: Codable {
+	public init() {}
+}
+
+/// Placeholder snapshot entity for a standing direction.
+/// 
+/// Populated by the standing direction subsystem specification without
+/// changing the snapshot envelope.
+public struct StandingDirectionSnapshot: Codable {
+	public init() {}
+}
+
+/// Authenticated full-state snapshot at a record sequence number.
+public struct Snapshot: Codable {
+	public let protocolVersion: String
+	public let recordId: EntityId
+	public let seq: Sequence
+	public let hubName: String
+	public let projects: [ProjectSnapshot]
+	public let tasks: [TaskSnapshot]
+	public let drones: [DroneSnapshot]
+	public let sessions: [SessionSnapshot]
+	public let cards: [CardSnapshot]
+	public let settings: Settings
+	public let devices: [DeviceSnapshot]
+	public let standingDirections: [StandingDirectionSnapshot]
+
+	public init(protocolVersion: String, recordId: EntityId, seq: Sequence, hubName: String, projects: [ProjectSnapshot], tasks: [TaskSnapshot], drones: [DroneSnapshot], sessions: [SessionSnapshot], cards: [CardSnapshot], settings: Settings, devices: [DeviceSnapshot], standingDirections: [StandingDirectionSnapshot]) {
+		self.protocolVersion = protocolVersion
+		self.recordId = recordId
+		self.seq = seq
+		self.hubName = hubName
+		self.projects = projects
+		self.tasks = tasks
+		self.drones = drones
+		self.sessions = sessions
+		self.cards = cards
+		self.settings = settings
+		self.devices = devices
+		self.standingDirections = standingDirections
+	}
+}
+
+/// Actor kind recorded on an event.
+public enum ActorKind: String, Codable {
+	case host
+	case mind
+	case drone
+}
+
+/// Actor metadata attached to an event.
+public struct EventActor: Codable {
+	public let kind: ActorKind
+
+	public init(kind: ActorKind) {
+		self.kind = kind
+	}
+}
+
+/// Entity references attached to an event.
+public struct EventRefs: Codable {
+	public let projectId: EntityId?
+	public let taskId: EntityId?
+	public let droneId: EntityId?
+	public let cardId: EntityId?
+	public let sessionId: EntityId?
+
+	public init(projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, cardId: EntityId?, sessionId: EntityId?) {
+		self.projectId = projectId
+		self.taskId = taskId
+		self.droneId = droneId
+		self.cardId = cardId
+		self.sessionId = sessionId
+	}
+}
+
+/// Arbitrary JSON object payload carried by an event.
+/// 
+/// Payload schemas are defined by the subsystem specifications; the wire
+/// envelope treats the payload as a flat JSON object.
+public struct EventPayload: Codable {
+	public init() {}
+}
+
+/// Single authenticated record-stored event.
+public struct Event: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: EventPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: EventPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Event log page returned by the authenticated events endpoint.
+public struct EventsResponse: Codable {
+	public let events: [Event]
+
+	public init(events: [Event]) {
+		self.events = events
 	}
 }

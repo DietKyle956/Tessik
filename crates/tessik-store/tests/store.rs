@@ -1,0 +1,902 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use tempfile::tempdir;
+use tessik_contract::{ActorKind, EventActor, EventPayload, EventRefs};
+use tessik_store::{
+    EventsQuery, META_CLEAN_SHUTDOWN, NewEvent, SUPPORTED_SCHEMA_VERSION, Store, StoreError,
+    StoredEvent,
+};
+
+fn event(event_type: &str, created_at_ms: i64, refs: EventRefs, payload: EventPayload) -> NewEvent {
+    NewEvent {
+        event_type: event_type.to_string(),
+        actor: EventActor {
+            kind: ActorKind::Host,
+        },
+        created_at_ms,
+        refs,
+        payload,
+    }
+}
+
+fn query() -> EventsQuery {
+    EventsQuery {
+        limit: 100,
+        ..EventsQuery::default()
+    }
+}
+
+fn seqs(store: &Store, query: &EventsQuery) -> Vec<u64> {
+    store
+        .events(query)
+        .expect("events query")
+        .into_iter()
+        .map(|event| event.seq)
+        .collect()
+}
+
+fn directory_entries(path: &Path) -> Vec<String> {
+    let mut entries: Vec<String> = std::fs::read_dir(path)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+#[test]
+fn opens_with_required_schema_indexes_and_pragmas() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user version");
+    assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("journal mode");
+    assert_eq!(journal_mode, "wal");
+
+    for table in [
+        "meta",
+        "events",
+        "command_receipts",
+        "settings",
+        "artifacts",
+        "artifact_links",
+    ] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![table],
+                |row| row.get(0),
+            )
+            .expect("table lookup");
+        assert_eq!(count, 1, "missing table {table}");
+    }
+
+    let event_foreign_keys: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_list('events')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("events foreign keys");
+    assert_eq!(event_foreign_keys, 0);
+
+    let fk: (String, String, String, String, String) = conn
+        .query_row(
+            "SELECT \"table\", \"from\", \"to\", on_delete, on_update \
+             FROM pragma_foreign_key_list('artifact_links')",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .expect("artifact_links foreign key");
+    assert_eq!(fk.0, "artifacts");
+    assert_eq!(fk.1, "artifact_id");
+    assert_eq!(fk.2, "id");
+    assert_eq!(fk.3, "RESTRICT");
+    assert_eq!(fk.4, "RESTRICT");
+
+    let expected_indexes: [(&str, &str, &[&str]); 6] = [
+        ("idx_events_project_seq", "events", &["project_id", "seq"]),
+        ("idx_events_task_seq", "events", &["task_id", "seq"]),
+        ("idx_events_drone_seq", "events", &["drone_id", "seq"]),
+        ("idx_events_card_seq", "events", &["card_id", "seq"]),
+        ("idx_events_session_seq", "events", &["session_id", "seq"]),
+        (
+            "idx_artifact_links_owner",
+            "artifact_links",
+            &["owner_type", "owner_id"],
+        ),
+    ];
+    for (index_name, table_name, expected_columns) in expected_indexes {
+        let owner_table: Option<String> = conn
+            .query_row(
+                "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![index_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("index lookup");
+        assert_eq!(owner_table.as_deref(), Some(table_name));
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA index_info({index_name})"))
+            .expect("index info");
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get(2))
+            .expect("index rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("index column names");
+        let expected: Vec<String> = expected_columns
+            .iter()
+            .map(|column| (*column).to_string())
+            .collect();
+        assert_eq!(columns, expected);
+    }
+}
+
+#[test]
+fn schema_enforces_constraints_and_foreign_keys() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open");
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .expect("enable foreign keys");
+
+    assert!(
+        conn.execute("INSERT INTO meta (key, value) VALUES ('', 'v')", [])
+            .is_err()
+    );
+    assert!(
+        conn.execute("INSERT INTO meta (key, value) VALUES ('k', NULL)", [])
+            .is_err()
+    );
+
+    let event_sql = "INSERT INTO events (type, actor, project_id, payload_json, created_at) \
+         VALUES (?1, ?2, NULL, ?3, ?4)";
+    assert!(
+        conn.execute(event_sql, params!["ok", "{\"kind\":\"host\"}", "{}", 0i64])
+            .is_ok()
+    );
+    assert!(
+        conn.execute(event_sql, params!["", "{}", "{}", 0i64])
+            .is_err()
+    );
+    assert!(
+        conn.execute(event_sql, params!["ok", "not-json", "{}", 0i64])
+            .is_err()
+    );
+    assert!(
+        conn.execute(event_sql, params!["ok", "{}", "not-json", 0i64])
+            .is_err()
+    );
+    assert!(
+        conn.execute(event_sql, params!["ok", "{}", "{}", -1i64])
+            .is_err()
+    );
+
+    let receipt_sql = "INSERT INTO command_receipts (command_id, payload_hash, result_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4)";
+    assert!(
+        conn.execute(receipt_sql, params!["c1", "hash", "{}", 0i64])
+            .is_ok()
+    );
+    assert!(
+        conn.execute(receipt_sql, params!["", "hash", "{}", 0i64])
+            .is_err()
+    );
+    assert!(
+        conn.execute(receipt_sql, params!["c2", "", "{}", 0i64])
+            .is_err()
+    );
+    assert!(
+        conn.execute(receipt_sql, params!["c3", "hash", "{", 0i64])
+            .is_err()
+    );
+    assert!(
+        conn.execute(receipt_sql, params!["c4", "hash", "{}", -1i64])
+            .is_err()
+    );
+
+    let setting_sql = "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)";
+    assert!(conn.execute(setting_sql, params!["s1", "{}", 0i64]).is_ok());
+    assert!(conn.execute(setting_sql, params!["", "{}", 0i64]).is_err());
+    assert!(conn.execute(setting_sql, params!["s2", "{", 0i64]).is_err());
+    assert!(
+        conn.execute(setting_sql, params!["s3", "{}", -1i64])
+            .is_err()
+    );
+
+    let artifact_sql = "INSERT INTO artifacts (id, sha256, byte_size, media_type, original_filename, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+    let sha_a = "a".repeat(64);
+    assert!(
+        conn.execute(
+            artifact_sql,
+            params!["art-1", sha_a, 5i64, "text/plain", "a.txt", 0i64]
+        )
+        .is_ok()
+    );
+    let sha_duplicate = "a".repeat(64);
+    assert!(
+        conn.execute(
+            artifact_sql,
+            params!["art-2", sha_duplicate, 5i64, "text/plain", "b.txt", 0i64]
+        )
+        .is_err()
+    );
+    let sha_short = "b".repeat(63);
+    assert!(
+        conn.execute(
+            artifact_sql,
+            params!["art-3", sha_short, 5i64, "text/plain", "c.txt", 0i64]
+        )
+        .is_err()
+    );
+    let sha_negative = "c".repeat(64);
+    assert!(
+        conn.execute(
+            artifact_sql,
+            params!["art-4", sha_negative, -1i64, "text/plain", "d.txt", 0i64]
+        )
+        .is_err()
+    );
+    let sha_media = "d".repeat(64);
+    assert!(
+        conn.execute(
+            artifact_sql,
+            params!["art-5", sha_media, 5i64, "", "e.txt", 0i64]
+        )
+        .is_err()
+    );
+    let sha_id = "e".repeat(64);
+    assert!(
+        conn.execute(
+            artifact_sql,
+            params!["", sha_id, 5i64, "text/plain", "f.txt", 0i64]
+        )
+        .is_err()
+    );
+
+    let link_sql = "INSERT INTO artifact_links (artifact_id, owner_type, owner_id, role) \
+                    VALUES (?1, ?2, ?3, ?4)";
+    assert!(
+        conn.execute(link_sql, params!["art-1", "card", "card-1", "attachment"])
+            .is_ok()
+    );
+    assert!(
+        conn.execute(link_sql, params!["art-1", "card", "card-1", "attachment"])
+            .is_err()
+    );
+    assert!(
+        conn.execute(link_sql, params!["missing", "card", "card-2", "attachment"])
+            .is_err()
+    );
+    assert!(
+        conn.execute(link_sql, params!["art-1", "", "card-1", "attachment"])
+            .is_err()
+    );
+    assert!(
+        conn.execute(link_sql, params!["art-1", "card", "", "attachment"])
+            .is_err()
+    );
+    assert!(
+        conn.execute(link_sql, params!["art-1", "card", "card-1", ""])
+            .is_err()
+    );
+    assert!(
+        conn.execute("DELETE FROM artifacts WHERE id = 'art-1'", [])
+            .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE artifacts SET id = 'art-moved' WHERE id = 'art-1'",
+            []
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn newer_schema_is_refused_without_mutation() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        conn.execute_batch(
+            "CREATE TABLE marker (id INTEGER PRIMARY KEY); PRAGMA user_version = 2;",
+        )
+        .expect("seed newer schema");
+    }
+    let before_bytes = std::fs::read(&db).expect("read before");
+    let before_entries = directory_entries(dir.path());
+
+    let error = Store::open(&db).err().expect("newer schema must fail");
+    match error {
+        StoreError::NewerSchema { found, supported } => {
+            assert_eq!(found, 2);
+            assert_eq!(supported, SUPPORTED_SCHEMA_VERSION);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let after_bytes = std::fs::read(&db).expect("read after");
+    assert_eq!(before_bytes, after_bytes);
+    assert_eq!(before_entries, directory_entries(dir.path()));
+}
+
+#[test]
+fn record_id_is_valid_random_and_stable_across_clean_reopen() {
+    let dir = tempdir().expect("tempdir");
+    let first_db = dir.path().join("first.db");
+    let second_db = dir.path().join("second.db");
+
+    let store = Store::open(&first_db).expect("open first");
+    let first_id = store.snapshot().expect("snapshot").record_id;
+    let parsed = uuid::Uuid::parse_str(&first_id).expect("record id is a UUID");
+    assert_eq!(parsed.get_version_num(), 4);
+    store.close_clean().expect("close clean");
+
+    let reopened = Store::open(&first_db).expect("reopen first");
+    let second_id = reopened.snapshot().expect("snapshot").record_id;
+    assert_eq!(first_id, second_id);
+    reopened.close_clean().expect("close clean");
+
+    let other_store = Store::open(&second_db).expect("open second");
+    let other_id = other_store.snapshot().expect("snapshot").record_id;
+    assert_ne!(first_id, other_id);
+    assert!(uuid::Uuid::parse_str(&other_id).is_ok());
+    other_store.close_clean().expect("close clean");
+}
+
+#[test]
+fn clean_shutdown_marker_is_cleared_on_open_and_set_on_clean_close() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+
+    let fresh = Store::open(&db).expect("open fresh");
+    assert!(!fresh.prior_clean_shutdown());
+    drop(fresh);
+
+    let after_unclean = Store::open(&db).expect("open after unclean");
+    assert!(!after_unclean.prior_clean_shutdown());
+    after_unclean.close_clean().expect("close clean");
+
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        let marker: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_CLEAN_SHUTDOWN],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("marker read");
+        assert_eq!(marker.as_deref(), Some("1"));
+    }
+
+    let after_clean = Store::open(&db).expect("open after clean");
+    assert!(after_clean.prior_clean_shutdown());
+    {
+        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("read only open");
+        let marker: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![META_CLEAN_SHUTDOWN],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("marker read");
+        assert_eq!(marker, None);
+    }
+    drop(after_clean);
+
+    let after_unclean_again = Store::open(&db).expect("open after unclean again");
+    assert!(!after_unclean_again.prior_clean_shutdown());
+    after_unclean_again.close_clean().expect("close clean");
+    after_unclean_again
+        .close_clean()
+        .expect("second close is idempotent");
+
+    let after_clean_again = Store::open(&db).expect("open after clean again");
+    assert!(after_clean_again.prior_clean_shutdown());
+    after_clean_again.close_clean().expect("close clean");
+}
+
+#[test]
+fn append_event_and_query_events_with_ordering_and_filters() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let first_refs = EventRefs {
+        project_id: Some("p1".to_string()),
+        task_id: Some("t1".to_string()),
+        drone_id: Some("d1".to_string()),
+        card_id: Some("c1".to_string()),
+        session_id: Some("s1".to_string()),
+    };
+    let first_payload = EventPayload::from_fields(BTreeMap::from([(
+        "title".to_string(),
+        serde_json::json!("first"),
+    )]));
+
+    let seq1 = store
+        .append_event(event(
+            "first_event",
+            1_000,
+            first_refs.clone(),
+            first_payload.clone(),
+        ))
+        .expect("append first");
+    let mut second = event(
+        "second_event",
+        2_000,
+        EventRefs {
+            project_id: Some("p1".to_string()),
+            task_id: Some("t2".to_string()),
+            ..EventRefs::default()
+        },
+        EventPayload::default(),
+    );
+    second.actor = EventActor {
+        kind: ActorKind::Mind,
+    };
+    let seq2 = store.append_event(second).expect("append second");
+    let mut third = event(
+        "third_event",
+        3_000,
+        EventRefs {
+            project_id: Some("p2".to_string()),
+            drone_id: Some("d2".to_string()),
+            ..EventRefs::default()
+        },
+        EventPayload::default(),
+    );
+    third.actor = EventActor {
+        kind: ActorKind::Drone,
+    };
+    let seq3 = store.append_event(third).expect("append third");
+    let seq4 = store
+        .append_event(event(
+            "bare",
+            4_000,
+            EventRefs::default(),
+            EventPayload::default(),
+        ))
+        .expect("append fourth");
+
+    assert_eq!((seq1, seq2, seq3, seq4), (1, 2, 3, 4));
+
+    let all = store.events(&query()).expect("all events");
+    assert_eq!(
+        all.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+    assert_eq!(
+        all[0],
+        StoredEvent {
+            seq: 1,
+            event_type: "first_event".to_string(),
+            actor: EventActor {
+                kind: ActorKind::Host
+            },
+            created_at_ms: 1_000,
+            refs: first_refs,
+            payload: first_payload,
+        }
+    );
+    assert_eq!(all[1].actor.kind, ActorKind::Mind);
+    assert_eq!(all[2].actor.kind, ActorKind::Drone);
+    assert_eq!(all[3].refs, EventRefs::default());
+
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                after_seq: Some(2),
+                ..query()
+            }
+        ),
+        vec![3, 4]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                before_seq: Some(3),
+                ..query()
+            }
+        ),
+        vec![1, 2]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                after_seq: Some(1),
+                before_seq: Some(4),
+                ..query()
+            }
+        ),
+        vec![2, 3]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                limit: 2,
+                ..EventsQuery::default()
+            }
+        ),
+        vec![1, 2]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                limit: 0,
+                ..EventsQuery::default()
+            }
+        ),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                project_id: Some("p1".to_string()),
+                ..query()
+            }
+        ),
+        vec![1, 2]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                task_id: Some("t2".to_string()),
+                ..query()
+            }
+        ),
+        vec![2]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                drone_id: Some("d1".to_string()),
+                ..query()
+            }
+        ),
+        vec![1]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                drone_id: Some("d2".to_string()),
+                ..query()
+            }
+        ),
+        vec![3]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                card_id: Some("c1".to_string()),
+                ..query()
+            }
+        ),
+        vec![1]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                session_id: Some("s1".to_string()),
+                ..query()
+            }
+        ),
+        vec![1]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                project_id: Some("p1".to_string()),
+                task_id: Some("t1".to_string()),
+                ..query()
+            }
+        ),
+        vec![1]
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                task_id: Some("t1".to_string()),
+                drone_id: Some("d2".to_string()),
+                ..query()
+            }
+        ),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                after_seq: Some(i64::MAX as u64 + 1),
+                project_id: Some("p1".to_string()),
+                ..query()
+            }
+        ),
+        Vec::<u64>::new()
+    );
+    assert_eq!(
+        seqs(
+            &store,
+            &EventsQuery {
+                before_seq: Some(u64::MAX),
+                task_id: Some("t2".to_string()),
+                ..query()
+            }
+        ),
+        vec![2]
+    );
+
+    store.close_clean().expect("close clean");
+    let reopened = Store::open(&db).expect("reopen store");
+    let seq5 = reopened
+        .append_event(event(
+            "after_reopen",
+            5_000,
+            EventRefs::default(),
+            EventPayload::default(),
+        ))
+        .expect("append fifth");
+    assert_eq!(seq5, 5);
+    assert_eq!(reopened.snapshot().expect("snapshot").seq, 5);
+    assert_eq!(seqs(&reopened, &query()), vec![1, 2, 3, 4, 5]);
+    reopened.close_clean().expect("close clean");
+}
+
+#[test]
+fn settings_are_typed_upserted_and_in_snapshot() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let initial = store.snapshot().expect("snapshot");
+    assert_eq!(initial.seq, 0);
+    assert!(initial.settings.is_empty());
+    let record_id = initial.record_id.clone();
+
+    store
+        .set_setting("hub_name", "\"Tessik\"", 100)
+        .expect("set hub_name");
+    store.set_setting("flag", "true", 101).expect("set flag");
+    store
+        .set_setting("config", "{\"a\":1}", 102)
+        .expect("set config");
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 0);
+    assert_eq!(snapshot.record_id, record_id);
+    assert_eq!(
+        snapshot.settings.get("hub_name"),
+        Some(&serde_json::json!("Tessik"))
+    );
+    assert_eq!(
+        snapshot.settings.get("flag"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        snapshot.settings.get("config"),
+        Some(&serde_json::json!({"a": 1}))
+    );
+    let keys: Vec<&str> = snapshot.settings.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["config", "flag", "hub_name"]);
+
+    store
+        .set_setting("flag", "false", 200)
+        .expect("update flag");
+    store
+        .append_event(event(
+            "after_settings",
+            500,
+            EventRefs::default(),
+            EventPayload::default(),
+        ))
+        .expect("append event");
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.settings.get("flag"),
+        Some(&serde_json::json!(false))
+    );
+    store.close_clean().expect("close clean");
+
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        let updated_at: i64 = conn
+            .query_row(
+                "SELECT updated_at FROM settings WHERE key = 'flag'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("updated_at");
+        assert_eq!(updated_at, 200);
+    }
+
+    let reopened = Store::open(&db).expect("reopen store");
+    let snapshot = reopened.snapshot().expect("snapshot");
+    assert_eq!(snapshot.record_id, record_id);
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.settings.get("flag"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(
+        snapshot.settings.get("config"),
+        Some(&serde_json::json!({"a": 1}))
+    );
+    reopened.close_clean().expect("close clean");
+}
+
+#[test]
+fn invalid_inputs_are_rejected_without_writes_and_closed_store_refuses() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    assert!(matches!(
+        store
+            .append_event(event("", 0, EventRefs::default(), EventPayload::default()))
+            .err(),
+        Some(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store
+            .append_event(event(
+                "valid_type",
+                -1,
+                EventRefs::default(),
+                EventPayload::default()
+            ))
+            .err(),
+        Some(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.set_setting("", "1", 0).err(),
+        Some(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.set_setting("key", "{", 0).err(),
+        Some(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.set_setting("key", "1", -1).err(),
+        Some(StoreError::InvalidInput(_))
+    ));
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 0);
+    assert!(snapshot.settings.is_empty());
+    assert!(store.events(&query()).expect("events").is_empty());
+
+    store.close_clean().expect("close clean");
+    store.close_clean().expect("second close is idempotent");
+    assert!(matches!(store.snapshot().err(), Some(StoreError::Closed)));
+    assert!(matches!(
+        store.events(&query()).err(),
+        Some(StoreError::Closed)
+    ));
+    assert!(matches!(
+        store
+            .events(&EventsQuery {
+                after_seq: Some(u64::MAX),
+                ..query()
+            })
+            .err(),
+        Some(StoreError::Closed)
+    ));
+    assert!(matches!(
+        store.set_setting("key", "1", 0).err(),
+        Some(StoreError::Closed)
+    ));
+    assert!(matches!(
+        store
+            .append_event(event(
+                "valid_type",
+                0,
+                EventRefs::default(),
+                EventPayload::default()
+            ))
+            .err(),
+        Some(StoreError::Closed)
+    ));
+}
+
+#[test]
+fn concurrent_readers_see_monotonic_snapshots_while_writer_appends() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Arc::new(Store::open(&db).expect("open store"));
+
+    let reader_count = 4;
+    let barrier = Arc::new(Barrier::new(reader_count + 1));
+    let mut readers = Vec::new();
+    for _ in 0..reader_count {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        readers.push(thread::spawn(move || {
+            barrier.wait();
+            let mut last_seq = 0u64;
+            for _ in 0..100 {
+                let snapshot = store.snapshot().expect("snapshot");
+                assert!(snapshot.seq >= last_seq);
+                last_seq = snapshot.seq;
+                let events = store.events(&query()).expect("events");
+                for pair in events.windows(2) {
+                    assert!(pair[0].seq < pair[1].seq);
+                }
+            }
+            last_seq
+        }));
+    }
+
+    barrier.wait();
+    for expected_seq in 1..=100u64 {
+        let assigned = store
+            .append_event(event(
+                "tick",
+                expected_seq as i64,
+                EventRefs::default(),
+                EventPayload::default(),
+            ))
+            .expect("append");
+        assert_eq!(assigned, expected_seq);
+    }
+
+    for handle in readers {
+        let last_seq = handle.join().expect("reader thread");
+        assert!(last_seq <= 100);
+    }
+
+    let snapshot = store.snapshot().expect("final snapshot");
+    assert_eq!(snapshot.seq, 100);
+    let events = store.events(&query()).expect("final events");
+    let actual: Vec<u64> = events.iter().map(|event| event.seq).collect();
+    let expected: Vec<u64> = (1u64..=100).collect();
+    assert_eq!(actual, expected);
+    store.close_clean().expect("close clean");
+}

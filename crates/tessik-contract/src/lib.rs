@@ -22,11 +22,20 @@
 //! `ios/Sources/TessikContract/Generated.swift`) are produced by `xtask gen`
 //! and must never be hand-edited.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
-use typeshare::typeshare;
+use typeshare::{U53, typeshare};
 
 /// Current protocol version as `major.minor.patch`.
 pub const PROTOCOL_VERSION: &str = "1.0.0";
+
+/// Event and snapshot sequence number within the record log.
+///
+/// A 53-bit unsigned integer so the value is exactly representable by
+/// JavaScript numbers and Swift integers.
+#[typeshare]
+pub type Sequence = U53;
 
 /// RFC3339 UTC timestamp string.
 #[typeshare]
@@ -83,4 +92,173 @@ pub struct ErrorBody {
 #[serde(rename_all = "camelCase")]
 pub struct ErrorEnvelope {
     pub error: ErrorBody,
+}
+
+/// Hub-level settings included in an authenticated snapshot.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_name: Option<String>,
+}
+
+/// Placeholder snapshot entity for a project.
+///
+/// Populated by the project subsystem specification without changing the
+/// snapshot envelope.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSnapshot {}
+
+/// Placeholder snapshot entity for a task.
+///
+/// Populated by the task subsystem specification without changing the
+/// snapshot envelope.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSnapshot {}
+
+/// Placeholder snapshot entity for a drone.
+///
+/// Populated by the drone subsystem specification without changing the
+/// snapshot envelope.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroneSnapshot {}
+
+/// Placeholder snapshot entity for a session.
+///
+/// Populated by the session subsystem specification without changing the
+/// snapshot envelope.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSnapshot {}
+
+/// Placeholder snapshot entity for a card.
+///
+/// Populated by the card subsystem specification without changing the
+/// snapshot envelope.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardSnapshot {}
+
+/// Placeholder snapshot entity for a device.
+///
+/// Populated by the device subsystem specification without changing the
+/// snapshot envelope.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSnapshot {}
+
+/// Placeholder snapshot entity for a standing direction.
+///
+/// Populated by the standing direction subsystem specification without
+/// changing the snapshot envelope.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandingDirectionSnapshot {}
+
+/// Authenticated full-state snapshot at a record sequence number.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub protocol_version: String,
+    pub record_id: EntityId,
+    pub seq: Sequence,
+    pub hub_name: String,
+    pub projects: Vec<ProjectSnapshot>,
+    pub tasks: Vec<TaskSnapshot>,
+    pub drones: Vec<DroneSnapshot>,
+    pub sessions: Vec<SessionSnapshot>,
+    pub cards: Vec<CardSnapshot>,
+    pub settings: Settings,
+    pub devices: Vec<DeviceSnapshot>,
+    pub standing_directions: Vec<StandingDirectionSnapshot>,
+}
+
+/// Actor kind recorded on an event.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    Host,
+    Mind,
+    Drone,
+}
+
+/// Actor metadata attached to an event.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventActor {
+    pub kind: ActorKind,
+}
+
+/// Entity references attached to an event.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventRefs {
+    pub project_id: Option<EntityId>,
+    pub task_id: Option<EntityId>,
+    pub drone_id: Option<EntityId>,
+    pub card_id: Option<EntityId>,
+    pub session_id: Option<EntityId>,
+}
+
+/// Arbitrary JSON object payload carried by an event.
+///
+/// Payload schemas are defined by the subsystem specifications; the wire
+/// envelope treats the payload as a flat JSON object.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct EventPayload {
+    #[serde(flatten)]
+    #[typeshare(skip)]
+    pub fields: BTreeMap<String, serde_json::Value>,
+}
+
+impl EventPayload {
+    /// Creates an empty event payload.
+    pub fn empty() -> Self {
+        Self {
+            fields: BTreeMap::new(),
+        }
+    }
+
+    /// Creates an event payload from a set of top-level JSON fields.
+    pub fn from_fields(fields: BTreeMap<String, serde_json::Value>) -> Self {
+        Self { fields }
+    }
+}
+
+/// Single authenticated record-stored event.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: EventPayload,
+}
+
+/// Event log page returned by the authenticated events endpoint.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventsResponse {
+    pub events: Vec<Event>,
 }

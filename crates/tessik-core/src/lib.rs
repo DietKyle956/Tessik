@@ -8,3 +8,10 @@
 //! process concerns (ADR 0001, 0002, 0004, 0005, 0007, 0008, 0012).
 //!
 //! Reserved for later specs; this crate intentionally defines no behavior yet.
+
+/// Maximum HTTP request body size accepted by the Hub (1 MiB).
+pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
+/// Default number of events returned by `GET /api/events`.
+pub const DEFAULT_EVENTS_LIMIT: u32 = 100;
+/// Maximum number of events returned by `GET /api/events`.
+pub const MAX_EVENTS_LIMIT: u32 = 500;
