@@ -3,8 +3,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use xtask::{
-    BRIDGE_CORE_OUTPUT, BRIDGE_GENERATED_HEADER, BRIDGE_SOURCE, BRIDGE_SWIFT_OUTPUT,
-    BRIDGE_TS_OUTPUT, CONTRACT_SWIFT_OUTPUT, CONTRACT_TS_OUTPUT, GENERATED_HEADER,
+    BRIDGE_CONSTANTS_TS_OUTPUT, BRIDGE_CORE_OUTPUT, BRIDGE_GENERATED_HEADER, BRIDGE_SOURCE,
+    BRIDGE_SWIFT_OUTPUT, BRIDGE_TS_OUTPUT, CONTRACT_SWIFT_OUTPUT, CONTRACT_TS_OUTPUT,
+    GENERATED_HEADER,
 };
 
 const TEST_BRIDGE_SCRIPT: &str = "(()=>{globalThis.__tessikBridgeTest=\"</script>\";})();\n";
@@ -20,7 +21,9 @@ fn write_bridge_source(root: &Path, script: &str) {
     fs::write(path, script).expect("write bridge source");
 }
 
-const FIXTURE_LIB_RS: &str = r#"#[typeshare]
+const FIXTURE_LIB_RS: &str = r#"pub const PROTOCOL_VERSION: &str = "1.0.0";
+
+#[typeshare]
 #[serde(rename_all = "camelCase")]
 pub struct Greeting {
     pub message: String,
@@ -41,6 +44,26 @@ pub struct GreetingFrame {
 }
 "#;
 
+const FIXTURE_CARD_RS: &str = r#"pub const CARD_BRIDGE_VALUE_MAX_BYTES: usize = 4_096;
+pub const CARD_ACTIONS_MAX: usize = 4;
+pub const CARD_QUESTIONS_MAX: usize = 64;
+"#;
+
+const FIXTURE_BRIDGE_RS: &str = r#"pub const BRIDGE_PROTOCOL_VERSION: &str = crate::PROTOCOL_VERSION;
+pub const BRIDGE_DOCUMENT_ID_MAX_BYTES: usize = 128;
+pub const BRIDGE_CONTROL_NAME_MAX_BYTES: usize = 128;
+pub const BRIDGE_ACTION_ID_MAX_BYTES: usize = 128;
+pub const BRIDGE_DRAFT_MAX_CHARS: usize = 500;
+pub const BRIDGE_MAX_ANSWERS: usize = crate::card::CARD_QUESTIONS_MAX;
+pub const BRIDGE_MAX_DRAFT_ENTRIES: usize = crate::card::CARD_QUESTIONS_MAX;
+pub const BRIDGE_MAX_ACTION_IDS: usize = crate::card::CARD_ACTIONS_MAX;
+pub const BRIDGE_TEXT_SCALE_MIN: u32 = 50;
+pub const BRIDGE_TEXT_SCALE_MAX: u32 = 300;
+pub const BRIDGE_RESIZE_HEIGHT_MAX: u32 = 100_000;
+pub const BRIDGE_WATCHDOG_PING_INTERVAL_MS: u64 = 2_000;
+pub const BRIDGE_WATCHDOG_MAX_MISSED: u32 = 3;
+"#;
+
 fn run_xtask(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(args)
@@ -54,6 +77,8 @@ fn fixture_repo() -> tempfile::TempDir {
     let src = dir.path().join("crates/tessik-contract/src");
     fs::create_dir_all(&src).expect("create contract source directory");
     fs::write(src.join("lib.rs"), FIXTURE_LIB_RS).expect("write contract source");
+    fs::write(src.join("card.rs"), FIXTURE_CARD_RS).expect("write card source");
+    fs::write(src.join("bridge.rs"), FIXTURE_BRIDGE_RS).expect("write bridge source constants");
     write_bridge_source(dir.path(), TEST_BRIDGE_SCRIPT);
     dir
 }
@@ -224,9 +249,12 @@ fn gen_emits_deterministic_bridge_pins_and_check_gen_detects_drift_without_writi
     let core_path = root.join(BRIDGE_CORE_OUTPUT);
     let ts_path = root.join(BRIDGE_TS_OUTPUT);
     let swift_path = root.join(BRIDGE_SWIFT_OUTPUT);
+    let constants_path = root.join(BRIDGE_CONSTANTS_TS_OUTPUT);
     let core = fs::read_to_string(&core_path).expect("read generated Rust bridge pin");
     let ts = fs::read_to_string(&ts_path).expect("read generated TypeScript bridge pin");
     let swift = fs::read_to_string(&swift_path).expect("read generated Swift bridge pin");
+    let constants =
+        fs::read_to_string(&constants_path).expect("read generated TypeScript bridge constants");
 
     let header = format!("{BRIDGE_GENERATED_HEADER}\n\n");
     assert!(
@@ -263,6 +291,12 @@ fn gen_emits_deterministic_bridge_pins_and_check_gen_detects_drift_without_writi
         "public static let frameBridgeScriptBase64 = \"{TEST_BRIDGE_BASE64}\""
     )));
     assert!(swift.contains("public static var frameBridgeScript: String {"));
+    assert!(constants.starts_with(&format!("{GENERATED_HEADER}\n\n")));
+    assert!(constants.contains("export const BRIDGE_PROTOCOL_VERSION: string = \"1.0.0\";"));
+    assert!(constants.contains("export const BRIDGE_VALUE_MAX_BYTES: number = 4096;"));
+    assert!(constants.contains("export const BRIDGE_MAX_ACTION_IDS: number = 4;"));
+    assert!(constants.contains("export const BRIDGE_PING_INTERVAL_MS: number = 2000;"));
+    assert!(constants.contains("export const BRIDGE_WATCHDOG_MAX_MISSES: number = 3;"));
 
     let second = run_xtask(root, &["gen"]);
     assert!(
@@ -278,6 +312,10 @@ fn gen_emits_deterministic_bridge_pins_and_check_gen_detects_drift_without_writi
     assert_eq!(
         fs::read(&swift_path).expect("read Swift pin"),
         swift.as_bytes()
+    );
+    assert_eq!(
+        fs::read(&constants_path).expect("read constants"),
+        constants.as_bytes()
     );
 
     let check = run_xtask(root, &["check-gen"]);
@@ -335,6 +373,109 @@ fn gen_emits_deterministic_bridge_pins_and_check_gen_detects_drift_without_writi
 }
 
 #[test]
+fn contract_constant_change_drifts_generated_bridge_constants_until_gen() {
+    let repo = fixture_repo();
+    let root = repo.path();
+    let output = run_xtask(root, &["gen"]);
+    assert!(
+        output.status.success(),
+        "xtask gen failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let constants_path = root.join(BRIDGE_CONSTANTS_TS_OUTPUT);
+    let before = fs::read_to_string(&constants_path).expect("read generated bridge constants");
+    assert!(before.contains("export const BRIDGE_MAX_ACTION_IDS: number = 4;"));
+
+    let card_path = root.join("crates/tessik-contract/src/card.rs");
+    let card = fs::read_to_string(&card_path).expect("read card source");
+    let updated = card.replace(
+        "pub const CARD_ACTIONS_MAX: usize = 4;",
+        "pub const CARD_ACTIONS_MAX: usize = 7;",
+    );
+    assert_ne!(updated, card);
+    fs::write(&card_path, updated).expect("write updated card source");
+
+    let check = run_xtask(root, &["check-gen"]);
+    assert!(
+        !check.status.success(),
+        "check-gen accepted changed contract constant"
+    );
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        stderr.contains(BRIDGE_CONSTANTS_TS_OUTPUT),
+        "check-gen did not report drifted bridge constants path:\n{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&constants_path).expect("read unchanged constants"),
+        before,
+        "check-gen rewrote bridge constants"
+    );
+
+    let restore = run_xtask(root, &["gen"]);
+    assert!(
+        restore.status.success(),
+        "xtask gen did not update bridge constants: {}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    let after = fs::read_to_string(&constants_path).expect("read regenerated bridge constants");
+    assert!(after.contains("export const BRIDGE_MAX_ACTION_IDS: number = 7;"));
+    let check = run_xtask(root, &["check-gen"]);
+    assert!(
+        check.status.success(),
+        "xtask check-gen failed after constant update: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[test]
+fn missing_or_unresolvable_bridge_constants_fail_closed() {
+    let cases: [(&str, &str, &str, &str); 3] = [
+        (
+            "missing constant",
+            "bridge.rs",
+            "pub const BRIDGE_MAX_ACTION_IDS: usize = crate::card::CARD_ACTIONS_MAX;\n",
+            "",
+        ),
+        (
+            "unresolved alias",
+            "card.rs",
+            "pub const CARD_ACTIONS_MAX: usize = 4;",
+            "pub const CARD_ACTIONS_MAX: usize = crate::card::MISSING_MAX;",
+        ),
+        (
+            "unsupported expression",
+            "card.rs",
+            "pub const CARD_ACTIONS_MAX: usize = 4;",
+            "pub const CARD_ACTIONS_MAX: usize = 2 + 2;",
+        ),
+    ];
+
+    for (name, file, find, replace) in cases {
+        let repo = fixture_repo();
+        let root = repo.path();
+        let source_path = root.join("crates/tessik-contract/src").join(file);
+        let source = fs::read_to_string(&source_path).expect("read constant source");
+        let updated = source.replace(find, replace);
+        assert_ne!(updated, source, "{name}: fixture text not found");
+        fs::write(&source_path, updated).expect("write changed constant source");
+
+        let output = run_xtask(root, &["gen"]);
+        assert!(
+            !output.status.success(),
+            "{name}: gen accepted invalid bridge constant"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("bridge constant error at"),
+            "{name}: missing fail-closed diagnostic:\n{stderr}"
+        );
+        assert!(!root.join(CONTRACT_TS_OUTPUT).exists());
+        assert!(!root.join(BRIDGE_CORE_OUTPUT).exists());
+        assert!(!root.join(BRIDGE_CONSTANTS_TS_OUTPUT).exists());
+    }
+}
+
+#[test]
 fn missing_or_non_utf8_bridge_source_errors_fail_closed() {
     let repo = fixture_repo();
     let root = repo.path();
@@ -354,6 +495,7 @@ fn missing_or_non_utf8_bridge_source_errors_fail_closed() {
     assert!(!root.join(BRIDGE_CORE_OUTPUT).exists());
     assert!(!root.join(BRIDGE_TS_OUTPUT).exists());
     assert!(!root.join(BRIDGE_SWIFT_OUTPUT).exists());
+    assert!(!root.join(BRIDGE_CONSTANTS_TS_OUTPUT).exists());
 
     fs::create_dir_all(bridge_path.parent().expect("bridge parent")).expect("create bridge dir");
     fs::write(&bridge_path, [0xff_u8, 0xfe, 0x00]).expect("write invalid utf8 bridge source");
@@ -370,4 +512,5 @@ fn missing_or_non_utf8_bridge_source_errors_fail_closed() {
     assert!(!root.join(BRIDGE_CORE_OUTPUT).exists());
     assert!(!root.join(BRIDGE_TS_OUTPUT).exists());
     assert!(!root.join(BRIDGE_SWIFT_OUTPUT).exists());
+    assert!(!root.join(BRIDGE_CONSTANTS_TS_OUTPUT).exists());
 }

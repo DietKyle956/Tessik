@@ -99,6 +99,13 @@ build time and fails the build if the pinned constant disagrees with the
 bundle. The TypeScript and Swift constants are available to desktop UI and
 Neural Lace consumers respectively.
 
+The bridge generator also resolves the shared protocol version and numeric
+bounds from `pub const` declarations in `crates/tessik-contract/src` and emits
+`desktop/ui/src/generated/bridgeConstants.ts`, which
+`desktop/ui/src/bridge/constants.ts` re-exports. Its parser is strict and
+fail-closed; `check-gen` reports drift and a missing or unresolvable contract
+constant fails generation.
+
 Canonical fixtures under `contract/fixtures/` are compact single-line JSON with
 alphabetically sorted keys and a trailing newline. They round-trip in Rust
 tests, Bun tests under `desktop/ui`, and Swift tests under `ios`.

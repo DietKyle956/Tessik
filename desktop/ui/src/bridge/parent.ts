@@ -396,7 +396,7 @@ export function createBridgeHost(
       );
     },
     activate() {
-      if (disposed) return;
+      if (disposed || state === "stopped_responding") return;
       if (!readyReceived) {
         queuedActivate = true;
         return;

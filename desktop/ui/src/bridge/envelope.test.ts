@@ -99,6 +99,22 @@ describe("parseBridgeEnvelope fixtures", () => {
       expect(fromObject).toEqual(fromText);
     });
   }
+
+  test("bridge_init with explicit null textScale decodes without textScale", async () => {
+    const fixture = JSON.parse(await readFixture("bridge_init.json"));
+    const expectedContent = { ...fixture.content };
+    delete expectedContent.textScale;
+    fixture.content.textScale = null;
+
+    const fromObject = parseBridgeEnvelope(fixture);
+    const fromText = parseBridgeEnvelope(JSON.stringify(fixture));
+    expect(fromObject).toEqual({ type: "init", content: expectedContent });
+    expect(fromText).toEqual(fromObject);
+    expect(fromObject).not.toBeNull();
+    if (fromObject !== null) {
+      expect("textScale" in fromObject.content).toBe(false);
+    }
+  });
 });
 
 describe("parseBridgeEnvelope strict structure", () => {
@@ -173,7 +189,7 @@ describe("parseBridgeEnvelope strict structure", () => {
     expect(parseBridgeEnvelope(init({ actionIds: "approve" }))).toBeNull();
     expect(parseBridgeEnvelope(init({ held: "true" }))).toBeNull();
     expect(parseBridgeEnvelope(init({ textScale: "100" }))).toBeNull();
-    expect(parseBridgeEnvelope(init({ textScale: null }))).toBeNull();
+    expect(parseBridgeEnvelope(init({ textScale: true }))).toBeNull();
     expect(parseBridgeEnvelope(init({ textScale: 100.5 }))).toBeNull();
     expect(parseBridgeEnvelope(resize({ height: "640" }))).toBeNull();
     expect(parseBridgeEnvelope(resize({ height: 1.5 }))).toBeNull();

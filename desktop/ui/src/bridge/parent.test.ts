@@ -406,6 +406,23 @@ describe("parent watchdog", () => {
     host.dispose();
   });
 
+  test("activate is ignored once stopped_responding is terminal", () => {
+    const { host, frameWindow, messageTarget, timers } = setup();
+    sendChild(messageTarget, frameWindow, readyEnvelope());
+    frameWindow.clear();
+
+    timers.tick();
+    timers.tick();
+    timers.tick();
+    expect(host.getState()).toBe("stopped_responding");
+
+    frameWindow.clear();
+    host.activate();
+    expect(host.getState()).toBe("stopped_responding");
+    expect(frameWindow.messages).toEqual([]);
+    host.dispose();
+  });
+
   test("respects maxMissedPings override", () => {
     const { host, frameWindow, messageTarget, timers, getStoppedCount } =
       setup({ maxMissedPings: 2 });

@@ -6,9 +6,9 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 use xtask::{
-    BRIDGE_CORE_OUTPUT, BRIDGE_SOURCE, BRIDGE_SWIFT_OUTPUT, BRIDGE_TS_OUTPUT, CONTRACT_SOURCE_DIR,
-    CONTRACT_SWIFT_OUTPUT, CONTRACT_TS_OUTPUT, Error, GENERATED_HEADER, GeneratedFile, Generator,
-    GeneratorRegistry, run_gen,
+    BRIDGE_CONSTANTS_TS_OUTPUT, BRIDGE_CORE_OUTPUT, BRIDGE_SOURCE, BRIDGE_SWIFT_OUTPUT,
+    BRIDGE_TS_OUTPUT, CONTRACT_SOURCE_DIR, CONTRACT_SWIFT_OUTPUT, CONTRACT_TS_OUTPUT, Error,
+    GENERATED_HEADER, GeneratedFile, Generator, GeneratorRegistry, run_gen,
 };
 
 const MINIMAL_SOURCE: &str = r##"#[typeshare]
@@ -329,6 +329,26 @@ fn write_contract_source(root: &Path, relative: &str, source: &str) {
 
 const MINIMAL_BRIDGE_SOURCE: &str = "(()=>{globalThis.__tessikBridgeFixture=true;})();\n";
 
+const FIXTURE_CARD_CONSTANTS_RS: &str = "\
+pub const CARD_BRIDGE_VALUE_MAX_BYTES: usize = 4_096;\n\
+pub const CARD_ACTIONS_MAX: usize = 4;\n\
+pub const CARD_QUESTIONS_MAX: usize = 64;\n";
+
+const FIXTURE_BRIDGE_CONSTANTS_RS: &str = "\
+pub const BRIDGE_PROTOCOL_VERSION: &str = \"1.0.0\";\n\
+pub const BRIDGE_DOCUMENT_ID_MAX_BYTES: usize = 128;\n\
+pub const BRIDGE_CONTROL_NAME_MAX_BYTES: usize = 128;\n\
+pub const BRIDGE_ACTION_ID_MAX_BYTES: usize = 128;\n\
+pub const BRIDGE_DRAFT_MAX_CHARS: usize = 500;\n\
+pub const BRIDGE_MAX_ANSWERS: usize = 64;\n\
+pub const BRIDGE_MAX_DRAFT_ENTRIES: usize = 64;\n\
+pub const BRIDGE_MAX_ACTION_IDS: usize = 4;\n\
+pub const BRIDGE_TEXT_SCALE_MIN: u32 = 50;\n\
+pub const BRIDGE_TEXT_SCALE_MAX: u32 = 300;\n\
+pub const BRIDGE_RESIZE_HEIGHT_MAX: u32 = 100_000;\n\
+pub const BRIDGE_WATCHDOG_PING_INTERVAL_MS: u64 = 2_000;\n\
+pub const BRIDGE_WATCHDOG_MAX_MISSED: u32 = 3;\n";
+
 fn write_bridge_source(root: &Path) {
     let path = root.join(BRIDGE_SOURCE);
     if let Some(parent) = path.parent() {
@@ -340,6 +360,8 @@ fn write_bridge_source(root: &Path) {
 fn fixture_repo(source: &str) -> TempDir {
     let dir = tempfile::tempdir().expect("create tempdir");
     write_contract_source(dir.path(), "lib.rs", source);
+    write_contract_source(dir.path(), "card.rs", FIXTURE_CARD_CONSTANTS_RS);
+    write_contract_source(dir.path(), "bridge.rs", FIXTURE_BRIDGE_CONSTANTS_RS);
     write_bridge_source(dir.path());
     dir
 }
@@ -1318,7 +1340,12 @@ fn real_bridge_source_generates_deterministic_pins() {
         "xtask gen failed on real bridge source: {}",
         stderr_text(&output)
     );
-    let paths = [BRIDGE_CORE_OUTPUT, BRIDGE_TS_OUTPUT, BRIDGE_SWIFT_OUTPUT];
+    let paths = [
+        BRIDGE_CORE_OUTPUT,
+        BRIDGE_TS_OUTPUT,
+        BRIDGE_SWIFT_OUTPUT,
+        BRIDGE_CONSTANTS_TS_OUTPUT,
+    ];
     let first: Vec<Vec<u8>> = paths
         .iter()
         .map(|path| fs::read(repo.path().join(path)).expect("read generated bridge output"))
@@ -1326,6 +1353,7 @@ fn real_bridge_source_generates_deterministic_pins() {
     let core = String::from_utf8(first[0].clone()).expect("utf8 core pin");
     let ts = String::from_utf8(first[1].clone()).expect("utf8 TS pin");
     let swift = String::from_utf8(first[2].clone()).expect("utf8 Swift pin");
+    let constants = String::from_utf8(first[3].clone()).expect("utf8 bridge constants");
     assert!(core.contains(&format!(
         "pub const FRAME_BRIDGE_SHA256: &str =\n    \"{expected_hash}\";"
     )));
@@ -1335,6 +1363,9 @@ fn real_bridge_source_generates_deterministic_pins() {
     assert!(swift.contains(&format!(
         "public static let frameBridgeSha256 = \"{expected_hash}\""
     )));
+    assert!(constants.contains("export const BRIDGE_PROTOCOL_VERSION: string = \"1.0.0\";"));
+    assert!(constants.contains("export const BRIDGE_VALUE_MAX_BYTES: number = 4096;"));
+    assert!(constants.contains("export const BRIDGE_MAX_ACTION_IDS: number = 4;"));
 
     let second = run_xtask(repo.path(), &["gen"]);
     assert!(

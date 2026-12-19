@@ -1401,6 +1401,45 @@ fn bridge_strict_parse_accepts_init_without_optional_text_scale() {
 }
 
 #[test]
+fn bridge_strict_and_serde_accept_init_with_explicit_null_text_scale() {
+    let mut content = bridge_content("bridge_init.json");
+    content["textScale"] = serde_json::Value::Null;
+    let input = bridge_init_json(content);
+    let expected = BridgeEnvelope::Init(BridgeInit {
+        document_id: BRIDGE_DOCUMENT_ID.to_string(),
+        theme: BridgeTheme::Dark,
+        text_scale: None,
+        answers: vec![BridgeControlValue {
+            name: "q1".to_string(),
+            value: "Yes".to_string(),
+        }],
+        draft: vec![BridgeControlValue {
+            name: "q2".to_string(),
+            value: "draft".to_string(),
+        }],
+        action_ids: vec!["approve".to_string()],
+        held: true,
+    });
+
+    let strict =
+        parse_bridge_envelope_strict(&input).expect("strict parser must accept null textScale");
+    assert_eq!(strict, expected);
+    validate_bridge_envelope(&strict).expect("null textScale decodes as absent");
+
+    let serde_decoded: BridgeEnvelope =
+        serde_json::from_str(&input).expect("standard serde must accept null textScale");
+    assert_eq!(serde_decoded, expected);
+
+    let encoded = serde_json::to_value(&serde_decoded).expect("envelope must encode");
+    assert!(
+        !encoded["content"]
+            .as_object()
+            .expect("content")
+            .contains_key("textScale")
+    );
+}
+
+#[test]
 fn bridge_theme_wire_values_match_documented_values() {
     for (theme, wire) in [(BridgeTheme::Dark, "dark"), (BridgeTheme::Light, "light")] {
         assert_eq!(

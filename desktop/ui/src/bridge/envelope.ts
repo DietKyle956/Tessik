@@ -286,10 +286,18 @@ export function parseBridgeEnvelope(value: unknown): BridgeEnvelope | null {
     if (!hasOwn(content, field)) return null;
   }
 
+  let decodeRoot = root;
   if (tag === "init") {
     if (hasOwn(content, "textScale")) {
       const textScale = content["textScale"];
-      if (typeof textScale !== "number" || !Number.isFinite(textScale)) {
+      if (textScale === null) {
+        const normalizedContent = { ...content };
+        delete normalizedContent["textScale"];
+        decodeRoot = { ...root, content: normalizedContent };
+      } else if (
+        typeof textScale !== "number" ||
+        !Number.isFinite(textScale)
+      ) {
         return null;
       }
     }
@@ -310,7 +318,7 @@ export function parseBridgeEnvelope(value: unknown): BridgeEnvelope | null {
 
   let envelope: BridgeEnvelope;
   try {
-    envelope = decodeBridgeEnvelope(root);
+    envelope = decodeBridgeEnvelope(decodeRoot);
   } catch {
     return null;
   }
