@@ -10,6 +10,9 @@ use tessik_store::{
 };
 
 const HELLO_SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+const MEDIA_SCRIPT_BODY: &str = "<p>Choose wisely</p>\n<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\">\n<script>\r\nconst label = \"ready\";\r\nconsole.log(label);\r\n</script>";
+const MEDIA_SCRIPT_SHA256: &str =
+    "5a6c568ce5886f1f2e224134018a72614e6d41802b3c27918de837cebe710c9f";
 
 fn entity(n: u128) -> String {
     format!("018f0000-0000-7000-8000-{n:012x}")
@@ -654,6 +657,56 @@ fn emit_card_host_decision_creates_card_revision_and_compact_event() {
     let reopened_snapshot = reopened.snapshot().expect("reopened snapshot");
     assert_eq!(reopened_snapshot.seq, snapshot.seq);
     assert_eq!(reopened_snapshot.cards, snapshot.cards);
+    reopened.close_clean().expect("close reopened");
+}
+
+#[test]
+fn emit_card_preserves_media_and_crlf_script_body_verbatim() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let authoring = note_authoring("Scripted image", MEDIA_SCRIPT_BODY);
+    let card_ids = ids(301, 302);
+    let created_at_ms = 1_797_439_830_617i64;
+    let outcome = store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &authoring,
+            card_ids.clone(),
+            created_at_ms,
+        )
+        .expect("emit card with media and inline script");
+
+    assert_eq!(
+        outcome.revision.body.as_bytes(),
+        MEDIA_SCRIPT_BODY.as_bytes(),
+        "emitted revision body must be byte-for-byte verbatim"
+    );
+    assert!(
+        outcome.revision.body.contains("\r\n"),
+        "CRLF must be preserved"
+    );
+    assert_eq!(outcome.revision.sha256, MEDIA_SCRIPT_SHA256);
+    assert_eq!(outcome.revision.revision_id, card_ids.revision_id);
+    assert_eq!(outcome.revision.card_id, card_ids.card_id);
+    assert_eq!(outcome.revision.created_at_ms, created_at_ms);
+
+    assert_eq!(
+        store
+            .card_revision(&card_ids.card_id, &card_ids.revision_id)
+            .expect("read revision"),
+        Some(outcome.revision.clone())
+    );
+    store.close_clean().expect("close clean");
+
+    let reopened = Store::open(&db).expect("reopen store");
+    let stored = reopened
+        .card_revision(&card_ids.card_id, &card_ids.revision_id)
+        .expect("reopened revision")
+        .expect("revision present");
+    assert_eq!(stored.body.as_bytes(), MEDIA_SCRIPT_BODY.as_bytes());
+    assert_eq!(stored.sha256, MEDIA_SCRIPT_SHA256);
     reopened.close_clean().expect("close reopened");
 }
 

@@ -1083,6 +1083,32 @@ final class ContractFixtureTests: XCTestCase {
         assertFixtureBytes(try encodeCardRevisionJSON(revision), equalsFixture: fixtureText)
     }
 
+    func testCardRevisionMediaScriptsFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_revision_media_scripts.json")
+        let revision = try decodeCardRevision(fixtureText)
+
+        XCTAssertEqual(revision.revisionId, "0190d8f0-0000-7000-8000-000000000132")
+        XCTAssertEqual(revision.cardId, "0190d8f0-0000-7000-8000-000000000131")
+        XCTAssertEqual(
+            revision.sha256,
+            "8575d72b0cfc5fb2b3a7209893bbbd56c0db0575183e063704fd19fe5eebd934"
+        )
+        XCTAssertEqual(revision.revisionNumber, 2)
+        XCTAssertEqual(revision.createdAt, "2026-12-16T16:55:00.000Z")
+        XCTAssertTrue(revision.body.contains("data:image/png;base64,"))
+        XCTAssertTrue(revision.body.contains("data:image/jpeg;base64,"))
+        XCTAssertTrue(revision.body.contains("data:image/gif;base64,"))
+        XCTAssertTrue(revision.body.contains("data:image/webp;base64,"))
+        XCTAssertEqual(revision.body.components(separatedBy: "<script>").count - 1, 2)
+        XCTAssertFalse(revision.body.contains("\r"))
+        XCTAssertEqual(
+            revision.body,
+            #"<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="><img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"><img src="data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"><script>console.log("one");</script><script>const x = 1 + 1;</script>"#
+        )
+
+        assertFixtureBytes(try encodeCardRevisionJSON(revision), equalsFixture: fixtureText)
+    }
+
     func testCardActionFixtureRoundTrip() throws {
         let fixtureText = try loadFixture("card_action.json")
         let action = try decodeCardAction(fixtureText)
@@ -1192,6 +1218,14 @@ final class ContractFixtureTests: XCTestCase {
             encode: { try encodeCardRevisionJSON($0) }
         ) { root in
             root["futureRevisionField"] = [1, 2, 3]
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_revision_media_scripts.json",
+            decode: { try decodeCardRevision($0) },
+            encode: { try encodeCardRevisionJSON($0) }
+        ) { root in
+            root["futureRevisionField"] = "ignored"
         }
 
         try assertUnknownFieldsIgnored(

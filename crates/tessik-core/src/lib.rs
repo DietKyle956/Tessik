@@ -10,6 +10,7 @@
 mod artifact;
 mod bridge_generated;
 mod card;
+pub mod card_body;
 pub mod egress;
 pub mod keychain;
 pub mod secret;
@@ -26,6 +27,7 @@ pub use card::{
     new_wake_id, parse_card_authoring_json, plan_card_answer, validate_card_answers,
     validate_resolution_result,
 };
+pub use card_body::{CardBodyAnalysis, card_body_script_hashes, validate_card_body};
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
