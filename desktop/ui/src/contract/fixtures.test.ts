@@ -327,6 +327,15 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "card_revision_media_scripts.json",
+    "card-revision",
+    decodeCardRevision,
+    encodeCardRevision,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
     "card_action.json",
     "card-action",
     decodeCardAction,
@@ -555,7 +564,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 38 fixture files and every contract category", () => {
+  test("cover all 39 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -578,6 +587,7 @@ describe("canonical fixtures", () => {
       "card_resolution_effect_succeeded.json",
       "card_resolution_reply.json",
       "card_revision.json",
+      "card_revision_media_scripts.json",
       "card_snapshot.json",
       "command.json",
       "command_response.json",
@@ -614,6 +624,7 @@ describe("canonical fixtures", () => {
       "card-resolution",
       "card-resolution",
       "card-resolution",
+      "card-revision",
       "card-revision",
       "card-snapshot",
       "command",
@@ -728,6 +739,9 @@ describe("card contract coverage", () => {
     const note = decodeCard(await readFixture("card_note.json"));
     const snapshot = decodeCardSnapshot(await readFixture("card_snapshot.json"));
     const revision = decodeCardRevision(await readFixture("card_revision.json"));
+    const mediaRevision = decodeCardRevision(
+      await readFixture("card_revision_media_scripts.json"),
+    );
     const created = decodeCardCreatedEvent(
       await readFixture("card_created_event.json"),
     );
@@ -747,6 +761,14 @@ describe("card contract coverage", () => {
     expect(encodeCard(note)).not.toContain('"kind"');
     expect(encodeCardSnapshot(snapshot)).not.toContain('"kind"');
     expect(revision.body).toBe("<p>Try again when ready.</p>");
+    expect(mediaRevision.sha256).toBe(
+      "8575d72b0cfc5fb2b3a7209893bbbd56c0db0575183e063704fd19fe5eebd934",
+    );
+    expect(mediaRevision.body).toContain("data:image/png;base64,");
+    expect(mediaRevision.body).toContain("data:image/jpeg;base64,");
+    expect(mediaRevision.body).toContain("data:image/gif;base64,");
+    expect(mediaRevision.body).toContain("data:image/webp;base64,");
+    expect(mediaRevision.body).toContain("<script>");
     expect(created.type).toBe("card_created");
   });
 });

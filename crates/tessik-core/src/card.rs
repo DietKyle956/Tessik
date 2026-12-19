@@ -12,10 +12,10 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tessik_contract::{
     ActorKind, BRIDGE_CONTROL_NAME_MAX_BYTES, CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX,
-    CARD_BODY_MAX_BYTES, CARD_BRIDGE_VALUE_MAX_BYTES, CARD_EFFECT_ERROR_MAX_BYTES,
-    CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS, CardAction, CardActionAuthoring, CardAnswer,
-    CardAuthor, CardAuthoring, CardCreatedPayload, CardEffect, CardResolutionResult, CardStatus,
-    EntityId, EventActor, EventRefs, Sequence as U53,
+    CARD_BRIDGE_VALUE_MAX_BYTES, CARD_EFFECT_ERROR_MAX_BYTES, CARD_QUESTIONS_MAX,
+    CARD_TITLE_MAX_CHARS, CardAction, CardActionAuthoring, CardAnswer, CardAuthor, CardAuthoring,
+    CardCreatedPayload, CardEffect, CardResolutionResult, CardStatus, EntityId, EventActor,
+    EventRefs, Sequence as U53,
 };
 use uuid::Uuid;
 
@@ -162,6 +162,12 @@ pub enum CardValidationError {
     TitleTooLong,
     /// The Card body exceeded the byte limit.
     BodyTooLong,
+    /// The Card body referenced media outside the inline raster image allowlist.
+    BodyMediaNotAllowed,
+    /// The Card body referenced an external media or resource.
+    ExternalBodyReference,
+    /// The Card body carried more inline scripts than allowed.
+    TooManyBodyScripts,
     /// An action id was empty or whitespace-only.
     EmptyActionId,
     /// Two actions on the same Card shared an id.
@@ -203,6 +209,11 @@ impl CardValidationError {
             CardValidationError::EmptyTitle => "card title must not be empty",
             CardValidationError::TitleTooLong => "card title is too long",
             CardValidationError::BodyTooLong => "card body is too long",
+            CardValidationError::BodyMediaNotAllowed => "card body media is not allowed",
+            CardValidationError::ExternalBodyReference => {
+                "card body must not reference external media or resources"
+            }
+            CardValidationError::TooManyBodyScripts => "card body has too many inline scripts",
             CardValidationError::EmptyActionId => "card action id must not be empty",
             CardValidationError::DuplicateActionId => "card action ids must be unique",
             CardValidationError::EmptyLabel => "card action label must not be empty",
@@ -347,9 +358,7 @@ pub fn emit_card(
     if authoring.title.chars().count() > CARD_TITLE_MAX_CHARS {
         return Err(CardValidationError::TitleTooLong);
     }
-    if authoring.body.len() > CARD_BODY_MAX_BYTES {
-        return Err(CardValidationError::BodyTooLong);
-    }
+    crate::card_body::validate_card_body(&authoring.body)?;
     if authoring.actions.len() > CARD_ACTIONS_MAX {
         return Err(CardValidationError::TooManyActions);
     }
@@ -459,7 +468,7 @@ fn is_valid_entity_id(value: &str) -> bool {
     !value.is_empty() && Uuid::parse_str(value).is_ok()
 }
 
-fn sha256_hex(body: &str) -> String {
+pub(crate) fn sha256_hex(body: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(body.as_bytes());
     let mut encoded = String::with_capacity(digest.len() * 2);
