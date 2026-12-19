@@ -5,30 +5,37 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tessik_contract::{
-    ActorKind, AnswerCard, BRIDGE_ACTION_ID_MAX_BYTES, BRIDGE_CONTROL_NAME_MAX_BYTES,
-    BRIDGE_DOCUMENT_ID_MAX_BYTES, BRIDGE_DRAFT_MAX_CHARS, BRIDGE_MAX_ACTION_IDS,
-    BRIDGE_MAX_ANSWERS, BRIDGE_MAX_DRAFT_ENTRIES, BRIDGE_PROTOCOL_VERSION,
+    ActorKind, AnswerCard, BRIDGE_ACTION_ID_MAX_BYTES, BRIDGE_COLLECT_TIMEOUT_MS,
+    BRIDGE_CONTROL_NAME_MAX_BYTES, BRIDGE_DOCUMENT_ID_MAX_BYTES, BRIDGE_DRAFT_MAX_CHARS,
+    BRIDGE_FIND_COUNT_MAX, BRIDGE_FIND_MARKS_MAX, BRIDGE_FIND_OFFSET_MAX,
+    BRIDGE_FIND_PAGE_INDEX_MAX, BRIDGE_FIND_WORD_MAX_BYTES, BRIDGE_FIND_WORDS_MAX,
+    BRIDGE_KEY_MAX_BYTES, BRIDGE_MAX_ACTION_IDS, BRIDGE_MAX_ANSWERS, BRIDGE_MAX_DECLARED_READS,
+    BRIDGE_MAX_DRAFT_ENTRIES, BRIDGE_MAX_EXPAND_PARTS, BRIDGE_MAX_OPENER_ARTIFACTS,
+    BRIDGE_MAX_OPENER_LINKS, BRIDGE_PROTOCOL_VERSION, BRIDGE_REQUEST_ID_MAX_BYTES,
     BRIDGE_RESIZE_HEIGHT_MAX, BRIDGE_TEXT_SCALE_MAX, BRIDGE_TEXT_SCALE_MIN,
-    BRIDGE_WATCHDOG_MAX_MISSED, BRIDGE_WATCHDOG_PING_INTERVAL_MS, BridgeActivate,
-    BridgeControlValue, BridgeDirection, BridgeEnvelope, BridgeInit, BridgePing, BridgePong,
-    BridgeReady, BridgeResize, BridgeTheme, BridgeThemeChange, BridgeValidationError,
-    CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX, CARD_BODY_MAX_BYTES, CARD_BODY_SCRIPTS_MAX,
-    CARD_BRIDGE_VALUE_MAX_BYTES, CARD_CHECKS_MAX, CARD_EFFECT_ERROR_MAX_BYTES,
-    CARD_EVIDENCE_TEXT_MAX_BYTES, CARD_EXPAND_STATE_MAX_BYTES, CARD_MESSAGE_BODY_MAX_BYTES,
-    CARD_MOUNTED_FRAMES_MAX, CARD_PENDING_READS_MAX, CARD_PICTURES_MAX, CARD_QUESTIONS_MAX,
-    CARD_TITLE_MAX_CHARS, Card, CardAction, CardActionAuthoring, CardAnswer, CardAnswered,
-    CardAnsweredEvent, CardAnsweredPayload, CardAnsweredWakePayload, CardAuthor, CardAuthoring,
-    CardCreatedEvent, CardEffect, CardEffectFailure, CardEffectSucceeded, CardResolution,
-    CardResolutionResult, CardRevision, CardSnapshot, CardStatus, ClientFrame, ClientFrameKind,
-    Command, CommandRequest, CommandResponse, CommandResult, EVENT_CARD_ANSWERED,
-    EVENT_CARD_CREATED, EVENT_HUB_NAME_SET, ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame, Event,
-    EventActor, EventFrame, EventPayload, EventRefs, EventsResponse, HelloFrame, HubNameSet,
-    HubNameSetEvent, MetaResponse, PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence,
-    ServerFrame, ServerFrameKind, Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind,
-    SubscribeStreamFrame, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
-    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
-    WakeRecipient, WakeStatus, WelcomeFrame, bridge_direction, parse_bridge_envelope_strict,
-    parse_protocol_major, protocol_major_matches, validate_bridge_envelope,
+    BRIDGE_WATCHDOG_MAX_MISSED, BRIDGE_WATCHDOG_PING_INTERVAL_MS, BridgeActionRaise,
+    BridgeActivate, BridgeCollect, BridgeCollected, BridgeControlValue, BridgeDeclaredSurface,
+    BridgeDirection, BridgeEnvelope, BridgeExpandRequest, BridgeFindMarks, BridgeFindPage,
+    BridgeInit, BridgeKeyOffer, BridgeOpenerKind, BridgeOpenerRequest, BridgePing, BridgePong,
+    BridgeReadText, BridgeReadTextResult, BridgeReady, BridgeResize, BridgeTheme,
+    BridgeThemeChange, BridgeValidationError, CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX,
+    CARD_BODY_MAX_BYTES, CARD_BODY_SCRIPTS_MAX, CARD_BRIDGE_VALUE_MAX_BYTES, CARD_CHECKS_MAX,
+    CARD_EFFECT_ERROR_MAX_BYTES, CARD_EVIDENCE_TEXT_MAX_BYTES, CARD_EXPAND_STATE_MAX_BYTES,
+    CARD_MESSAGE_BODY_MAX_BYTES, CARD_MOUNTED_FRAMES_MAX, CARD_PENDING_READS_MAX,
+    CARD_PICTURES_MAX, CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS, Card, CardAction,
+    CardActionAuthoring, CardAnswer, CardAnswered, CardAnsweredEvent, CardAnsweredPayload,
+    CardAnsweredWakePayload, CardAuthor, CardAuthoring, CardCreatedEvent, CardEffect,
+    CardEffectFailure, CardEffectSucceeded, CardResolution, CardResolutionResult, CardRevision,
+    CardSnapshot, CardStatus, ClientFrame, ClientFrameKind, Command, CommandRequest,
+    CommandResponse, CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_HUB_NAME_SET,
+    ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload,
+    EventRefs, EventsResponse, HelloFrame, HubNameSet, HubNameSetEvent, MetaResponse,
+    PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence, ServerFrame, ServerFrameKind,
+    Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame,
+    UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
+    WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
+    bridge_direction, parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
+    validate_bridge_envelope,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -1303,7 +1310,7 @@ fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
     assert_eq!(actual, expected);
 }
 
-const BRIDGE_FIXTURE_NAMES: [&str; 7] = [
+const BRIDGE_FIXTURE_NAMES: [&str; 17] = [
     "bridge_ready.json",
     "bridge_init.json",
     "bridge_theme.json",
@@ -1311,6 +1318,16 @@ const BRIDGE_FIXTURE_NAMES: [&str; 7] = [
     "bridge_activate.json",
     "bridge_ping.json",
     "bridge_pong.json",
+    "bridge_collect.json",
+    "bridge_collected.json",
+    "bridge_action.json",
+    "bridge_read_text.json",
+    "bridge_read_text_result.json",
+    "bridge_expand_request.json",
+    "bridge_find_page.json",
+    "bridge_find_marks.json",
+    "bridge_key_offer.json",
+    "bridge_opener_request.json",
 ];
 
 const BRIDGE_DOCUMENT_ID: &str = "0190d8f0-0000-7000-8000-000000000102";
@@ -1329,6 +1346,10 @@ fn bridge_ready_json(content: serde_json::Value) -> String {
 
 fn bridge_resize_json(content: serde_json::Value) -> String {
     serde_json::json!({ "type": "resize", "content": content }).to_string()
+}
+
+fn bridge_envelope_json(tag: &str, content: serde_json::Value) -> String {
+    serde_json::json!({ "type": tag, "content": content }).to_string()
 }
 
 fn strict_error(input: &str) -> BridgeValidationError {
@@ -1364,7 +1385,16 @@ fn bridge_init_fixture_round_trips_and_matches_literals() {
                 name: "q2".to_string(),
                 value: "draft".to_string(),
             }],
-            action_ids: vec!["approve".to_string()],
+            surface: BridgeDeclaredSurface {
+                action_ids: vec!["approve".to_string()],
+                questions: vec!["q1".to_string(), "q2".to_string()],
+                reads: vec!["read-1".to_string()],
+                expand_parts: vec!["part-1".to_string()],
+                opener_artifacts: vec!["artifact-1".to_string()],
+                opener_external_links: vec!["https://example.com/docs".to_string()],
+                opener_draft_insertion: true,
+            },
+            expand_state: Some("part-1".to_string()),
             held: true,
         })
     );
@@ -1428,6 +1458,168 @@ fn bridge_pong_fixture_round_trips_and_matches_literals() {
 }
 
 #[test]
+fn bridge_collect_fixture_round_trips_and_matches_literals() {
+    let envelope: BridgeEnvelope = assert_canonical_round_trip("bridge_collect.json");
+    assert_eq!(
+        envelope,
+        BridgeEnvelope::Collect(BridgeCollect {
+            document_id: BRIDGE_DOCUMENT_ID.to_string(),
+            request_id: "req-1".to_string(),
+        })
+    );
+}
+
+#[test]
+fn bridge_collected_fixture_round_trips_and_matches_literals() {
+    let envelope: BridgeEnvelope = assert_canonical_round_trip("bridge_collected.json");
+    assert_eq!(
+        envelope,
+        BridgeEnvelope::Collected(BridgeCollected {
+            document_id: BRIDGE_DOCUMENT_ID.to_string(),
+            request_id: "req-1".to_string(),
+            values: vec![
+                BridgeControlValue {
+                    name: "q1".to_string(),
+                    value: "Yes".to_string(),
+                },
+                BridgeControlValue {
+                    name: "q2".to_string(),
+                    value: "draft".to_string(),
+                },
+            ],
+        })
+    );
+}
+
+#[test]
+fn bridge_action_fixture_round_trips_and_matches_literals() {
+    let envelope: BridgeEnvelope = assert_canonical_round_trip("bridge_action.json");
+    assert_eq!(
+        envelope,
+        BridgeEnvelope::Action(BridgeActionRaise {
+            document_id: BRIDGE_DOCUMENT_ID.to_string(),
+            action_id: "approve".to_string(),
+            value: "confirm".to_string(),
+        })
+    );
+}
+
+#[test]
+fn bridge_read_text_fixture_round_trips_and_matches_literals() {
+    let envelope: BridgeEnvelope = assert_canonical_round_trip("bridge_read_text.json");
+    assert_eq!(
+        envelope,
+        BridgeEnvelope::ReadText(BridgeReadText {
+            document_id: BRIDGE_DOCUMENT_ID.to_string(),
+            request_id: "req-2".to_string(),
+            target_id: "read-1".to_string(),
+        })
+    );
+}
+
+#[test]
+fn bridge_read_text_result_fixture_round_trips_and_matches_literals() {
+    let envelope: BridgeEnvelope = assert_canonical_round_trip("bridge_read_text_result.json");
+    assert_eq!(
+        envelope,
+        BridgeEnvelope::ReadTextResult(BridgeReadTextResult {
+            document_id: BRIDGE_DOCUMENT_ID.to_string(),
+            request_id: "req-2".to_string(),
+            target_id: "read-1".to_string(),
+            text: "Read text".to_string(),
+        })
+    );
+}
+
+#[test]
+fn bridge_expand_request_fixture_round_trips_and_matches_literals() {
+    let envelope: BridgeEnvelope = assert_canonical_round_trip("bridge_expand_request.json");
+    assert_eq!(
+        envelope,
+        BridgeEnvelope::ExpandRequest(BridgeExpandRequest {
+            document_id: BRIDGE_DOCUMENT_ID.to_string(),
+            part_id: "part-1".to_string(),
+            state: "expanded".to_string(),
+        })
+    );
+}
+
+#[test]
+fn bridge_find_page_fixture_round_trips_and_matches_literals() {
+    let envelope: BridgeEnvelope = assert_canonical_round_trip("bridge_find_page.json");
+    assert_eq!(
+        envelope,
+        BridgeEnvelope::FindPage(BridgeFindPage {
+            document_id: BRIDGE_DOCUMENT_ID.to_string(),
+            page_index: 1,
+            words: vec!["alpha".to_string(), "beta".to_string()],
+        })
+    );
+}
+
+#[test]
+fn bridge_find_marks_fixture_round_trips_and_matches_literals() {
+    let envelope: BridgeEnvelope = assert_canonical_round_trip("bridge_find_marks.json");
+    assert_eq!(
+        envelope,
+        BridgeEnvelope::FindMarks(BridgeFindMarks {
+            document_id: BRIDGE_DOCUMENT_ID.to_string(),
+            page_index: 1,
+            marks: vec![10, 240],
+            count: 2,
+        })
+    );
+}
+
+#[test]
+fn bridge_key_offer_fixture_round_trips_and_matches_literals() {
+    let envelope: BridgeEnvelope = assert_canonical_round_trip("bridge_key_offer.json");
+    assert_eq!(
+        envelope,
+        BridgeEnvelope::KeyOffer(BridgeKeyOffer {
+            document_id: BRIDGE_DOCUMENT_ID.to_string(),
+            key: "k".to_string(),
+            code: "KeyK".to_string(),
+            ctrl_key: true,
+            alt_key: false,
+            shift_key: true,
+            meta_key: false,
+        })
+    );
+}
+
+#[test]
+fn bridge_opener_request_fixture_round_trips_and_matches_literals() {
+    let envelope: BridgeEnvelope = assert_canonical_round_trip("bridge_opener_request.json");
+    assert_eq!(
+        envelope,
+        BridgeEnvelope::OpenerRequest(BridgeOpenerRequest {
+            document_id: BRIDGE_DOCUMENT_ID.to_string(),
+            kind: BridgeOpenerKind::ArtifactViewer,
+            value: "artifact-1".to_string(),
+        })
+    );
+}
+
+#[test]
+fn bridge_opener_kind_wire_values_match_documented_values() {
+    for (kind, wire) in [
+        (BridgeOpenerKind::ArtifactViewer, "artifact_viewer"),
+        (BridgeOpenerKind::DraftInsertion, "draft_insertion"),
+        (BridgeOpenerKind::ExternalLink, "external_link"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(kind).expect("opener kind must encode"),
+            serde_json::Value::String(wire.to_string())
+        );
+        let decoded: BridgeOpenerKind =
+            serde_json::from_value(serde_json::json!(wire)).expect("opener kind must decode");
+        assert_eq!(decoded, kind);
+    }
+    assert!(serde_json::from_value::<BridgeOpenerKind>(serde_json::json!("future_kind")).is_err());
+}
+
+#[test]
 fn bridge_strict_parse_accepts_all_valid_fixtures() {
     for name in BRIDGE_FIXTURE_NAMES {
         let trimmed = fixture_trimmed(name);
@@ -1446,10 +1638,19 @@ fn bridge_strict_parse_accepts_init_without_optional_text_scale() {
         "theme": "light",
         "answers": [],
         "draft": [],
-        "actionIds": [],
+        "surface": {
+            "actionIds": [],
+            "questions": [],
+            "reads": [],
+            "expandParts": [],
+            "openerArtifacts": [],
+            "openerExternalLinks": [],
+            "openerDraftInsertion": false,
+        },
         "held": false,
     }));
-    let envelope = parse_bridge_envelope_strict(&input).expect("optional textScale may be absent");
+    let envelope = parse_bridge_envelope_strict(&input)
+        .expect("optional textScale and expandState may be absent");
     assert_eq!(
         envelope,
         BridgeEnvelope::Init(BridgeInit {
@@ -1458,23 +1659,30 @@ fn bridge_strict_parse_accepts_init_without_optional_text_scale() {
             text_scale: None,
             answers: Vec::new(),
             draft: Vec::new(),
-            action_ids: Vec::new(),
+            surface: BridgeDeclaredSurface {
+                action_ids: Vec::new(),
+                questions: Vec::new(),
+                reads: Vec::new(),
+                expand_parts: Vec::new(),
+                opener_artifacts: Vec::new(),
+                opener_external_links: Vec::new(),
+                opener_draft_insertion: false,
+            },
+            expand_state: None,
             held: false,
         })
     );
     let encoded = serde_json::to_value(&envelope).expect("envelope must encode");
-    assert!(
-        !encoded["content"]
-            .as_object()
-            .expect("content")
-            .contains_key("textScale")
-    );
+    let content = encoded["content"].as_object().expect("content");
+    assert!(!content.contains_key("textScale"));
+    assert!(!content.contains_key("expandState"));
 }
 
 #[test]
-fn bridge_strict_and_serde_accept_init_with_explicit_null_text_scale() {
+fn bridge_strict_and_serde_accept_init_with_explicit_null_optional_fields() {
     let mut content = bridge_content("bridge_init.json");
     content["textScale"] = serde_json::Value::Null;
+    content["expandState"] = serde_json::Value::Null;
     let input = bridge_init_json(content);
     let expected = BridgeEnvelope::Init(BridgeInit {
         document_id: BRIDGE_DOCUMENT_ID.to_string(),
@@ -1488,26 +1696,32 @@ fn bridge_strict_and_serde_accept_init_with_explicit_null_text_scale() {
             name: "q2".to_string(),
             value: "draft".to_string(),
         }],
-        action_ids: vec!["approve".to_string()],
+        surface: BridgeDeclaredSurface {
+            action_ids: vec!["approve".to_string()],
+            questions: vec!["q1".to_string(), "q2".to_string()],
+            reads: vec!["read-1".to_string()],
+            expand_parts: vec!["part-1".to_string()],
+            opener_artifacts: vec!["artifact-1".to_string()],
+            opener_external_links: vec!["https://example.com/docs".to_string()],
+            opener_draft_insertion: true,
+        },
+        expand_state: None,
         held: true,
     });
 
-    let strict =
-        parse_bridge_envelope_strict(&input).expect("strict parser must accept null textScale");
+    let strict = parse_bridge_envelope_strict(&input)
+        .expect("strict parser must accept null optional fields");
     assert_eq!(strict, expected);
-    validate_bridge_envelope(&strict).expect("null textScale decodes as absent");
+    validate_bridge_envelope(&strict).expect("null optional fields decode as absent");
 
     let serde_decoded: BridgeEnvelope =
-        serde_json::from_str(&input).expect("standard serde must accept null textScale");
+        serde_json::from_str(&input).expect("standard serde must accept null optional fields");
     assert_eq!(serde_decoded, expected);
 
     let encoded = serde_json::to_value(&serde_decoded).expect("envelope must encode");
-    assert!(
-        !encoded["content"]
-            .as_object()
-            .expect("content")
-            .contains_key("textScale")
-    );
+    let content = encoded["content"].as_object().expect("content");
+    assert!(!content.contains_key("textScale"));
+    assert!(!content.contains_key("expandState"));
 }
 
 #[test]
@@ -1586,7 +1800,15 @@ fn bridge_strict_parse_rejects_structural_errors() {
             "theme": "future_theme",
             "answers": [],
             "draft": [],
-            "actionIds": [],
+            "surface": {
+                "actionIds": [],
+                "questions": [],
+                "reads": [],
+                "expandParts": [],
+                "openerArtifacts": [],
+                "openerExternalLinks": [],
+                "openerDraftInsertion": false,
+            },
             "held": false,
         }))),
         BridgeValidationError::InvalidField(_)
@@ -1611,6 +1833,103 @@ fn bridge_strict_parse_rejects_structural_errors() {
             field: "extra".to_string(),
         }
     );
+
+    let mut missing_answer_field = bridge_content("bridge_init.json");
+    missing_answer_field["answers"][0]
+        .as_object_mut()
+        .expect("answer object")
+        .remove("value");
+    assert_eq!(
+        strict_error(&bridge_init_json(missing_answer_field)),
+        BridgeValidationError::MissingNestedField {
+            path: "init.answers[0]".to_string(),
+            field: "value".to_string(),
+        }
+    );
+}
+
+#[test]
+fn bridge_strict_parse_requires_exact_content_fields_for_all_fixtures() {
+    for name in BRIDGE_FIXTURE_NAMES {
+        let value = fixture_value(name);
+        let tag = value["type"].as_str().expect("type").to_string();
+        let content = value["content"].as_object().expect("content").clone();
+        for key in content.keys() {
+            if tag == "init" && (key == "textScale" || key == "expandState") {
+                continue;
+            }
+            let mut mutated = value.clone();
+            mutated["content"]
+                .as_object_mut()
+                .expect("content")
+                .remove(key);
+            assert_eq!(
+                strict_error(&mutated.to_string()),
+                BridgeValidationError::MissingContentField {
+                    variant: tag.clone(),
+                    field: key.clone(),
+                },
+                "{name}: missing {key}"
+            );
+        }
+
+        let mut mutated = value;
+        mutated["content"]["extra"] = serde_json::json!(true);
+        assert_eq!(
+            strict_error(&mutated.to_string()),
+            BridgeValidationError::UnknownContentField {
+                variant: tag,
+                field: "extra".to_string(),
+            },
+            "{name}: unknown content field"
+        );
+    }
+}
+
+#[test]
+fn bridge_strict_parse_validates_document_id_on_every_variant() {
+    for name in BRIDGE_FIXTURE_NAMES {
+        let mut value = fixture_value(name);
+        value["content"]["documentId"] = serde_json::json!("");
+        assert_eq!(
+            strict_error(&value.to_string()),
+            BridgeValidationError::DocumentIdEmpty,
+            "{name}: empty documentId"
+        );
+
+        let mut value = fixture_value(name);
+        value["content"]["documentId"] =
+            serde_json::json!("d".repeat(BRIDGE_DOCUMENT_ID_MAX_BYTES + 1));
+        assert_eq!(
+            strict_error(&value.to_string()),
+            BridgeValidationError::DocumentIdTooLong {
+                bytes: BRIDGE_DOCUMENT_ID_MAX_BYTES + 1,
+            },
+            "{name}: oversized documentId"
+        );
+    }
+}
+
+#[test]
+fn bridge_strict_parse_rejects_underscore_and_wrong_case_tags() {
+    for tag in [
+        "init_surface",
+        "readText",
+        "read-text",
+        "expandRequest",
+        "findPage",
+        "findMarks",
+        "keyOffer",
+        "openerRequest",
+        "bridge_init",
+        "collect_",
+    ] {
+        let input = serde_json::json!({ "type": tag, "content": {} }).to_string();
+        assert_eq!(
+            strict_error(&input),
+            BridgeValidationError::UnknownMessageTag(tag.to_string())
+        );
+    }
 }
 
 #[test]
@@ -1780,14 +2099,14 @@ fn bridge_strict_parse_rejects_init_bounds() {
     let action_ids: Vec<String> = (0..=BRIDGE_MAX_ACTION_IDS)
         .map(|index| format!("action{index}"))
         .collect();
-    content["actionIds"] = serde_json::json!(action_ids);
+    content["surface"]["actionIds"] = serde_json::json!(action_ids);
     assert_eq!(
         strict_error(&bridge_init_json(content)),
         BridgeValidationError::TooManyActionIds(BRIDGE_MAX_ACTION_IDS + 1)
     );
 
     let mut content = bridge_content("bridge_init.json");
-    content["actionIds"] = serde_json::json!([""]);
+    content["surface"]["actionIds"] = serde_json::json!([""]);
     assert_eq!(
         strict_error(&bridge_init_json(content)),
         BridgeValidationError::ActionIdEmpty
@@ -1795,7 +2114,7 @@ fn bridge_strict_parse_rejects_init_bounds() {
 
     let mut content = bridge_content("bridge_init.json");
     let oversized_action = "a".repeat(BRIDGE_ACTION_ID_MAX_BYTES + 1);
-    content["actionIds"] = serde_json::json!([oversized_action]);
+    content["surface"]["actionIds"] = serde_json::json!([oversized_action]);
     assert_eq!(
         strict_error(&bridge_init_json(content)),
         BridgeValidationError::ActionIdTooLong {
@@ -1804,11 +2123,660 @@ fn bridge_strict_parse_rejects_init_bounds() {
     );
 
     let mut content = bridge_content("bridge_init.json");
-    content["actionIds"] = serde_json::json!(["approve", "approve"]);
+    content["surface"]["actionIds"] = serde_json::json!(["approve", "approve"]);
     assert_eq!(
         strict_error(&bridge_init_json(content)),
         BridgeValidationError::DuplicateActionId("approve".to_string())
     );
+}
+
+#[test]
+fn bridge_strict_parse_rejects_declared_surface_bounds_and_undeclared_controls() {
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["extra"] = serde_json::json!(true);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::UnknownNestedField {
+            path: "init.surface".to_string(),
+            field: "extra".to_string(),
+        }
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]
+        .as_object_mut()
+        .expect("surface object")
+        .remove("reads");
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::MissingNestedField {
+            path: "init.surface".to_string(),
+            field: "reads".to_string(),
+        }
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"] = serde_json::json!("nope");
+    assert!(matches!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::InvalidField(_)
+    ));
+
+    let mut content = bridge_content("bridge_init.json");
+    let questions: Vec<String> = (0..=CARD_QUESTIONS_MAX)
+        .map(|index| format!("q{index}"))
+        .collect();
+    content["surface"]["questions"] = serde_json::json!(questions);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::TooManyQuestions(CARD_QUESTIONS_MAX + 1)
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["questions"] = serde_json::json!([""]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::QuestionEmpty
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    let oversized_question = "q".repeat(BRIDGE_CONTROL_NAME_MAX_BYTES + 1);
+    content["surface"]["questions"] = serde_json::json!([oversized_question]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::QuestionTooLong {
+            bytes: BRIDGE_CONTROL_NAME_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["questions"] = serde_json::json!(["q1", "q1"]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::DuplicateQuestion("q1".to_string())
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    let reads: Vec<String> = (0..=BRIDGE_MAX_DECLARED_READS)
+        .map(|index| format!("read{index}"))
+        .collect();
+    content["surface"]["reads"] = serde_json::json!(reads);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::TooManyReads(BRIDGE_MAX_DECLARED_READS + 1)
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["reads"] = serde_json::json!([""]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::ReadIdEmpty
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    let oversized_read = "r".repeat(BRIDGE_CONTROL_NAME_MAX_BYTES + 1);
+    content["surface"]["reads"] = serde_json::json!([oversized_read]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::ReadIdTooLong {
+            bytes: BRIDGE_CONTROL_NAME_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["reads"] = serde_json::json!(["read-1", "read-1"]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::DuplicateReadId("read-1".to_string())
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    let expand_parts: Vec<String> = (0..=BRIDGE_MAX_EXPAND_PARTS)
+        .map(|index| format!("part{index}"))
+        .collect();
+    content["surface"]["expandParts"] = serde_json::json!(expand_parts);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::TooManyExpandParts(BRIDGE_MAX_EXPAND_PARTS + 1)
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["expandParts"] = serde_json::json!([""]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::ExpandPartIdEmpty
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    let oversized_part = "p".repeat(BRIDGE_CONTROL_NAME_MAX_BYTES + 1);
+    content["surface"]["expandParts"] = serde_json::json!([oversized_part]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::ExpandPartIdTooLong {
+            bytes: BRIDGE_CONTROL_NAME_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["expandParts"] = serde_json::json!(["part-1", "part-1"]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::DuplicateExpandPartId("part-1".to_string())
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    let opener_artifacts: Vec<String> = (0..=BRIDGE_MAX_OPENER_ARTIFACTS)
+        .map(|index| format!("artifact{index}"))
+        .collect();
+    content["surface"]["openerArtifacts"] = serde_json::json!(opener_artifacts);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::TooManyOpenerArtifacts(BRIDGE_MAX_OPENER_ARTIFACTS + 1)
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["openerArtifacts"] = serde_json::json!([""]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::OpenerArtifactEmpty
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    let oversized_artifact = "a".repeat(BRIDGE_CONTROL_NAME_MAX_BYTES + 1);
+    content["surface"]["openerArtifacts"] = serde_json::json!([oversized_artifact]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::OpenerArtifactTooLong {
+            bytes: BRIDGE_CONTROL_NAME_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["openerArtifacts"] = serde_json::json!(["artifact-1", "artifact-1"]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::DuplicateOpenerArtifact("artifact-1".to_string())
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    let opener_links: Vec<String> = (0..=BRIDGE_MAX_OPENER_LINKS)
+        .map(|index| format!("https://example.com/{index}"))
+        .collect();
+    content["surface"]["openerExternalLinks"] = serde_json::json!(opener_links);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::TooManyOpenerLinks(BRIDGE_MAX_OPENER_LINKS + 1)
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    let oversized_link = format!(
+        "https://example.com/{}",
+        "a".repeat(CARD_BRIDGE_VALUE_MAX_BYTES)
+    );
+    content["surface"]["openerExternalLinks"] = serde_json::json!([oversized_link]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::OpenerLinkTooLong {
+            bytes: CARD_BRIDGE_VALUE_MAX_BYTES + 20,
+        }
+    );
+
+    for invalid_link in [
+        "ftp://example.com",
+        "javascript:alert(1)",
+        "https://",
+        "https:///path",
+        "https://user@example.com",
+        "https://example.com/a b",
+        "https://example.com/\u{0007}",
+    ] {
+        let mut content = bridge_content("bridge_init.json");
+        content["surface"]["openerExternalLinks"] = serde_json::json!([invalid_link]);
+        assert_eq!(
+            strict_error(&bridge_init_json(content)),
+            BridgeValidationError::UnsafeExternalLink(invalid_link.to_string())
+        );
+    }
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["openerExternalLinks"] =
+        serde_json::json!(["https://example.com/docs", "https://example.com/docs"]);
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::DuplicateOpenerLink("https://example.com/docs".to_string())
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["surface"]["openerDraftInsertion"] = serde_json::json!("yes");
+    assert!(matches!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::InvalidField(_)
+    ));
+
+    let mut content = bridge_content("bridge_init.json");
+    content["expandState"] = serde_json::json!("s".repeat(CARD_EXPAND_STATE_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::ExpandStateTooLarge {
+            bytes: CARD_EXPAND_STATE_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["answers"][0]["name"] = serde_json::json!("undeclared");
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::UndeclaredAnswerName("undeclared".to_string())
+    );
+
+    let mut content = bridge_content("bridge_init.json");
+    content["draft"][0]["name"] = serde_json::json!("undeclared");
+    assert_eq!(
+        strict_error(&bridge_init_json(content)),
+        BridgeValidationError::UndeclaredDraftName("undeclared".to_string())
+    );
+}
+
+#[test]
+fn bridge_strict_parse_rejects_collect_collected_and_action_bounds() {
+    let mut content = bridge_content("bridge_collect.json");
+    content["requestId"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("collect", content)),
+        BridgeValidationError::RequestIdEmpty
+    );
+
+    let mut content = bridge_content("bridge_collect.json");
+    content["requestId"] = serde_json::json!("r".repeat(BRIDGE_REQUEST_ID_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("collect", content)),
+        BridgeValidationError::RequestIdTooLong {
+            bytes: BRIDGE_REQUEST_ID_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_collected.json");
+    content["requestId"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("collected", content)),
+        BridgeValidationError::RequestIdEmpty
+    );
+
+    let mut content = bridge_content("bridge_collected.json");
+    let values: Vec<serde_json::Value> = (0..=CARD_QUESTIONS_MAX)
+        .map(|index| serde_json::json!({ "name": format!("q{index}"), "value": "v" }))
+        .collect();
+    content["values"] = serde_json::json!(values);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("collected", content)),
+        BridgeValidationError::TooManyCollectedValues(CARD_QUESTIONS_MAX + 1)
+    );
+
+    let mut content = bridge_content("bridge_collected.json");
+    content["values"] = serde_json::json!([
+        { "name": "q1", "value": "a" },
+        { "name": "q1", "value": "b" },
+    ]);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("collected", content)),
+        BridgeValidationError::DuplicateCollectedName("q1".to_string())
+    );
+
+    let mut content = bridge_content("bridge_collected.json");
+    content["values"] = serde_json::json!([{ "name": "", "value": "a" }]);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("collected", content)),
+        BridgeValidationError::ControlNameEmpty
+    );
+
+    let mut content = bridge_content("bridge_collected.json");
+    let oversized_name = "n".repeat(BRIDGE_CONTROL_NAME_MAX_BYTES + 1);
+    content["values"] = serde_json::json!([{ "name": oversized_name, "value": "a" }]);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("collected", content)),
+        BridgeValidationError::ControlNameTooLong {
+            bytes: BRIDGE_CONTROL_NAME_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_collected.json");
+    content["values"] = serde_json::json!([
+        { "name": "q1", "value": "v".repeat(CARD_BRIDGE_VALUE_MAX_BYTES + 1) },
+    ]);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("collected", content)),
+        BridgeValidationError::CollectedValueTooLarge {
+            name: "q1".to_string(),
+            bytes: CARD_BRIDGE_VALUE_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_collected.json");
+    content["values"][0]["extra"] = serde_json::json!(true);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("collected", content)),
+        BridgeValidationError::UnknownNestedField {
+            path: "collected.values[0]".to_string(),
+            field: "extra".to_string(),
+        }
+    );
+
+    let mut content = bridge_content("bridge_collected.json");
+    content["values"][0]
+        .as_object_mut()
+        .expect("value object")
+        .remove("name");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("collected", content)),
+        BridgeValidationError::MissingNestedField {
+            path: "collected.values[0]".to_string(),
+            field: "name".to_string(),
+        }
+    );
+
+    let mut content = bridge_content("bridge_action.json");
+    content["actionId"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("action", content)),
+        BridgeValidationError::ActionIdEmpty
+    );
+
+    let mut content = bridge_content("bridge_action.json");
+    content["actionId"] = serde_json::json!("a".repeat(BRIDGE_ACTION_ID_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("action", content)),
+        BridgeValidationError::ActionIdTooLong {
+            bytes: BRIDGE_ACTION_ID_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_action.json");
+    content["value"] = serde_json::json!("v".repeat(CARD_BRIDGE_VALUE_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("action", content)),
+        BridgeValidationError::ActionValueTooLarge {
+            bytes: CARD_BRIDGE_VALUE_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_action.json");
+    content["value"] = serde_json::json!("v".repeat(CARD_BRIDGE_VALUE_MAX_BYTES));
+    assert!(parse_bridge_envelope_strict(&bridge_envelope_json("action", content)).is_ok());
+}
+
+#[test]
+fn bridge_strict_parse_rejects_read_text_bounds() {
+    let mut content = bridge_content("bridge_read_text.json");
+    content["requestId"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("read_text", content)),
+        BridgeValidationError::RequestIdEmpty
+    );
+
+    let mut content = bridge_content("bridge_read_text.json");
+    content["requestId"] = serde_json::json!("r".repeat(BRIDGE_REQUEST_ID_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("read_text", content)),
+        BridgeValidationError::RequestIdTooLong {
+            bytes: BRIDGE_REQUEST_ID_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_read_text.json");
+    content["targetId"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("read_text", content)),
+        BridgeValidationError::TargetIdEmpty
+    );
+
+    let mut content = bridge_content("bridge_read_text.json");
+    content["targetId"] = serde_json::json!("t".repeat(BRIDGE_CONTROL_NAME_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("read_text", content)),
+        BridgeValidationError::TargetIdTooLong {
+            bytes: BRIDGE_CONTROL_NAME_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_read_text_result.json");
+    content["requestId"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("read_text_result", content)),
+        BridgeValidationError::RequestIdEmpty
+    );
+
+    let mut content = bridge_content("bridge_read_text_result.json");
+    content["targetId"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("read_text_result", content)),
+        BridgeValidationError::TargetIdEmpty
+    );
+
+    let mut content = bridge_content("bridge_read_text_result.json");
+    content["text"] = serde_json::json!("x".repeat(CARD_BRIDGE_VALUE_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("read_text_result", content)),
+        BridgeValidationError::ReadTextTooLarge {
+            bytes: CARD_BRIDGE_VALUE_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_read_text_result.json");
+    content["text"] = serde_json::json!("x".repeat(CARD_BRIDGE_VALUE_MAX_BYTES));
+    assert!(
+        parse_bridge_envelope_strict(&bridge_envelope_json("read_text_result", content)).is_ok()
+    );
+}
+
+#[test]
+fn bridge_strict_parse_rejects_expand_request_bounds() {
+    let mut content = bridge_content("bridge_expand_request.json");
+    content["partId"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("expand_request", content)),
+        BridgeValidationError::ExpandPartIdEmpty
+    );
+
+    let mut content = bridge_content("bridge_expand_request.json");
+    content["partId"] = serde_json::json!("p".repeat(BRIDGE_CONTROL_NAME_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("expand_request", content)),
+        BridgeValidationError::ExpandPartIdTooLong {
+            bytes: BRIDGE_CONTROL_NAME_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_expand_request.json");
+    content["state"] = serde_json::json!("s".repeat(CARD_EXPAND_STATE_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("expand_request", content)),
+        BridgeValidationError::ExpandStateTooLarge {
+            bytes: CARD_EXPAND_STATE_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_expand_request.json");
+    content["state"] = serde_json::json!("s".repeat(CARD_EXPAND_STATE_MAX_BYTES));
+    assert!(parse_bridge_envelope_strict(&bridge_envelope_json("expand_request", content)).is_ok());
+}
+
+#[test]
+fn bridge_strict_parse_rejects_find_bounds() {
+    let mut content = bridge_content("bridge_find_page.json");
+    content["pageIndex"] = serde_json::json!(BRIDGE_FIND_PAGE_INDEX_MAX + 1);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("find_page", content)),
+        BridgeValidationError::PageIndexTooLarge(BRIDGE_FIND_PAGE_INDEX_MAX + 1)
+    );
+
+    let mut content = bridge_content("bridge_find_page.json");
+    let words: Vec<String> = (0..=BRIDGE_FIND_WORDS_MAX)
+        .map(|index| format!("w{index}"))
+        .collect();
+    content["words"] = serde_json::json!(words);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("find_page", content)),
+        BridgeValidationError::TooManyFindWords(BRIDGE_FIND_WORDS_MAX + 1)
+    );
+
+    let mut content = bridge_content("bridge_find_page.json");
+    content["words"] = serde_json::json!(["alpha", "w".repeat(BRIDGE_FIND_WORD_MAX_BYTES + 1)]);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("find_page", content)),
+        BridgeValidationError::FindWordTooLong {
+            index: 1,
+            bytes: BRIDGE_FIND_WORD_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_find_page.json");
+    content["pageIndex"] = serde_json::json!(BRIDGE_FIND_PAGE_INDEX_MAX);
+    content["words"] = serde_json::json!(["", "w".repeat(BRIDGE_FIND_WORD_MAX_BYTES)]);
+    assert!(parse_bridge_envelope_strict(&bridge_envelope_json("find_page", content)).is_ok());
+
+    let mut content = bridge_content("bridge_find_marks.json");
+    content["pageIndex"] = serde_json::json!(BRIDGE_FIND_PAGE_INDEX_MAX + 1);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("find_marks", content)),
+        BridgeValidationError::PageIndexTooLarge(BRIDGE_FIND_PAGE_INDEX_MAX + 1)
+    );
+
+    let mut content = bridge_content("bridge_find_marks.json");
+    content["marks"] = serde_json::json!(
+        (0..=BRIDGE_FIND_MARKS_MAX)
+            .map(|index| index as u32)
+            .collect::<Vec<u32>>()
+    );
+    assert_eq!(
+        strict_error(&bridge_envelope_json("find_marks", content)),
+        BridgeValidationError::TooManyFindMarks(BRIDGE_FIND_MARKS_MAX + 1)
+    );
+
+    let mut content = bridge_content("bridge_find_marks.json");
+    content["marks"] = serde_json::json!([10, BRIDGE_FIND_OFFSET_MAX + 1]);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("find_marks", content)),
+        BridgeValidationError::FindMarkOffsetTooLarge {
+            index: 1,
+            value: BRIDGE_FIND_OFFSET_MAX + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_find_marks.json");
+    content["count"] = serde_json::json!(BRIDGE_FIND_COUNT_MAX + 1);
+    assert_eq!(
+        strict_error(&bridge_envelope_json("find_marks", content)),
+        BridgeValidationError::FindCountTooLarge(BRIDGE_FIND_COUNT_MAX + 1)
+    );
+
+    let mut content = bridge_content("bridge_find_marks.json");
+    content["pageIndex"] = serde_json::json!(BRIDGE_FIND_PAGE_INDEX_MAX);
+    content["marks"] = serde_json::json!([0, BRIDGE_FIND_OFFSET_MAX]);
+    content["count"] = serde_json::json!(BRIDGE_FIND_COUNT_MAX);
+    assert!(parse_bridge_envelope_strict(&bridge_envelope_json("find_marks", content)).is_ok());
+}
+
+#[test]
+fn bridge_strict_parse_rejects_key_offer_bounds() {
+    let mut content = bridge_content("bridge_key_offer.json");
+    content["key"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("key_offer", content)),
+        BridgeValidationError::KeyEmpty
+    );
+
+    let mut content = bridge_content("bridge_key_offer.json");
+    content["key"] = serde_json::json!("k".repeat(BRIDGE_KEY_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("key_offer", content)),
+        BridgeValidationError::KeyTooLong {
+            bytes: BRIDGE_KEY_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_key_offer.json");
+    content["code"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("key_offer", content)),
+        BridgeValidationError::KeyCodeEmpty
+    );
+
+    let mut content = bridge_content("bridge_key_offer.json");
+    content["code"] = serde_json::json!("c".repeat(BRIDGE_KEY_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("key_offer", content)),
+        BridgeValidationError::KeyCodeTooLong {
+            bytes: BRIDGE_KEY_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_key_offer.json");
+    content["ctrlKey"] = serde_json::json!("yes");
+    assert!(matches!(
+        strict_error(&bridge_envelope_json("key_offer", content)),
+        BridgeValidationError::InvalidField(_)
+    ));
+
+    let mut content = bridge_content("bridge_key_offer.json");
+    content["key"] = serde_json::json!("k".repeat(BRIDGE_KEY_MAX_BYTES));
+    content["code"] = serde_json::json!("c".repeat(BRIDGE_KEY_MAX_BYTES));
+    assert!(parse_bridge_envelope_strict(&bridge_envelope_json("key_offer", content)).is_ok());
+}
+
+#[test]
+fn bridge_strict_parse_rejects_opener_request_bounds() {
+    let mut content = bridge_content("bridge_opener_request.json");
+    content["value"] = serde_json::json!("");
+    assert_eq!(
+        strict_error(&bridge_envelope_json("opener_request", content)),
+        BridgeValidationError::OpenerValueEmpty
+    );
+
+    let mut content = bridge_content("bridge_opener_request.json");
+    content["value"] = serde_json::json!("v".repeat(CARD_BRIDGE_VALUE_MAX_BYTES + 1));
+    assert_eq!(
+        strict_error(&bridge_envelope_json("opener_request", content)),
+        BridgeValidationError::OpenerValueTooLarge {
+            bytes: CARD_BRIDGE_VALUE_MAX_BYTES + 1,
+        }
+    );
+
+    let mut content = bridge_content("bridge_opener_request.json");
+    content["kind"] = serde_json::json!("future_kind");
+    assert!(matches!(
+        strict_error(&bridge_envelope_json("opener_request", content)),
+        BridgeValidationError::InvalidField(_)
+    ));
+
+    for invalid_link in [
+        "ftp://example.com",
+        "javascript:alert(1)",
+        "https://",
+        "https://user@example.com",
+        "https://example.com/a b",
+    ] {
+        let mut content = bridge_content("bridge_opener_request.json");
+        content["kind"] = serde_json::json!("external_link");
+        content["value"] = serde_json::json!(invalid_link);
+        assert_eq!(
+            strict_error(&bridge_envelope_json("opener_request", content)),
+            BridgeValidationError::UnsafeExternalLink(invalid_link.to_string())
+        );
+    }
+
+    let mut content = bridge_content("bridge_opener_request.json");
+    content["kind"] = serde_json::json!("external_link");
+    content["value"] = serde_json::json!("https://example.com/docs");
+    assert!(parse_bridge_envelope_strict(&bridge_envelope_json("opener_request", content)).is_ok());
+
+    let mut content = bridge_content("bridge_opener_request.json");
+    content["kind"] = serde_json::json!("draft_insertion");
+    content["value"] = serde_json::json!("unsent words");
+    assert!(parse_bridge_envelope_strict(&bridge_envelope_json("opener_request", content)).is_ok());
+
+    let mut content = bridge_content("bridge_opener_request.json");
+    content["value"] = serde_json::json!("v".repeat(CARD_BRIDGE_VALUE_MAX_BYTES));
+    assert!(parse_bridge_envelope_strict(&bridge_envelope_json("opener_request", content)).is_ok());
 }
 
 #[test]
@@ -1845,11 +2813,21 @@ fn bridge_standard_serde_decode_ignores_unknown_fields() {
     let mut init = fixture_value("bridge_init.json");
     init["content"]["answers"][0]["futureAnswerField"] = serde_json::json!(true);
     init["content"]["draft"][0]["futureDraftField"] = serde_json::json!(true);
+    init["content"]["surface"]["futureSurfaceField"] = serde_json::json!(true);
     let decoded: BridgeEnvelope = serde_json::from_value(init)
         .expect("standard wire decode must ignore unknown nested fields");
     assert_eq!(
         decoded,
         decode_fixture::<BridgeEnvelope>("bridge_init.json")
+    );
+
+    let mut collected = fixture_value("bridge_collected.json");
+    collected["content"]["values"][0]["futureValueField"] = serde_json::json!(true);
+    let decoded: BridgeEnvelope = serde_json::from_value(collected)
+        .expect("standard wire decode must ignore unknown collected entry fields");
+    assert_eq!(
+        decoded,
+        decode_fixture::<BridgeEnvelope>("bridge_collected.json")
     );
 }
 
@@ -1862,7 +2840,16 @@ fn bridge_direction_maps_all_variants() {
         text_scale: None,
         answers: Vec::new(),
         draft: Vec::new(),
-        action_ids: Vec::new(),
+        surface: BridgeDeclaredSurface {
+            action_ids: Vec::new(),
+            questions: Vec::new(),
+            reads: Vec::new(),
+            expand_parts: Vec::new(),
+            opener_artifacts: Vec::new(),
+            opener_external_links: Vec::new(),
+            opener_draft_insertion: false,
+        },
+        expand_state: None,
         held: false,
     };
     let cases = [
@@ -1901,7 +2888,94 @@ fn bridge_direction_maps_all_variants() {
             BridgeDirection::HostToChild,
         ),
         (
-            BridgeEnvelope::Pong(BridgePong { document_id }),
+            BridgeEnvelope::Pong(BridgePong {
+                document_id: document_id.clone(),
+            }),
+            BridgeDirection::ChildToHost,
+        ),
+        (
+            BridgeEnvelope::Collect(BridgeCollect {
+                document_id: document_id.clone(),
+                request_id: "req-1".to_string(),
+            }),
+            BridgeDirection::HostToChild,
+        ),
+        (
+            BridgeEnvelope::Collected(BridgeCollected {
+                document_id: document_id.clone(),
+                request_id: "req-1".to_string(),
+                values: Vec::new(),
+            }),
+            BridgeDirection::ChildToHost,
+        ),
+        (
+            BridgeEnvelope::Action(BridgeActionRaise {
+                document_id: document_id.clone(),
+                action_id: "approve".to_string(),
+                value: "confirm".to_string(),
+            }),
+            BridgeDirection::ChildToHost,
+        ),
+        (
+            BridgeEnvelope::ReadText(BridgeReadText {
+                document_id: document_id.clone(),
+                request_id: "req-2".to_string(),
+                target_id: "read-1".to_string(),
+            }),
+            BridgeDirection::ChildToHost,
+        ),
+        (
+            BridgeEnvelope::ReadTextResult(BridgeReadTextResult {
+                document_id: document_id.clone(),
+                request_id: "req-2".to_string(),
+                target_id: "read-1".to_string(),
+                text: "Read text".to_string(),
+            }),
+            BridgeDirection::HostToChild,
+        ),
+        (
+            BridgeEnvelope::ExpandRequest(BridgeExpandRequest {
+                document_id: document_id.clone(),
+                part_id: "part-1".to_string(),
+                state: "expanded".to_string(),
+            }),
+            BridgeDirection::ChildToHost,
+        ),
+        (
+            BridgeEnvelope::FindPage(BridgeFindPage {
+                document_id: document_id.clone(),
+                page_index: 1,
+                words: vec!["alpha".to_string()],
+            }),
+            BridgeDirection::ChildToHost,
+        ),
+        (
+            BridgeEnvelope::FindMarks(BridgeFindMarks {
+                document_id: document_id.clone(),
+                page_index: 1,
+                marks: vec![10, 240],
+                count: 2,
+            }),
+            BridgeDirection::HostToChild,
+        ),
+        (
+            BridgeEnvelope::KeyOffer(BridgeKeyOffer {
+                document_id: document_id.clone(),
+                key: "k".to_string(),
+                code: "KeyK".to_string(),
+                ctrl_key: true,
+                alt_key: false,
+                shift_key: true,
+                meta_key: false,
+            }),
+            BridgeDirection::HostToChild,
+        ),
+        (
+            BridgeEnvelope::OpenerRequest(BridgeOpenerRequest {
+                document_id: document_id.clone(),
+                kind: BridgeOpenerKind::ArtifactViewer,
+                value: "artifact-1".to_string(),
+            }),
             BridgeDirection::ChildToHost,
         ),
     ];
@@ -1930,7 +3004,23 @@ fn bridge_limit_constants_match_documented_values() {
     assert_eq!(BRIDGE_RESIZE_HEIGHT_MAX, 100_000);
     assert_eq!(BRIDGE_WATCHDOG_PING_INTERVAL_MS, 2_000);
     assert_eq!(BRIDGE_WATCHDOG_MAX_MISSED, 3);
+    assert_eq!(BRIDGE_REQUEST_ID_MAX_BYTES, 128);
+    assert_eq!(BRIDGE_COLLECT_TIMEOUT_MS, 2_000);
+    assert_eq!(BRIDGE_MAX_DECLARED_READS, 64);
+    assert_eq!(BRIDGE_MAX_EXPAND_PARTS, 64);
+    assert_eq!(BRIDGE_MAX_OPENER_ARTIFACTS, 64);
+    assert_eq!(BRIDGE_MAX_OPENER_LINKS, 64);
+    assert_eq!(BRIDGE_FIND_WORDS_MAX, 256);
+    assert_eq!(BRIDGE_FIND_WORD_MAX_BYTES, 128);
+    assert_eq!(BRIDGE_FIND_MARKS_MAX, 256);
+    assert_eq!(BRIDGE_FIND_PAGE_INDEX_MAX, 10_000);
+    assert_eq!(BRIDGE_FIND_OFFSET_MAX, 1_000_000);
+    assert_eq!(BRIDGE_FIND_COUNT_MAX, 10_000);
+    assert_eq!(BRIDGE_KEY_MAX_BYTES, 64);
     assert_eq!(CARD_BRIDGE_VALUE_MAX_BYTES, 4_096);
+    assert_eq!(CARD_EXPAND_STATE_MAX_BYTES, 4_096);
+    assert_eq!(CARD_PENDING_READS_MAX, 16);
+    assert_eq!(CARD_QUESTIONS_MAX, 64);
 }
 
 #[test]
@@ -2050,6 +3140,198 @@ fn bridge_validation_error_display_messages_are_stable() {
         (
             BridgeValidationError::ResizeHeightTooLarge(100_001),
             "bridge resize height 100001 exceeds the maximum of 100000",
+        ),
+        (
+            BridgeValidationError::MissingNestedField {
+                path: "init.surface".to_string(),
+                field: "reads".to_string(),
+            },
+            "bridge init.surface is missing field `reads`",
+        ),
+        (
+            BridgeValidationError::TooManyQuestions(65),
+            "bridge surface questions has 65 entries, exceeding the maximum of 64",
+        ),
+        (
+            BridgeValidationError::QuestionEmpty,
+            "bridge question name must not be empty",
+        ),
+        (
+            BridgeValidationError::QuestionTooLong { bytes: 129 },
+            "bridge question name is too long: 129 bytes exceeds 128 bytes",
+        ),
+        (
+            BridgeValidationError::DuplicateQuestion("q1".to_string()),
+            "duplicate bridge question `q1`",
+        ),
+        (
+            BridgeValidationError::TooManyReads(65),
+            "bridge surface reads has 65 entries, exceeding the maximum of 64",
+        ),
+        (
+            BridgeValidationError::ReadIdEmpty,
+            "bridge read id must not be empty",
+        ),
+        (
+            BridgeValidationError::ReadIdTooLong { bytes: 129 },
+            "bridge read id is too long: 129 bytes exceeds 128 bytes",
+        ),
+        (
+            BridgeValidationError::DuplicateReadId("read-1".to_string()),
+            "duplicate bridge read id `read-1`",
+        ),
+        (
+            BridgeValidationError::TooManyExpandParts(65),
+            "bridge surface expandParts has 65 entries, exceeding the maximum of 64",
+        ),
+        (
+            BridgeValidationError::ExpandPartIdEmpty,
+            "bridge expand part id must not be empty",
+        ),
+        (
+            BridgeValidationError::ExpandPartIdTooLong { bytes: 129 },
+            "bridge expand part id is too long: 129 bytes exceeds 128 bytes",
+        ),
+        (
+            BridgeValidationError::DuplicateExpandPartId("part-1".to_string()),
+            "duplicate bridge expand part id `part-1`",
+        ),
+        (
+            BridgeValidationError::TooManyOpenerArtifacts(65),
+            "bridge surface openerArtifacts has 65 entries, exceeding the maximum of 64",
+        ),
+        (
+            BridgeValidationError::OpenerArtifactEmpty,
+            "bridge opener artifact id must not be empty",
+        ),
+        (
+            BridgeValidationError::OpenerArtifactTooLong { bytes: 129 },
+            "bridge opener artifact id is too long: 129 bytes exceeds 128 bytes",
+        ),
+        (
+            BridgeValidationError::DuplicateOpenerArtifact("artifact-1".to_string()),
+            "duplicate bridge opener artifact `artifact-1`",
+        ),
+        (
+            BridgeValidationError::TooManyOpenerLinks(65),
+            "bridge surface openerExternalLinks has 65 entries, exceeding the maximum of 64",
+        ),
+        (
+            BridgeValidationError::OpenerLinkTooLong { bytes: 4097 },
+            "bridge opener external link is too long: 4097 bytes exceeds 4096 bytes",
+        ),
+        (
+            BridgeValidationError::DuplicateOpenerLink("https://example.com".to_string()),
+            "duplicate bridge opener external link `https://example.com`",
+        ),
+        (
+            BridgeValidationError::UnsafeExternalLink("ftp://example.com".to_string()),
+            "bridge external link `ftp://example.com` is not a safe http(s) URL",
+        ),
+        (
+            BridgeValidationError::ExpandStateTooLarge { bytes: 4097 },
+            "bridge expandState is too large: 4097 bytes exceeds 4096 bytes",
+        ),
+        (
+            BridgeValidationError::UndeclaredAnswerName("q1".to_string()),
+            "bridge answer `q1` is not declared in surface questions",
+        ),
+        (
+            BridgeValidationError::UndeclaredDraftName("q1".to_string()),
+            "bridge draft `q1` is not declared in surface questions",
+        ),
+        (
+            BridgeValidationError::RequestIdEmpty,
+            "bridge requestId must not be empty",
+        ),
+        (
+            BridgeValidationError::RequestIdTooLong { bytes: 129 },
+            "bridge requestId is too long: 129 bytes exceeds 128 bytes",
+        ),
+        (
+            BridgeValidationError::TooManyCollectedValues(65),
+            "bridge collected values has 65 entries, exceeding the maximum of 64",
+        ),
+        (
+            BridgeValidationError::DuplicateCollectedName("q1".to_string()),
+            "duplicate bridge collected name `q1`",
+        ),
+        (
+            BridgeValidationError::CollectedValueTooLarge {
+                name: "q1".to_string(),
+                bytes: 4097,
+            },
+            "bridge collected `q1` value is too large: 4097 bytes exceeds 4096 bytes",
+        ),
+        (
+            BridgeValidationError::ActionValueTooLarge { bytes: 4097 },
+            "bridge action value is too large: 4097 bytes exceeds 4096 bytes",
+        ),
+        (
+            BridgeValidationError::TargetIdEmpty,
+            "bridge targetId must not be empty",
+        ),
+        (
+            BridgeValidationError::TargetIdTooLong { bytes: 129 },
+            "bridge targetId is too long: 129 bytes exceeds 128 bytes",
+        ),
+        (
+            BridgeValidationError::ReadTextTooLarge { bytes: 4097 },
+            "bridge read_text text is too large: 4097 bytes exceeds 4096 bytes",
+        ),
+        (
+            BridgeValidationError::PageIndexTooLarge(10_001),
+            "bridge pageIndex 10001 exceeds the maximum of 10000",
+        ),
+        (
+            BridgeValidationError::TooManyFindWords(257),
+            "bridge find_page words has 257 entries, exceeding the maximum of 256",
+        ),
+        (
+            BridgeValidationError::FindWordTooLong {
+                index: 1,
+                bytes: 129,
+            },
+            "bridge find_page words[1] is too long: 129 bytes exceeds 128 bytes",
+        ),
+        (
+            BridgeValidationError::TooManyFindMarks(257),
+            "bridge find_marks marks has 257 entries, exceeding the maximum of 256",
+        ),
+        (
+            BridgeValidationError::FindMarkOffsetTooLarge {
+                index: 1,
+                value: 1_000_001,
+            },
+            "bridge find_marks marks[1] offset 1000001 exceeds the maximum of 1000000",
+        ),
+        (
+            BridgeValidationError::FindCountTooLarge(10_001),
+            "bridge find_marks count 10001 exceeds the maximum of 10000",
+        ),
+        (
+            BridgeValidationError::KeyEmpty,
+            "bridge key_offer key must not be empty",
+        ),
+        (
+            BridgeValidationError::KeyTooLong { bytes: 65 },
+            "bridge key_offer key is too long: 65 bytes exceeds 64 bytes",
+        ),
+        (
+            BridgeValidationError::KeyCodeEmpty,
+            "bridge key_offer code must not be empty",
+        ),
+        (
+            BridgeValidationError::KeyCodeTooLong { bytes: 65 },
+            "bridge key_offer code is too long: 65 bytes exceeds 64 bytes",
+        ),
+        (
+            BridgeValidationError::OpenerValueEmpty,
+            "bridge opener_request value must not be empty",
+        ),
+        (
+            BridgeValidationError::OpenerValueTooLarge { bytes: 4097 },
+            "bridge opener_request value is too large: 4097 bytes exceeds 4096 bytes",
         ),
     ];
     for (error, expected) in cases {
