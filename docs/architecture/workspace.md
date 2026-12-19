@@ -87,6 +87,18 @@ Wire types live only in `tessik-contract`, annotated with `#[typeshare]`.
 Generated files are NEVER hand-edited. `cargo xtask check-gen` fails when the
 committed outputs drift from the Rust sources; the baseline and CI run it.
 
+The same registry also pins the canonical inline bridge bundle
+`resources/bridge/bridge.js`: `cargo xtask gen` emits
+`crates/tessik-core/src/bridge_generated.rs`,
+`desktop/ui/src/generated/bridge.ts`, and
+`ios/Sources/TessikContract/GeneratedBridge.swift` with the script and its
+lowercase hex SHA-256 (`FRAME_BRIDGE_SHA256` / `frameBridgeSha256`). The xtask
+generator computes the hash in process, `check-gen` fails when the bundle text
+or any pin drifts, and `crates/tessik-core/build.rs` recomputes the hash at
+build time and fails the build if the pinned constant disagrees with the
+bundle. The TypeScript and Swift constants are available to desktop UI and
+Neural Lace consumers respectively.
+
 Canonical fixtures under `contract/fixtures/` are compact single-line JSON with
 alphabetically sorted keys and a trailing newline. They round-trip in Rust
 tests, Bun tests under `desktop/ui`, and Swift tests under `ios`.

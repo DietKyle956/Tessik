@@ -6,8 +6,9 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 use xtask::{
-    CONTRACT_SOURCE_DIR, CONTRACT_SWIFT_OUTPUT, CONTRACT_TS_OUTPUT, Error, GENERATED_HEADER,
-    GeneratedFile, Generator, GeneratorRegistry, run_gen,
+    BRIDGE_CORE_OUTPUT, BRIDGE_SOURCE, BRIDGE_SWIFT_OUTPUT, BRIDGE_TS_OUTPUT, CONTRACT_SOURCE_DIR,
+    CONTRACT_SWIFT_OUTPUT, CONTRACT_TS_OUTPUT, Error, GENERATED_HEADER, GeneratedFile, Generator,
+    GeneratorRegistry, run_gen,
 };
 
 const MINIMAL_SOURCE: &str = r##"#[typeshare]
@@ -326,9 +327,20 @@ fn write_contract_source(root: &Path, relative: &str, source: &str) {
     fs::write(path, source).expect("write contract source");
 }
 
+const MINIMAL_BRIDGE_SOURCE: &str = "(()=>{globalThis.__tessikBridgeFixture=true;})();\n";
+
+fn write_bridge_source(root: &Path) {
+    let path = root.join(BRIDGE_SOURCE);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create bridge source directory");
+    }
+    fs::write(path, MINIMAL_BRIDGE_SOURCE).expect("write bridge source");
+}
+
 fn fixture_repo(source: &str) -> TempDir {
     let dir = tempfile::tempdir().expect("create tempdir");
     write_contract_source(dir.path(), "lib.rs", source);
+    write_bridge_source(dir.path());
     dir
 }
 
@@ -354,6 +366,18 @@ fn real_contract_sources_generate_full_runtime_and_are_deterministic() {
         destination.join("lib.rs").is_file(),
         "real contract source was not copied"
     );
+    fs::create_dir_all(
+        repo.path()
+            .join(BRIDGE_SOURCE)
+            .parent()
+            .expect("bridge parent"),
+    )
+    .expect("create bridge source directory");
+    fs::copy(
+        workspace_root().join(BRIDGE_SOURCE),
+        repo.path().join(BRIDGE_SOURCE),
+    )
+    .expect("copy real bridge source");
 
     let output = run_xtask(repo.path(), &["gen"]);
     assert!(
@@ -1270,4 +1294,65 @@ fn registry_reports_duplicate_outputs_and_error_variants_expose_sources() {
         );
         assert!(!err.to_string().is_empty());
     }
+}
+
+#[test]
+fn real_bridge_source_generates_deterministic_pins() {
+    let repo = fixture_repo(MINIMAL_SOURCE);
+    let source = workspace_root().join(BRIDGE_SOURCE);
+    let bridge_path = repo.path().join(BRIDGE_SOURCE);
+    fs::copy(&source, &bridge_path).expect("copy real bridge source");
+    let bridge_bytes = fs::read(&bridge_path).expect("read real bridge source");
+
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&bridge_bytes);
+    let mut expected_hash = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut expected_hash, "{byte:02x}").expect("format hash");
+    }
+
+    let output = run_xtask(repo.path(), &["gen"]);
+    assert!(
+        output.status.success(),
+        "xtask gen failed on real bridge source: {}",
+        stderr_text(&output)
+    );
+    let paths = [BRIDGE_CORE_OUTPUT, BRIDGE_TS_OUTPUT, BRIDGE_SWIFT_OUTPUT];
+    let first: Vec<Vec<u8>> = paths
+        .iter()
+        .map(|path| fs::read(repo.path().join(path)).expect("read generated bridge output"))
+        .collect();
+    let core = String::from_utf8(first[0].clone()).expect("utf8 core pin");
+    let ts = String::from_utf8(first[1].clone()).expect("utf8 TS pin");
+    let swift = String::from_utf8(first[2].clone()).expect("utf8 Swift pin");
+    assert!(core.contains(&format!(
+        "pub const FRAME_BRIDGE_SHA256: &str =\n    \"{expected_hash}\";"
+    )));
+    assert!(ts.contains(&format!(
+        "export const FRAME_BRIDGE_SHA256: string = \"{expected_hash}\";"
+    )));
+    assert!(swift.contains(&format!(
+        "public static let frameBridgeSha256 = \"{expected_hash}\""
+    )));
+
+    let second = run_xtask(repo.path(), &["gen"]);
+    assert!(
+        second.status.success(),
+        "second xtask gen failed: {}",
+        stderr_text(&second)
+    );
+    for (path, expected) in paths.iter().zip(&first) {
+        assert_eq!(
+            &fs::read(repo.path().join(path)).expect("read regenerated bridge output"),
+            expected,
+            "{path} changed between generations"
+        );
+    }
+    let check = run_xtask(repo.path(), &["check-gen"]);
+    assert!(
+        check.status.success(),
+        "xtask check-gen failed on deterministic bridge outputs: {}",
+        stderr_text(&check)
+    );
 }
