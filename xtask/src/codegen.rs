@@ -1361,7 +1361,7 @@ fn swift_encode_method(structure: &StructModel) -> String {
 }
 
 pub(crate) fn inject_swift_encoders(swift_output: String, model: &RuntimeModel) -> String {
-    let mut output = swift_output;
+    let mut output = escape_swift_keyword_enum_cases(swift_output, model);
     for structure in model.structs.values() {
         let needs_explicit_nil = structure
             .fields
@@ -1390,6 +1390,68 @@ pub(crate) fn inject_swift_encoders(swift_output: String, model: &RuntimeModel) 
         }
     }
     output
+}
+
+/// typeshare-core 1.13.4 escapes Swift-keyword algebraic enum case names in
+/// declarations and coding keys, but not in the generated Codable switch,
+/// assignment, or encoder references. Escape member usages such as
+/// `.init`/`CodingKeys.init` inside each generated algebraic enum body.
+fn escape_swift_keyword_enum_cases(mut output: String, model: &RuntimeModel) -> String {
+    for name in model.algebraic_enums.keys() {
+        let marker = format!("public enum {name}: Codable {{");
+        let Some(start) = output.find(&marker) else {
+            continue;
+        };
+        let block_start = start + marker.len();
+        let Some(relative_end) = output[block_start..].find("\n}\n") else {
+            continue;
+        };
+        let block_end = block_start + relative_end + "\n}\n".len();
+        let mut block = output[block_start..block_end].to_string();
+        let mut keyword_cases = Vec::new();
+        for line in block.lines() {
+            let Some(rest) = line.strip_prefix("\tcase ") else {
+                continue;
+            };
+            let Some(rest) = rest.strip_prefix('`') else {
+                continue;
+            };
+            if let Some(end) = rest.find('`') {
+                keyword_cases.push(rest[..end].to_string());
+            }
+        }
+        for keyword_case in keyword_cases {
+            block = escape_swift_member_usages(&block, &keyword_case);
+        }
+        output.replace_range(block_start..block_end, &block);
+    }
+    output
+}
+
+fn escape_swift_member_usages(block: &str, member: &str) -> String {
+    let needle = format!(".{member}");
+    let mut escaped = String::with_capacity(block.len());
+    let mut last = 0;
+    let mut search = 0;
+    while let Some(relative) = block[search..].find(&needle) {
+        let start = search + relative;
+        let after = start + needle.len();
+        let boundary = block
+            .as_bytes()
+            .get(after)
+            .is_none_or(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'));
+        if boundary {
+            escaped.push_str(&block[last..start]);
+            escaped.push('.');
+            escaped.push('`');
+            escaped.push_str(member);
+            escaped.push('`');
+            last = after;
+        }
+        search = after;
+    }
+    escaped.push_str(&block[last..]);
+    escaped
 }
 
 pub(crate) fn generate_swift_runtime(model: &RuntimeModel) -> Result<String, Error> {

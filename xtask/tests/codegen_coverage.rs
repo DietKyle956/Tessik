@@ -262,6 +262,20 @@ pub struct EffectHolder {
 }
 "##;
 
+const KEYWORD_NAMED_ALGEBRAIC_ENUM_SOURCE: &str = r##"#[typeshare]
+#[serde(tag = "type", content = "content", rename_all = "snake_case")]
+pub enum KeywordEnvelope {
+    Init(KeywordInit),
+    Default,
+}
+
+#[typeshare]
+#[serde(rename_all = "camelCase")]
+pub struct KeywordInit {
+    pub value: String,
+}
+"##;
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -725,6 +739,27 @@ fn unit_variant_tagged_enums_generate_wire_objects_and_reject_unknown_tags() {
         "xtask check-gen failed on unit-tagged enum output: {}",
         stderr_text(&check)
     );
+}
+
+#[test]
+fn swift_keyword_named_algebraic_enum_cases_are_escaped_in_codable_body() {
+    let repo = fixture_repo(KEYWORD_NAMED_ALGEBRAIC_ENUM_SOURCE);
+    let (_ts, swift) = gen_and_read(repo.path());
+
+    assert!(swift.contains("public enum KeywordEnvelope: Codable {"));
+    assert!(swift.contains("\tcase `init`(KeywordInit)"));
+    assert!(swift.contains("\tcase `default`\n"));
+    assert!(swift.contains("\t\t\tcase .`init`:"));
+    assert!(swift.contains("self = .`init`(content)"));
+    assert!(swift.contains("\t\tcase .`init`(let content):"));
+    assert!(swift.contains("try container.encode(CodingKeys.`init`, forKey: .type)"));
+    assert!(swift.contains("\t\t\tcase .`default`:"));
+    assert!(swift.contains("self = .`default`\n"));
+    assert!(swift.contains("try container.encode(CodingKeys.`default`, forKey: .type)"));
+    assert!(!swift.contains("case .init"));
+    assert!(!swift.contains("CodingKeys.init"));
+    assert!(!swift.contains("case .default"));
+    assert!(!swift.contains("CodingKeys.default"));
 }
 
 #[test]
