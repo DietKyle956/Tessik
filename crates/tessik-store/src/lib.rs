@@ -10,19 +10,25 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use tessik_contract::{
-    ActorKind, CardAction, CardAuthor, CardAuthoring, CardStatus, CommandResult,
-    EVENT_CARD_CREATED, EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet,
+    ActorKind, CardAction, CardAnswer, CardAnswered, CardAnsweredPayload, CardAnsweredWakePayload,
+    CardAuthor, CardAuthoring, CardResolution, CardResolutionResult, CardStatus, CommandResult,
+    EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_HUB_NAME_SET, EventActor, EventPayload,
+    EventRefs, HubNameSet, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{
-    Artifact, ArtifactLink, CardAuthorScope, CardIds, EmittedCard, NewArtifact,
-    emit_card as core_emit_card, validate_artifact, validate_artifact_link,
+    Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
+    CardIds, CardResolutionError, EmittedCard, NewArtifact, emit_card as core_emit_card,
+    new_card_resolution_id, new_wake_id, plan_card_answer, validate_artifact,
+    validate_artifact_link, validate_resolution_result,
 };
+use time::OffsetDateTime;
+use time::format_description::{self, OwnedFormatItem};
 use uuid::Uuid;
 
 /// Meta key holding the stable record identity generated with the database.
@@ -32,7 +38,7 @@ pub const META_RECORD_ID: &str = "record_id";
 pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
 
 /// Latest schema version understood by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 2;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 3;
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -50,7 +56,32 @@ const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: include_str!("../migrations/0002_cards.sql"),
     },
+    Migration {
+        version: 3,
+        sql: include_str!("../migrations/0003_cards_resolution.sql"),
+    },
 ];
+
+/// Fixed UTC millisecond format for contract timestamp fields.
+static TIMESTAMP_FORMAT: LazyLock<Option<OwnedFormatItem>> = LazyLock::new(|| {
+    format_description::parse_owned::<2>(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z",
+    )
+    .ok()
+});
+
+fn format_timestamp_ms(millis: i64) -> Result<String, StoreError> {
+    if millis < 0 {
+        return Err(StoreError::Corrupt);
+    }
+    let nanos = i128::from(millis)
+        .checked_mul(1_000_000)
+        .ok_or(StoreError::Corrupt)?;
+    let timestamp =
+        OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| StoreError::Corrupt)?;
+    let format = TIMESTAMP_FORMAT.as_ref().ok_or(StoreError::Corrupt)?;
+    timestamp.format(format).map_err(|_| StoreError::Corrupt)
+}
 
 /// Atomically read snapshot data from the store.
 #[derive(Debug)]
@@ -121,6 +152,28 @@ pub struct CardOutcome {
     pub committed_events: Vec<StoredEvent>,
 }
 
+/// Validated input for committing one `answer_card` command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnswerCardInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub card_id: String,
+    pub action_id: String,
+    pub answers: Vec<CardAnswer>,
+    pub source: CardActionSource,
+    pub result: CardResolutionResult,
+    pub created_at_ms: i64,
+}
+
+/// Result of preparing an `answer_card` command against the read-only pool.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnswerCardPreparation {
+    /// The command id already has a stored receipt; no write is needed.
+    Replay(CommandResult),
+    /// The answer is valid and ready to commit through the writer thread.
+    Ready(CardAnswerPlan),
+}
+
 /// Filters and pagination for event history reads.
 #[derive(Debug, Clone, Default)]
 pub struct EventsQuery {
@@ -152,6 +205,8 @@ pub enum StoreError {
     Closed,
     WriterStopped,
     Conflict,
+    CardNotOpen,
+    NotFound,
     InvalidInput(String),
 }
 
@@ -171,6 +226,8 @@ impl fmt::Display for StoreError {
             Self::Closed => formatter.write_str("store is closed"),
             Self::WriterStopped => formatter.write_str("store writer is not running"),
             Self::Conflict => formatter.write_str("command id conflict"),
+            Self::CardNotOpen => formatter.write_str("card is not open"),
+            Self::NotFound => formatter.write_str("not found"),
             Self::InvalidInput(reason) => write!(formatter, "invalid store input: {reason}"),
         }
     }
@@ -187,6 +244,8 @@ impl std::error::Error for StoreError {
             | Self::Closed
             | Self::WriterStopped
             | Self::Conflict
+            | Self::CardNotOpen
+            | Self::NotFound
             | Self::InvalidInput(_) => None,
         }
     }
@@ -243,6 +302,10 @@ enum WriterCommand {
     EmitCard {
         emitted: Box<EmittedCard>,
         reply: Sender<Result<CardOutcome, StoreError>>,
+    },
+    AnswerCard {
+        input: AnswerCardInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
     },
     InsertArtifact {
         artifact: NewArtifact,
@@ -521,6 +584,133 @@ impl Store {
             emitted: Box::new(emitted),
             reply,
         })
+    }
+
+    /// Checks command receipt idempotency and validates an `answer_card`
+    /// request against the current Card without writing anything.
+    pub fn prepare_answer_card(
+        &self,
+        command_id: &str,
+        payload_hash: &str,
+        card_id: &str,
+        action_id: &str,
+        answers: &[CardAnswer],
+        source: CardActionSource,
+    ) -> Result<AnswerCardPreparation, StoreError> {
+        if command_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "command id must not be empty".to_string(),
+            ));
+        }
+        if payload_hash.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "payload hash must not be empty".to_string(),
+            ));
+        }
+
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let tx = conn.transaction()?;
+
+        if let Some(result) = lookup_command_receipt(&tx, command_id, payload_hash)? {
+            return Ok(AnswerCardPreparation::Replay(result));
+        }
+
+        let raw = tx
+            .query_row(
+                "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
+                 current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+                 created_at, updated_at FROM cards WHERE id = ?1",
+                params![card_id],
+                raw_card_from_row,
+            )
+            .optional()?;
+        let card = match raw {
+            Some(raw) => raw.into_stored()?,
+            None => return Err(StoreError::NotFound),
+        };
+
+        let plan = plan_card_answer(
+            CardAnswerView {
+                card_id: &card.id,
+                status: card.status,
+                author: card.author,
+                current_revision_id: &card.current_revision_id,
+                actions: &card.actions,
+                source,
+            },
+            action_id,
+            answers,
+        )
+        .map_err(map_resolution_error)?;
+        Ok(AnswerCardPreparation::Ready(plan))
+    }
+
+    /// Commits one validated `answer_card` command atomically with its
+    /// resolution, event, wake (when the author is an agent), and receipt.
+    pub fn answer_card(&self, input: AnswerCardInput) -> Result<CommandOutcome, StoreError> {
+        if input.command_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "command id must not be empty".to_string(),
+            ));
+        }
+        if input.payload_hash.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "payload hash must not be empty".to_string(),
+            ));
+        }
+        if input.created_at_ms < 0 {
+            return Err(StoreError::InvalidInput(
+                "command timestamp must not be negative".to_string(),
+            ));
+        }
+
+        self.roundtrip_writer(|reply| WriterCommand::AnswerCard { input, reply })
+    }
+
+    /// Reads the single immutable resolution recorded for a Card.
+    pub fn card_resolution(&self, card_id: &str) -> Result<Option<CardResolution>, StoreError> {
+        if card_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "card id must not be empty".to_string(),
+            ));
+        }
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let raw = conn
+            .query_row(
+                "SELECT resolution_id, card_id, revision_id, action_id, answers_json, \
+                 result_json, created_at FROM card_resolutions WHERE card_id = ?1",
+                params![card_id],
+                raw_resolution_from_row,
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(raw.into_stored()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads durable Wakes addressed to a Card in deterministic order.
+    pub fn wakes_for_card(&self, card_id: &str) -> Result<Vec<Wake>, StoreError> {
+        if card_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "card id must not be empty".to_string(),
+            ));
+        }
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let mut stmt = conn.prepare(
+            "SELECT id, recipient, kind, payload_json, project_id, task_id, drone_id, card_id, \
+             session_id, status, batch_id, created_at, delivered_at, acknowledged_at \
+             FROM wakes WHERE card_id = ?1 ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![card_id], raw_wake_from_row)?;
+        let mut wakes = Vec::new();
+        for row in rows {
+            wakes.push(row?.into_stored()?);
+        }
+        Ok(wakes)
     }
 
     /// Reads one Card by id through the read-only pool.
@@ -909,6 +1099,170 @@ impl RawCardRevisionRow {
     }
 }
 
+struct RawResolutionRow {
+    resolution_id: String,
+    card_id: String,
+    revision_id: String,
+    action_id: String,
+    answers_json: String,
+    result_json: String,
+    created_at_ms: i64,
+}
+
+fn raw_resolution_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawResolutionRow> {
+    Ok(RawResolutionRow {
+        resolution_id: row.get(0)?,
+        card_id: row.get(1)?,
+        revision_id: row.get(2)?,
+        action_id: row.get(3)?,
+        answers_json: row.get(4)?,
+        result_json: row.get(5)?,
+        created_at_ms: row.get(6)?,
+    })
+}
+
+impl RawResolutionRow {
+    fn into_stored(self) -> Result<CardResolution, StoreError> {
+        let answers: Vec<CardAnswer> =
+            serde_json::from_str(&self.answers_json).map_err(|_| StoreError::Corrupt)?;
+        let result: CardResolutionResult =
+            serde_json::from_str(&self.result_json).map_err(|_| StoreError::Corrupt)?;
+        Ok(CardResolution {
+            resolution_id: self.resolution_id,
+            card_id: self.card_id,
+            revision_id: self.revision_id,
+            action_id: self.action_id,
+            answers,
+            result,
+            created_at: format_timestamp_ms(self.created_at_ms)?,
+        })
+    }
+}
+
+struct RawWakeRow {
+    id: String,
+    recipient: String,
+    kind: String,
+    payload_json: String,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    drone_id: Option<String>,
+    card_id: Option<String>,
+    session_id: Option<String>,
+    status: String,
+    batch_id: Option<String>,
+    created_at_ms: i64,
+    delivered_at_ms: Option<i64>,
+    acknowledged_at_ms: Option<i64>,
+}
+
+fn raw_wake_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawWakeRow> {
+    Ok(RawWakeRow {
+        id: row.get(0)?,
+        recipient: row.get(1)?,
+        kind: row.get(2)?,
+        payload_json: row.get(3)?,
+        project_id: row.get(4)?,
+        task_id: row.get(5)?,
+        drone_id: row.get(6)?,
+        card_id: row.get(7)?,
+        session_id: row.get(8)?,
+        status: row.get(9)?,
+        batch_id: row.get(10)?,
+        created_at_ms: row.get(11)?,
+        delivered_at_ms: row.get(12)?,
+        acknowledged_at_ms: row.get(13)?,
+    })
+}
+
+impl RawWakeRow {
+    fn into_stored(self) -> Result<Wake, StoreError> {
+        let recipient = parse_wake_recipient(&self.recipient)?;
+        if recipient == WakeRecipient::Drone && self.drone_id.is_none() {
+            return Err(StoreError::Corrupt);
+        }
+        let kind = parse_wake_kind(&self.kind)?;
+        let status = parse_wake_status(&self.status)?;
+        let payload: WakePayload =
+            serde_json::from_str(&self.payload_json).map_err(|_| StoreError::Corrupt)?;
+        Ok(Wake {
+            id: self.id,
+            recipient,
+            kind,
+            payload,
+            refs: EventRefs {
+                project_id: self.project_id,
+                task_id: self.task_id,
+                drone_id: self.drone_id,
+                card_id: self.card_id,
+                session_id: self.session_id,
+            },
+            status,
+            batch_id: self.batch_id,
+            created_at: format_timestamp_ms(self.created_at_ms)?,
+            delivered_at: self.delivered_at_ms.map(format_timestamp_ms).transpose()?,
+            acknowledged_at: self
+                .acknowledged_at_ms
+                .map(format_timestamp_ms)
+                .transpose()?,
+        })
+    }
+}
+
+fn parse_wake_recipient(raw: &str) -> Result<WakeRecipient, StoreError> {
+    match raw {
+        "mind" => Ok(WakeRecipient::Mind),
+        "drone" => Ok(WakeRecipient::Drone),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn wake_recipient_str(recipient: WakeRecipient) -> &'static str {
+    match recipient {
+        WakeRecipient::Mind => "mind",
+        WakeRecipient::Drone => "drone",
+    }
+}
+
+fn parse_wake_kind(raw: &str) -> Result<WakeKind, StoreError> {
+    match raw {
+        "drone_report" => Ok(WakeKind::DroneReport),
+        "drone_failed" => Ok(WakeKind::DroneFailed),
+        "drone_cancelled" => Ok(WakeKind::DroneCancelled),
+        "drone_card" => Ok(WakeKind::DroneCard),
+        "card_answered" => Ok(WakeKind::CardAnswered),
+        "card_replied" => Ok(WakeKind::CardReplied),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn wake_kind_str(kind: WakeKind) -> &'static str {
+    match kind {
+        WakeKind::DroneReport => "drone_report",
+        WakeKind::DroneFailed => "drone_failed",
+        WakeKind::DroneCancelled => "drone_cancelled",
+        WakeKind::DroneCard => "drone_card",
+        WakeKind::CardAnswered => "card_answered",
+        WakeKind::CardReplied => "card_replied",
+    }
+}
+
+fn parse_wake_status(raw: &str) -> Result<WakeStatus, StoreError> {
+    match raw {
+        "pending" => Ok(WakeStatus::Pending),
+        "delivered" => Ok(WakeStatus::Delivered),
+        "acknowledged" => Ok(WakeStatus::Acknowledged),
+        _ => Err(StoreError::Corrupt),
+    }
+}
+
+fn map_resolution_error(error: CardResolutionError) -> StoreError {
+    match error {
+        CardResolutionError::CardNotOpen => StoreError::CardNotOpen,
+        other => StoreError::InvalidInput(other.message().to_string()),
+    }
+}
+
 fn parse_card_author(raw: &str) -> Result<CardAuthor, StoreError> {
     match raw {
         "mind" => Ok(CardAuthor::Mind),
@@ -1258,6 +1612,9 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
             Ok(WriterCommand::EmitCard { emitted, reply }) => {
                 let _ = reply.send(emit_card_command(&mut conn, *emitted));
             }
+            Ok(WriterCommand::AnswerCard { input, reply }) => {
+                let _ = reply.send(answer_card_command(&mut conn, input));
+            }
             Ok(WriterCommand::InsertArtifact { artifact, reply }) => {
                 let _ = reply.send(insert_artifact(&mut conn, artifact));
             }
@@ -1277,6 +1634,42 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
     drop(conn);
     if let Some((reply, result)) = close_reply {
         let _ = reply.send(result);
+    }
+}
+
+fn lookup_command_receipt(
+    tx: &rusqlite::Transaction<'_>,
+    command_id: &str,
+    payload_hash: &str,
+) -> Result<Option<CommandResult>, StoreError> {
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT payload_hash, result_json FROM command_receipts WHERE command_id = ?1",
+            params![command_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        Some((stored_hash, result_json)) => {
+            if stored_hash != payload_hash {
+                return Err(StoreError::Conflict);
+            }
+            let result: CommandResult = serde_json::from_str(&result_json)
+                .map_err(|_| StoreError::InvalidInput("invalid command result JSON".to_string()))?;
+            Ok(Some(result))
+        }
+        None => Ok(None),
+    }
+}
+
+fn closed_card_write_error(error: rusqlite::Error) -> StoreError {
+    match error {
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            StoreError::CardNotOpen
+        }
+        other => StoreError::Sqlite(other),
     }
 }
 
@@ -1461,6 +1854,199 @@ fn emit_card_command(
             event_type: EVENT_CARD_CREATED.to_string(),
             actor,
             created_at_ms: card_created_at_ms,
+            refs,
+            payload,
+        }],
+    })
+}
+
+fn answer_card_command(
+    conn: &mut Connection,
+    input: AnswerCardInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+
+    if let Some(result) = lookup_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(CommandOutcome {
+            result,
+            committed_events: Vec::new(),
+        });
+    }
+
+    let raw = tx
+        .query_row(
+            "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
+             current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+             created_at, updated_at FROM cards WHERE id = ?1",
+            params![input.card_id],
+            raw_card_from_row,
+        )
+        .optional()?;
+    let card = match raw {
+        Some(raw) => raw.into_stored()?,
+        None => return Err(StoreError::NotFound),
+    };
+
+    let plan = plan_card_answer(
+        CardAnswerView {
+            card_id: &card.id,
+            status: card.status,
+            author: card.author,
+            current_revision_id: &card.current_revision_id,
+            actions: &card.actions,
+            source: input.source,
+        },
+        &input.action_id,
+        &input.answers,
+    )
+    .map_err(map_resolution_error)?;
+    validate_resolution_result(plan.effect.as_ref(), &input.result)
+        .map_err(map_resolution_error)?;
+
+    let resolution_id = new_card_resolution_id();
+    let updated = tx
+        .execute(
+            "UPDATE cards SET status = 'answered', answered_at = ?1, updated_at = ?1 \
+             WHERE id = ?2 AND status = 'open'",
+            params![input.created_at_ms, card.id],
+        )
+        .map_err(constraint_write_error)?;
+    if updated != 1 {
+        return Err(StoreError::CardNotOpen);
+    }
+
+    let answers_json = serde_json::to_string(&plan.answers)
+        .map_err(|_| StoreError::InvalidInput("card answers are not serializable".to_string()))?;
+    let result_json = serde_json::to_string(&input.result).map_err(|_| {
+        StoreError::InvalidInput("card resolution result is not serializable".to_string())
+    })?;
+    tx.execute(
+        "INSERT INTO card_resolutions (resolution_id, card_id, revision_id, action_id, \
+         answers_json, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            resolution_id,
+            card.id,
+            plan.revision_id,
+            plan.action_id,
+            answers_json,
+            result_json,
+            input.created_at_ms,
+        ],
+    )
+    .map_err(closed_card_write_error)?;
+
+    let refs = EventRefs {
+        project_id: card.project_id.clone(),
+        task_id: card.task_id.clone(),
+        drone_id: card.drone_id.clone(),
+        card_id: Some(card.id.clone()),
+        session_id: card.session_id.clone(),
+    };
+    let actor = EventActor {
+        kind: ActorKind::Host,
+    };
+    let payload = EventPayload::from_card_answered(&CardAnsweredPayload {
+        card_id: card.id.clone(),
+        revision_id: plan.revision_id.clone(),
+        action_id: plan.action_id.clone(),
+        resolution_id: resolution_id.clone(),
+        status: CardStatus::Answered,
+    });
+    let actor_json = serde_json::to_string(&actor)
+        .map_err(|_| StoreError::InvalidInput("event actor is not serializable".to_string()))?;
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|_| StoreError::InvalidInput("event payload is not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO events (type, actor, project_id, task_id, drone_id, card_id, session_id, \
+         payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            EVENT_CARD_ANSWERED,
+            actor_json,
+            refs.project_id,
+            refs.task_id,
+            refs.drone_id,
+            refs.card_id,
+            refs.session_id,
+            payload_json,
+            input.created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    let seq_raw = tx.last_insert_rowid();
+    let seq = u64::try_from(seq_raw)
+        .map_err(|_| StoreError::InvalidInput("invalid event sequence".to_string()))?;
+
+    let wake_recipient = match card.author {
+        CardAuthor::Mind => Some(WakeRecipient::Mind),
+        CardAuthor::Drone => {
+            if card.drone_id.is_none() {
+                return Err(StoreError::Corrupt);
+            }
+            Some(WakeRecipient::Drone)
+        }
+        CardAuthor::Host => None,
+    };
+    if let Some(recipient) = wake_recipient {
+        let wake_id = new_wake_id();
+        let wake_payload = WakePayload::CardAnswered(CardAnsweredWakePayload {
+            card_id: card.id.clone(),
+            revision_id: plan.revision_id.clone(),
+            action_id: plan.action_id.clone(),
+            resolution_id: resolution_id.clone(),
+            answers: plan.answers.clone(),
+            result: input.result.clone(),
+        });
+        let wake_payload_json = serde_json::to_string(&wake_payload).map_err(|_| {
+            StoreError::InvalidInput("wake payload is not serializable".to_string())
+        })?;
+        tx.execute(
+            "INSERT INTO wakes (id, recipient, kind, payload_json, project_id, task_id, \
+             drone_id, card_id, session_id, status, batch_id, created_at, delivered_at, \
+             acknowledged_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, \
+             ?10, NULL, NULL)",
+            params![
+                wake_id,
+                wake_recipient_str(recipient),
+                wake_kind_str(WakeKind::CardAnswered),
+                wake_payload_json,
+                refs.project_id,
+                refs.task_id,
+                refs.drone_id,
+                refs.card_id,
+                refs.session_id,
+                input.created_at_ms,
+            ],
+        )
+        .map_err(constraint_write_error)?;
+    }
+
+    let result = CommandResult::CardAnswered(CardAnswered {
+        card_id: card.id.clone(),
+        resolution_id: resolution_id.clone(),
+    });
+    let receipt_json = serde_json::to_string(&result)
+        .map_err(|_| StoreError::InvalidInput("command result is not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO command_receipts (command_id, payload_hash, result_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            input.command_id,
+            input.payload_hash,
+            receipt_json,
+            input.created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+
+    tx.commit()?;
+
+    Ok(CommandOutcome {
+        result,
+        committed_events: vec![StoredEvent {
+            seq,
+            event_type: EVENT_CARD_ANSWERED.to_string(),
+            actor,
+            created_at_ms: input.created_at_ms,
             refs,
             payload,
         }],

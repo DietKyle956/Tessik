@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tessik_core::secret::Secret;
 use tessik_hub::artifacts::ArtifactStore;
 use tessik_hub::config;
+use tessik_hub::effects::UnavailableHostEffectHandler;
 use tessik_hub::error::HubError;
 use tessik_hub::home;
 use tessik_hub::logging::HubLogger;
@@ -72,6 +73,7 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
             dev_origin: boot.dev_origin,
             store: store.clone(),
             logger,
+            effect_handler: Arc::new(UnavailableHostEffectHandler),
         },
         shutdown_signal(),
     )

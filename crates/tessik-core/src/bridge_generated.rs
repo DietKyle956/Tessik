@@ -6,4 +6,4 @@
 pub const FRAME_BRIDGE_SCRIPT: &str = include_str!("../../../resources/bridge/bridge.js");
 /// SHA-256 of the bridge bundle bytes, lowercase hex.
 pub const FRAME_BRIDGE_SHA256: &str =
-    "1f85631a45fe6f744d43c0a37929d4a9be5e7f611131d8fd71844d1af05e0a3c";
+    "2404d68ee53cc038c43b1871f3f0ce1aad9cf14e65971372a0b6c108e4574601";

@@ -11,9 +11,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tessik_contract::{
-    ActorKind, CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX, CARD_BODY_MAX_BYTES,
-    CARD_TITLE_MAX_CHARS, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring,
-    CardCreatedPayload, CardStatus, EntityId, EventActor, EventRefs, Sequence as U53,
+    ActorKind, BRIDGE_CONTROL_NAME_MAX_BYTES, CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX,
+    CARD_BODY_MAX_BYTES, CARD_BRIDGE_VALUE_MAX_BYTES, CARD_EFFECT_ERROR_MAX_BYTES,
+    CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS, CardAction, CardActionAuthoring, CardAnswer,
+    CardAuthor, CardAuthoring, CardCreatedPayload, CardEffect, CardResolutionResult, CardStatus,
+    EntityId, EventActor, EventRefs, Sequence as U53,
 };
 use uuid::Uuid;
 
@@ -477,6 +479,207 @@ pub fn emit_card_from_json(
 ) -> Result<EmittedCard, CardValidationError> {
     let authoring = parse_card_authoring_json(json)?;
     emit_card(author, &authoring, ids, created_at_ms)
+}
+
+/// Origin of a Card answer request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardActionSource {
+    /// Trusted host chrome (browser View or Neural Lace).
+    HostChrome,
+    /// The sandboxed body frame.
+    Frame,
+}
+
+/// Validated plan for answering an open Card with one action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardAnswerPlan {
+    pub card_id: String,
+    pub revision_id: String,
+    pub action_id: String,
+    pub answers: Vec<CardAnswer>,
+    pub effect: Option<CardEffect>,
+    pub author: CardAuthor,
+}
+
+/// Validation failure for Card answers and resolutions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardResolutionError {
+    /// The Card was already answered or withdrawn.
+    CardNotOpen,
+    /// Notes carry no actions and cannot be answered.
+    NoteNotAnswerable,
+    /// The answer command carried an empty action id.
+    EmptyActionId,
+    /// The action does not exist on the current revision.
+    ActionNotFound,
+    /// A frame-sourced answer tried to choose an effect-bearing action.
+    EffectActionFromFrame,
+    /// A non-host-authored Card declared or chose an effect-bearing action.
+    EffectNotAllowedForAuthor,
+    /// More answers were supplied than allowed.
+    TooManyAnswers,
+    /// An answer name was empty.
+    AnswerNameEmpty,
+    /// An answer name exceeded the byte limit.
+    AnswerNameTooLong,
+    /// Two answers shared a name.
+    DuplicateAnswerName,
+    /// An answer value exceeded the byte limit.
+    AnswerValueTooLarge,
+    /// The resolution result did not match the planned action effect.
+    EffectResultMismatch,
+    /// A failed effect carried an empty or oversized message.
+    InvalidEffectFailureMessage,
+}
+
+impl CardResolutionError {
+    /// Stable sanitized message for this resolution failure.
+    pub fn message(self) -> &'static str {
+        match self {
+            CardResolutionError::CardNotOpen => "card is not open",
+            CardResolutionError::NoteNotAnswerable => "note cards cannot be answered",
+            CardResolutionError::EmptyActionId => "card action id must not be empty",
+            CardResolutionError::ActionNotFound => {
+                "card action was not found on the current revision"
+            }
+            CardResolutionError::EffectActionFromFrame => {
+                "effect-bearing card actions must come from host chrome"
+            }
+            CardResolutionError::EffectNotAllowedForAuthor => {
+                "only host-authored cards may use effect-bearing actions"
+            }
+            CardResolutionError::TooManyAnswers => "card has too many answers",
+            CardResolutionError::AnswerNameEmpty => "card answer name must not be empty",
+            CardResolutionError::AnswerNameTooLong => "card answer name is too long",
+            CardResolutionError::DuplicateAnswerName => "card answer names must be unique",
+            CardResolutionError::AnswerValueTooLarge => "card answer value is too large",
+            CardResolutionError::EffectResultMismatch => {
+                "card resolution result does not match the planned effect"
+            }
+            CardResolutionError::InvalidEffectFailureMessage => {
+                "card effect failure message must be non-empty and within the size limit"
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for CardResolutionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for CardResolutionError {}
+
+/// Generate a new Card resolution identifier as a UUIDv7 string.
+pub fn new_card_resolution_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+/// Generate a new Wake identifier as a UUIDv7 string.
+pub fn new_wake_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+/// Validate collected question answers against the shared bounds.
+pub fn validate_card_answers(answers: &[CardAnswer]) -> Result<(), CardResolutionError> {
+    if answers.len() > CARD_QUESTIONS_MAX {
+        return Err(CardResolutionError::TooManyAnswers);
+    }
+    let mut seen_names = BTreeSet::new();
+    for answer in answers {
+        if answer.name.is_empty() {
+            return Err(CardResolutionError::AnswerNameEmpty);
+        }
+        if answer.name.len() > BRIDGE_CONTROL_NAME_MAX_BYTES {
+            return Err(CardResolutionError::AnswerNameTooLong);
+        }
+        if !seen_names.insert(answer.name.as_str()) {
+            return Err(CardResolutionError::DuplicateAnswerName);
+        }
+        if answer.value.len() > CARD_BRIDGE_VALUE_MAX_BYTES {
+            return Err(CardResolutionError::AnswerValueTooLarge);
+        }
+    }
+    Ok(())
+}
+
+/// Borrowed view of the Card state needed to plan an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardAnswerView<'a> {
+    pub card_id: &'a str,
+    pub status: CardStatus,
+    pub author: CardAuthor,
+    pub current_revision_id: &'a str,
+    pub actions: &'a [CardAction],
+    pub source: CardActionSource,
+}
+
+/// Validate a Card answer against the current revision and author gates and
+/// produce the plan the store executes.
+pub fn plan_card_answer(
+    card: CardAnswerView<'_>,
+    action_id: &str,
+    answers: &[CardAnswer],
+) -> Result<CardAnswerPlan, CardResolutionError> {
+    if card.status != CardStatus::Open {
+        return Err(CardResolutionError::CardNotOpen);
+    }
+    if card.actions.is_empty() {
+        return Err(CardResolutionError::NoteNotAnswerable);
+    }
+    if action_id.is_empty() {
+        return Err(CardResolutionError::EmptyActionId);
+    }
+    let action = card
+        .actions
+        .iter()
+        .find(|action| action.id == action_id)
+        .ok_or(CardResolutionError::ActionNotFound)?;
+    if action.effect.is_some() {
+        if card.source == CardActionSource::Frame {
+            return Err(CardResolutionError::EffectActionFromFrame);
+        }
+        if card.author != CardAuthor::Host {
+            return Err(CardResolutionError::EffectNotAllowedForAuthor);
+        }
+    }
+    validate_card_answers(answers)?;
+    Ok(CardAnswerPlan {
+        card_id: card.card_id.to_string(),
+        revision_id: card.current_revision_id.to_string(),
+        action_id: action.id.clone(),
+        answers: answers.to_vec(),
+        effect: action.effect,
+        author: card.author,
+    })
+}
+
+/// Validate that a recorded resolution result matches the planned action
+/// effect and carries a bounded failure message when applicable.
+pub fn validate_resolution_result(
+    planned_effect: Option<&CardEffect>,
+    result: &CardResolutionResult,
+) -> Result<(), CardResolutionError> {
+    match planned_effect {
+        None => match result {
+            CardResolutionResult::ReplyChoice => Ok(()),
+            _ => Err(CardResolutionError::EffectResultMismatch),
+        },
+        Some(expected) => match result {
+            CardResolutionResult::EffectSucceeded(succeeded) if &succeeded.effect == expected => {
+                Ok(())
+            }
+            CardResolutionResult::EffectFailed(failed) if &failed.effect == expected => {
+                if failed.message.is_empty() || failed.message.len() > CARD_EFFECT_ERROR_MAX_BYTES {
+                    Err(CardResolutionError::InvalidEffectFailureMessage)
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(CardResolutionError::EffectResultMismatch),
+        },
+    }
 }
 
 #[cfg(test)]

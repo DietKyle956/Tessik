@@ -332,6 +332,41 @@ impl EventPayload {
         );
         Self { fields }
     }
+
+    /// Creates the payload for a `card_answered` event.
+    ///
+    /// The payload carries the compact `cardId`, `revisionId`, `actionId`,
+    /// `resolutionId`, and `status` fields; question answers and effect
+    /// results live in the Card resolution row.
+    pub fn from_card_answered(payload: &CardAnsweredPayload) -> Self {
+        let status = match payload.status {
+            CardStatus::Open => "open",
+            CardStatus::Answered => "answered",
+            CardStatus::Withdrawn => "withdrawn",
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "cardId".to_string(),
+            serde_json::Value::String(payload.card_id.clone()),
+        );
+        fields.insert(
+            "revisionId".to_string(),
+            serde_json::Value::String(payload.revision_id.clone()),
+        );
+        fields.insert(
+            "actionId".to_string(),
+            serde_json::Value::String(payload.action_id.clone()),
+        );
+        fields.insert(
+            "resolutionId".to_string(),
+            serde_json::Value::String(payload.resolution_id.clone()),
+        );
+        fields.insert(
+            "status".to_string(),
+            serde_json::Value::String(status.to_string()),
+        );
+        Self { fields }
+    }
 }
 
 /// Single authenticated record-stored event.
@@ -625,6 +660,7 @@ pub struct CommandRequest {
 #[serde(tag = "type", content = "content", rename_all = "snake_case")]
 pub enum Command {
     SetHubName(HubNameSet),
+    AnswerCard(AnswerCard),
 }
 
 /// Payload for changing the Hub's displayed name.
@@ -652,6 +688,7 @@ pub struct CommandResponse {
 #[serde(tag = "type", content = "content", rename_all = "snake_case")]
 pub enum CommandResult {
     HubNameSet(HubNameSet),
+    CardAnswered(CardAnswered),
 }
 
 /// Wire shape of the durable `hub_name_set` event.

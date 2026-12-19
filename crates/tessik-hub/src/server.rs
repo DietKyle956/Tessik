@@ -22,18 +22,24 @@ use axum::{Json, Router};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tessik_contract::{
-    Card, CardRevision, CardSnapshot, Command, CommandRequest, CommandResponse, ErrorBody,
-    ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet, MetaResponse, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_HEADER, Sequence, Settings, Snapshot, protocol_major_matches,
+    AnswerCard, CARD_EFFECT_ERROR_MAX_BYTES, Card, CardAnswer, CardEffect, CardEffectFailure,
+    CardEffectSucceeded, CardResolutionResult, CardRevision, CardSnapshot, Command, CommandRequest,
+    CommandResponse, ErrorBody, ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet,
+    MetaResponse, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Sequence, Settings, Snapshot,
+    protocol_major_matches,
 };
 use tessik_core::{
-    DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, validate_command_id,
-    validate_hub_name,
+    CardActionSource, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES,
+    validate_command_id, validate_hub_name,
 };
-use tessik_store::{EventsQuery, Store, StoreError, StoredCard, StoredCardRevision, StoredEvent};
+use tessik_store::{
+    AnswerCardInput, AnswerCardPreparation, EventsQuery, Store, StoreError, StoredCard,
+    StoredCardRevision, StoredEvent,
+};
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
 
+use crate::effects::{HostEffectContext, HostEffectError, HostEffectHandler};
 use crate::logging::{HubLogger, RequestId};
 use crate::publisher::EventPublisher;
 
@@ -59,6 +65,7 @@ pub(crate) struct AppState {
     pub(crate) store: Store,
     pub(crate) publisher: EventPublisher,
     pub(crate) logger: Arc<HubLogger>,
+    pub(crate) effect_handler: Arc<dyn HostEffectHandler>,
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
@@ -82,6 +89,7 @@ pub struct ServeParams {
     pub dev_origin: Option<String>,
     pub store: Store,
     pub logger: Arc<HubLogger>,
+    pub effect_handler: Arc<dyn HostEffectHandler>,
 }
 
 /// Serve the Hub HTTP API on `listener` until `shutdown` resolves.
@@ -98,6 +106,7 @@ pub async fn serve(
         store: params.store,
         publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
         logger: params.logger,
+        effect_handler: params.effect_handler,
         command_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
@@ -320,41 +329,69 @@ async fn commands(
 
     match execute_command(&state, request).await {
         Ok(response) => Json(response).into_response(),
-        Err((code, message)) => error_response(code, message, &request_id),
+        Err((code, message)) => error_response(code, &message, &request_id),
     }
 }
 
 async fn execute_command(
     state: &AppState,
     request: CommandRequest,
-) -> Result<CommandResponse, (ErrorCode, &'static str)> {
+) -> Result<CommandResponse, (ErrorCode, String)> {
     let command_id = request.command_id;
     validate_command_id(&command_id)
-        .map_err(|error| (ErrorCode::InvalidCommand, error.message()))?;
+        .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
 
-    let hub_name = match &request.command {
-        Command::SetHubName(HubNameSet { hub_name }) => hub_name.clone(),
-    };
-    validate_hub_name(&hub_name).map_err(|error| (ErrorCode::InvalidCommand, error.message()))?;
+    match &request.command {
+        Command::SetHubName(HubNameSet { hub_name }) => {
+            validate_hub_name(hub_name)
+                .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
+        }
+        Command::AnswerCard(AnswerCard { .. }) => {}
+    }
 
     // Held across commit and publication so concurrent commands broadcast in
     // ascending sequence order, keeping WebSocket live handoff gap-free.
     let _command_guard = state.command_lock.lock().await;
 
-    let payload_hash =
-        payload_hash(&request.command).ok_or((ErrorCode::Internal, "internal error"))?;
-    let created_at_ms = current_epoch_ms().ok_or((ErrorCode::Internal, "internal error"))?;
+    let payload_hash = payload_hash(&request.command)
+        .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+    let created_at_ms =
+        current_epoch_ms().ok_or((ErrorCode::Internal, "internal error".to_string()))?;
 
+    match request.command {
+        Command::SetHubName(HubNameSet { hub_name }) => {
+            execute_set_hub_name(state, command_id, payload_hash, hub_name, created_at_ms).await
+        }
+        Command::AnswerCard(AnswerCard {
+            card_id,
+            action_id,
+            answers,
+        }) => {
+            execute_answer_card(
+                state,
+                command_id,
+                payload_hash,
+                card_id,
+                action_id,
+                answers.unwrap_or_default(),
+                created_at_ms,
+            )
+            .await
+        }
+    }
+}
+
+async fn execute_set_hub_name(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    hub_name: String,
+    created_at_ms: i64,
+) -> Result<CommandResponse, (ErrorCode, String)> {
     let store = state.store.clone();
     let store_command_id = command_id.clone();
-    let store_hub_name = hub_name;
     let outcome = match tokio::task::spawn_blocking(move || {
-        store.set_hub_name(
-            &store_command_id,
-            &payload_hash,
-            &store_hub_name,
-            created_at_ms,
-        )
+        store.set_hub_name(&store_command_id, &payload_hash, &hub_name, created_at_ms)
     })
     .await
     {
@@ -362,26 +399,159 @@ async fn execute_command(
         Ok(Err(StoreError::Conflict)) => {
             return Err((
                 ErrorCode::Conflict,
-                "commandId already used with a different payload",
+                "commandId already used with a different payload".to_string(),
             ));
         }
-        _ => return Err((ErrorCode::Internal, "internal error")),
+        _ => return Err((ErrorCode::Internal, "internal error".to_string())),
     };
 
-    let mut events = Vec::with_capacity(outcome.committed_events.len());
-    for stored_event in outcome.committed_events {
-        let event = event_from_stored(stored_event)
-            .map_err(|()| (ErrorCode::Internal, "internal error"))?;
-        events.push(event);
-    }
-    for event in events {
-        state.publisher.publish(event);
-    }
+    publish_committed_events(state, outcome.committed_events)?;
 
     Ok(CommandResponse {
         command_id,
         result: outcome.result,
     })
+}
+
+async fn execute_answer_card(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    card_id: String,
+    action_id: String,
+    answers: Vec<CardAnswer>,
+    created_at_ms: i64,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    let store = state.store.clone();
+    let prepare_command_id = command_id.clone();
+    let prepare_payload_hash = payload_hash.clone();
+    let prepare_answers = answers.clone();
+    let preparation = match tokio::task::spawn_blocking(move || {
+        store.prepare_answer_card(
+            &prepare_command_id,
+            &prepare_payload_hash,
+            &card_id,
+            &action_id,
+            &prepare_answers,
+            CardActionSource::HostChrome,
+        )
+    })
+    .await
+    {
+        Ok(Ok(preparation)) => preparation,
+        Ok(Err(error)) => return Err(map_answer_store_error(error)),
+        Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
+    };
+
+    let plan = match preparation {
+        AnswerCardPreparation::Replay(result) => {
+            return Ok(CommandResponse { command_id, result });
+        }
+        AnswerCardPreparation::Ready(plan) => plan,
+    };
+
+    let result = match plan.effect {
+        None => CardResolutionResult::ReplyChoice,
+        Some(effect) => {
+            let context = HostEffectContext {
+                card_id: plan.card_id.clone(),
+                revision_id: plan.revision_id.clone(),
+                action_id: plan.action_id.clone(),
+                answers: plan.answers.clone(),
+            };
+            match dispatch_host_effect(state.effect_handler.as_ref(), effect, &context) {
+                Ok(()) => CardResolutionResult::EffectSucceeded(CardEffectSucceeded { effect }),
+                Err(error) => CardResolutionResult::EffectFailed(CardEffectFailure {
+                    effect,
+                    message: normalize_effect_error_message(error.message()),
+                }),
+            }
+        }
+    };
+
+    let input = AnswerCardInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        card_id: plan.card_id,
+        action_id: plan.action_id,
+        answers: plan.answers,
+        source: CardActionSource::HostChrome,
+        result,
+        created_at_ms,
+    };
+    let store = state.store.clone();
+    let outcome = match tokio::task::spawn_blocking(move || store.answer_card(input)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => return Err(map_answer_store_error(error)),
+        Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
+    };
+
+    publish_committed_events(state, outcome.committed_events)?;
+
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+fn map_answer_store_error(error: StoreError) -> (ErrorCode, String) {
+    match error {
+        StoreError::Conflict => (
+            ErrorCode::Conflict,
+            "commandId already used with a different payload".to_string(),
+        ),
+        StoreError::CardNotOpen => (ErrorCode::Conflict, "card is not open".to_string()),
+        StoreError::NotFound => (ErrorCode::NotFound, "not found".to_string()),
+        StoreError::InvalidInput(message) => (ErrorCode::InvalidCommand, message),
+        _ => (ErrorCode::Internal, "internal error".to_string()),
+    }
+}
+
+fn dispatch_host_effect(
+    handler: &dyn HostEffectHandler,
+    effect: CardEffect,
+    context: &HostEffectContext,
+) -> Result<(), HostEffectError> {
+    match effect {
+        CardEffect::OpenProviderSettings => handler.open_provider_settings(context),
+        CardEffect::RetryTurn => handler.retry_turn(context),
+        CardEffect::UseOtherProvider => handler.use_other_provider(context),
+        CardEffect::StartNewSession => handler.start_new_session(context),
+    }
+}
+
+fn normalize_effect_error_message(message: &str) -> String {
+    const FALLBACK: &str = "effect failed";
+    if message.is_empty() {
+        return FALLBACK.to_string();
+    }
+    if message.len() <= CARD_EFFECT_ERROR_MAX_BYTES {
+        return message.to_string();
+    }
+    let mut end = CARD_EFFECT_ERROR_MAX_BYTES;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 {
+        return FALLBACK.to_string();
+    }
+    message[..end].to_string()
+}
+
+fn publish_committed_events(
+    state: &AppState,
+    committed_events: Vec<StoredEvent>,
+) -> Result<(), (ErrorCode, String)> {
+    let mut events = Vec::with_capacity(committed_events.len());
+    for stored_event in committed_events {
+        let event = event_from_stored(stored_event)
+            .map_err(|()| (ErrorCode::Internal, "internal error".to_string()))?;
+        events.push(event);
+    }
+    for event in events {
+        state.publisher.publish(event);
+    }
+    Ok(())
 }
 
 fn payload_hash(command: &Command) -> Option<String> {
@@ -822,8 +992,16 @@ fn status_for_code(code: &ErrorCode) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use tempfile::tempdir;
-    use tessik_contract::{ActorKind, CommandResult, EVENT_HUB_NAME_SET, EventActor, EventPayload};
+    use tessik_contract::{
+        ActorKind, CardActionAuthoring, CardAnswered, CardAnsweredPayload, CardAuthoring,
+        CommandResult, EVENT_CARD_ANSWERED, EVENT_HUB_NAME_SET, EventActor, EventPayload, WakeKind,
+        WakeRecipient,
+    };
+    use tessik_core::{CardAuthorScope, CardIds};
+
+    use crate::effects::UnavailableHostEffectHandler;
 
     fn test_command(command_id: &str, hub_name: &str) -> CommandRequest {
         CommandRequest {
@@ -835,6 +1013,13 @@ mod tests {
     }
 
     fn test_state(dir: &tempfile::TempDir) -> (AppState, Store) {
+        test_state_with_handler(dir, Arc::new(UnavailableHostEffectHandler))
+    }
+
+    fn test_state_with_handler(
+        dir: &tempfile::TempDir,
+        effect_handler: Arc<dyn HostEffectHandler>,
+    ) -> (AppState, Store) {
         let store = Store::open(&dir.path().join("hub.db")).expect("open store");
         let logger = Arc::new(HubLogger::open(dir.path()).expect("open test logger"));
         let state = AppState {
@@ -845,9 +1030,145 @@ mod tests {
             store: store.clone(),
             publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
             logger,
+            effect_handler,
             command_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         (state, store)
+    }
+
+    fn entity(n: u128) -> String {
+        format!("018f0000-0000-7000-8000-{n:012x}")
+    }
+
+    fn test_action(
+        id: &str,
+        label: &str,
+        default: bool,
+        effect: Option<CardEffect>,
+    ) -> CardActionAuthoring {
+        CardActionAuthoring {
+            id: id.to_string(),
+            label: label.to_string(),
+            default: Some(default),
+            danger: None,
+            declines: None,
+            effect,
+        }
+    }
+
+    fn seed_card(
+        store: &Store,
+        author: CardAuthorScope,
+        card_id: &str,
+        revision_id: &str,
+        actions: Vec<CardActionAuthoring>,
+        created_at_ms: i64,
+    ) {
+        let authoring = CardAuthoring {
+            project_id: None,
+            task_id: None,
+            drone_id: None,
+            session_id: None,
+            title: "Test card".to_string(),
+            body: "Card body".to_string(),
+            actions,
+        };
+        store
+            .emit_card(
+                &author,
+                &authoring,
+                CardIds {
+                    card_id: card_id.to_string(),
+                    revision_id: revision_id.to_string(),
+                },
+                created_at_ms,
+            )
+            .expect("emit test card");
+    }
+
+    fn answer_command(
+        command_id: &str,
+        card_id: &str,
+        action_id: &str,
+        answers: Option<Vec<CardAnswer>>,
+    ) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::AnswerCard(AnswerCard {
+                card_id: card_id.to_string(),
+                action_id: action_id.to_string(),
+                answers,
+            }),
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EffectCall {
+        OpenProviderSettings,
+        RetryTurn,
+        UseOtherProvider,
+        StartNewSession,
+    }
+
+    struct RecordingHandler {
+        calls: Mutex<Vec<(EffectCall, HostEffectContext)>>,
+        failure: Option<String>,
+    }
+
+    impl RecordingHandler {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                failure: None,
+            }
+        }
+
+        fn failing(message: &str) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                failure: Some(message.to_string()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(EffectCall, HostEffectContext)> {
+            self.calls.lock().expect("lock calls").clone()
+        }
+
+        fn record(
+            &self,
+            call: EffectCall,
+            context: &HostEffectContext,
+        ) -> Result<(), HostEffectError> {
+            self.calls
+                .lock()
+                .expect("lock calls")
+                .push((call, context.clone()));
+            match &self.failure {
+                Some(message) => Err(HostEffectError::new(message.clone())),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl HostEffectHandler for RecordingHandler {
+        fn open_provider_settings(
+            &self,
+            context: &HostEffectContext,
+        ) -> Result<(), HostEffectError> {
+            self.record(EffectCall::OpenProviderSettings, context)
+        }
+
+        fn retry_turn(&self, context: &HostEffectContext) -> Result<(), HostEffectError> {
+            self.record(EffectCall::RetryTurn, context)
+        }
+
+        fn use_other_provider(&self, context: &HostEffectContext) -> Result<(), HostEffectError> {
+            self.record(EffectCall::UseOtherProvider, context)
+        }
+
+        fn start_new_session(&self, context: &HostEffectContext) -> Result<(), HostEffectError> {
+            self.record(EffectCall::StartNewSession, context)
+        }
     }
 
     #[tokio::test]
@@ -953,5 +1274,425 @@ mod tests {
             snapshot.settings.get("hub_name"),
             Some(&serde_json::Value::String("Studio".to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn answer_effect_free_mind_card_commits_and_replays_idempotently() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::new());
+        let (state, store) = test_state_with_handler(&dir, handler.clone());
+        let mut receiver = state.publisher.subscribe();
+
+        let card_id = entity(10);
+        let revision_id = entity(11);
+        seed_card(
+            &store,
+            CardAuthorScope::Mind,
+            &card_id,
+            &revision_id,
+            vec![
+                test_action("yes", "Yes", true, None),
+                test_action("no", "No", false, None),
+            ],
+            1_700_000_000_000,
+        );
+        let answers = vec![CardAnswer {
+            name: "q1".to_string(),
+            value: "Yes".to_string(),
+        }];
+
+        let response = execute_command(
+            &state,
+            answer_command("cmd-answer-1", &card_id, "yes", Some(answers.clone())),
+        )
+        .await
+        .expect("answer succeeds");
+        assert_eq!(response.command_id, "cmd-answer-1");
+        let CommandResult::CardAnswered(CardAnswered {
+            card_id: answered_card_id,
+            resolution_id,
+        }) = &response.result
+        else {
+            panic!("expected card answered result");
+        };
+        assert_eq!(answered_card_id, &card_id);
+        assert!(!resolution_id.is_empty());
+
+        let event = receiver.try_recv().expect("card_answered event published");
+        assert_eq!(event.event_type, EVENT_CARD_ANSWERED);
+        assert_eq!(u64::from(event.seq), 2);
+        assert_eq!(
+            event.payload,
+            EventPayload::from_card_answered(&CardAnsweredPayload {
+                card_id: card_id.clone(),
+                revision_id: revision_id.clone(),
+                action_id: "yes".to_string(),
+                resolution_id: resolution_id.clone(),
+                status: tessik_contract::CardStatus::Answered,
+            })
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(handler.calls().is_empty());
+
+        let snapshot = store.snapshot().expect("snapshot after answer");
+        assert_eq!(snapshot.seq, 2);
+        let card = store
+            .card_by_id(&card_id)
+            .expect("read card")
+            .expect("card exists");
+        assert_eq!(card.status, tessik_contract::CardStatus::Answered);
+        assert!(card.answered_at_ms.is_some());
+        let resolution = store
+            .card_resolution(&card_id)
+            .expect("read resolution")
+            .expect("resolution recorded");
+        assert_eq!(&resolution.resolution_id, resolution_id);
+        assert_eq!(resolution.card_id, card_id);
+        assert_eq!(resolution.revision_id, revision_id);
+        assert_eq!(resolution.action_id, "yes");
+        assert_eq!(resolution.answers, answers);
+        assert_eq!(resolution.result, CardResolutionResult::ReplyChoice);
+        let wakes = store.wakes_for_card(&card_id).expect("read wakes");
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].recipient, WakeRecipient::Mind);
+        assert_eq!(wakes[0].kind, WakeKind::CardAnswered);
+
+        let replay = execute_command(
+            &state,
+            answer_command("cmd-answer-1", &card_id, "yes", Some(answers)),
+        )
+        .await
+        .expect("replay returns stored result");
+        assert_eq!(replay, response);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(store.snapshot().expect("snapshot after replay").seq, 2);
+        assert_eq!(store.wakes_for_card(&card_id).expect("wakes").len(), 1);
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("resolution exists")
+                .resolution_id,
+            *resolution_id
+        );
+
+        let conflict = execute_command(
+            &state,
+            answer_command("cmd-answer-2", &card_id, "yes", None),
+        )
+        .await
+        .expect_err("different command id conflicts on answered card");
+        assert_eq!(conflict.0, ErrorCode::Conflict);
+        assert_eq!(conflict.1, "card is not open");
+        let payload_conflict =
+            execute_command(&state, answer_command("cmd-answer-1", &card_id, "no", None))
+                .await
+                .expect_err("same command id with different payload conflicts");
+        assert_eq!(payload_conflict.0, ErrorCode::Conflict);
+        assert_eq!(
+            payload_conflict.1,
+            "commandId already used with a different payload"
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(store.snapshot().expect("snapshot after conflicts").seq, 2);
+        assert_eq!(store.wakes_for_card(&card_id).expect("wakes").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn answer_note_card_is_refused_without_writes() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::new());
+        let (state, store) = test_state_with_handler(&dir, handler.clone());
+        let mut receiver = state.publisher.subscribe();
+
+        let card_id = entity(20);
+        seed_card(
+            &store,
+            CardAuthorScope::Mind,
+            &card_id,
+            &entity(21),
+            Vec::new(),
+            1_700_000_000_000,
+        );
+
+        let error = execute_command(&state, answer_command("cmd-note-1", &card_id, "yes", None))
+            .await
+            .expect_err("note card cannot be answered");
+        assert_eq!(error.0, ErrorCode::InvalidCommand);
+        assert_eq!(error.1, "note cards cannot be answered");
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(handler.calls().is_empty());
+        assert_eq!(store.snapshot().expect("snapshot").seq, 1);
+        let card = store
+            .card_by_id(&card_id)
+            .expect("read card")
+            .expect("card exists");
+        assert_eq!(card.status, tessik_contract::CardStatus::Open);
+        assert!(card.answered_at_ms.is_none());
+        assert!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .is_none()
+        );
+        assert!(store.wakes_for_card(&card_id).expect("wakes").is_empty());
+    }
+
+    #[tokio::test]
+    async fn answer_card_dispatches_host_effects_by_typed_variant() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::new());
+        let (state, store) = test_state_with_handler(&dir, handler.clone());
+
+        let cases = [
+            (
+                "action-unknown-name",
+                CardEffect::OpenProviderSettings,
+                EffectCall::OpenProviderSettings,
+            ),
+            (
+                "action-another-name",
+                CardEffect::RetryTurn,
+                EffectCall::RetryTurn,
+            ),
+            (
+                "action-third-name",
+                CardEffect::UseOtherProvider,
+                EffectCall::UseOtherProvider,
+            ),
+            (
+                "action-fourth-name",
+                CardEffect::StartNewSession,
+                EffectCall::StartNewSession,
+            ),
+        ];
+
+        for (index, &(action_id, effect, _call)) in cases.iter().enumerate() {
+            let card_id = entity(200 + index as u128 * 2);
+            let revision_id = entity(201 + index as u128 * 2);
+            seed_card(
+                &store,
+                CardAuthorScope::Host,
+                &card_id,
+                &revision_id,
+                vec![test_action(action_id, "Choose", true, Some(effect))],
+                1_700_000_000_000 + index as i64 * 100,
+            );
+            let answers = vec![CardAnswer {
+                name: "q".to_string(),
+                value: format!("v{index}"),
+            }];
+            let response = execute_command(
+                &state,
+                answer_command(
+                    &format!("cmd-effect-{index}"),
+                    &card_id,
+                    action_id,
+                    Some(answers.clone()),
+                ),
+            )
+            .await
+            .expect("effect answer commits");
+            assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+            let resolution = store
+                .card_resolution(&card_id)
+                .expect("read resolution")
+                .expect("resolution recorded");
+            assert_eq!(
+                resolution.result,
+                CardResolutionResult::EffectSucceeded(CardEffectSucceeded { effect })
+            );
+            let card = store
+                .card_by_id(&card_id)
+                .expect("read card")
+                .expect("card exists");
+            assert_eq!(card.status, tessik_contract::CardStatus::Answered);
+            assert!(store.wakes_for_card(&card_id).expect("wakes").is_empty());
+        }
+
+        let calls = handler.calls();
+        assert_eq!(calls.len(), cases.len());
+        for (index, &(action_id, _effect, expected_call)) in cases.iter().enumerate() {
+            let card_id = entity(200 + index as u128 * 2);
+            let revision_id = entity(201 + index as u128 * 2);
+            assert_eq!(calls[index].0, expected_call);
+            assert_eq!(
+                calls[index].1,
+                HostEffectContext {
+                    card_id,
+                    revision_id,
+                    action_id: action_id.to_string(),
+                    answers: vec![CardAnswer {
+                        name: "q".to_string(),
+                        value: format!("v{index}"),
+                    }],
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_host_effect_is_stored_once_and_replay_skips_handler() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::failing(""));
+        let (state, store) = test_state_with_handler(&dir, handler.clone());
+        let mut receiver = state.publisher.subscribe();
+
+        let card_id = entity(300);
+        let revision_id = entity(301);
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &card_id,
+            &revision_id,
+            vec![test_action(
+                "retry",
+                "Retry",
+                true,
+                Some(CardEffect::RetryTurn),
+            )],
+            1_700_000_000_000,
+        );
+
+        let response = execute_command(
+            &state,
+            answer_command("cmd-fail-1", &card_id, "retry", None),
+        )
+        .await
+        .expect("failed effect still commits resolution");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        let resolution = store
+            .card_resolution(&card_id)
+            .expect("read resolution")
+            .expect("resolution recorded");
+        assert_eq!(
+            resolution.result,
+            CardResolutionResult::EffectFailed(CardEffectFailure {
+                effect: CardEffect::RetryTurn,
+                message: "effect failed".to_string(),
+            })
+        );
+        assert_eq!(handler.calls().len(), 1);
+        let event = receiver.try_recv().expect("card_answered published");
+        assert_eq!(event.event_type, EVENT_CARD_ANSWERED);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        let replay = execute_command(
+            &state,
+            answer_command("cmd-fail-1", &card_id, "retry", None),
+        )
+        .await
+        .expect("replay returns stored failure");
+        assert_eq!(replay, response);
+        assert_eq!(handler.calls().len(), 1);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(store.snapshot().expect("snapshot").seq, 2);
+        let resolution = store
+            .card_resolution(&card_id)
+            .expect("read resolution")
+            .expect("resolution recorded");
+        assert_eq!(
+            resolution.result,
+            CardResolutionResult::EffectFailed(CardEffectFailure {
+                effect: CardEffect::RetryTurn,
+                message: "effect failed".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn effect_error_messages_are_normalized() {
+        assert_eq!(normalize_effect_error_message(""), "effect failed");
+        assert_eq!(normalize_effect_error_message("boom"), "boom");
+
+        let long_ascii = "x".repeat(CARD_EFFECT_ERROR_MAX_BYTES + 64);
+        let normalized = normalize_effect_error_message(&long_ascii);
+        assert_eq!(normalized.len(), CARD_EFFECT_ERROR_MAX_BYTES);
+
+        let long_unicode = "é".repeat(CARD_EFFECT_ERROR_MAX_BYTES);
+        let normalized = normalize_effect_error_message(&long_unicode);
+        assert!(!normalized.is_empty());
+        assert!(normalized.len() <= CARD_EFFECT_ERROR_MAX_BYTES);
+        assert!(normalized.is_char_boundary(normalized.len()));
+    }
+
+    #[tokio::test]
+    async fn answer_card_refuses_unknown_and_stale_actions() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::new());
+        let (state, store) = test_state_with_handler(&dir, handler.clone());
+        let mut receiver = state.publisher.subscribe();
+
+        let card_id = entity(400);
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &card_id,
+            &entity(401),
+            vec![test_action("approve", "Approve", true, None)],
+            1_700_000_000_000,
+        );
+
+        let unknown = execute_command(
+            &state,
+            answer_command("cmd-unknown", &card_id, "missing", None),
+        )
+        .await
+        .expect_err("unknown action refused");
+        assert_eq!(unknown.0, ErrorCode::InvalidCommand);
+        assert_eq!(
+            unknown.1,
+            "card action was not found on the current revision"
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(store.snapshot().expect("snapshot after unknown").seq, 1);
+        let card = store
+            .card_by_id(&card_id)
+            .expect("read card")
+            .expect("card exists");
+        assert_eq!(card.status, tessik_contract::CardStatus::Open);
+
+        execute_command(
+            &state,
+            answer_command("cmd-approve", &card_id, "approve", None),
+        )
+        .await
+        .expect("valid action answers card");
+        let _ = receiver.try_recv().expect("card_answered published");
+
+        let stale = execute_command(
+            &state,
+            answer_command("cmd-stale", &card_id, "approve", None),
+        )
+        .await
+        .expect_err("stale action refused on answered card");
+        assert_eq!(stale.0, ErrorCode::Conflict);
+        assert_eq!(stale.1, "card is not open");
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(store.snapshot().expect("snapshot after stale").seq, 2);
     }
 }

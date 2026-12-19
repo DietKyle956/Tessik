@@ -55,6 +55,9 @@ pub const CARD_EXPAND_STATE_MAX_BYTES: usize = 4_096;
 /// Maximum number of simultaneously mounted Card frames.
 pub const CARD_MOUNTED_FRAMES_MAX: usize = 8;
 
+/// Maximum size of a failed Card effect error message in bytes (1 KiB).
+pub const CARD_EFFECT_ERROR_MAX_BYTES: usize = 1024;
+
 /// Author of a Card. Host-stamped, never caller-supplied.
 #[typeshare]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +208,180 @@ pub struct CardCreatedEvent {
 
 /// Wire event type string for the durable `card_created` event.
 pub const EVENT_CARD_CREATED: &str = "card_created";
+
+/// One named question answer collected from a Card body.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardAnswer {
+    pub name: String,
+    pub value: String,
+}
+
+/// Command payload for answering a Card with one action.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerCard {
+    pub card_id: EntityId,
+    pub action_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<CardAnswer>>,
+}
+
+/// Command result payload for an answered Card.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardAnswered {
+    pub card_id: EntityId,
+    pub resolution_id: EntityId,
+}
+
+/// Outcome recorded for a Card resolution.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "content", rename_all = "snake_case")]
+pub enum CardResolutionResult {
+    ReplyChoice,
+    EffectSucceeded(CardEffectSucceeded),
+    EffectFailed(CardEffectFailure),
+}
+
+/// Successful typed effect outcome recorded on a Card resolution.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardEffectSucceeded {
+    pub effect: CardEffect,
+}
+
+/// Failed typed effect outcome recorded on a Card resolution.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardEffectFailure {
+    pub effect: CardEffect,
+    pub message: String,
+}
+
+/// Single immutable resolution recorded when a Card is answered.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardResolution {
+    pub resolution_id: EntityId,
+    pub card_id: EntityId,
+    pub revision_id: EntityId,
+    pub action_id: String,
+    pub answers: Vec<CardAnswer>,
+    pub result: CardResolutionResult,
+    pub created_at: Timestamp,
+}
+
+/// Compact payload carried by the durable `card_answered` event.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardAnsweredPayload {
+    pub card_id: EntityId,
+    pub revision_id: EntityId,
+    pub action_id: String,
+    pub resolution_id: EntityId,
+    pub status: CardStatus,
+}
+
+/// Wire shape of the durable `card_answered` event.
+///
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields through [`crate::EventPayload::from_card_answered`]; this
+/// specialized type makes the event schema explicit for clients and
+/// fixtures.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardAnsweredEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: CardAnsweredPayload,
+}
+
+/// Wire event type string for the durable `card_answered` event.
+pub const EVENT_CARD_ANSWERED: &str = "card_answered";
+
+/// Recipient of a durable Wake.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeRecipient {
+    Mind,
+    Drone,
+}
+
+/// Closed V1 set of Wake kinds.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeKind {
+    DroneReport,
+    DroneFailed,
+    DroneCancelled,
+    DroneCard,
+    CardAnswered,
+    CardReplied,
+}
+
+/// Delivery status of a durable Wake.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeStatus {
+    Pending,
+    Delivered,
+    Acknowledged,
+}
+
+/// Typed payload of a `card_answered` Wake.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardAnsweredWakePayload {
+    pub card_id: EntityId,
+    pub revision_id: EntityId,
+    pub action_id: String,
+    pub resolution_id: EntityId,
+    pub answers: Vec<CardAnswer>,
+    pub result: CardResolutionResult,
+}
+
+/// Typed payload of a Wake.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "content", rename_all = "snake_case")]
+pub enum WakePayload {
+    CardAnswered(CardAnsweredWakePayload),
+}
+
+/// Durable typed wake inbox row.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Wake {
+    pub id: EntityId,
+    pub recipient: WakeRecipient,
+    pub kind: WakeKind,
+    pub payload: WakePayload,
+    pub refs: EventRefs,
+    pub status: WakeStatus,
+    pub batch_id: Option<EntityId>,
+    pub created_at: Timestamp,
+    pub delivered_at: Option<Timestamp>,
+    pub acknowledged_at: Option<Timestamp>,
+}
 
 /// Strict action schema for host-tool authoring input.
 ///
