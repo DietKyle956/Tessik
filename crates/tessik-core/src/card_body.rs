@@ -172,11 +172,13 @@ impl BodyValidator {
                             }
                         }
                         "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes"
-                        | "noscript" => {
+                        | "noscript"
+                            if !in_foreign =>
+                        {
                             let (_, after_raw) = find_raw_text_end(input, after_tag, &tag);
                             i = after_raw;
                         }
-                        "plaintext" => {
+                        "plaintext" if !in_foreign => {
                             break;
                         }
                         _ => {
@@ -252,6 +254,14 @@ impl BodyValidator {
         if tag == "img" || tag == "source" {
             for (name, value) in attrs {
                 if name == "srcset" {
+                    validate_srcset(value.as_deref().unwrap_or(""))?;
+                }
+            }
+        }
+
+        if tag == "link" {
+            for (name, value) in attrs {
+                if name == "imagesrcset" {
                     validate_srcset(value.as_deref().unwrap_or(""))?;
                 }
             }
@@ -930,29 +940,13 @@ fn validate_css_normal(
         if is_css_name_char(ch) || ch == '\\' {
             let (name, next) = read_css_ident(chars, i, end);
             if !name.is_empty() {
-                if next < end && chars[next] == '(' {
-                    if name.eq_ignore_ascii_case("url") {
-                        let (url, after_url, closed) = parse_css_url_func(chars, next, end);
-                        if !closed {
-                            return Err(CardValidationError::ExternalBodyReference);
-                        }
-                        validate_media_reference(&url)?;
-                        i = after_url;
-                        continue;
-                    }
-                    if name.eq_ignore_ascii_case("image-set")
-                        || name.eq_ignore_ascii_case("-webkit-image-set")
-                        || name.eq_ignore_ascii_case("image")
-                    {
-                        if let Some(close) = find_matching_paren(chars, next, end) {
-                            validate_image_function(chars, next + 1, close, depth + 1)?;
-                            i = close + 1;
-                        } else {
-                            validate_image_function(chars, next + 1, end, depth + 1)?;
-                            i = end;
-                        }
-                        continue;
-                    }
+                if next < end
+                    && chars[next] == '('
+                    && let Some(after_fn) =
+                        dispatch_css_image_function(chars, &name, next, end, depth)?
+                {
+                    i = after_fn;
+                    continue;
                 }
                 i = next.max(i + 1);
                 continue;

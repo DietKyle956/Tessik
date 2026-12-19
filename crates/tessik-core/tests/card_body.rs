@@ -36,6 +36,9 @@ const SHA256_SPLIT_SCRIPT: &str =
 // SHA-256 of `<!--<script>var a=1;-->x`, computed independently with sha256sum.
 const SHA256_DOUBLE_ESCAPED_DASH_DASH_CLOSE: &str =
     "542c6d85ba3da101b141b1d9b32ae90861d3db31b0271e8989612b428df8aa3a";
+// SHA-256 of `<!--<script/>a</script>b-->`, computed independently with sha256sum.
+const SHA256_DOUBLE_ESCAPED_SLASH: &str =
+    "dbf5eb6c7b402d4f00fd1ad59893452e1420e28f29347ff0d7c5ab011f15c048";
 
 fn assert_body_error(body: &str, expected: CardValidationError) {
     assert_eq!(
@@ -98,6 +101,7 @@ fn accepts_allowed_raster_data_media_essences_and_parameters() {
         "<svg><use xlink:href=\"data:image/webp;base64,AAAA\"/></svg>",
         "<svg><feImage href=\"data:image/jpeg;base64,AAAA\"/></svg>",
         "<link rel=\"icon\" href=\"data:image/png;base64,AAAA\">",
+        "<link rel=\"preload\" as=\"image\" imagesrcset=\"data:image/png;base64,AAAA 1x\">",
         "<a href=\"https://example.com\">external navigation</a>",
         "<svg><style>rect{fill:red}</style></svg>",
     ];
@@ -193,6 +197,9 @@ fn external_media_and_resource_references_are_refused() {
         "<svg><g><style><img src=\"https://example.com/a.png\"></style></g></svg>",
         "<svg><style>@import url(https://example.com/a.css);</style></svg>",
         "<math><style><img src=\"https://example.com/a.png\"></style></math>",
+        "<link rel=\"preload\" as=\"image\" imagesrcset=\"https://example.com/a.png 1x\">",
+        "<svg><title><img src=\"https://example.com/a.png\"></title></svg>",
+        "<svg><textarea><img src=\"https://example.com/a.png\"></textarea></svg>",
     ];
     for body in cases {
         assert_body_error(body, CardValidationError::ExternalBodyReference);
@@ -469,6 +476,16 @@ fn script_raw_text_closing_rules_follow_browser_tokenizer() {
     assert_eq!(hashes.len(), 2);
     assert_eq!(hashes[1], SHA256_ALERT);
 
+    // WHATWG HTML "Script data double escape start state": the tag-name
+    // delimiter set includes tab, LF, FF, space, U+002F SOLIDUS (`/`), and
+    // U+003E GREATER-THAN SIGN (`>`), so `<script/>` enters double escaped
+    // state and the first `</script>` only returns to escaped state.
+    let double_escaped_slash = "<script><!--<script/>a</script>b--></script>";
+    assert_eq!(
+        card_body_script_hashes(double_escaped_slash).expect("valid"),
+        vec![SHA256_DOUBLE_ESCAPED_SLASH.to_string()]
+    );
+
     let less_than_in_js = "<script>let x = a < b;</script>";
     assert_eq!(
         card_body_script_hashes(less_than_in_js).expect("valid"),
@@ -478,6 +495,15 @@ fn script_raw_text_closing_rules_follow_browser_tokenizer() {
     let close_inside_string = "<script>const s = \"</script>\";</script>";
     let hashes = card_body_script_hashes(close_inside_string).expect("valid");
     assert_eq!(hashes, vec![SHA256_SPLIT_SCRIPT.to_string()]);
+}
+
+#[test]
+fn script_inside_foreign_title_is_hashed() {
+    assert_eq!(
+        card_body_script_hashes("<svg><title><script>alert(1)</script></title></svg>")
+            .expect("valid foreign script"),
+        vec![SHA256_ALERT.to_string()]
+    );
 }
 
 #[test]
