@@ -205,6 +205,7 @@ pub enum StoreError {
     Closed,
     WriterStopped,
     Conflict,
+    CardNotOpen,
     NotFound,
     InvalidInput(String),
 }
@@ -225,6 +226,7 @@ impl fmt::Display for StoreError {
             Self::Closed => formatter.write_str("store is closed"),
             Self::WriterStopped => formatter.write_str("store writer is not running"),
             Self::Conflict => formatter.write_str("command id conflict"),
+            Self::CardNotOpen => formatter.write_str("card is not open"),
             Self::NotFound => formatter.write_str("not found"),
             Self::InvalidInput(reason) => write!(formatter, "invalid store input: {reason}"),
         }
@@ -242,6 +244,7 @@ impl std::error::Error for StoreError {
             | Self::Closed
             | Self::WriterStopped
             | Self::Conflict
+            | Self::CardNotOpen
             | Self::NotFound
             | Self::InvalidInput(_) => None,
         }
@@ -609,19 +612,7 @@ impl Store {
         let conn = pooled.connection();
         let tx = conn.transaction()?;
 
-        let receipt: Option<(String, String)> = tx
-            .query_row(
-                "SELECT payload_hash, result_json FROM command_receipts WHERE command_id = ?1",
-                params![command_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((stored_hash, result_json)) = receipt {
-            if stored_hash != payload_hash {
-                return Err(StoreError::Conflict);
-            }
-            let result: CommandResult = serde_json::from_str(&result_json)
-                .map_err(|_| StoreError::InvalidInput("invalid command result JSON".to_string()))?;
+        if let Some(result) = lookup_command_receipt(&tx, command_id, payload_hash)? {
             return Ok(AnswerCardPreparation::Replay(result));
         }
 
@@ -1267,7 +1258,7 @@ fn parse_wake_status(raw: &str) -> Result<WakeStatus, StoreError> {
 
 fn map_resolution_error(error: CardResolutionError) -> StoreError {
     match error {
-        CardResolutionError::CardNotOpen => StoreError::Conflict,
+        CardResolutionError::CardNotOpen => StoreError::CardNotOpen,
         other => StoreError::InvalidInput(other.message().to_string()),
     }
 }
@@ -1646,6 +1637,42 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
     }
 }
 
+fn lookup_command_receipt(
+    tx: &rusqlite::Transaction<'_>,
+    command_id: &str,
+    payload_hash: &str,
+) -> Result<Option<CommandResult>, StoreError> {
+    let existing: Option<(String, String)> = tx
+        .query_row(
+            "SELECT payload_hash, result_json FROM command_receipts WHERE command_id = ?1",
+            params![command_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        Some((stored_hash, result_json)) => {
+            if stored_hash != payload_hash {
+                return Err(StoreError::Conflict);
+            }
+            let result: CommandResult = serde_json::from_str(&result_json)
+                .map_err(|_| StoreError::InvalidInput("invalid command result JSON".to_string()))?;
+            Ok(Some(result))
+        }
+        None => Ok(None),
+    }
+}
+
+fn closed_card_write_error(error: rusqlite::Error) -> StoreError {
+    match error {
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            StoreError::CardNotOpen
+        }
+        other => StoreError::Sqlite(other),
+    }
+}
+
 fn constraint_write_error(error: rusqlite::Error) -> StoreError {
     match error {
         rusqlite::Error::SqliteFailure(err, _)
@@ -1839,19 +1866,7 @@ fn answer_card_command(
 ) -> Result<CommandOutcome, StoreError> {
     let tx = conn.transaction()?;
 
-    let existing: Option<(String, String)> = tx
-        .query_row(
-            "SELECT payload_hash, result_json FROM command_receipts WHERE command_id = ?1",
-            params![input.command_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((stored_hash, result_json)) = existing {
-        if stored_hash != input.payload_hash {
-            return Err(StoreError::Conflict);
-        }
-        let result: CommandResult = serde_json::from_str(&result_json)
-            .map_err(|_| StoreError::InvalidInput("invalid command result JSON".to_string()))?;
+    if let Some(result) = lookup_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
         return Ok(CommandOutcome {
             result,
             committed_events: Vec::new(),
@@ -1897,7 +1912,7 @@ fn answer_card_command(
         )
         .map_err(constraint_write_error)?;
     if updated != 1 {
-        return Err(StoreError::Conflict);
+        return Err(StoreError::CardNotOpen);
     }
 
     let answers_json = serde_json::to_string(&plan.answers)
@@ -1918,7 +1933,7 @@ fn answer_card_command(
             input.created_at_ms,
         ],
     )
-    .map_err(constraint_write_error)?;
+    .map_err(closed_card_write_error)?;
 
     let refs = EventRefs {
         project_id: card.project_id.clone(),

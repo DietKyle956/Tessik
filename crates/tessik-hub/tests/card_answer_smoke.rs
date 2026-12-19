@@ -631,6 +631,30 @@ fn answer_effect_free_card_over_http_commits_replays_and_conflicts() {
         "replay must not append a duplicate event"
     );
 
+    let payload_conflict_body = answer_body(COMMAND_ID_A, &card_id, "decline");
+    let payload_conflict = post_answer(&info, &payload_conflict_body);
+    assert_eq!(
+        payload_conflict.status,
+        409,
+        "reused commandId with a different payload must conflict: {}",
+        payload_conflict.body_text()
+    );
+    let payload_envelope: ErrorEnvelope =
+        serde_json::from_slice(&payload_conflict.body).expect("error decode");
+    assert_eq!(payload_envelope.error.code, ErrorCode::Conflict);
+    assert_eq!(
+        payload_envelope.error.message,
+        "commandId already used with a different payload"
+    );
+    let card_after_payload_conflict = get_card(&info, &card_id);
+    assert_eq!(card_after_payload_conflict.status, CardStatus::Answered);
+    assert_eq!(card_after_payload_conflict.answered_at, answered_at);
+    assert_eq!(
+        get_events(&info, &card_id),
+        events,
+        "payload conflict must not append an event"
+    );
+
     let conflict_body = answer_body(COMMAND_ID_B, &card_id, "approve");
     let conflict = post_answer(&info, &conflict_body);
     assert_eq!(

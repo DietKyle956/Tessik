@@ -367,7 +367,8 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
         Err(StoreError::Conflict)
     ));
 
-    // A different command id against the answered card is a conflict too.
+    // A different command id against the answered card reports the card as
+    // not open.
     assert!(matches!(
         store.answer_card(answer_input(
             "cmd-new",
@@ -378,7 +379,7 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
             CardResolutionResult::ReplyChoice,
             5_002,
         )),
-        Err(StoreError::Conflict)
+        Err(StoreError::CardNotOpen)
     ));
     assert!(matches!(
         store.prepare_answer_card(
@@ -389,7 +390,7 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
             &[],
             CardActionSource::HostChrome,
         ),
-        Err(StoreError::Conflict)
+        Err(StoreError::CardNotOpen)
     ));
     assert_eq!(store.snapshot().expect("snapshot").seq, 2);
     assert_eq!(table_count(&db, "command_receipts"), 1);
@@ -956,7 +957,7 @@ fn answer_refusals_write_nothing() {
     );
     assert_eq!(table_count(&db, "command_receipts"), 0);
 
-    // Withdrawn cards conflict.
+    // Withdrawn cards report the card as not open.
     assert!(matches!(
         store.answer_card(answer_input(
             "cmd-withdrawn",
@@ -967,7 +968,7 @@ fn answer_refusals_write_nothing() {
             CardResolutionResult::ReplyChoice,
             2_009,
         )),
-        Err(StoreError::Conflict)
+        Err(StoreError::CardNotOpen)
     ));
     assert_unchanged(&store);
 

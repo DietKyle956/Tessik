@@ -496,7 +496,11 @@ async fn execute_answer_card(
 
 fn map_answer_store_error(error: StoreError) -> (ErrorCode, String) {
     match error {
-        StoreError::Conflict => (ErrorCode::Conflict, "card is not open".to_string()),
+        StoreError::Conflict => (
+            ErrorCode::Conflict,
+            "commandId already used with a different payload".to_string(),
+        ),
+        StoreError::CardNotOpen => (ErrorCode::Conflict, "card is not open".to_string()),
         StoreError::NotFound => (ErrorCode::NotFound, "not found".to_string()),
         StoreError::InvalidInput(message) => (ErrorCode::InvalidCommand, message),
         _ => (ErrorCode::Internal, "internal error".to_string()),
@@ -1391,7 +1395,10 @@ mod tests {
                 .await
                 .expect_err("same command id with different payload conflicts");
         assert_eq!(payload_conflict.0, ErrorCode::Conflict);
-        assert_eq!(payload_conflict.1, "card is not open");
+        assert_eq!(
+            payload_conflict.1,
+            "commandId already used with a different payload"
+        );
         assert!(matches!(
             receiver.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
