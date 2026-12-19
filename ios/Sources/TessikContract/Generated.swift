@@ -52,6 +52,104 @@ public struct StreamTopicWire: Codable {
 /// requires a non-empty session entity id.
 public typealias StreamTopic = StreamTopicWire
 
+/// One named answer or draft control value carried over the bridge.
+public struct BridgeControlValue: Codable {
+	public let name: String
+	public let value: String
+
+	public init(name: String, value: String) {
+		self.name = name
+		self.value = value
+	}
+}
+
+/// Child-to-host announcement that the frame is mounted and ready.
+public struct BridgeReady: Codable {
+	public let documentId: String
+	public let protocolVersion: String
+
+	public init(documentId: String, protocolVersion: String) {
+		self.documentId = documentId
+		self.protocolVersion = protocolVersion
+	}
+}
+
+/// Bridge theme shared by the host chrome and a Card frame.
+public enum BridgeTheme: String, Codable {
+	case dark
+	case light
+}
+
+/// Host-to-child initial state sent after `ready`.
+public struct BridgeInit: Codable {
+	public let documentId: String
+	public let theme: BridgeTheme
+	public let textScale: UInt32?
+	public let answers: [BridgeControlValue]
+	public let draft: [BridgeControlValue]
+	public let actionIds: [String]
+	public let held: Bool
+
+	public init(documentId: String, theme: BridgeTheme, textScale: UInt32?, answers: [BridgeControlValue], draft: [BridgeControlValue], actionIds: [String], held: Bool) {
+		self.documentId = documentId
+		self.theme = theme
+		self.textScale = textScale
+		self.answers = answers
+		self.draft = draft
+		self.actionIds = actionIds
+		self.held = held
+	}
+}
+
+/// Host-to-child theme change notification.
+public struct BridgeThemeChange: Codable {
+	public let documentId: String
+	public let theme: BridgeTheme
+
+	public init(documentId: String, theme: BridgeTheme) {
+		self.documentId = documentId
+		self.theme = theme
+	}
+}
+
+/// Child-to-host frame height report.
+public struct BridgeResize: Codable {
+	public let documentId: String
+	public let height: UInt32
+
+	public init(documentId: String, height: UInt32) {
+		self.documentId = documentId
+		self.height = height
+	}
+}
+
+/// Host-to-child signal releasing a held frame.
+public struct BridgeActivate: Codable {
+	public let documentId: String
+
+	public init(documentId: String) {
+		self.documentId = documentId
+	}
+}
+
+/// Host-to-child watchdog ping.
+public struct BridgePing: Codable {
+	public let documentId: String
+
+	public init(documentId: String) {
+		self.documentId = documentId
+	}
+}
+
+/// Child-to-host watchdog pong.
+public struct BridgePong: Codable {
+	public let documentId: String
+
+	public init(documentId: String) {
+		self.documentId = documentId
+	}
+}
+
 /// Typed effect dispatched by host chrome when the Citizen chooses an
 /// effect-bearing action.
 /// 
@@ -868,6 +966,104 @@ public struct HubNameSetEvent: Codable {
 	}
 }
 
+/// Closed typed bridge envelope union.
+/// 
+/// Tagged adjacently with `type` (snake_case) and `content`.
+public enum BridgeEnvelope: Codable {
+	case ready(BridgeReady)
+	case `init`(BridgeInit)
+	case theme(BridgeThemeChange)
+	case resize(BridgeResize)
+	case activate(BridgeActivate)
+	case ping(BridgePing)
+	case pong(BridgePong)
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case ready,
+			`init`,
+			theme,
+			resize,
+			activate,
+			ping,
+			pong
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case type, content
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .type) {
+			switch type {
+			case .ready:
+				if let content = try? container.decode(BridgeReady.self, forKey: .content) {
+					self = .ready(content)
+					return
+				}
+			case .`init`:
+				if let content = try? container.decode(BridgeInit.self, forKey: .content) {
+					self = .`init`(content)
+					return
+				}
+			case .theme:
+				if let content = try? container.decode(BridgeThemeChange.self, forKey: .content) {
+					self = .theme(content)
+					return
+				}
+			case .resize:
+				if let content = try? container.decode(BridgeResize.self, forKey: .content) {
+					self = .resize(content)
+					return
+				}
+			case .activate:
+				if let content = try? container.decode(BridgeActivate.self, forKey: .content) {
+					self = .activate(content)
+					return
+				}
+			case .ping:
+				if let content = try? container.decode(BridgePing.self, forKey: .content) {
+					self = .ping(content)
+					return
+				}
+			case .pong:
+				if let content = try? container.decode(BridgePong.self, forKey: .content) {
+					self = .pong(content)
+					return
+				}
+			}
+		}
+		throw DecodingError.typeMismatch(BridgeEnvelope.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for BridgeEnvelope"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .ready(let content):
+			try container.encode(CodingKeys.ready, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .`init`(let content):
+			try container.encode(CodingKeys.`init`, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .theme(let content):
+			try container.encode(CodingKeys.theme, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .resize(let content):
+			try container.encode(CodingKeys.resize, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .activate(let content):
+			try container.encode(CodingKeys.activate, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .ping(let content):
+			try container.encode(CodingKeys.ping, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .pong(let content):
+			try container.encode(CodingKeys.pong, forKey: .type)
+			try container.encode(content, forKey: .content)
+		}
+	}
+}
+
 // MARK: - Generated runtime decoders, encoders, and tag dispatch
 
 public struct ContractWireCodingKey: CodingKey, Sendable {
@@ -943,6 +1139,22 @@ public func encodeActorKind(_ value: ActorKind) throws -> Data {
 }
 
 public func encodeActorKindJSON(_ value: ActorKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeTheme(_ data: Data) throws -> BridgeTheme {
+	try ContractWire.decode(BridgeTheme.self, from: data)
+}
+
+public func decodeBridgeTheme(_ json: String) throws -> BridgeTheme {
+	try ContractWire.decode(BridgeTheme.self, from: json)
+}
+
+public func encodeBridgeTheme(_ value: BridgeTheme) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeThemeJSON(_ value: BridgeTheme) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -1055,6 +1267,134 @@ public func encodeStreamTopicKind(_ value: StreamTopicKind) throws -> Data {
 }
 
 public func encodeStreamTopicKindJSON(_ value: StreamTopicKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeActivate(_ data: Data) throws -> BridgeActivate {
+	try ContractWire.decode(BridgeActivate.self, from: data)
+}
+
+public func decodeBridgeActivate(_ json: String) throws -> BridgeActivate {
+	try ContractWire.decode(BridgeActivate.self, from: json)
+}
+
+public func encodeBridgeActivate(_ value: BridgeActivate) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeActivateJSON(_ value: BridgeActivate) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeControlValue(_ data: Data) throws -> BridgeControlValue {
+	try ContractWire.decode(BridgeControlValue.self, from: data)
+}
+
+public func decodeBridgeControlValue(_ json: String) throws -> BridgeControlValue {
+	try ContractWire.decode(BridgeControlValue.self, from: json)
+}
+
+public func encodeBridgeControlValue(_ value: BridgeControlValue) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeControlValueJSON(_ value: BridgeControlValue) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeInit(_ data: Data) throws -> BridgeInit {
+	try ContractWire.decode(BridgeInit.self, from: data)
+}
+
+public func decodeBridgeInit(_ json: String) throws -> BridgeInit {
+	try ContractWire.decode(BridgeInit.self, from: json)
+}
+
+public func encodeBridgeInit(_ value: BridgeInit) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeInitJSON(_ value: BridgeInit) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgePing(_ data: Data) throws -> BridgePing {
+	try ContractWire.decode(BridgePing.self, from: data)
+}
+
+public func decodeBridgePing(_ json: String) throws -> BridgePing {
+	try ContractWire.decode(BridgePing.self, from: json)
+}
+
+public func encodeBridgePing(_ value: BridgePing) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgePingJSON(_ value: BridgePing) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgePong(_ data: Data) throws -> BridgePong {
+	try ContractWire.decode(BridgePong.self, from: data)
+}
+
+public func decodeBridgePong(_ json: String) throws -> BridgePong {
+	try ContractWire.decode(BridgePong.self, from: json)
+}
+
+public func encodeBridgePong(_ value: BridgePong) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgePongJSON(_ value: BridgePong) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeReady(_ data: Data) throws -> BridgeReady {
+	try ContractWire.decode(BridgeReady.self, from: data)
+}
+
+public func decodeBridgeReady(_ json: String) throws -> BridgeReady {
+	try ContractWire.decode(BridgeReady.self, from: json)
+}
+
+public func encodeBridgeReady(_ value: BridgeReady) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeReadyJSON(_ value: BridgeReady) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeResize(_ data: Data) throws -> BridgeResize {
+	try ContractWire.decode(BridgeResize.self, from: data)
+}
+
+public func decodeBridgeResize(_ json: String) throws -> BridgeResize {
+	try ContractWire.decode(BridgeResize.self, from: json)
+}
+
+public func encodeBridgeResize(_ value: BridgeResize) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeResizeJSON(_ value: BridgeResize) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeThemeChange(_ data: Data) throws -> BridgeThemeChange {
+	try ContractWire.decode(BridgeThemeChange.self, from: data)
+}
+
+public func decodeBridgeThemeChange(_ json: String) throws -> BridgeThemeChange {
+	try ContractWire.decode(BridgeThemeChange.self, from: json)
+}
+
+public func encodeBridgeThemeChange(_ value: BridgeThemeChange) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeThemeChangeJSON(_ value: BridgeThemeChange) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -1615,6 +1955,22 @@ public func encodeWelcomeFrame(_ value: WelcomeFrame) throws -> Data {
 }
 
 public func encodeWelcomeFrameJSON(_ value: WelcomeFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeEnvelope(_ data: Data) throws -> BridgeEnvelope {
+	try ContractWire.decode(BridgeEnvelope.self, from: data)
+}
+
+public func decodeBridgeEnvelope(_ json: String) throws -> BridgeEnvelope {
+	try ContractWire.decode(BridgeEnvelope.self, from: json)
+}
+
+public func encodeBridgeEnvelope(_ value: BridgeEnvelope) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeEnvelopeJSON(_ value: BridgeEnvelope) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 

@@ -6,8 +6,9 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 use xtask::{
-    CONTRACT_SOURCE_DIR, CONTRACT_SWIFT_OUTPUT, CONTRACT_TS_OUTPUT, Error, GENERATED_HEADER,
-    GeneratedFile, Generator, GeneratorRegistry, run_gen,
+    BRIDGE_CONSTANTS_TS_OUTPUT, BRIDGE_CORE_OUTPUT, BRIDGE_SOURCE, BRIDGE_SWIFT_OUTPUT,
+    BRIDGE_TS_OUTPUT, CONTRACT_SOURCE_DIR, CONTRACT_SWIFT_OUTPUT, CONTRACT_TS_OUTPUT, Error,
+    GENERATED_HEADER, GeneratedFile, Generator, GeneratorRegistry, run_gen,
 };
 
 const MINIMAL_SOURCE: &str = r##"#[typeshare]
@@ -262,6 +263,20 @@ pub struct EffectHolder {
 }
 "##;
 
+const KEYWORD_NAMED_ALGEBRAIC_ENUM_SOURCE: &str = r##"#[typeshare]
+#[serde(tag = "type", content = "content", rename_all = "snake_case")]
+pub enum KeywordEnvelope {
+    Init(KeywordInit),
+    Default,
+}
+
+#[typeshare]
+#[serde(rename_all = "camelCase")]
+pub struct KeywordInit {
+    pub value: String,
+}
+"##;
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -312,9 +327,42 @@ fn write_contract_source(root: &Path, relative: &str, source: &str) {
     fs::write(path, source).expect("write contract source");
 }
 
+const MINIMAL_BRIDGE_SOURCE: &str = "(()=>{globalThis.__tessikBridgeFixture=true;})();\n";
+
+const FIXTURE_CARD_CONSTANTS_RS: &str = "\
+pub const CARD_BRIDGE_VALUE_MAX_BYTES: usize = 4_096;\n\
+pub const CARD_ACTIONS_MAX: usize = 4;\n\
+pub const CARD_QUESTIONS_MAX: usize = 64;\n";
+
+const FIXTURE_BRIDGE_CONSTANTS_RS: &str = "\
+pub const BRIDGE_PROTOCOL_VERSION: &str = \"1.0.0\";\n\
+pub const BRIDGE_DOCUMENT_ID_MAX_BYTES: usize = 128;\n\
+pub const BRIDGE_CONTROL_NAME_MAX_BYTES: usize = 128;\n\
+pub const BRIDGE_ACTION_ID_MAX_BYTES: usize = 128;\n\
+pub const BRIDGE_DRAFT_MAX_CHARS: usize = 500;\n\
+pub const BRIDGE_MAX_ANSWERS: usize = 64;\n\
+pub const BRIDGE_MAX_DRAFT_ENTRIES: usize = 64;\n\
+pub const BRIDGE_MAX_ACTION_IDS: usize = 4;\n\
+pub const BRIDGE_TEXT_SCALE_MIN: u32 = 50;\n\
+pub const BRIDGE_TEXT_SCALE_MAX: u32 = 300;\n\
+pub const BRIDGE_RESIZE_HEIGHT_MAX: u32 = 100_000;\n\
+pub const BRIDGE_WATCHDOG_PING_INTERVAL_MS: u64 = 2_000;\n\
+pub const BRIDGE_WATCHDOG_MAX_MISSED: u32 = 3;\n";
+
+fn write_bridge_source(root: &Path) {
+    let path = root.join(BRIDGE_SOURCE);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create bridge source directory");
+    }
+    fs::write(path, MINIMAL_BRIDGE_SOURCE).expect("write bridge source");
+}
+
 fn fixture_repo(source: &str) -> TempDir {
     let dir = tempfile::tempdir().expect("create tempdir");
     write_contract_source(dir.path(), "lib.rs", source);
+    write_contract_source(dir.path(), "card.rs", FIXTURE_CARD_CONSTANTS_RS);
+    write_contract_source(dir.path(), "bridge.rs", FIXTURE_BRIDGE_CONSTANTS_RS);
+    write_bridge_source(dir.path());
     dir
 }
 
@@ -340,6 +388,18 @@ fn real_contract_sources_generate_full_runtime_and_are_deterministic() {
         destination.join("lib.rs").is_file(),
         "real contract source was not copied"
     );
+    fs::create_dir_all(
+        repo.path()
+            .join(BRIDGE_SOURCE)
+            .parent()
+            .expect("bridge parent"),
+    )
+    .expect("create bridge source directory");
+    fs::copy(
+        workspace_root().join(BRIDGE_SOURCE),
+        repo.path().join(BRIDGE_SOURCE),
+    )
+    .expect("copy real bridge source");
 
     let output = run_xtask(repo.path(), &["gen"]);
     assert!(
@@ -725,6 +785,27 @@ fn unit_variant_tagged_enums_generate_wire_objects_and_reject_unknown_tags() {
         "xtask check-gen failed on unit-tagged enum output: {}",
         stderr_text(&check)
     );
+}
+
+#[test]
+fn swift_keyword_named_algebraic_enum_cases_are_escaped_in_codable_body() {
+    let repo = fixture_repo(KEYWORD_NAMED_ALGEBRAIC_ENUM_SOURCE);
+    let (_ts, swift) = gen_and_read(repo.path());
+
+    assert!(swift.contains("public enum KeywordEnvelope: Codable {"));
+    assert!(swift.contains("\tcase `init`(KeywordInit)"));
+    assert!(swift.contains("\tcase `default`\n"));
+    assert!(swift.contains("\t\t\tcase .`init`:"));
+    assert!(swift.contains("self = .`init`(content)"));
+    assert!(swift.contains("\t\tcase .`init`(let content):"));
+    assert!(swift.contains("try container.encode(CodingKeys.`init`, forKey: .type)"));
+    assert!(swift.contains("\t\t\tcase .`default`:"));
+    assert!(swift.contains("self = .`default`\n"));
+    assert!(swift.contains("try container.encode(CodingKeys.`default`, forKey: .type)"));
+    assert!(!swift.contains("case .init"));
+    assert!(!swift.contains("CodingKeys.init"));
+    assert!(!swift.contains("case .default"));
+    assert!(!swift.contains("CodingKeys.default"));
 }
 
 #[test]
@@ -1235,4 +1316,74 @@ fn registry_reports_duplicate_outputs_and_error_variants_expose_sources() {
         );
         assert!(!err.to_string().is_empty());
     }
+}
+
+#[test]
+fn real_bridge_source_generates_deterministic_pins() {
+    let repo = fixture_repo(MINIMAL_SOURCE);
+    let source = workspace_root().join(BRIDGE_SOURCE);
+    let bridge_path = repo.path().join(BRIDGE_SOURCE);
+    fs::copy(&source, &bridge_path).expect("copy real bridge source");
+    let bridge_bytes = fs::read(&bridge_path).expect("read real bridge source");
+
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&bridge_bytes);
+    let mut expected_hash = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut expected_hash, "{byte:02x}").expect("format hash");
+    }
+
+    let output = run_xtask(repo.path(), &["gen"]);
+    assert!(
+        output.status.success(),
+        "xtask gen failed on real bridge source: {}",
+        stderr_text(&output)
+    );
+    let paths = [
+        BRIDGE_CORE_OUTPUT,
+        BRIDGE_TS_OUTPUT,
+        BRIDGE_SWIFT_OUTPUT,
+        BRIDGE_CONSTANTS_TS_OUTPUT,
+    ];
+    let first: Vec<Vec<u8>> = paths
+        .iter()
+        .map(|path| fs::read(repo.path().join(path)).expect("read generated bridge output"))
+        .collect();
+    let core = String::from_utf8(first[0].clone()).expect("utf8 core pin");
+    let ts = String::from_utf8(first[1].clone()).expect("utf8 TS pin");
+    let swift = String::from_utf8(first[2].clone()).expect("utf8 Swift pin");
+    let constants = String::from_utf8(first[3].clone()).expect("utf8 bridge constants");
+    assert!(core.contains(&format!(
+        "pub const FRAME_BRIDGE_SHA256: &str =\n    \"{expected_hash}\";"
+    )));
+    assert!(ts.contains(&format!(
+        "export const FRAME_BRIDGE_SHA256: string = \"{expected_hash}\";"
+    )));
+    assert!(swift.contains(&format!(
+        "public static let frameBridgeSha256 = \"{expected_hash}\""
+    )));
+    assert!(constants.contains("export const BRIDGE_PROTOCOL_VERSION: string = \"1.0.0\";"));
+    assert!(constants.contains("export const BRIDGE_VALUE_MAX_BYTES: number = 4096;"));
+    assert!(constants.contains("export const BRIDGE_MAX_ACTION_IDS: number = 4;"));
+
+    let second = run_xtask(repo.path(), &["gen"]);
+    assert!(
+        second.status.success(),
+        "second xtask gen failed: {}",
+        stderr_text(&second)
+    );
+    for (path, expected) in paths.iter().zip(&first) {
+        assert_eq!(
+            &fs::read(repo.path().join(path)).expect("read regenerated bridge output"),
+            expected,
+            "{path} changed between generations"
+        );
+    }
+    let check = run_xtask(repo.path(), &["check-gen"]);
+    assert!(
+        check.status.success(),
+        "xtask check-gen failed on deterministic bridge outputs: {}",
+        stderr_text(&check)
+    );
 }

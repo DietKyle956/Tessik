@@ -865,4 +865,200 @@ final class ContractFixtureTests: XCTestCase {
             root["payload"] = payload
         }
     }
+
+    private static let bridgeDocumentId = "0190d8f0-0000-7000-8000-000000000102"
+
+    func testBridgeReadyFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_ready.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .ready(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.protocolVersion, "1.0.0")
+        default:
+            XCTFail("expected ready bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeInitFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_init.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .`init`(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.theme.rawValue, "dark")
+            XCTAssertEqual(content.textScale, 100)
+            XCTAssertEqual(content.answers.count, 1)
+            XCTAssertEqual(content.answers[0].name, "q1")
+            XCTAssertEqual(content.answers[0].value, "Yes")
+            XCTAssertEqual(content.draft.count, 1)
+            XCTAssertEqual(content.draft[0].name, "q2")
+            XCTAssertEqual(content.draft[0].value, "draft")
+            XCTAssertEqual(content.actionIds, ["approve"])
+            XCTAssertTrue(content.held)
+        default:
+            XCTFail("expected init bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeThemeFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_theme.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .theme(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.theme.rawValue, "dark")
+        default:
+            XCTFail("expected theme bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeResizeFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_resize.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .resize(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.height, 640)
+        default:
+            XCTFail("expected resize bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeActivateFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_activate.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .activate(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+        default:
+            XCTFail("expected activate bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgePingFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_ping.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .ping(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+        default:
+            XCTFail("expected ping bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgePongFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_pong.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .pong(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+        default:
+            XCTFail("expected pong bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeThemeRawValues() {
+        for rawValue in ["dark", "light"] {
+            let theme = BridgeTheme(rawValue: rawValue)
+            XCTAssertNotNil(theme, "missing BridgeTheme raw value: \(rawValue)")
+            XCTAssertEqual(theme?.rawValue, rawValue)
+        }
+        XCTAssertNil(BridgeTheme(rawValue: "future_theme"))
+    }
+
+    func testBridgeEnvelopeUnknownTagRejected() {
+        XCTAssertThrowsError(try decodeBridgeEnvelope(#"{"type":"future_message","content":{}}"#))
+        XCTAssertThrowsError(try decodeBridgeEnvelope(#"{"type":"ready"}"#))
+        XCTAssertThrowsError(try decodeBridgeEnvelope("{}"))
+        XCTAssertThrowsError(try decodeBridgeEnvelope(#"{"type":1,"content":{}}"#))
+        XCTAssertThrowsError(try decodeBridgeEnvelope(#"{"type":"theme","content":{"documentId":"d","theme":"future_theme"}}"#))
+    }
+
+    func testBridgeUnknownFieldsIgnored() throws {
+        let basicMutate: (inout [String: Any]) throws -> Void = { root in
+            root["futureEnvelopeField"] = ["ignored": true]
+            var content = try XCTUnwrap(root["content"] as? [String: Any])
+            content["futureContentField"] = "ignored"
+            root["content"] = content
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "bridge_ready.json",
+            decode: { try decodeBridgeEnvelope($0) },
+            encode: { try encodeBridgeEnvelopeJSON($0) },
+            mutate: basicMutate
+        )
+        try assertUnknownFieldsIgnored(
+            fixture: "bridge_theme.json",
+            decode: { try decodeBridgeEnvelope($0) },
+            encode: { try encodeBridgeEnvelopeJSON($0) },
+            mutate: basicMutate
+        )
+        try assertUnknownFieldsIgnored(
+            fixture: "bridge_resize.json",
+            decode: { try decodeBridgeEnvelope($0) },
+            encode: { try encodeBridgeEnvelopeJSON($0) },
+            mutate: basicMutate
+        )
+        try assertUnknownFieldsIgnored(
+            fixture: "bridge_activate.json",
+            decode: { try decodeBridgeEnvelope($0) },
+            encode: { try encodeBridgeEnvelopeJSON($0) },
+            mutate: basicMutate
+        )
+        try assertUnknownFieldsIgnored(
+            fixture: "bridge_ping.json",
+            decode: { try decodeBridgeEnvelope($0) },
+            encode: { try encodeBridgeEnvelopeJSON($0) },
+            mutate: basicMutate
+        )
+        try assertUnknownFieldsIgnored(
+            fixture: "bridge_pong.json",
+            decode: { try decodeBridgeEnvelope($0) },
+            encode: { try encodeBridgeEnvelopeJSON($0) },
+            mutate: basicMutate
+        )
+        try assertUnknownFieldsIgnored(
+            fixture: "bridge_init.json",
+            decode: { try decodeBridgeEnvelope($0) },
+            encode: { try encodeBridgeEnvelopeJSON($0) }
+        ) { root in
+            root["futureEnvelopeField"] = ["ignored": true]
+            var content = try XCTUnwrap(root["content"] as? [String: Any])
+            content["futureContentField"] = "ignored"
+            var answers = try XCTUnwrap(content["answers"] as? [[String: Any]])
+            var answer = try XCTUnwrap(answers.first)
+            answer["futureAnswerField"] = true
+            answers[0] = answer
+            content["answers"] = answers
+            var draft = try XCTUnwrap(content["draft"] as? [[String: Any]])
+            var entry = try XCTUnwrap(draft.first)
+            entry["futureDraftField"] = true
+            draft[0] = entry
+            content["draft"] = draft
+            root["content"] = content
+        }
+    }
 }
