@@ -341,7 +341,7 @@ fn semantic_refused_fixtures_parse_then_fail_emit_with_typed_errors() {
         task_id: TASK_ID.to_string(),
         drone_id: DRONE_ID.to_string(),
     };
-    let cases: [(&str, &CardAuthorScope, CardValidationError); 9] = [
+    let cases: [(&str, &CardAuthorScope, CardValidationError); 19] = [
         (
             "card_oversized_title.json",
             &CardAuthorScope::Host,
@@ -386,6 +386,56 @@ fn semantic_refused_fixtures_parse_then_fail_emit_with_typed_errors() {
             "card_invalid_drone_scope.json",
             &drone_scope,
             CardValidationError::InvalidDroneScope,
+        ),
+        (
+            "card_disallowed_svg_media.json",
+            &CardAuthorScope::Host,
+            CardValidationError::BodyMediaNotAllowed,
+        ),
+        (
+            "card_disallowed_html_media.json",
+            &CardAuthorScope::Host,
+            CardValidationError::BodyMediaNotAllowed,
+        ),
+        (
+            "card_disallowed_xml_media.json",
+            &CardAuthorScope::Host,
+            CardValidationError::BodyMediaNotAllowed,
+        ),
+        (
+            "card_disallowed_pdf_media.json",
+            &CardAuthorScope::Host,
+            CardValidationError::BodyMediaNotAllowed,
+        ),
+        (
+            "card_disallowed_audio_media.json",
+            &CardAuthorScope::Host,
+            CardValidationError::BodyMediaNotAllowed,
+        ),
+        (
+            "card_disallowed_video_media.json",
+            &CardAuthorScope::Host,
+            CardValidationError::BodyMediaNotAllowed,
+        ),
+        (
+            "card_disallowed_font_media.json",
+            &CardAuthorScope::Host,
+            CardValidationError::BodyMediaNotAllowed,
+        ),
+        (
+            "card_external_media.json",
+            &CardAuthorScope::Host,
+            CardValidationError::ExternalBodyReference,
+        ),
+        (
+            "card_external_script.json",
+            &CardAuthorScope::Host,
+            CardValidationError::ExternalBodyReference,
+        ),
+        (
+            "card_too_many_scripts.json",
+            &CardAuthorScope::Host,
+            CardValidationError::TooManyBodyScripts,
         ),
     ];
 
@@ -810,6 +860,9 @@ fn card_validation_error_messages_are_non_empty_and_displayed() {
         CardValidationError::EmptyTitle,
         CardValidationError::TitleTooLong,
         CardValidationError::BodyTooLong,
+        CardValidationError::BodyMediaNotAllowed,
+        CardValidationError::ExternalBodyReference,
+        CardValidationError::TooManyBodyScripts,
         CardValidationError::EmptyActionId,
         CardValidationError::DuplicateActionId,
         CardValidationError::EmptyLabel,

@@ -645,6 +645,9 @@ fn seed_event(
 
 const HOST_CARD_BODY: &str = "HOST-DECISION-BODY <p>choose wisely</p>";
 const MIND_CARD_BODY: &str = "MIND-NOTE-BODY <p>plain note</p>";
+const MEDIA_SCRIPT_BODY: &str = "<p>Choose wisely</p>\n<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\">\n<script>\r\nconst label = \"ready\";\r\nconsole.log(label);\r\n</script>";
+const MEDIA_SCRIPT_SHA256: &str =
+    "5a6c568ce5886f1f2e224134018a72614e6d41802b3c27918de837cebe710c9f";
 const HOST_CREATED_MS: i64 = 1_797_439_820_617;
 const HOST_CREATED_AT: &str = "2026-12-16T16:50:20.617Z";
 const MIND_CREATED_MS: i64 = 1_797_439_821_617;
@@ -2085,6 +2088,73 @@ fn card_detail_and_revision_reads_return_contract_shapes_and_uniform_404s() {
         assert!(!body.contains("hub.db"), "error leaked db name: {body}");
         assert!(!body.contains("SQL"), "error leaked SQL: {body}");
     }
+
+    drop(guard);
+}
+
+#[test]
+fn card_revision_preserves_media_and_crlf_script_body_verbatim() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let store = sandbox.seed_store();
+    let card_ids = card_ids(301, 302);
+    let created_at_ms = 1_797_439_830_617i64;
+    let created_at = "2026-12-16T16:50:30.617Z";
+    let authoring = CardAuthoring {
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        session_id: None,
+        title: "Scripted image".to_string(),
+        body: MEDIA_SCRIPT_BODY.to_string(),
+        actions: Vec::new(),
+    };
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &authoring,
+            card_ids.clone(),
+            created_at_ms,
+        )
+        .expect("emit card with media and inline script");
+    store.close_clean().expect("close seeded store");
+
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+    let revision_path = format!(
+        "/api/cards/{}/revisions/{}",
+        card_ids.card_id, card_ids.revision_id
+    );
+    let response = http_request(info.port, "GET", &revision_path, &base_headers(&info), &[]);
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from {revision_path}, body: {}",
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(&info.token);
+
+    let revision: CardRevision =
+        serde_json::from_slice(&response.body).expect("CardRevision decode");
+    assert_eq!(
+        revision.body.as_bytes(),
+        MEDIA_SCRIPT_BODY.as_bytes(),
+        "revision body must be byte-for-byte verbatim"
+    );
+    assert!(revision.body.contains("\r\n"), "CRLF must be preserved");
+    assert_eq!(revision.sha256, MEDIA_SCRIPT_SHA256);
+    assert_eq!(revision.sha256, sha256_hex(MEDIA_SCRIPT_BODY));
+    assert_eq!(revision.revision_id, card_ids.revision_id);
+    assert_eq!(revision.card_id, card_ids.card_id);
+    assert_eq!(revision.created_at, created_at);
+
+    let value = response.json();
+    assert_eq!(value["body"], json!(MEDIA_SCRIPT_BODY));
+    assert_eq!(value["sha256"], json!(MEDIA_SCRIPT_SHA256));
+    assert_eq!(value["revisionNumber"], json!(1));
+    assert_eq!(value["createdAt"], json!(created_at));
+    assert_eq!(value["cardId"], json!(card_ids.card_id));
+    assert_eq!(value["revisionId"], json!(card_ids.revision_id));
 
     drop(guard);
 }

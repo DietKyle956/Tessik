@@ -720,6 +720,33 @@ fn card_revision_fixture_round_trips_and_matches_literals() {
 }
 
 #[test]
+fn card_revision_media_scripts_fixture_round_trips_and_matches_literals() {
+    let revision: CardRevision = assert_canonical_round_trip("card_revision_media_scripts.json");
+    assert_eq!(revision.revision_id, "0190d8f0-0000-7000-8000-000000000132");
+    assert_eq!(revision.card_id, "0190d8f0-0000-7000-8000-000000000131");
+    assert_eq!(
+        revision.sha256,
+        "8575d72b0cfc5fb2b3a7209893bbbd56c0db0575183e063704fd19fe5eebd934"
+    );
+    assert_eq!(revision.revision_number, sequence(2));
+    assert_eq!(revision.created_at, "2026-12-16T16:55:00.000Z");
+    for media in [
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/gif;base64,",
+        "data:image/webp;base64,",
+    ] {
+        assert!(revision.body.contains(media), "missing {media}");
+    }
+    assert_eq!(revision.body.matches("<script>").count(), 2);
+    assert!(!revision.body.contains('\r'));
+    assert_eq!(
+        revision.body,
+        r#"<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="><img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"><img src="data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"><script>console.log("one");</script><script>const x = 1 + 1;</script>"#
+    );
+}
+
+#[test]
 fn card_action_fixture_round_trips_and_matches_literals() {
     let action: CardAction = assert_canonical_round_trip("card_action.json");
     assert_eq!(action.id, "action_open_settings");
@@ -1148,6 +1175,16 @@ fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
         "card_oversized_label.json",
         "card_agent_effect.json",
         "card_invalid_drone_scope.json",
+        "card_disallowed_svg_media.json",
+        "card_disallowed_html_media.json",
+        "card_disallowed_xml_media.json",
+        "card_disallowed_pdf_media.json",
+        "card_disallowed_audio_media.json",
+        "card_disallowed_video_media.json",
+        "card_disallowed_font_media.json",
+        "card_external_media.json",
+        "card_external_script.json",
+        "card_too_many_scripts.json",
     ];
 
     for name in schema_refused {
@@ -1222,6 +1259,36 @@ fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
             "card_invalid_drone_scope.json" => {
                 assert!(authoring.drone_id.is_some());
                 assert!(authoring.task_id.is_none());
+            }
+            "card_disallowed_svg_media.json" => {
+                assert!(authoring.body.contains("data:image/svg+xml"));
+            }
+            "card_disallowed_html_media.json" => {
+                assert!(authoring.body.contains("data:text/html"));
+            }
+            "card_disallowed_xml_media.json" => {
+                assert!(authoring.body.contains("data:application/xml"));
+            }
+            "card_disallowed_pdf_media.json" => {
+                assert!(authoring.body.contains("data:application/pdf"));
+            }
+            "card_disallowed_audio_media.json" => {
+                assert!(authoring.body.contains("data:audio/mpeg"));
+            }
+            "card_disallowed_video_media.json" => {
+                assert!(authoring.body.contains("data:video/mp4"));
+            }
+            "card_disallowed_font_media.json" => {
+                assert!(authoring.body.contains("data:font/woff2"));
+            }
+            "card_external_media.json" => {
+                assert!(authoring.body.contains("src=\"https://"));
+            }
+            "card_external_script.json" => {
+                assert!(authoring.body.contains("<script src=\"https://"));
+            }
+            "card_too_many_scripts.json" => {
+                assert!(authoring.body.matches("<script").count() > CARD_BODY_SCRIPTS_MAX);
             }
             other => panic!("unclassified core-refused fixture: {other}"),
         }
