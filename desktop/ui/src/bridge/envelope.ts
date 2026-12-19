@@ -185,7 +185,10 @@ function validateDecodedEnvelope(envelope: BridgeEnvelope): boolean {
   switch (envelope.type) {
     case "ready": {
       if (!validateDocumentId(envelope.content.documentId)) return false;
-      return parseProtocolMajor(envelope.content.protocolVersion) !== null;
+      return (
+        parseProtocolMajor(envelope.content.protocolVersion) !== null &&
+        isProtocolCompatible(envelope.content.protocolVersion)
+      );
     }
     case "init": {
       const { content } = envelope;

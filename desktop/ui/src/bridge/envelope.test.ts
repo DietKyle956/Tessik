@@ -351,8 +351,10 @@ describe("parseBridgeEnvelope bounds", () => {
   test("ready protocolVersion format and compatibility", () => {
     expect(parseBridgeEnvelope(ready({ protocolVersion: "1.0.0" }))).not.toBeNull();
     expect(parseBridgeEnvelope(ready({ protocolVersion: "1.2.3" }))).not.toBeNull();
-    expect(parseBridgeEnvelope(ready({ protocolVersion: "2.0.0" }))).not.toBeNull();
+    expect(parseBridgeEnvelope(ready({ protocolVersion: "1.9.9" }))).not.toBeNull();
     expect(parseBridgeEnvelope(ready({ protocolVersion: "01.0.0" }))).not.toBeNull();
+    expect(parseBridgeEnvelope(ready({ protocolVersion: "2.0.0" }))).toBeNull();
+    expect(parseBridgeEnvelope(ready({ protocolVersion: "0.9.9" }))).toBeNull();
     expect(parseBridgeEnvelope(ready({ protocolVersion: "" }))).toBeNull();
     expect(parseBridgeEnvelope(ready({ protocolVersion: "1.0" }))).toBeNull();
     expect(parseBridgeEnvelope(ready({ protocolVersion: "1.0.0.0" }))).toBeNull();
