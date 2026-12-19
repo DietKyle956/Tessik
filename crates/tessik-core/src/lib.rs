@@ -8,6 +8,7 @@
 //! process concerns (ADR 0001, 0002, 0004, 0005, 0007, 0008, 0012).
 //!
 mod artifact;
+mod bridge_generated;
 mod card;
 pub mod egress;
 pub mod keychain;
@@ -17,6 +18,7 @@ pub use artifact::{
     Artifact, ArtifactLink, ArtifactValidationError, NewArtifact, new_artifact_id,
     validate_artifact, validate_artifact_link,
 };
+pub use bridge_generated::{FRAME_BRIDGE_SCRIPT, FRAME_BRIDGE_SHA256};
 pub use card::{
     CardAuthorScope, CardIds, CardValidationError, EmittedCard, NewCard, NewCardRevision,
     emit_card, emit_card_from_json, new_card_id, new_card_ids, new_card_revision_id,

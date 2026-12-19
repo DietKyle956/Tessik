@@ -28,6 +28,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use typeshare::{U53, typeshare};
 
+mod bridge;
+pub use bridge::*;
 mod card;
 pub use card::*;
 
