@@ -74,6 +74,27 @@ public struct BridgeReady: Codable {
 	}
 }
 
+/// Effect-free surface declared by the host document in `init`.
+public struct BridgeDeclaredSurface: Codable {
+	public let actionIds: [String]
+	public let questions: [String]
+	public let reads: [String]
+	public let expandParts: [String]
+	public let openerArtifacts: [String]
+	public let openerExternalLinks: [String]
+	public let openerDraftInsertion: Bool
+
+	public init(actionIds: [String], questions: [String], reads: [String], expandParts: [String], openerArtifacts: [String], openerExternalLinks: [String], openerDraftInsertion: Bool) {
+		self.actionIds = actionIds
+		self.questions = questions
+		self.reads = reads
+		self.expandParts = expandParts
+		self.openerArtifacts = openerArtifacts
+		self.openerExternalLinks = openerExternalLinks
+		self.openerDraftInsertion = openerDraftInsertion
+	}
+}
+
 /// Bridge theme shared by the host chrome and a Card frame.
 public enum BridgeTheme: String, Codable {
 	case dark
@@ -87,16 +108,18 @@ public struct BridgeInit: Codable {
 	public let textScale: UInt32?
 	public let answers: [BridgeControlValue]
 	public let draft: [BridgeControlValue]
-	public let actionIds: [String]
+	public let surface: BridgeDeclaredSurface
+	public let expandState: String?
 	public let held: Bool
 
-	public init(documentId: String, theme: BridgeTheme, textScale: UInt32?, answers: [BridgeControlValue], draft: [BridgeControlValue], actionIds: [String], held: Bool) {
+	public init(documentId: String, theme: BridgeTheme, textScale: UInt32?, answers: [BridgeControlValue], draft: [BridgeControlValue], surface: BridgeDeclaredSurface, expandState: String?, held: Bool) {
 		self.documentId = documentId
 		self.theme = theme
 		self.textScale = textScale
 		self.answers = answers
 		self.draft = draft
-		self.actionIds = actionIds
+		self.surface = surface
+		self.expandState = expandState
 		self.held = held
 	}
 }
@@ -147,6 +170,153 @@ public struct BridgePong: Codable {
 
 	public init(documentId: String) {
 		self.documentId = documentId
+	}
+}
+
+/// Host-to-child request for the current named control values.
+public struct BridgeCollect: Codable {
+	public let documentId: String
+	public let requestId: String
+
+	public init(documentId: String, requestId: String) {
+		self.documentId = documentId
+		self.requestId = requestId
+	}
+}
+
+/// Child-to-host response to [`BridgeCollect`] with named control values.
+public struct BridgeCollected: Codable {
+	public let documentId: String
+	public let requestId: String
+	public let values: [BridgeControlValue]
+
+	public init(documentId: String, requestId: String, values: [BridgeControlValue]) {
+		self.documentId = documentId
+		self.requestId = requestId
+		self.values = values
+	}
+}
+
+/// Child-to-host raise of one declared effect-free action.
+public struct BridgeActionRaise: Codable {
+	public let documentId: String
+	public let actionId: String
+	public let value: String
+
+	public init(documentId: String, actionId: String, value: String) {
+		self.documentId = documentId
+		self.actionId = actionId
+		self.value = value
+	}
+}
+
+/// Child-to-host one-shot request to read declared text or artifact content.
+public struct BridgeReadText: Codable {
+	public let documentId: String
+	public let requestId: String
+	public let targetId: String
+
+	public init(documentId: String, requestId: String, targetId: String) {
+		self.documentId = documentId
+		self.requestId = requestId
+		self.targetId = targetId
+	}
+}
+
+/// Host-to-child response to [`BridgeReadText`].
+public struct BridgeReadTextResult: Codable {
+	public let documentId: String
+	public let requestId: String
+	public let targetId: String
+	public let text: String
+
+	public init(documentId: String, requestId: String, targetId: String, text: String) {
+		self.documentId = documentId
+		self.requestId = requestId
+		self.targetId = targetId
+		self.text = text
+	}
+}
+
+/// Child-to-host request to expand one declared body part.
+public struct BridgeExpandRequest: Codable {
+	public let documentId: String
+	public let partId: String
+	public let state: String
+
+	public init(documentId: String, partId: String, state: String) {
+		self.documentId = documentId
+		self.partId = partId
+		self.state = state
+	}
+}
+
+/// Child-to-host page words for host-performed find matching.
+public struct BridgeFindPage: Codable {
+	public let documentId: String
+	public let pageIndex: UInt32
+	public let words: [String]
+
+	public init(documentId: String, pageIndex: UInt32, words: [String]) {
+		self.documentId = documentId
+		self.pageIndex = pageIndex
+		self.words = words
+	}
+}
+
+/// Host-to-child find mark offsets and count.
+public struct BridgeFindMarks: Codable {
+	public let documentId: String
+	public let pageIndex: UInt32
+	public let marks: [UInt32]
+	public let count: UInt32
+
+	public init(documentId: String, pageIndex: UInt32, marks: [UInt32], count: UInt32) {
+		self.documentId = documentId
+		self.pageIndex = pageIndex
+		self.marks = marks
+		self.count = count
+	}
+}
+
+/// Host-to-child trusted native key press offered to the focused frame.
+public struct BridgeKeyOffer: Codable {
+	public let documentId: String
+	public let key: String
+	public let code: String
+	public let ctrlKey: Bool
+	public let altKey: Bool
+	public let shiftKey: Bool
+	public let metaKey: Bool
+
+	public init(documentId: String, key: String, code: String, ctrlKey: Bool, altKey: Bool, shiftKey: Bool, metaKey: Bool) {
+		self.documentId = documentId
+		self.key = key
+		self.code = code
+		self.ctrlKey = ctrlKey
+		self.altKey = altKey
+		self.shiftKey = shiftKey
+		self.metaKey = metaKey
+	}
+}
+
+/// Host-handled opener requested by a Card frame.
+public enum BridgeOpenerKind: String, Codable {
+	case artifactViewer = "artifact_viewer"
+	case draftInsertion = "draft_insertion"
+	case externalLink = "external_link"
+}
+
+/// Child-to-host request for a host-handled artifact, draft, or link opener.
+public struct BridgeOpenerRequest: Codable {
+	public let documentId: String
+	public let kind: BridgeOpenerKind
+	public let value: String
+
+	public init(documentId: String, kind: BridgeOpenerKind, value: String) {
+		self.documentId = documentId
+		self.kind = kind
+		self.value = value
 	}
 }
 
@@ -1299,6 +1469,16 @@ public enum BridgeEnvelope: Codable {
 	case activate(BridgeActivate)
 	case ping(BridgePing)
 	case pong(BridgePong)
+	case collect(BridgeCollect)
+	case collected(BridgeCollected)
+	case action(BridgeActionRaise)
+	case readText(BridgeReadText)
+	case readTextResult(BridgeReadTextResult)
+	case expandRequest(BridgeExpandRequest)
+	case findPage(BridgeFindPage)
+	case findMarks(BridgeFindMarks)
+	case keyOffer(BridgeKeyOffer)
+	case openerRequest(BridgeOpenerRequest)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case ready,
@@ -1307,7 +1487,17 @@ public enum BridgeEnvelope: Codable {
 			resize,
 			activate,
 			ping,
-			pong
+			pong,
+			collect,
+			collected,
+			action,
+			readText = "read_text",
+			readTextResult = "read_text_result",
+			expandRequest = "expand_request",
+			findPage = "find_page",
+			findMarks = "find_marks",
+			keyOffer = "key_offer",
+			openerRequest = "opener_request"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -1353,6 +1543,56 @@ public enum BridgeEnvelope: Codable {
 					self = .pong(content)
 					return
 				}
+			case .collect:
+				if let content = try? container.decode(BridgeCollect.self, forKey: .content) {
+					self = .collect(content)
+					return
+				}
+			case .collected:
+				if let content = try? container.decode(BridgeCollected.self, forKey: .content) {
+					self = .collected(content)
+					return
+				}
+			case .action:
+				if let content = try? container.decode(BridgeActionRaise.self, forKey: .content) {
+					self = .action(content)
+					return
+				}
+			case .readText:
+				if let content = try? container.decode(BridgeReadText.self, forKey: .content) {
+					self = .readText(content)
+					return
+				}
+			case .readTextResult:
+				if let content = try? container.decode(BridgeReadTextResult.self, forKey: .content) {
+					self = .readTextResult(content)
+					return
+				}
+			case .expandRequest:
+				if let content = try? container.decode(BridgeExpandRequest.self, forKey: .content) {
+					self = .expandRequest(content)
+					return
+				}
+			case .findPage:
+				if let content = try? container.decode(BridgeFindPage.self, forKey: .content) {
+					self = .findPage(content)
+					return
+				}
+			case .findMarks:
+				if let content = try? container.decode(BridgeFindMarks.self, forKey: .content) {
+					self = .findMarks(content)
+					return
+				}
+			case .keyOffer:
+				if let content = try? container.decode(BridgeKeyOffer.self, forKey: .content) {
+					self = .keyOffer(content)
+					return
+				}
+			case .openerRequest:
+				if let content = try? container.decode(BridgeOpenerRequest.self, forKey: .content) {
+					self = .openerRequest(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(BridgeEnvelope.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for BridgeEnvelope"))
@@ -1381,6 +1621,36 @@ public enum BridgeEnvelope: Codable {
 			try container.encode(content, forKey: .content)
 		case .pong(let content):
 			try container.encode(CodingKeys.pong, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .collect(let content):
+			try container.encode(CodingKeys.collect, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .collected(let content):
+			try container.encode(CodingKeys.collected, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .action(let content):
+			try container.encode(CodingKeys.action, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .readText(let content):
+			try container.encode(CodingKeys.readText, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .readTextResult(let content):
+			try container.encode(CodingKeys.readTextResult, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .expandRequest(let content):
+			try container.encode(CodingKeys.expandRequest, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .findPage(let content):
+			try container.encode(CodingKeys.findPage, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .findMarks(let content):
+			try container.encode(CodingKeys.findMarks, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .keyOffer(let content):
+			try container.encode(CodingKeys.keyOffer, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .openerRequest(let content):
+			try container.encode(CodingKeys.openerRequest, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -1461,6 +1731,22 @@ public func encodeActorKind(_ value: ActorKind) throws -> Data {
 }
 
 public func encodeActorKindJSON(_ value: ActorKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeOpenerKind(_ data: Data) throws -> BridgeOpenerKind {
+	try ContractWire.decode(BridgeOpenerKind.self, from: data)
+}
+
+public func decodeBridgeOpenerKind(_ json: String) throws -> BridgeOpenerKind {
+	try ContractWire.decode(BridgeOpenerKind.self, from: json)
+}
+
+public func encodeBridgeOpenerKind(_ value: BridgeOpenerKind) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeOpenerKindJSON(_ value: BridgeOpenerKind) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -1656,6 +1942,22 @@ public func encodeAnswerCardJSON(_ value: AnswerCard) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeBridgeActionRaise(_ data: Data) throws -> BridgeActionRaise {
+	try ContractWire.decode(BridgeActionRaise.self, from: data)
+}
+
+public func decodeBridgeActionRaise(_ json: String) throws -> BridgeActionRaise {
+	try ContractWire.decode(BridgeActionRaise.self, from: json)
+}
+
+public func encodeBridgeActionRaise(_ value: BridgeActionRaise) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeActionRaiseJSON(_ value: BridgeActionRaise) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeBridgeActivate(_ data: Data) throws -> BridgeActivate {
 	try ContractWire.decode(BridgeActivate.self, from: data)
 }
@@ -1669,6 +1971,38 @@ public func encodeBridgeActivate(_ value: BridgeActivate) throws -> Data {
 }
 
 public func encodeBridgeActivateJSON(_ value: BridgeActivate) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeCollect(_ data: Data) throws -> BridgeCollect {
+	try ContractWire.decode(BridgeCollect.self, from: data)
+}
+
+public func decodeBridgeCollect(_ json: String) throws -> BridgeCollect {
+	try ContractWire.decode(BridgeCollect.self, from: json)
+}
+
+public func encodeBridgeCollect(_ value: BridgeCollect) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeCollectJSON(_ value: BridgeCollect) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeCollected(_ data: Data) throws -> BridgeCollected {
+	try ContractWire.decode(BridgeCollected.self, from: data)
+}
+
+public func decodeBridgeCollected(_ json: String) throws -> BridgeCollected {
+	try ContractWire.decode(BridgeCollected.self, from: json)
+}
+
+public func encodeBridgeCollected(_ value: BridgeCollected) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeCollectedJSON(_ value: BridgeCollected) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -1688,6 +2022,70 @@ public func encodeBridgeControlValueJSON(_ value: BridgeControlValue) throws -> 
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeBridgeDeclaredSurface(_ data: Data) throws -> BridgeDeclaredSurface {
+	try ContractWire.decode(BridgeDeclaredSurface.self, from: data)
+}
+
+public func decodeBridgeDeclaredSurface(_ json: String) throws -> BridgeDeclaredSurface {
+	try ContractWire.decode(BridgeDeclaredSurface.self, from: json)
+}
+
+public func encodeBridgeDeclaredSurface(_ value: BridgeDeclaredSurface) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeDeclaredSurfaceJSON(_ value: BridgeDeclaredSurface) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeExpandRequest(_ data: Data) throws -> BridgeExpandRequest {
+	try ContractWire.decode(BridgeExpandRequest.self, from: data)
+}
+
+public func decodeBridgeExpandRequest(_ json: String) throws -> BridgeExpandRequest {
+	try ContractWire.decode(BridgeExpandRequest.self, from: json)
+}
+
+public func encodeBridgeExpandRequest(_ value: BridgeExpandRequest) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeExpandRequestJSON(_ value: BridgeExpandRequest) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeFindMarks(_ data: Data) throws -> BridgeFindMarks {
+	try ContractWire.decode(BridgeFindMarks.self, from: data)
+}
+
+public func decodeBridgeFindMarks(_ json: String) throws -> BridgeFindMarks {
+	try ContractWire.decode(BridgeFindMarks.self, from: json)
+}
+
+public func encodeBridgeFindMarks(_ value: BridgeFindMarks) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeFindMarksJSON(_ value: BridgeFindMarks) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeFindPage(_ data: Data) throws -> BridgeFindPage {
+	try ContractWire.decode(BridgeFindPage.self, from: data)
+}
+
+public func decodeBridgeFindPage(_ json: String) throws -> BridgeFindPage {
+	try ContractWire.decode(BridgeFindPage.self, from: json)
+}
+
+public func encodeBridgeFindPage(_ value: BridgeFindPage) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeFindPageJSON(_ value: BridgeFindPage) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeBridgeInit(_ data: Data) throws -> BridgeInit {
 	try ContractWire.decode(BridgeInit.self, from: data)
 }
@@ -1701,6 +2099,38 @@ public func encodeBridgeInit(_ value: BridgeInit) throws -> Data {
 }
 
 public func encodeBridgeInitJSON(_ value: BridgeInit) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeKeyOffer(_ data: Data) throws -> BridgeKeyOffer {
+	try ContractWire.decode(BridgeKeyOffer.self, from: data)
+}
+
+public func decodeBridgeKeyOffer(_ json: String) throws -> BridgeKeyOffer {
+	try ContractWire.decode(BridgeKeyOffer.self, from: json)
+}
+
+public func encodeBridgeKeyOffer(_ value: BridgeKeyOffer) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeKeyOfferJSON(_ value: BridgeKeyOffer) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeOpenerRequest(_ data: Data) throws -> BridgeOpenerRequest {
+	try ContractWire.decode(BridgeOpenerRequest.self, from: data)
+}
+
+public func decodeBridgeOpenerRequest(_ json: String) throws -> BridgeOpenerRequest {
+	try ContractWire.decode(BridgeOpenerRequest.self, from: json)
+}
+
+public func encodeBridgeOpenerRequest(_ value: BridgeOpenerRequest) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeOpenerRequestJSON(_ value: BridgeOpenerRequest) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -1733,6 +2163,38 @@ public func encodeBridgePong(_ value: BridgePong) throws -> Data {
 }
 
 public func encodeBridgePongJSON(_ value: BridgePong) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeReadText(_ data: Data) throws -> BridgeReadText {
+	try ContractWire.decode(BridgeReadText.self, from: data)
+}
+
+public func decodeBridgeReadText(_ json: String) throws -> BridgeReadText {
+	try ContractWire.decode(BridgeReadText.self, from: json)
+}
+
+public func encodeBridgeReadText(_ value: BridgeReadText) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeReadTextJSON(_ value: BridgeReadText) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeBridgeReadTextResult(_ data: Data) throws -> BridgeReadTextResult {
+	try ContractWire.decode(BridgeReadTextResult.self, from: data)
+}
+
+public func decodeBridgeReadTextResult(_ json: String) throws -> BridgeReadTextResult {
+	try ContractWire.decode(BridgeReadTextResult.self, from: json)
+}
+
+public func encodeBridgeReadTextResult(_ value: BridgeReadTextResult) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeBridgeReadTextResultJSON(_ value: BridgeReadTextResult) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 

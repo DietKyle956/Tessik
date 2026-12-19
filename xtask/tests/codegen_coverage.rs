@@ -331,6 +331,8 @@ const MINIMAL_BRIDGE_SOURCE: &str = "(()=>{globalThis.__tessikBridgeFixture=true
 
 const FIXTURE_CARD_CONSTANTS_RS: &str = "\
 pub const CARD_BRIDGE_VALUE_MAX_BYTES: usize = 4_096;\n\
+pub const CARD_EXPAND_STATE_MAX_BYTES: usize = 4_096;\n\
+pub const CARD_PENDING_READS_MAX: usize = 16;\n\
 pub const CARD_ACTIONS_MAX: usize = 4;\n\
 pub const CARD_QUESTIONS_MAX: usize = 64;\n";
 
@@ -339,6 +341,19 @@ pub const BRIDGE_PROTOCOL_VERSION: &str = \"1.0.0\";\n\
 pub const BRIDGE_DOCUMENT_ID_MAX_BYTES: usize = 128;\n\
 pub const BRIDGE_CONTROL_NAME_MAX_BYTES: usize = 128;\n\
 pub const BRIDGE_ACTION_ID_MAX_BYTES: usize = 128;\n\
+pub const BRIDGE_REQUEST_ID_MAX_BYTES: usize = 128;\n\
+pub const BRIDGE_COLLECT_TIMEOUT_MS: u64 = 2_000;\n\
+pub const BRIDGE_MAX_DECLARED_READS: usize = 64;\n\
+pub const BRIDGE_MAX_EXPAND_PARTS: usize = 64;\n\
+pub const BRIDGE_MAX_OPENER_ARTIFACTS: usize = 64;\n\
+pub const BRIDGE_MAX_OPENER_LINKS: usize = 64;\n\
+pub const BRIDGE_FIND_WORDS_MAX: usize = 256;\n\
+pub const BRIDGE_FIND_WORD_MAX_BYTES: usize = 128;\n\
+pub const BRIDGE_FIND_MARKS_MAX: usize = 256;\n\
+pub const BRIDGE_FIND_PAGE_INDEX_MAX: u32 = 10_000;\n\
+pub const BRIDGE_FIND_OFFSET_MAX: u32 = 1_000_000;\n\
+pub const BRIDGE_FIND_COUNT_MAX: u32 = 10_000;\n\
+pub const BRIDGE_KEY_MAX_BYTES: usize = 64;\n\
 pub const BRIDGE_DRAFT_MAX_CHARS: usize = 500;\n\
 pub const BRIDGE_MAX_ANSWERS: usize = 64;\n\
 pub const BRIDGE_MAX_DRAFT_ENTRIES: usize = 64;\n\
@@ -1366,6 +1381,22 @@ fn real_bridge_source_generates_deterministic_pins() {
     assert!(constants.contains("export const BRIDGE_PROTOCOL_VERSION: string = \"1.0.0\";"));
     assert!(constants.contains("export const BRIDGE_VALUE_MAX_BYTES: number = 4096;"));
     assert!(constants.contains("export const BRIDGE_MAX_ACTION_IDS: number = 4;"));
+    assert!(constants.contains("export const BRIDGE_REQUEST_ID_MAX_BYTES: number = 128;"));
+    assert!(constants.contains("export const BRIDGE_COLLECT_TIMEOUT_MS: number = 2000;"));
+    assert!(constants.contains("export const BRIDGE_QUESTIONS_MAX: number = 64;"));
+    assert!(constants.contains("export const BRIDGE_PENDING_READS_MAX: number = 16;"));
+    assert!(constants.contains("export const BRIDGE_EXPAND_STATE_MAX_BYTES: number = 4096;"));
+    assert!(constants.contains("export const BRIDGE_MAX_DECLARED_READS: number = 64;"));
+    assert!(constants.contains("export const BRIDGE_MAX_EXPAND_PARTS: number = 64;"));
+    assert!(constants.contains("export const BRIDGE_MAX_OPENER_ARTIFACTS: number = 64;"));
+    assert!(constants.contains("export const BRIDGE_MAX_OPENER_LINKS: number = 64;"));
+    assert!(constants.contains("export const BRIDGE_FIND_WORDS_MAX: number = 256;"));
+    assert!(constants.contains("export const BRIDGE_FIND_WORD_MAX_BYTES: number = 128;"));
+    assert!(constants.contains("export const BRIDGE_FIND_MARKS_MAX: number = 256;"));
+    assert!(constants.contains("export const BRIDGE_FIND_PAGE_INDEX_MAX: number = 10000;"));
+    assert!(constants.contains("export const BRIDGE_FIND_OFFSET_MAX: number = 1000000;"));
+    assert!(constants.contains("export const BRIDGE_FIND_COUNT_MAX: number = 10000;"));
+    assert!(constants.contains("export const BRIDGE_KEY_MAX_BYTES: number = 64;"));
 
     let second = run_xtask(repo.path(), &["gen"]);
     assert!(

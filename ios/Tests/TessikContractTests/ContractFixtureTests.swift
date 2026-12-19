@@ -1312,7 +1312,14 @@ final class ContractFixtureTests: XCTestCase {
             XCTAssertEqual(content.draft.count, 1)
             XCTAssertEqual(content.draft[0].name, "q2")
             XCTAssertEqual(content.draft[0].value, "draft")
-            XCTAssertEqual(content.actionIds, ["approve"])
+            XCTAssertEqual(content.surface.actionIds, ["approve"])
+            XCTAssertEqual(content.surface.questions, ["q1", "q2"])
+            XCTAssertEqual(content.surface.reads, ["read-1"])
+            XCTAssertEqual(content.surface.expandParts, ["part-1"])
+            XCTAssertEqual(content.surface.openerArtifacts, ["artifact-1"])
+            XCTAssertEqual(content.surface.openerExternalLinks, ["https://example.com/docs"])
+            XCTAssertTrue(content.surface.openerDraftInsertion)
+            XCTAssertEqual(content.expandState, "part-1")
             XCTAssertTrue(content.held)
         default:
             XCTFail("expected init bridge envelope")
@@ -1391,6 +1398,184 @@ final class ContractFixtureTests: XCTestCase {
         }
 
         assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeCollectFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_collect.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .collect(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.requestId, "req-1")
+        default:
+            XCTFail("expected collect bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeCollectedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_collected.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .collected(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.requestId, "req-1")
+            XCTAssertEqual(content.values.count, 2)
+            XCTAssertEqual(content.values[0].name, "q1")
+            XCTAssertEqual(content.values[0].value, "Yes")
+            XCTAssertEqual(content.values[1].name, "q2")
+            XCTAssertEqual(content.values[1].value, "draft")
+        default:
+            XCTFail("expected collected bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeActionFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_action.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .action(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.actionId, "approve")
+            XCTAssertEqual(content.value, "confirm")
+        default:
+            XCTFail("expected action bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeReadTextFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_read_text.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .readText(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.requestId, "req-2")
+            XCTAssertEqual(content.targetId, "read-1")
+        default:
+            XCTFail("expected read_text bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeReadTextResultFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_read_text_result.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .readTextResult(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.requestId, "req-2")
+            XCTAssertEqual(content.targetId, "read-1")
+            XCTAssertEqual(content.text, "Read text")
+        default:
+            XCTFail("expected read_text_result bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeExpandRequestFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_expand_request.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .expandRequest(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.partId, "part-1")
+            XCTAssertEqual(content.state, "expanded")
+        default:
+            XCTFail("expected expand_request bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeFindPageFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_find_page.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .findPage(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.pageIndex, 1)
+            XCTAssertEqual(content.words, ["alpha", "beta"])
+        default:
+            XCTFail("expected find_page bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeFindMarksFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_find_marks.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .findMarks(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.pageIndex, 1)
+            XCTAssertEqual(content.marks, [10, 240])
+            XCTAssertEqual(content.count, 2)
+        default:
+            XCTFail("expected find_marks bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeKeyOfferFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_key_offer.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .keyOffer(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.key, "k")
+            XCTAssertEqual(content.code, "KeyK")
+            XCTAssertTrue(content.ctrlKey)
+            XCTAssertFalse(content.altKey)
+            XCTAssertTrue(content.shiftKey)
+            XCTAssertFalse(content.metaKey)
+        default:
+            XCTFail("expected key_offer bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeOpenerRequestFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("bridge_opener_request.json")
+        let envelope = try decodeBridgeEnvelope(fixtureText)
+
+        switch envelope {
+        case .openerRequest(let content):
+            XCTAssertEqual(content.documentId, Self.bridgeDocumentId)
+            XCTAssertEqual(content.kind, .artifactViewer)
+            XCTAssertEqual(content.value, "artifact-1")
+        default:
+            XCTFail("expected opener_request bridge envelope")
+        }
+
+        assertFixtureBytes(try encodeBridgeEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testBridgeOpenerKindRawValues() {
+        for rawValue in ["artifact_viewer", "draft_insertion", "external_link"] {
+            let kind = BridgeOpenerKind(rawValue: rawValue)
+            XCTAssertNotNil(kind, "missing BridgeOpenerKind raw value: \(rawValue)")
+            XCTAssertEqual(kind?.rawValue, rawValue)
+        }
+        XCTAssertNil(BridgeOpenerKind(rawValue: "future_opener"))
     }
 
     func testBridgeThemeRawValues() {
@@ -1472,6 +1657,44 @@ final class ContractFixtureTests: XCTestCase {
             entry["futureDraftField"] = true
             draft[0] = entry
             content["draft"] = draft
+            var surface = try XCTUnwrap(content["surface"] as? [String: Any])
+            surface["futureSurfaceField"] = "ignored"
+            content["surface"] = surface
+            root["content"] = content
+        }
+
+        let fixtures = [
+            "bridge_collect.json",
+            "bridge_collected.json",
+            "bridge_action.json",
+            "bridge_read_text.json",
+            "bridge_read_text_result.json",
+            "bridge_expand_request.json",
+            "bridge_find_page.json",
+            "bridge_find_marks.json",
+            "bridge_key_offer.json",
+            "bridge_opener_request.json",
+        ]
+        for fixture in fixtures {
+            try assertUnknownFieldsIgnored(
+                fixture: fixture,
+                decode: { try decodeBridgeEnvelope($0) },
+                encode: { try encodeBridgeEnvelopeJSON($0) },
+                mutate: basicMutate
+            )
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "bridge_collected.json",
+            decode: { try decodeBridgeEnvelope($0) },
+            encode: { try encodeBridgeEnvelopeJSON($0) }
+        ) { root in
+            var content = try XCTUnwrap(root["content"] as? [String: Any])
+            var values = try XCTUnwrap(content["values"] as? [[String: Any]])
+            var value = try XCTUnwrap(values.first)
+            value["futureControlValueField"] = true
+            values[0] = value
+            content["values"] = values
             root["content"] = content
         }
     }

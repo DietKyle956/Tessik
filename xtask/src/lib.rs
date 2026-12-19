@@ -528,6 +528,102 @@ const BRIDGE_CONSTANT_SPECS: &[BridgeConstantSpec] = &[
         rust_name: "BRIDGE_WATCHDOG_MAX_MISSED",
         kind: ConstKind::Integer,
     },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_REQUEST_ID_MAX_BYTES",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_REQUEST_ID_MAX_BYTES",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_COLLECT_TIMEOUT_MS",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_COLLECT_TIMEOUT_MS",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_QUESTIONS_MAX",
+        module: ContractModule::Card,
+        rust_name: "CARD_QUESTIONS_MAX",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_PENDING_READS_MAX",
+        module: ContractModule::Card,
+        rust_name: "CARD_PENDING_READS_MAX",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_EXPAND_STATE_MAX_BYTES",
+        module: ContractModule::Card,
+        rust_name: "CARD_EXPAND_STATE_MAX_BYTES",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_MAX_DECLARED_READS",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_MAX_DECLARED_READS",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_MAX_EXPAND_PARTS",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_MAX_EXPAND_PARTS",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_MAX_OPENER_ARTIFACTS",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_MAX_OPENER_ARTIFACTS",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_MAX_OPENER_LINKS",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_MAX_OPENER_LINKS",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_FIND_WORDS_MAX",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_FIND_WORDS_MAX",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_FIND_WORD_MAX_BYTES",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_FIND_WORD_MAX_BYTES",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_FIND_MARKS_MAX",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_FIND_MARKS_MAX",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_FIND_PAGE_INDEX_MAX",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_FIND_PAGE_INDEX_MAX",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_FIND_OFFSET_MAX",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_FIND_OFFSET_MAX",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_FIND_COUNT_MAX",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_FIND_COUNT_MAX",
+        kind: ConstKind::Integer,
+    },
+    BridgeConstantSpec {
+        ts_name: "BRIDGE_KEY_MAX_BYTES",
+        module: ContractModule::Bridge,
+        rust_name: "BRIDGE_KEY_MAX_BYTES",
+        kind: ConstKind::Integer,
+    },
 ];
 
 fn bridge_constant_error(path: &Path, message: impl Into<String>) -> Error {

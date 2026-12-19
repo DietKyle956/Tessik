@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { attachChildBridge } from "./child";
+import { BridgeOpenerKind } from "./envelope";
 import {
   FakeAnimation,
   FakeChildWindow,
@@ -45,6 +46,19 @@ function hostMessage(win: FakeChildWindow, message: unknown, source?: unknown): 
   win.dispatchMessage(message, source === undefined ? win.parent : source);
 }
 
+function surface(overrides: Record<string, unknown> = {}) {
+  return {
+    actionIds: ["approve"],
+    questions: [],
+    reads: [],
+    expandParts: [],
+    openerArtifacts: [],
+    openerExternalLinks: [],
+    openerDraftInsertion: false,
+    ...overrides,
+  };
+}
+
 function initEnvelope(overrides: Record<string, unknown> = {}) {
   return {
     type: "init",
@@ -53,11 +67,22 @@ function initEnvelope(overrides: Record<string, unknown> = {}) {
       theme: "dark",
       answers: [],
       draft: [],
-      actionIds: ["approve"],
+      surface: surface(),
       held: true,
       ...overrides,
     },
   };
+}
+
+function makeControl(
+  tagName: string,
+  name?: string,
+  type?: string,
+): FakeElement {
+  const control = new FakeElement(tagName);
+  if (name !== undefined) control.setAttribute("name", name);
+  if (type !== undefined) control.setAttribute("type", type);
+  return control;
 }
 
 describe("resolve document id and ready", () => {
@@ -123,7 +148,20 @@ describe("resolve document id and ready", () => {
     if (globalObject === undefined) throw new Error("missing global");
     expect(Object.isFrozen(globalObject)).toBe(true);
     expect(Object.keys(globalObject).sort()).toEqual(
-      ["documentId", "onActivate", "onTheme", "protocolVersion", "requestResize"],
+      [
+        "documentId",
+        "onActivate",
+        "onFindMarks",
+        "onKeyOffer",
+        "onTheme",
+        "protocolVersion",
+        "raiseAction",
+        "reportFindPage",
+        "requestExpand",
+        "requestOpener",
+        "requestReadText",
+        "requestResize",
+      ],
     );
     const record = globalObject as Record<string, unknown>;
     expect(record["documentId"]).toBe("doc-1");
@@ -217,6 +255,9 @@ describe("child init handling", () => {
         theme: "light",
         textScale: 125,
         held: true,
+        surface: surface({
+          questions: ["q1", "c1", "c2", "c3", "c4", "r1", "t1", "s1"],
+        }),
         answers: [
           { name: "q1", value: "answer" },
           { name: "c1", value: "true" },
@@ -225,7 +266,6 @@ describe("child init handling", () => {
           { name: "c4", value: "" },
           { name: "r1", value: "no" },
           { name: "t1", value: "from-answer" },
-          { name: "undeclared", value: "x" },
         ],
         draft: [
           { name: "t1", value: "from-draft" },
@@ -284,6 +324,889 @@ describe("child init handling", () => {
       content: { documentId: "doc-1", height: 100000 },
     });
     handle.dispose();
+  });
+});
+
+describe("child declared surface and collect", () => {
+  test("reapplies answers and draft by name across revisions and drops absent names", () => {
+    const { doc, win, parent } = makeEnv();
+    const q1 = makeControl("input", "q1");
+    const q2 = makeControl("input", "q2");
+    doc.controls.push(q1, q2);
+    const handle = attachChildBridge({ window: win, document: doc });
+    parent.clear();
+
+    hostMessage(
+      win,
+      initEnvelope({
+        surface: surface({ questions: ["q1", "q2"] }),
+        answers: [{ name: "q1", value: "first-answer" }],
+        draft: [{ name: "q2", value: "first-draft" }],
+        expandState: "part-1",
+      }),
+    );
+    expect(q1.value).toBe("first-answer");
+    expect(q2.value).toBe("first-draft");
+
+    const nextQ1 = makeControl("input", "q1");
+    const nextQ3 = makeControl("input", "q3");
+    doc.controls = [nextQ1, nextQ3];
+    hostMessage(
+      win,
+      initEnvelope({
+        surface: surface({ questions: ["q1", "q3"] }),
+        answers: [{ name: "q1", value: "second-answer" }],
+        draft: [{ name: "q3", value: "second-draft" }],
+      }),
+    );
+    expect(nextQ1.value).toBe("second-answer");
+    expect(nextQ3.value).toBe("second-draft");
+    expect(q2.value).toBe("first-draft");
+
+    parent.clear();
+    hostMessage(win, {
+      type: "collect",
+      content: { documentId: "doc-1", requestId: "req-revision" },
+    });
+    expect(lastMessage(parent)).toEqual({
+      type: "collected",
+      content: {
+        documentId: "doc-1",
+        requestId: "req-revision",
+        values: [
+          { name: "q1", value: "second-answer" },
+          { name: "q3", value: "second-draft" },
+        ],
+      },
+    });
+    handle.dispose();
+  });
+
+  test("collect reads fresh declared control values and excludes unnamed or undeclared controls", () => {
+    const { doc, win, parent } = makeEnv();
+    const q1 = makeControl("input", "q1");
+    const checkbox = makeControl("input", "c1", "checkbox");
+    checkbox.checked = false;
+    const radioYes = makeControl("input", "r1", "radio");
+    radioYes.setAttribute("value", "yes");
+    radioYes.value = "yes";
+    const radioNo = makeControl("input", "r1", "radio");
+    radioNo.setAttribute("value", "no");
+    radioNo.value = "no";
+    radioNo.checked = true;
+    const textarea = makeControl("textarea", "t1");
+    textarea.value = "old-body";
+    const select = makeControl("select", "s1");
+    select.value = "opt1";
+    const unnamed = makeControl("input");
+    unnamed.value = "stage-only-unnamed";
+    const undeclared = makeControl("input", "other");
+    undeclared.value = "stage-only-undeclared";
+    doc.controls.push(
+      q1,
+      checkbox,
+      radioYes,
+      radioNo,
+      textarea,
+      select,
+      unnamed,
+      undeclared,
+    );
+    const handle = attachChildBridge({ window: win, document: doc });
+    parent.clear();
+    hostMessage(
+      win,
+      initEnvelope({
+        surface: surface({
+          questions: ["q1", "c1", "r1", "t1", "s1", "missing"],
+        }),
+      }),
+    );
+    parent.clear();
+
+    q1.value = "fresh";
+    checkbox.checked = false;
+    radioNo.checked = false;
+    radioYes.checked = true;
+    textarea.value = "new-body";
+    select.value = "opt2";
+    unnamed.value = "changed-stage-unnamed";
+    undeclared.value = "changed-stage-undeclared";
+    hostMessage(win, {
+      type: "collect",
+      content: { documentId: "doc-1", requestId: "req-1" },
+    });
+
+    expect(parent.messages.length).toBe(1);
+    expect(parent.messages[0].message).toEqual({
+      type: "collected",
+      content: {
+        documentId: "doc-1",
+        requestId: "req-1",
+        values: [
+          { name: "q1", value: "fresh" },
+          { name: "c1", value: "false" },
+          { name: "r1", value: "yes" },
+          { name: "t1", value: "new-body" },
+          { name: "s1", value: "opt2" },
+        ],
+      },
+    });
+
+    q1.value = "second";
+    checkbox.checked = true;
+    radioYes.checked = false;
+    radioNo.checked = true;
+    textarea.value = "second-body";
+    select.value = "opt3";
+    hostMessage(win, {
+      type: "collect",
+      content: { documentId: "doc-1", requestId: "req-2" },
+    });
+    expect(parent.messages.length).toBe(2);
+    expect(lastMessage(parent)).toEqual({
+      type: "collected",
+      content: {
+        documentId: "doc-1",
+        requestId: "req-2",
+        values: [
+          { name: "q1", value: "second" },
+          { name: "c1", value: "true" },
+          { name: "r1", value: "no" },
+          { name: "t1", value: "second-body" },
+          { name: "s1", value: "opt3" },
+        ],
+      },
+    });
+    handle.dispose();
+  });
+
+  test("init and collect never read frame storage", () => {
+    const { doc, win, parent } = makeEnv();
+    const touched: number[] = [];
+    const trap = (target: object, property: string): void => {
+      Object.defineProperty(target, property, {
+        configurable: true,
+        get() {
+          touched.push(1);
+          throw new Error(`frame storage ${property} accessed`);
+        },
+      });
+    };
+    trap(win, "localStorage");
+    trap(win, "sessionStorage");
+    trap(doc, "localStorage");
+    trap(doc, "sessionStorage");
+    const control = makeControl("input", "q1");
+    control.value = "typed";
+    doc.controls.push(control);
+    const handle = attachChildBridge({ window: win, document: doc });
+    parent.clear();
+    hostMessage(
+      win,
+      initEnvelope({
+        surface: surface({ questions: ["q1"] }),
+        answers: [{ name: "q1", value: "initial" }],
+      }),
+    );
+    expect(control.value).toBe("initial");
+    control.value = "updated";
+    hostMessage(win, {
+      type: "collect",
+      content: { documentId: "doc-1", requestId: "req-storage" },
+    });
+    expect(lastMessage(parent)).toEqual({
+      type: "collected",
+      content: {
+        documentId: "doc-1",
+        requestId: "req-storage",
+        values: [{ name: "q1", value: "updated" }],
+      },
+    });
+    expect(touched).toEqual([]);
+    handle.dispose();
+  });
+});
+
+describe("child declared actions and expand requests", () => {
+  test("raiseAction requires a declared action and bounded value", () => {
+    const { doc, win, parent } = makeEnv();
+    const handle = attachChildBridge({ window: win, document: doc });
+    parent.clear();
+    const globalRecord = win.tessikBridge as {
+      raiseAction(actionId: string, value: string): boolean;
+    };
+
+    expect(globalRecord.raiseAction("approve", "confirm")).toBe(false);
+    expect(parent.messages.length).toBe(0);
+
+    hostMessage(
+      win,
+      initEnvelope({
+        surface: surface({ actionIds: ["approve", "decline"] }),
+      }),
+    );
+    parent.clear();
+
+    expect(globalRecord.raiseAction("approve", "confirm")).toBe(true);
+    expect(parent.messages.length).toBe(1);
+    expect(parent.messages[0].message).toEqual({
+      type: "action",
+      content: {
+        documentId: "doc-1",
+        actionId: "approve",
+        value: "confirm",
+      },
+    });
+    expect(parent.messages[0].targetOrigin).toBe("*");
+
+    expect(globalRecord.raiseAction("effectful", "confirm")).toBe(false);
+    expect(
+      globalRecord.raiseAction("approve", "x".repeat(4097)),
+    ).toBe(false);
+    expect(
+      globalRecord.raiseAction("approve", "é".repeat(2049)),
+    ).toBe(false);
+    expect(
+      globalRecord.raiseAction(123 as unknown as string, "confirm"),
+    ).toBe(false);
+    expect(globalRecord.raiseAction("", "confirm")).toBe(false);
+    expect(parent.messages.length).toBe(1);
+
+    expect(globalRecord.raiseAction("decline", "")).toBe(true);
+    expect(
+      globalRecord.raiseAction("approve", "x".repeat(4096)),
+    ).toBe(true);
+    expect(
+      globalRecord.raiseAction("approve", "é".repeat(2048)),
+    ).toBe(true);
+    expect(parent.messages.length).toBe(4);
+
+    handle.dispose();
+    expect(globalRecord.raiseAction("approve", "after-dispose")).toBe(false);
+    expect(parent.messages.length).toBe(4);
+  });
+
+  test("requestExpand requires a declared part and bounded state", () => {
+    const { doc, win, parent } = makeEnv();
+    const handle = attachChildBridge({ window: win, document: doc });
+    parent.clear();
+    const globalRecord = win.tessikBridge as {
+      requestExpand(partId: string, state: string): boolean;
+    };
+
+    expect(globalRecord.requestExpand("part-1", "expanded")).toBe(false);
+    expect(parent.messages.length).toBe(0);
+
+    hostMessage(
+      win,
+      initEnvelope({
+        surface: surface({ expandParts: ["part-1"] }),
+      }),
+    );
+    parent.clear();
+
+    expect(globalRecord.requestExpand("part-1", "expanded")).toBe(true);
+    expect(parent.messages.length).toBe(1);
+    expect(parent.messages[0].message).toEqual({
+      type: "expand_request",
+      content: {
+        documentId: "doc-1",
+        partId: "part-1",
+        state: "expanded",
+      },
+    });
+    expect(parent.messages[0].targetOrigin).toBe("*");
+
+    expect(globalRecord.requestExpand("part-2", "expanded")).toBe(false);
+    expect(globalRecord.requestExpand("part-1", "s".repeat(4097))).toBe(false);
+    expect(globalRecord.requestExpand("part-1", "é".repeat(2049))).toBe(false);
+    expect(
+      globalRecord.requestExpand(
+        123 as unknown as string,
+        "expanded",
+      ),
+    ).toBe(false);
+    expect(globalRecord.requestExpand("part-1", 1 as unknown as string)).toBe(
+      false,
+    );
+    expect(parent.messages.length).toBe(1);
+
+    expect(globalRecord.requestExpand("part-1", "")).toBe(true);
+    expect(globalRecord.requestExpand("part-1", "s".repeat(4096))).toBe(true);
+    expect(globalRecord.requestExpand("part-1", "é".repeat(2048))).toBe(true);
+    expect(parent.messages.length).toBe(4);
+
+    handle.dispose();
+    expect(globalRecord.requestExpand("part-1", "expanded")).toBe(false);
+    expect(parent.messages.length).toBe(4);
+  });
+});
+
+describe("child one-shot read requests", () => {
+  test("requestReadText requires a declared target and resolves only the matching valid result", async () => {
+    const { doc, win, parent } = makeEnv();
+    const handle = attachChildBridge({ window: win, document: doc });
+    parent.clear();
+    const globalRecord = win.tessikBridge as {
+      requestReadText(targetId: string): Promise<string | null>;
+    };
+
+    await expect(globalRecord.requestReadText("read-1")).resolves.toBeNull();
+    expect(parent.messages.length).toBe(0);
+
+    hostMessage(
+      win,
+      initEnvelope({
+        surface: surface({ reads: ["read-1", "read-2"] }),
+      }),
+    );
+    parent.clear();
+
+    await expect(globalRecord.requestReadText("other")).resolves.toBeNull();
+    await expect(
+      globalRecord.requestReadText(123 as unknown as string),
+    ).resolves.toBeNull();
+    expect(parent.messages.length).toBe(0);
+
+    let settled = false;
+    const pending = globalRecord.requestReadText("read-1").then((value) => {
+      settled = true;
+      return value;
+    });
+    expect(parent.messages.length).toBe(1);
+    const sent = parent.messages[0].message as {
+      type: string;
+      content: {
+        documentId: string;
+        requestId: string;
+        targetId: string;
+      };
+    };
+    expect(sent.type).toBe("read_text");
+    expect(sent.content.documentId).toBe("doc-1");
+    expect(sent.content.targetId).toBe("read-1");
+    expect(sent.content.requestId.length).toBeGreaterThan(0);
+    const requestId = sent.content.requestId;
+
+    hostMessage(win, {
+      type: "read_text_result",
+      content: {
+        documentId: "doc-1",
+        requestId: "stale-request",
+        targetId: "read-1",
+        text: "stale",
+      },
+    });
+    hostMessage(win, {
+      type: "read_text_result",
+      content: {
+        documentId: "doc-1",
+        requestId,
+        targetId: "read-2",
+        text: "wrong-target",
+      },
+    });
+    hostMessage(win, {
+      type: "read_text_result",
+      content: {
+        documentId: "doc-1",
+        requestId,
+        targetId: "read-1",
+        text: "x".repeat(4097),
+      },
+    });
+    hostMessage(win, {
+      type: "read_text_result",
+      content: {
+        documentId: "other",
+        requestId,
+        targetId: "read-1",
+        text: "wrong-doc",
+      },
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    hostMessage(win, {
+      type: "read_text_result",
+      content: {
+        documentId: "doc-1",
+        requestId,
+        targetId: "read-1",
+        text: "Read text",
+      },
+    });
+    await expect(pending).resolves.toBe("Read text");
+
+    hostMessage(win, {
+      type: "read_text_result",
+      content: {
+        documentId: "doc-1",
+        requestId,
+        targetId: "read-1",
+        text: "duplicate",
+      },
+    });
+    expect(parent.messages.length).toBe(1);
+    handle.dispose();
+  });
+
+  test("concurrent reads match by requestId and dispose resolves pending reads null", async () => {
+    const { doc, win, parent } = makeEnv();
+    const handle = attachChildBridge({ window: win, document: doc });
+    const globalRecord = win.tessikBridge as {
+      requestReadText(targetId: string): Promise<string | null>;
+    };
+    hostMessage(
+      win,
+      initEnvelope({
+        surface: surface({ reads: ["read-1", "read-2"] }),
+      }),
+    );
+    parent.clear();
+
+    const first = globalRecord.requestReadText("read-1");
+    const second = globalRecord.requestReadText("read-2");
+    expect(parent.messages.length).toBe(2);
+    const firstSent = parent.messages[0].message as {
+      content: { requestId: string };
+    };
+    const secondSent = parent.messages[1].message as {
+      content: { requestId: string };
+    };
+    expect(firstSent.content.requestId).not.toBe(
+      secondSent.content.requestId,
+    );
+
+    hostMessage(win, {
+      type: "read_text_result",
+      content: {
+        documentId: "doc-1",
+        requestId: secondSent.content.requestId,
+        targetId: "read-2",
+        text: "second",
+      },
+    });
+    await expect(second).resolves.toBe("second");
+    hostMessage(win, {
+      type: "read_text_result",
+      content: {
+        documentId: "doc-1",
+        requestId: firstSent.content.requestId,
+        targetId: "read-1",
+        text: "first",
+      },
+    });
+    await expect(first).resolves.toBe("first");
+
+    const third = globalRecord.requestReadText("read-1");
+    expect(parent.messages.length).toBe(3);
+    const thirdSent = parent.messages[2].message as {
+      content: { requestId: string };
+    };
+    expect(thirdSent.content.requestId).not.toBe(
+      firstSent.content.requestId,
+    );
+
+    handle.dispose();
+    await expect(third).resolves.toBeNull();
+    await expect(globalRecord.requestReadText("read-1")).resolves.toBeNull();
+    expect(parent.messages.length).toBe(3);
+  });
+});
+
+describe("child find, key offer, and opener", () => {
+  test("reportFindPage sends bounded page words and never carries a query", () => {
+    const { doc, win, parent } = makeEnv();
+    const handle = attachChildBridge({ window: win, document: doc });
+    parent.clear();
+    const globalRecord = win.tessikBridge as {
+      reportFindPage(pageIndex: number, words: string[]): boolean;
+    };
+
+    expect(globalRecord.reportFindPage(1, ["alpha", "beta"])).toBe(true);
+    expect(parent.messages.length).toBe(1);
+    expect(parent.messages[0].message).toEqual({
+      type: "find_page",
+      content: {
+        documentId: "doc-1",
+        pageIndex: 1,
+        words: ["alpha", "beta"],
+      },
+    });
+    expect(parent.messages[0].targetOrigin).toBe("*");
+
+    const reportWithExtra = globalRecord.reportFindPage as (
+      ...args: unknown[]
+    ) => boolean;
+    expect(reportWithExtra(2, ["gamma"], "typed-query-secret")).toBe(true);
+    expect(parent.messages.length).toBe(2);
+    expect(parent.messages[1].message).toEqual({
+      type: "find_page",
+      content: {
+        documentId: "doc-1",
+        pageIndex: 2,
+        words: ["gamma"],
+      },
+    });
+    expect(
+      JSON.stringify(parent.messages[1].message).includes(
+        "typed-query-secret",
+      ),
+    ).toBe(false);
+
+    for (const pageIndex of [-1, 10001, 1.5, Number.NaN]) {
+      expect(globalRecord.reportFindPage(pageIndex, ["alpha"])).toBe(false);
+    }
+    expect(globalRecord.reportFindPage(0, ["a".repeat(129)])).toBe(false);
+    expect(globalRecord.reportFindPage(0, ["é".repeat(65)])).toBe(false);
+    expect(
+      globalRecord.reportFindPage(0, Array.from({ length: 257 }, () => "a")),
+    ).toBe(false);
+    expect(
+      globalRecord.reportFindPage(0, [123 as unknown as string]),
+    ).toBe(false);
+    expect(
+      globalRecord.reportFindPage(0, "words" as unknown as string[]),
+    ).toBe(false);
+    expect(parent.messages.length).toBe(2);
+
+    const boundaryWords = Array.from({ length: 256 }, (_, index) =>
+      index === 0 ? "a".repeat(128) : "b",
+    );
+    expect(globalRecord.reportFindPage(10000, boundaryWords)).toBe(true);
+    expect(parent.messages.length).toBe(3);
+
+    handle.dispose();
+    expect(globalRecord.reportFindPage(0, ["after-dispose"])).toBe(false);
+    expect(parent.messages.length).toBe(3);
+  });
+
+  test("onFindMarks delivers host marks, isolates listener errors, and unsubscribes", () => {
+    const { doc, win, parent } = makeEnv();
+    const handle = attachChildBridge({ window: win, document: doc });
+    parent.clear();
+    const globalRecord = win.tessikBridge as {
+      onFindMarks(
+        listener: (marks: {
+          documentId: string;
+          pageIndex: number;
+          marks: number[];
+          count: number;
+        }) => void,
+      ): () => void;
+    };
+    const first: unknown[] = [];
+    const second: unknown[] = [];
+    const unsubscribe = globalRecord.onFindMarks((marks) => {
+      first.push(marks);
+    });
+    globalRecord.onFindMarks(() => {
+      throw new Error("find listener boom");
+    });
+    globalRecord.onFindMarks((marks) => {
+      second.push(marks);
+    });
+
+    hostMessage(win, {
+      type: "find_marks",
+      content: {
+        documentId: "doc-1",
+        pageIndex: 1,
+        marks: [10, 240],
+        count: 2,
+      },
+    });
+    const expected = {
+      documentId: "doc-1",
+      pageIndex: 1,
+      marks: [10, 240],
+      count: 2,
+    };
+    expect(first).toEqual([expected]);
+    expect(second).toEqual([expected]);
+
+    unsubscribe();
+    hostMessage(win, {
+      type: "find_marks",
+      content: {
+        documentId: "doc-1",
+        pageIndex: 2,
+        marks: [],
+        count: 0,
+      },
+    });
+    expect(first).toEqual([expected]);
+    expect(second.length).toBe(2);
+
+    hostMessage(win, {
+      type: "find_marks",
+      content: {
+        documentId: "other",
+        pageIndex: 3,
+        marks: [],
+        count: 0,
+      },
+    });
+    hostMessage(win, {
+      type: "find_marks",
+      content: {
+        documentId: "doc-1",
+        pageIndex: 3,
+        marks: [1000001],
+        count: 1,
+      },
+    });
+    hostMessage(win, {
+      type: "find_marks",
+      content: {
+        documentId: "doc-1",
+        pageIndex: 3,
+        marks: [1],
+        count: 1,
+      },
+    }, { other: true });
+    hostMessage(win, {
+      type: "collected",
+      content: {
+        documentId: "doc-1",
+        requestId: "req-1",
+        values: [],
+      },
+    });
+    expect(second.length).toBe(2);
+    expect(parent.messages.length).toBe(0);
+    handle.dispose();
+  });
+
+  test("onKeyOffer delivers host key offers and child exposes no key synthesis API", () => {
+    const { doc, win, parent } = makeEnv();
+    const handle = attachChildBridge({ window: win, document: doc });
+    parent.clear();
+    const globalRecord = win.tessikBridge as {
+      onKeyOffer(
+        listener: (offer: {
+          documentId: string;
+          key: string;
+          code: string;
+          ctrlKey: boolean;
+          altKey: boolean;
+          shiftKey: boolean;
+          metaKey: boolean;
+        }) => void,
+      ): () => void;
+    };
+    const first: unknown[] = [];
+    const second: unknown[] = [];
+    const unsubscribe = globalRecord.onKeyOffer((offer) => {
+      first.push(offer);
+    });
+    globalRecord.onKeyOffer(() => {
+      throw new Error("key listener boom");
+    });
+    globalRecord.onKeyOffer((offer) => {
+      second.push(offer);
+    });
+
+    hostMessage(win, {
+      type: "key_offer",
+      content: {
+        documentId: "doc-1",
+        key: "k",
+        code: "KeyK",
+        ctrlKey: true,
+        altKey: false,
+        shiftKey: true,
+        metaKey: false,
+      },
+    });
+    const expected = {
+      documentId: "doc-1",
+      key: "k",
+      code: "KeyK",
+      ctrlKey: true,
+      altKey: false,
+      shiftKey: true,
+      metaKey: false,
+    };
+    expect(first).toEqual([expected]);
+    expect(second).toEqual([expected]);
+
+    hostMessage(win, {
+      type: "key_offer",
+      content: {
+        documentId: "doc-1",
+        key: "",
+        code: "KeyK",
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+      },
+    });
+    hostMessage(win, {
+      type: "key_offer",
+      content: {
+        documentId: "other",
+        key: "k",
+        code: "KeyK",
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+      },
+    });
+    hostMessage(win, {
+      type: "key_offer",
+      content: {
+        documentId: "doc-1",
+        key: "k",
+        code: "KeyK",
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+      },
+    }, { other: true });
+    expect(second.length).toBe(1);
+
+    unsubscribe();
+    hostMessage(win, {
+      type: "key_offer",
+      content: {
+        documentId: "doc-1",
+        key: "Enter",
+        code: "Enter",
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+        metaKey: false,
+      },
+    });
+    expect(first).toEqual([expected]);
+    expect(second.length).toBe(2);
+
+    const keys = Object.keys(globalRecord as Record<string, unknown>);
+    for (const forbidden of [
+      "keyOffer",
+      "sendKeyOffer",
+      "offerKey",
+      "requestFocus",
+      "focus",
+    ]) {
+      expect(keys).not.toContain(forbidden);
+    }
+    expect(parent.messages.length).toBe(0);
+    handle.dispose();
+  });
+
+  test("requestOpener sends valid openers and refuses unsafe or invalid values", () => {
+    const { doc, win, parent } = makeEnv();
+    const handle = attachChildBridge({ window: win, document: doc });
+    const globalRecord = win.tessikBridge as {
+      requestOpener(kind: BridgeOpenerKind, value: string): boolean;
+    };
+    hostMessage(
+      win,
+      initEnvelope({
+        surface: surface({
+          openerArtifacts: ["artifact-1"],
+          openerExternalLinks: ["https://example.com/docs"],
+          openerDraftInsertion: true,
+        }),
+      }),
+    );
+    parent.clear();
+
+    expect(
+      globalRecord.requestOpener(
+        BridgeOpenerKind.ExternalLink,
+        "https://example.com/docs",
+      ),
+    ).toBe(true);
+    expect(parent.messages[0].message).toEqual({
+      type: "opener_request",
+      content: {
+        documentId: "doc-1",
+        kind: "external_link",
+        value: "https://example.com/docs",
+      },
+    });
+    expect(parent.messages[0].targetOrigin).toBe("*");
+    expect(
+      globalRecord.requestOpener(
+        BridgeOpenerKind.ArtifactViewer,
+        "artifact-1",
+      ),
+    ).toBe(true);
+    expect(parent.messages[1].message).toEqual({
+      type: "opener_request",
+      content: {
+        documentId: "doc-1",
+        kind: "artifact_viewer",
+        value: "artifact-1",
+      },
+    });
+    expect(
+      globalRecord.requestOpener(
+        BridgeOpenerKind.DraftInsertion,
+        "unsent words",
+      ),
+    ).toBe(true);
+    expect(parent.messages[2].message).toEqual({
+      type: "opener_request",
+      content: {
+        documentId: "doc-1",
+        kind: "draft_insertion",
+        value: "unsent words",
+      },
+    });
+
+    for (const unsafe of [
+      "",
+      "javascript:alert(1)",
+      "http://",
+      "https://user@example.com",
+      "ftp://example.com",
+      "https://example.com/\n",
+      "https://example.com/" + "a".repeat(4096),
+    ]) {
+      expect(
+        globalRecord.requestOpener(BridgeOpenerKind.ExternalLink, unsafe),
+      ).toBe(false);
+    }
+    expect(
+      globalRecord.requestOpener(BridgeOpenerKind.ArtifactViewer, ""),
+    ).toBe(false);
+    expect(
+      globalRecord.requestOpener(
+        BridgeOpenerKind.ArtifactViewer,
+        "x".repeat(4097),
+      ),
+    ).toBe(false);
+    expect(
+      globalRecord.requestOpener(
+        "unknown" as BridgeOpenerKind,
+        "artifact-1",
+      ),
+    ).toBe(false);
+    expect(
+      globalRecord.requestOpener(
+        BridgeOpenerKind.ArtifactViewer,
+        123 as unknown as string,
+      ),
+    ).toBe(false);
+    expect(parent.messages.length).toBe(3);
+
+    handle.dispose();
+    expect(
+      globalRecord.requestOpener(
+        BridgeOpenerKind.ExternalLink,
+        "https://example.com/docs",
+      ),
+    ).toBe(false);
+    expect(parent.messages.length).toBe(3);
   });
 });
 
