@@ -138,6 +138,21 @@ impl BodyValidator {
                     }
 
                     match tag.as_str() {
+                        // WHATWG HTML "in foreign content": a script start tag in
+                        // SVG/MathML inserts a foreign element without entering the
+                        // script data tokenizer state, so its contents are markup.
+                        "script" if in_foreign => {
+                            if !self_closing && script_type_is_javascript(&attrs) {
+                                let (content_end, _) =
+                                    find_raw_text_end(input, after_tag, "script");
+                                if self.script_hashes.len() >= CARD_BODY_SCRIPTS_MAX {
+                                    return Err(CardValidationError::TooManyBodyScripts);
+                                }
+                                let text = &input[after_tag..content_end];
+                                self.script_hashes.push(sha256_hex(text));
+                            }
+                            i = after_tag;
+                        }
                         "script" => {
                             let executable = script_type_is_javascript(&attrs);
                             let (content_end, after_script) = scan_script_data(input, after_tag);
@@ -647,6 +662,9 @@ fn validate_srcset(value: &str) -> Result<(), CardValidationError> {
             break;
         }
 
+        // WHATWG "parse a srcset attribute" step 6 collects a URL as a sequence
+        // of code points that are not ASCII whitespace, so commas are part of
+        // the URL; step 8 strips trailing commas. Do not split URLs at commas.
         let mut url = String::new();
         while i < len && !is_html_whitespace_char(chars[i]) {
             url.push(chars[i]);

@@ -200,10 +200,27 @@ fn external_media_and_resource_references_are_refused() {
         "<link rel=\"preload\" as=\"image\" imagesrcset=\"https://example.com/a.png 1x\">",
         "<svg><title><img src=\"https://example.com/a.png\"></title></svg>",
         "<svg><textarea><img src=\"https://example.com/a.png\"></textarea></svg>",
+        "<svg><script><img src=\"https://example.com/a.png\"></script></svg>",
+        "<svg><script/><img src=\"https://example.com/a.png\">",
     ];
     for body in cases {
         assert_body_error(body, CardValidationError::ExternalBodyReference);
     }
+}
+
+#[test]
+fn srcset_url_collection_stops_at_ascii_whitespace_not_commas() {
+    // WHATWG "parse a srcset attribute" step 6 collects a URL as a sequence of
+    // non-ASCII-whitespace code points, so a comma without whitespace remains
+    // inside a single candidate URL (step 8 strips only trailing commas).
+    assert!(
+        validate_card_body("<img srcset=\"data:image/png;base64,AAAA,https://example.com/a.png\">")
+            .is_ok()
+    );
+    assert_body_error(
+        "<img srcset=\"data:image/png;base64,AAAA, https://example.com/a.png\">",
+        CardValidationError::ExternalBodyReference,
+    );
 }
 
 #[test]
