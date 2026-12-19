@@ -15,7 +15,10 @@ export async function buildBridgeText(): Promise<string> {
     entrypoints: [ENTRY_PATH],
     target: "browser",
     format: "iife",
-    minify: true,
+    // Keep names unmangled: generated short identifiers can collide with typos
+    // dictionary entries, whereas source identifiers are already vetted.
+    // Whitespace and syntax minification stay enabled.
+    minify: { identifiers: false, syntax: true, whitespace: true },
     sourcemap: "none",
     write: false,
   });

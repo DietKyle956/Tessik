@@ -257,7 +257,14 @@ export class FakeFrame {
 
 export class FakeTimers implements BridgeHostTimers {
   private nextId = 1;
-  private intervals = new Map<number, { callback: () => void; intervalMs: number }>();
+  private intervals = new Map<
+    number,
+    { callback: () => void; intervalMs: number }
+  >();
+  private timeouts = new Map<
+    number,
+    { callback: () => void; timeoutMs: number }
+  >();
   cleared: unknown[] = [];
 
   setInterval(callback: () => void, intervalMs: number): unknown {
@@ -274,18 +281,46 @@ export class FakeTimers implements BridgeHostTimers {
     }
   }
 
+  setTimeout(callback: () => void, timeoutMs: number): unknown {
+    const id = this.nextId;
+    this.nextId += 1;
+    this.timeouts.set(id, { callback, timeoutMs });
+    return id;
+  }
+
+  clearTimeout(handle: unknown): void {
+    this.cleared.push(handle);
+    if (typeof handle === "number") {
+      this.timeouts.delete(handle);
+    }
+  }
+
   tick(): void {
     for (const [id, entry] of Array.from(this.intervals.entries())) {
       if (this.intervals.has(id)) entry.callback();
     }
+    for (const [id, entry] of Array.from(this.timeouts.entries())) {
+      if (this.timeouts.has(id)) {
+        this.timeouts.delete(id);
+        entry.callback();
+      }
+    }
   }
 
   activeCount(): number {
-    return this.intervals.size;
+    return this.intervals.size + this.timeouts.size;
+  }
+
+  timeoutActiveCount(): number {
+    return this.timeouts.size;
   }
 
   intervalMsList(): number[] {
     return Array.from(this.intervals.values(), (entry) => entry.intervalMs);
+  }
+
+  timeoutMsList(): number[] {
+    return Array.from(this.timeouts.values(), (entry) => entry.timeoutMs);
   }
 }
 

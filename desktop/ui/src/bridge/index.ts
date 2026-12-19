@@ -1,5 +1,6 @@
 export * from "./constants";
 export {
+  BridgeOpenerKind,
   BridgeTheme,
   isChildToHost,
   isHostToChild,
@@ -7,12 +8,23 @@ export {
   parseBridgeEnvelope,
 } from "./envelope";
 export type {
+  BridgeActionRaise,
   BridgeActivate,
+  BridgeCollect,
+  BridgeCollected,
   BridgeControlValue,
+  BridgeDeclaredSurface,
   BridgeEnvelope,
+  BridgeExpandRequest,
+  BridgeFindMarks,
+  BridgeFindPage,
   BridgeInit,
+  BridgeKeyOffer,
+  BridgeOpenerRequest,
   BridgePing,
   BridgePong,
+  BridgeReadText,
+  BridgeReadTextResult,
   BridgeReady,
   BridgeResize,
   BridgeThemeChange,
@@ -29,12 +41,19 @@ export type {
   ChildWindow,
   TessikBridgeChildGlobal,
 } from "./child";
-export { createBridgeHost } from "./parent";
+export { createBridgeHost, createCoverBridgeHost } from "./parent";
 export type {
+  BridgeHostActionEvent,
+  BridgeHostCoverOptions,
+  BridgeHostExpandEvent,
+  BridgeHostFocusedFrame,
   BridgeHostFrame,
   BridgeHostHandle,
+  BridgeHostKeyPress,
   BridgeHostMessageTarget,
+  BridgeHostOpenerEvent,
   BridgeHostOptions,
+  BridgeHostReadBodyText,
   BridgeHostResizeInfo,
   BridgeHostState,
   BridgeHostTimers,

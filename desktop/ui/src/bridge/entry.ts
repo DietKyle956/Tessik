@@ -1,7 +1,7 @@
 import { attachChildBridge, resolveBridgeDocumentId } from "./child";
 import type { ChildDocument, ChildWindow } from "./child";
 import { BRIDGE_PROTOCOL_VERSION } from "./constants";
-import { createBridgeHost } from "./parent";
+import { createBridgeHost, createCoverBridgeHost } from "./parent";
 
 function globalProperty(name: string): unknown {
   return Object.getOwnPropertyDescriptor(globalThis, name)?.value;
@@ -54,6 +54,7 @@ if (isCardDocument && win !== null) {
 } else if (globalProperty("TessikBridge") === undefined) {
   const api = Object.freeze({
     createBridgeHost,
+    createCoverBridgeHost,
     protocolVersion: BRIDGE_PROTOCOL_VERSION,
   });
   Object.defineProperty(globalThis, "TessikBridge", {
