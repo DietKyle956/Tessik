@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+  BridgeTheme,
   CardAuthor,
   CardStatus,
+  decodeBridgeEnvelope,
+  decodeBridgeTheme,
   decodeCard,
   decodeCardAction,
   decodeCardAuthor,
@@ -48,6 +51,8 @@ import {
   encodeSubscribeStreamFrame,
   encodeUnsubscribeStreamFrame,
   encodeWelcomeFrame,
+  encodeBridgeEnvelope,
+  encodeBridgeTheme,
 } from "./generated";
 
 type Mutator = (root: Record<string, unknown>) => void;
@@ -116,6 +121,79 @@ function defineFixture<T>(
 }
 
 const FIXTURES: readonly FixtureCase[] = [
+  defineFixture(
+    "bridge_activate.json",
+    "bridge-activate",
+    decodeBridgeEnvelope,
+    encodeBridgeEnvelope,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "bridge_init.json",
+    "bridge-init",
+    decodeBridgeEnvelope,
+    encodeBridgeEnvelope,
+    (root) => {
+      addUnknownField(root);
+      const content = objectAt(root, "content");
+      addUnknownField(content);
+      addUnknownField(firstItemAt(content, "answers"));
+      addUnknownField(firstItemAt(content, "draft"));
+    },
+  ),
+  defineFixture(
+    "bridge_ping.json",
+    "bridge-ping",
+    decodeBridgeEnvelope,
+    encodeBridgeEnvelope,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "bridge_pong.json",
+    "bridge-pong",
+    decodeBridgeEnvelope,
+    encodeBridgeEnvelope,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "bridge_ready.json",
+    "bridge-ready",
+    decodeBridgeEnvelope,
+    encodeBridgeEnvelope,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "bridge_resize.json",
+    "bridge-resize",
+    decodeBridgeEnvelope,
+    encodeBridgeEnvelope,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "bridge_theme.json",
+    "bridge-theme",
+    decodeBridgeEnvelope,
+    encodeBridgeEnvelope,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
   defineFixture(
     "card.json",
     "card",
@@ -360,9 +438,16 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 23 fixture files and every contract category", () => {
+  test("cover all 30 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
+      "bridge_activate.json",
+      "bridge_init.json",
+      "bridge_ping.json",
+      "bridge_pong.json",
+      "bridge_ready.json",
+      "bridge_resize.json",
+      "bridge_theme.json",
       "card.json",
       "card_action.json",
       "card_created_event.json",
@@ -390,6 +475,13 @@ describe("canonical fixtures", () => {
 
     const categories = FIXTURES.map((fixture) => fixture.category).sort();
     expect(categories).toEqual([
+      "bridge-activate",
+      "bridge-init",
+      "bridge-ping",
+      "bridge-pong",
+      "bridge-ready",
+      "bridge-resize",
+      "bridge-theme",
       "card",
       "card",
       "card-action",
@@ -523,5 +615,45 @@ describe("card contract coverage", () => {
     expect(encodeCardSnapshot(snapshot)).not.toContain('"kind"');
     expect(revision.body).toBe("<p>Try again when ready.</p>");
     expect(created.type).toBe("card_created");
+  });
+});
+
+describe("bridge contract coverage", () => {
+  test("BridgeTheme wire values round-trip", () => {
+    const cases: readonly [BridgeTheme, string][] = [
+      [BridgeTheme.Dark, "dark"],
+      [BridgeTheme.Light, "light"],
+    ];
+    for (const [value, wire] of cases) {
+      expect(decodeBridgeTheme(JSON.stringify(wire))).toBe(value);
+      expect(encodeBridgeTheme(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeBridgeTheme(JSON.stringify("future_theme"))).toThrow();
+  });
+
+  test("BridgeEnvelope rejects unknown tags", () => {
+    expect(() =>
+      decodeBridgeEnvelope({ type: "future_message", content: {} }),
+    ).toThrow();
+    expect(() => decodeBridgeEnvelope({})).toThrow();
+    expect(() => decodeBridgeEnvelope({ type: 1, content: {} })).toThrow();
+    expect(() => decodeBridgeEnvelope({ type: "ready" })).toThrow();
+  });
+
+  test("BridgeInit omits absent optional textScale on encode", () => {
+    const decoded = decodeBridgeEnvelope({
+      type: "init",
+      content: {
+        documentId: "0190d8f0-0000-7000-8000-000000000102",
+        theme: "light",
+        answers: [],
+        draft: [],
+        actionIds: [],
+        held: false,
+      },
+    });
+    expect(
+      encodeBridgeEnvelope(decoded).includes('"textScale"'),
+    ).toBe(false);
   });
 });
