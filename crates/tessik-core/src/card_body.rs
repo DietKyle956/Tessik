@@ -217,7 +217,11 @@ impl BodyValidator {
     ) -> Result<(), CardValidationError> {
         for (name, value) in attrs {
             match name.as_str() {
-                "style" => {
+                // SVG/CSS presentation attributes may carry `url(...)` values.
+                // Route them through the same CSS reference validator as
+                // `style` so external references fail closed.
+                "style" | "fill" | "stroke" | "mask" | "clip-path" | "filter" | "marker-start"
+                | "marker-mid" | "marker-end" | "marker" | "cursor" => {
                     if let Some(value) = value {
                         validate_css(value)?;
                     }

@@ -39,6 +39,9 @@ const SHA256_DOUBLE_ESCAPED_DASH_DASH_CLOSE: &str =
 // SHA-256 of `<!--<script/>a</script>b-->`, computed independently with sha256sum.
 const SHA256_DOUBLE_ESCAPED_SLASH: &str =
     "dbf5eb6c7b402d4f00fd1ad59893452e1420e28f29347ff0d7c5ab011f15c048";
+// SHA-256 of `<!--<script><script></script>-->`, computed independently with sha256sum.
+const SHA256_DOUBLE_ESCAPED_NESTED_SCRIPT: &str =
+    "4a8faa946808217e3bca342507c1a9dc1dc46e8f40ca16e9b0a18311b0437398";
 
 fn assert_body_error(body: &str, expected: CardValidationError) {
     assert_eq!(
@@ -205,6 +208,40 @@ fn external_media_and_resource_references_are_refused() {
     ];
     for body in cases {
         assert_body_error(body, CardValidationError::ExternalBodyReference);
+    }
+}
+
+#[test]
+fn svg_presentation_attributes_validate_url_references() {
+    let external = [
+        "<svg><rect fill=\"url(https://example.com/paint.svg)\"/></svg>",
+        "<svg><rect stroke=\"url(https://example.com/paint.svg)\"/></svg>",
+        "<svg><rect mask=\"url(https://example.com/mask.svg#m)\"/></svg>",
+        "<svg><rect clip-path=\"url(https://example.com/clip.svg#c)\"/></svg>",
+        "<svg><rect filter=\"url(https://example.com/filter.svg#f)\"/></svg>",
+        "<svg><path marker-start=\"url(https://example.com/m.svg#s)\"/></svg>",
+        "<svg><path marker-mid=\"url(https://example.com/m.svg#m)\"/></svg>",
+        "<svg><path marker-end=\"url(https://example.com/m.svg#e)\"/></svg>",
+        "<svg><path marker=\"url(https://example.com/m.svg#x)\"/></svg>",
+        "<svg><rect cursor=\"url(https://example.com/c.cur)\"/></svg>",
+        "<div fill=\"url(https://example.com/paint.svg)\"></div>",
+    ];
+    for body in external {
+        assert_body_error(body, CardValidationError::ExternalBodyReference);
+    }
+
+    let benign = [
+        "<svg><rect fill=\"red\"/></svg>",
+        "<svg><rect stroke=\"blue\"/></svg>",
+        "<svg><rect fill=\"url(data:image/png;base64,AAAA)\"/></svg>",
+        "<svg><rect stroke=\"url(data:image/gif;base64,AAAA)\"/></svg>",
+        "<svg><rect mask=\"url(data:image/webp;base64,AAAA)\"/></svg>",
+        "<svg><rect clip-path=\"url(data:image/jpeg;base64,AAAA)\"/></svg>",
+        "<svg><rect filter=\"url(data:image/png;base64,AAAA)\"/></svg>",
+        "<svg><path cursor=\"default\"/></svg>",
+    ];
+    for body in benign {
+        assert!(validate_card_body(body).is_ok(), "body: {body:?}");
     }
 }
 
@@ -501,6 +538,18 @@ fn script_raw_text_closing_rules_follow_browser_tokenizer() {
     assert_eq!(
         card_body_script_hashes(double_escaped_slash).expect("valid"),
         vec![SHA256_DOUBLE_ESCAPED_SLASH.to_string()]
+    );
+
+    // WHATWG HTML "Script data double escaped less-than sign state": only
+    // U+002F SOLIDUS (`/`) transitions to the double escape end state; ASCII
+    // alpha is reconsumed in the script data double escaped state. So the
+    // second `<script>` does not re-enter the escape start state, the first
+    // `</script>` returns to escaped state without closing, `-->` returns to
+    // script data state, and the final `</script>` closes the element.
+    let double_escaped_nested_script = "<script><!--<script><script></script>--></script>";
+    assert_eq!(
+        card_body_script_hashes(double_escaped_nested_script).expect("valid"),
+        vec![SHA256_DOUBLE_ESCAPED_NESTED_SCRIPT.to_string()]
     );
 
     let less_than_in_js = "<script>let x = a < b;</script>";
