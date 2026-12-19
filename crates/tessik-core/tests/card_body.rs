@@ -33,6 +33,9 @@ const SHA256_LET_X_LT: &str = "b048730d2aa8bef9e77d6a866c7056e4d934d4d14954a6775
 const SHA256_VOID_ZERO: &str = "4f56045c295617d094843daf46a0b666472d5613d232b9fe302224248ed4d362";
 const SHA256_SPLIT_SCRIPT: &str =
     "f314e8ca7e50b383c75d99e1543b49d17c7ef4927904b527913bbf39b26c5a87";
+// SHA-256 of `<!--<script>var a=1;-->x`, computed independently with sha256sum.
+const SHA256_DOUBLE_ESCAPED_DASH_DASH_CLOSE: &str =
+    "542c6d85ba3da101b141b1d9b32ae90861d3db31b0271e8989612b428df8aa3a";
 
 fn assert_body_error(body: &str, expected: CardValidationError) {
     assert_eq!(
@@ -96,6 +99,7 @@ fn accepts_allowed_raster_data_media_essences_and_parameters() {
         "<svg><feImage href=\"data:image/jpeg;base64,AAAA\"/></svg>",
         "<link rel=\"icon\" href=\"data:image/png;base64,AAAA\">",
         "<a href=\"https://example.com\">external navigation</a>",
+        "<svg><style>rect{fill:red}</style></svg>",
     ];
     for body in cases {
         let analysis = validate_card_body(body)
@@ -179,6 +183,16 @@ fn external_media_and_resource_references_are_refused() {
         "<script type=\"text/javascript\" src=\"https://example.com/app.js\">alert(1)</script>",
         "<img src=\"data:image/png;base64,AAAA\" src=\"https://example.com/a.png\">",
         "<img src=\"\">",
+        "<meta http-equiv=\"refresh\" content=\"0;url=https://example.com/\">",
+        "<meta http-equiv=\"  REFRESH  \" content=\"0\">",
+        "<META HTTP-EQUIV=\"Refresh\" content=\"0\">",
+        "<iframe srcdoc=\"<img src=https://example.com/a.png>\"></iframe>",
+        "<iframe srcdoc=\"<p>benign</p>\"></iframe>",
+        "<div srcdoc=\"benign\"></div>",
+        "<svg><style><img src=\"https://example.com/a.png\"></style></svg>",
+        "<svg><g><style><img src=\"https://example.com/a.png\"></style></g></svg>",
+        "<svg><style>@import url(https://example.com/a.css);</style></svg>",
+        "<math><style><img src=\"https://example.com/a.png\"></style></math>",
     ];
     for body in cases {
         assert_body_error(body, CardValidationError::ExternalBodyReference);
@@ -438,6 +452,15 @@ fn script_raw_text_closing_rules_follow_browser_tokenizer() {
     assert_eq!(
         card_body_script_hashes(double_escaped).expect("valid"),
         vec![SHA256_DOUBLE_ESCAPED.to_string()]
+    );
+
+    // WHATWG HTML "Script data double escaped dash dash state": a U+003E
+    // (`>`) after two dashes switches back to script data state, so the first
+    // `</script>` closes the element.
+    let double_escaped_dash_dash_close = "<script><!--<script>var a=1;-->x</script>more</script>";
+    assert_eq!(
+        card_body_script_hashes(double_escaped_dash_dash_close).expect("valid"),
+        vec![SHA256_DOUBLE_ESCAPED_DASH_DASH_CLOSE.to_string()]
     );
 
     let double_escaped_then_second_script =

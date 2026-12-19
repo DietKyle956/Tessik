@@ -65,6 +65,7 @@ impl BodyValidator {
         let bytes = input.as_bytes();
         let len = bytes.len();
         let mut i = 0usize;
+        let mut foreign_stack: Vec<String> = Vec::new();
 
         while i < len {
             if bytes[i] != b'<' {
@@ -116,7 +117,11 @@ impl BodyValidator {
                 }
                 b'/' => {
                     if i + 2 < len && bytes[i + 2].is_ascii_alphabetic() {
-                        i = skip_end_tag(input, i);
+                        let (name, after) = skip_end_tag(input, i);
+                        if let Some(pos) = foreign_stack.iter().rposition(|open| open == &name) {
+                            foreign_stack.truncate(pos);
+                        }
+                        i = after;
                     } else if let Some(pos) = input[i + 2..].find('>') {
                         i = i + 2 + pos + 1;
                     } else {
@@ -124,8 +129,13 @@ impl BodyValidator {
                     }
                 }
                 next if next.is_ascii_alphabetic() => {
-                    let (tag, attrs, after_tag) = parse_start_tag(input, i);
+                    let (tag, attrs, after_tag, self_closing) = parse_start_tag(input, i);
                     self.validate_tag_attributes(&tag, &attrs)?;
+
+                    let in_foreign = !foreign_stack.is_empty();
+                    if matches!(tag.as_str(), "svg" | "math") && !self_closing {
+                        foreign_stack.push(tag.clone());
+                    }
 
                     match tag.as_str() {
                         "script" => {
@@ -141,10 +151,25 @@ impl BodyValidator {
                             i = after_script;
                         }
                         "style" => {
-                            let (content_end, after_style) =
-                                find_raw_text_end(input, after_tag, "style");
-                            validate_css(&input[after_tag..content_end])?;
-                            i = after_style;
+                            if in_foreign {
+                                if self_closing {
+                                    i = after_tag;
+                                } else {
+                                    let (content_end, after_style) =
+                                        find_raw_text_end(input, after_tag, "style");
+                                    let content = &input[after_tag..content_end];
+                                    if contains_html_markup_marker(content) {
+                                        return Err(CardValidationError::ExternalBodyReference);
+                                    }
+                                    validate_css(content)?;
+                                    i = after_style;
+                                }
+                            } else {
+                                let (content_end, after_style) =
+                                    find_raw_text_end(input, after_tag, "style");
+                                validate_css(&input[after_tag..content_end])?;
+                                i = after_style;
+                            }
                         }
                         "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes"
                         | "noscript" => {
@@ -183,7 +208,24 @@ impl BodyValidator {
                 "background" => {
                     validate_media_reference(value.as_deref().unwrap_or(""))?;
                 }
+                "srcdoc" => {
+                    return Err(CardValidationError::ExternalBodyReference);
+                }
                 _ => {}
+            }
+        }
+
+        if tag == "meta" {
+            for (name, value) in attrs {
+                if name == "http-equiv" {
+                    let value = value.as_deref().unwrap_or("");
+                    if value
+                        .trim_matches(is_ascii_whitespace_char)
+                        .eq_ignore_ascii_case("refresh")
+                    {
+                        return Err(CardValidationError::ExternalBodyReference);
+                    }
+                }
             }
         }
 
@@ -235,7 +277,10 @@ impl BodyValidator {
     }
 }
 
-fn parse_start_tag(input: &str, start: usize) -> (String, Vec<(String, Option<String>)>, usize) {
+fn parse_start_tag(
+    input: &str,
+    start: usize,
+) -> (String, Vec<(String, Option<String>)>, usize, bool) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = start + 1;
@@ -252,13 +297,13 @@ fn parse_start_tag(input: &str, start: usize) -> (String, Vec<(String, Option<St
             i += 1;
         }
         if i >= len {
-            return (tag, attrs, len);
+            return (tag, attrs, len, false);
         }
         match bytes[i] {
-            b'>' => return (tag, attrs, i + 1),
+            b'>' => return (tag, attrs, i + 1, false),
             b'/' => {
                 if i + 1 < len && bytes[i + 1] == b'>' {
-                    return (tag, attrs, i + 2);
+                    return (tag, attrs, i + 2, true);
                 }
                 i += 1;
                 continue;
@@ -312,17 +357,33 @@ fn parse_start_tag(input: &str, start: usize) -> (String, Vec<(String, Option<St
     }
 }
 
-fn skip_end_tag(input: &str, start: usize) -> usize {
+fn contains_html_markup_marker(content: &str) -> bool {
+    let bytes = content.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'<'
+            && let Some(&next) = bytes.get(idx + 1)
+            && (next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn skip_end_tag(input: &str, start: usize) -> (String, usize) {
     let bytes = input.as_bytes();
     let mut i = start + 2;
+    let name_start = i;
     while i < bytes.len() && !is_html_whitespace(bytes[i]) && bytes[i] != b'>' {
         i += 1;
     }
-    if let Some(pos) = input[i..].find('>') {
+    let name = input[name_start..i].to_ascii_lowercase();
+    let after = if let Some(pos) = input[i..].find('>') {
         i + pos + 1
     } else {
         bytes.len()
-    }
+    };
+    (name, after)
 }
 
 fn script_type_is_javascript(attrs: &[(String, Option<String>)]) -> bool {
@@ -903,6 +964,37 @@ fn validate_css_normal(
     Ok(())
 }
 
+fn dispatch_css_image_function(
+    chars: &[char],
+    name: &str,
+    open: usize,
+    end: usize,
+    depth: u32,
+) -> Result<Option<usize>, CardValidationError> {
+    if name.eq_ignore_ascii_case("url") {
+        let (url, after_url, closed) = parse_css_url_func(chars, open, end);
+        if !closed {
+            return Err(CardValidationError::ExternalBodyReference);
+        }
+        validate_media_reference(&url)?;
+        return Ok(Some(after_url));
+    }
+    if name.eq_ignore_ascii_case("image-set")
+        || name.eq_ignore_ascii_case("-webkit-image-set")
+        || name.eq_ignore_ascii_case("image")
+    {
+        let next = if let Some(close) = find_matching_paren(chars, open, end) {
+            validate_image_function(chars, open + 1, close, depth + 1)?;
+            close + 1
+        } else {
+            validate_image_function(chars, open + 1, end, depth + 1)?;
+            end
+        };
+        return Ok(Some(next));
+    }
+    Ok(None)
+}
+
 fn validate_image_function(
     chars: &[char],
     start: usize,
@@ -937,31 +1029,14 @@ fn validate_image_function(
                 continue;
             }
             let (name, after) = read_css_ident(chars, i, end);
-            if !name.is_empty() && after < end && chars[after] == '(' {
-                if name.eq_ignore_ascii_case("url") {
-                    let (url, after_url, closed) = parse_css_url_func(chars, after, end);
-                    if !closed {
-                        return Err(CardValidationError::ExternalBodyReference);
-                    }
-                    validate_media_reference(&url)?;
-                    i = after_url;
-                    expect_image = false;
-                    continue;
-                }
-                if name.eq_ignore_ascii_case("image-set")
-                    || name.eq_ignore_ascii_case("-webkit-image-set")
-                    || name.eq_ignore_ascii_case("image")
-                {
-                    if let Some(close) = find_matching_paren(chars, after, end) {
-                        validate_image_function(chars, after + 1, close, depth + 1)?;
-                        i = close + 1;
-                    } else {
-                        validate_image_function(chars, after + 1, end, depth + 1)?;
-                        i = end;
-                    }
-                    expect_image = false;
-                    continue;
-                }
+            if !name.is_empty()
+                && after < end
+                && chars[after] == '('
+                && let Some(next) = dispatch_css_image_function(chars, &name, after, end, depth)?
+            {
+                i = next;
+                expect_image = false;
+                continue;
             }
             return Err(CardValidationError::ExternalBodyReference);
         }
@@ -973,26 +1048,8 @@ fn validate_image_function(
         }
         let (name, after) = read_css_ident(chars, i, end);
         if !name.is_empty() && after < end && chars[after] == '(' {
-            if name.eq_ignore_ascii_case("url") {
-                let (url, after_url, closed) = parse_css_url_func(chars, after, end);
-                if !closed {
-                    return Err(CardValidationError::ExternalBodyReference);
-                }
-                validate_media_reference(&url)?;
-                i = after_url;
-                continue;
-            }
-            if name.eq_ignore_ascii_case("image-set")
-                || name.eq_ignore_ascii_case("-webkit-image-set")
-                || name.eq_ignore_ascii_case("image")
-            {
-                if let Some(close) = find_matching_paren(chars, after, end) {
-                    validate_image_function(chars, after + 1, close, depth + 1)?;
-                    i = close + 1;
-                } else {
-                    validate_image_function(chars, after + 1, end, depth + 1)?;
-                    i = end;
-                }
+            if let Some(next) = dispatch_css_image_function(chars, &name, after, end, depth)? {
+                i = next;
                 continue;
             }
             if let Some(close) = find_matching_paren(chars, after, end) {
