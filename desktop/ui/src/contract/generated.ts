@@ -254,6 +254,130 @@ export interface CardCreatedEvent {
 	payload: CardCreatedPayload;
 }
 
+/** One named question answer collected from a Card body. */
+export interface CardAnswer {
+	name: string;
+	value: string;
+}
+
+/** Command payload for answering a Card with one action. */
+export interface AnswerCard {
+	cardId: EntityId;
+	actionId: string;
+	answers?: CardAnswer[];
+}
+
+/** Command result payload for an answered Card. */
+export interface CardAnswered {
+	cardId: EntityId;
+	resolutionId: EntityId;
+}
+
+/** Successful typed effect outcome recorded on a Card resolution. */
+export interface CardEffectSucceeded {
+	effect: CardEffect;
+}
+
+/** Failed typed effect outcome recorded on a Card resolution. */
+export interface CardEffectFailure {
+	effect: CardEffect;
+	message: string;
+}
+
+/** Outcome recorded for a Card resolution. */
+export type CardResolutionResult = 
+	| { type: "reply_choice", content?: undefined }
+	| { type: "effect_succeeded", content: CardEffectSucceeded }
+	| { type: "effect_failed", content: CardEffectFailure };
+
+/** Single immutable resolution recorded when a Card is answered. */
+export interface CardResolution {
+	resolutionId: EntityId;
+	cardId: EntityId;
+	revisionId: EntityId;
+	actionId: string;
+	answers: CardAnswer[];
+	result: CardResolutionResult;
+	createdAt: Timestamp;
+}
+
+/** Compact payload carried by the durable `card_answered` event. */
+export interface CardAnsweredPayload {
+	cardId: EntityId;
+	revisionId: EntityId;
+	actionId: string;
+	resolutionId: EntityId;
+	status: CardStatus;
+}
+
+/**
+ * Wire shape of the durable `card_answered` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields through [`crate::EventPayload::from_card_answered`]; this
+ * specialized type makes the event schema explicit for clients and
+ * fixtures.
+ */
+export interface CardAnsweredEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: CardAnsweredPayload;
+}
+
+/** Typed payload of a `card_answered` Wake. */
+export interface CardAnsweredWakePayload {
+	cardId: EntityId;
+	revisionId: EntityId;
+	actionId: string;
+	resolutionId: EntityId;
+	answers: CardAnswer[];
+	result: CardResolutionResult;
+}
+
+/** Recipient of a durable Wake. */
+export enum WakeRecipient {
+	Mind = "mind",
+	Drone = "drone",
+}
+
+/** Closed V1 set of Wake kinds. */
+export enum WakeKind {
+	DroneReport = "drone_report",
+	DroneFailed = "drone_failed",
+	DroneCancelled = "drone_cancelled",
+	DroneCard = "drone_card",
+	CardAnswered = "card_answered",
+	CardReplied = "card_replied",
+}
+
+/** Typed payload of a Wake. */
+export type WakePayload = 
+	| { type: "card_answered", content: CardAnsweredWakePayload };
+
+/** Delivery status of a durable Wake. */
+export enum WakeStatus {
+	Pending = "pending",
+	Delivered = "delivered",
+	Acknowledged = "acknowledged",
+}
+
+/** Durable typed wake inbox row. */
+export interface Wake {
+	id: EntityId;
+	recipient: WakeRecipient;
+	kind: WakeKind;
+	payload: WakePayload;
+	refs: EventRefs;
+	status: WakeStatus;
+	batchId?: EntityId;
+	createdAt: Timestamp;
+	deliveredAt?: Timestamp;
+	acknowledgedAt?: Timestamp;
+}
+
 /** Unauthenticated protocol metadata returned by `GET /api/meta`. */
 export interface MetaResponse {
 	hubName: string;
@@ -465,7 +589,8 @@ export interface StreamFrame {
  * Tagged adjacently with `type` (snake_case) and `content`.
  */
 export type Command = 
-	| { type: "set_hub_name", content: HubNameSet };
+	| { type: "set_hub_name", content: HubNameSet }
+	| { type: "answer_card", content: AnswerCard };
 
 /**
  * Command request correlated with a caller-supplied idempotency id.
@@ -489,7 +614,8 @@ export interface HubNameSet {
  * Tagged adjacently with `type` (snake_case) and `content`.
  */
 export type CommandResult = 
-	| { type: "hub_name_set", content: HubNameSet };
+	| { type: "hub_name_set", content: HubNameSet }
+	| { type: "card_answered", content: CardAnswered };
 
 /** Command response correlated with the originating command id. */
 export interface CommandResponse {
@@ -802,6 +928,60 @@ export function encodeStreamTopicKind(value: StreamTopicKind): string {
 	return canonicalJson(decodeStreamTopicKindValue(value, "StreamTopicKind")) + "\n";
 }
 
+const WAKE_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["drone_report", "drone_failed", "drone_cancelled", "drone_card", "card_answered", "card_replied"]);
+
+function decodeWakeKindValue(input: unknown, path: string): WakeKind {
+	const value = expectString(input, path);
+	if (!WAKE_KIND_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown WakeKind value ${JSON.stringify(value)}`);
+	}
+	return value as WakeKind;
+}
+
+export function decodeWakeKind(input: unknown): WakeKind {
+	return decodeWakeKindValue(parseJsonInput(input), "WakeKind");
+}
+
+export function encodeWakeKind(value: WakeKind): string {
+	return canonicalJson(decodeWakeKindValue(value, "WakeKind")) + "\n";
+}
+
+const WAKE_RECIPIENT_WIRE_VALUES: ReadonlySet<string> = new Set(["mind", "drone"]);
+
+function decodeWakeRecipientValue(input: unknown, path: string): WakeRecipient {
+	const value = expectString(input, path);
+	if (!WAKE_RECIPIENT_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown WakeRecipient value ${JSON.stringify(value)}`);
+	}
+	return value as WakeRecipient;
+}
+
+export function decodeWakeRecipient(input: unknown): WakeRecipient {
+	return decodeWakeRecipientValue(parseJsonInput(input), "WakeRecipient");
+}
+
+export function encodeWakeRecipient(value: WakeRecipient): string {
+	return canonicalJson(decodeWakeRecipientValue(value, "WakeRecipient")) + "\n";
+}
+
+const WAKE_STATUS_WIRE_VALUES: ReadonlySet<string> = new Set(["pending", "delivered", "acknowledged"]);
+
+function decodeWakeStatusValue(input: unknown, path: string): WakeStatus {
+	const value = expectString(input, path);
+	if (!WAKE_STATUS_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown WakeStatus value ${JSON.stringify(value)}`);
+	}
+	return value as WakeStatus;
+}
+
+export function decodeWakeStatus(input: unknown): WakeStatus {
+	return decodeWakeStatusValue(parseJsonInput(input), "WakeStatus");
+}
+
+export function encodeWakeStatus(value: WakeStatus): string {
+	return canonicalJson(decodeWakeStatusValue(value, "WakeStatus")) + "\n";
+}
+
 export function decodeBase64Url(input: unknown): Base64Url {
 	const value = parseJsonInput(input);
 	return expectString(value, "Base64Url");
@@ -854,6 +1034,28 @@ export function decodeTimestamp(input: unknown): Timestamp {
 
 export function encodeTimestamp(value: Timestamp): string {
 	return canonicalJson(decodeTimestamp(value)) + "\n";
+}
+
+export function decodeAnswerCard(input: unknown): AnswerCard {
+	return decodeAnswerCardValue(parseJsonInput(input), "AnswerCard");
+}
+
+export function encodeAnswerCard(value: AnswerCard): string {
+	return canonicalJson(decodeAnswerCardValue(value, "AnswerCard")) + "\n";
+}
+
+function decodeAnswerCardValue(input: unknown, path: string): AnswerCard {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["cardId"];
+	result["cardId"] = expectString(raw0, fieldPath(path, "cardId"));
+	const raw1 = value["actionId"];
+	result["actionId"] = expectString(raw1, fieldPath(path, "actionId"));
+	const raw2 = value["answers"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["answers"] = expectArray(raw2, fieldPath(path, "answers")).map((item, index) => decodeCardAnswerValue(item, indexPath(fieldPath(path, "answers"), index)));
+	}
+	return result as unknown as AnswerCard;
 }
 
 export function decodeBridgeActivate(input: unknown): BridgeActivate {
@@ -1084,6 +1286,118 @@ function decodeCardActionValue(input: unknown, path: string): CardAction {
 	return result as unknown as CardAction;
 }
 
+export function decodeCardAnswer(input: unknown): CardAnswer {
+	return decodeCardAnswerValue(parseJsonInput(input), "CardAnswer");
+}
+
+export function encodeCardAnswer(value: CardAnswer): string {
+	return canonicalJson(decodeCardAnswerValue(value, "CardAnswer")) + "\n";
+}
+
+function decodeCardAnswerValue(input: unknown, path: string): CardAnswer {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["name"];
+	result["name"] = expectString(raw0, fieldPath(path, "name"));
+	const raw1 = value["value"];
+	result["value"] = expectString(raw1, fieldPath(path, "value"));
+	return result as unknown as CardAnswer;
+}
+
+export function decodeCardAnswered(input: unknown): CardAnswered {
+	return decodeCardAnsweredValue(parseJsonInput(input), "CardAnswered");
+}
+
+export function encodeCardAnswered(value: CardAnswered): string {
+	return canonicalJson(decodeCardAnsweredValue(value, "CardAnswered")) + "\n";
+}
+
+function decodeCardAnsweredValue(input: unknown, path: string): CardAnswered {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["cardId"];
+	result["cardId"] = expectString(raw0, fieldPath(path, "cardId"));
+	const raw1 = value["resolutionId"];
+	result["resolutionId"] = expectString(raw1, fieldPath(path, "resolutionId"));
+	return result as unknown as CardAnswered;
+}
+
+export function decodeCardAnsweredEvent(input: unknown): CardAnsweredEvent {
+	return decodeCardAnsweredEventValue(parseJsonInput(input), "CardAnsweredEvent");
+}
+
+export function encodeCardAnsweredEvent(value: CardAnsweredEvent): string {
+	return canonicalJson(decodeCardAnsweredEventValue(value, "CardAnsweredEvent")) + "\n";
+}
+
+function decodeCardAnsweredEventValue(input: unknown, path: string): CardAnsweredEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeCardAnsweredPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as CardAnsweredEvent;
+}
+
+export function decodeCardAnsweredPayload(input: unknown): CardAnsweredPayload {
+	return decodeCardAnsweredPayloadValue(parseJsonInput(input), "CardAnsweredPayload");
+}
+
+export function encodeCardAnsweredPayload(value: CardAnsweredPayload): string {
+	return canonicalJson(decodeCardAnsweredPayloadValue(value, "CardAnsweredPayload")) + "\n";
+}
+
+function decodeCardAnsweredPayloadValue(input: unknown, path: string): CardAnsweredPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["cardId"];
+	result["cardId"] = expectString(raw0, fieldPath(path, "cardId"));
+	const raw1 = value["revisionId"];
+	result["revisionId"] = expectString(raw1, fieldPath(path, "revisionId"));
+	const raw2 = value["actionId"];
+	result["actionId"] = expectString(raw2, fieldPath(path, "actionId"));
+	const raw3 = value["resolutionId"];
+	result["resolutionId"] = expectString(raw3, fieldPath(path, "resolutionId"));
+	const raw4 = value["status"];
+	result["status"] = decodeCardStatusValue(raw4, fieldPath(path, "status"));
+	return result as unknown as CardAnsweredPayload;
+}
+
+export function decodeCardAnsweredWakePayload(input: unknown): CardAnsweredWakePayload {
+	return decodeCardAnsweredWakePayloadValue(parseJsonInput(input), "CardAnsweredWakePayload");
+}
+
+export function encodeCardAnsweredWakePayload(value: CardAnsweredWakePayload): string {
+	return canonicalJson(decodeCardAnsweredWakePayloadValue(value, "CardAnsweredWakePayload")) + "\n";
+}
+
+function decodeCardAnsweredWakePayloadValue(input: unknown, path: string): CardAnsweredWakePayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["cardId"];
+	result["cardId"] = expectString(raw0, fieldPath(path, "cardId"));
+	const raw1 = value["revisionId"];
+	result["revisionId"] = expectString(raw1, fieldPath(path, "revisionId"));
+	const raw2 = value["actionId"];
+	result["actionId"] = expectString(raw2, fieldPath(path, "actionId"));
+	const raw3 = value["resolutionId"];
+	result["resolutionId"] = expectString(raw3, fieldPath(path, "resolutionId"));
+	const raw4 = value["answers"];
+	result["answers"] = expectArray(raw4, fieldPath(path, "answers")).map((item, index) => decodeCardAnswerValue(item, indexPath(fieldPath(path, "answers"), index)));
+	const raw5 = value["result"];
+	result["result"] = decodeCardResolutionResultValue(raw5, fieldPath(path, "result"));
+	return result as unknown as CardAnsweredWakePayload;
+}
+
 export function decodeCardCreatedEvent(input: unknown): CardCreatedEvent {
 	return decodeCardCreatedEventValue(parseJsonInput(input), "CardCreatedEvent");
 }
@@ -1130,6 +1444,68 @@ function decodeCardCreatedPayloadValue(input: unknown, path: string): CardCreate
 	const raw3 = value["status"];
 	result["status"] = decodeCardStatusValue(raw3, fieldPath(path, "status"));
 	return result as unknown as CardCreatedPayload;
+}
+
+export function decodeCardEffectFailure(input: unknown): CardEffectFailure {
+	return decodeCardEffectFailureValue(parseJsonInput(input), "CardEffectFailure");
+}
+
+export function encodeCardEffectFailure(value: CardEffectFailure): string {
+	return canonicalJson(decodeCardEffectFailureValue(value, "CardEffectFailure")) + "\n";
+}
+
+function decodeCardEffectFailureValue(input: unknown, path: string): CardEffectFailure {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["effect"];
+	result["effect"] = decodeCardEffectValue(raw0, fieldPath(path, "effect"));
+	const raw1 = value["message"];
+	result["message"] = expectString(raw1, fieldPath(path, "message"));
+	return result as unknown as CardEffectFailure;
+}
+
+export function decodeCardEffectSucceeded(input: unknown): CardEffectSucceeded {
+	return decodeCardEffectSucceededValue(parseJsonInput(input), "CardEffectSucceeded");
+}
+
+export function encodeCardEffectSucceeded(value: CardEffectSucceeded): string {
+	return canonicalJson(decodeCardEffectSucceededValue(value, "CardEffectSucceeded")) + "\n";
+}
+
+function decodeCardEffectSucceededValue(input: unknown, path: string): CardEffectSucceeded {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["effect"];
+	result["effect"] = decodeCardEffectValue(raw0, fieldPath(path, "effect"));
+	return result as unknown as CardEffectSucceeded;
+}
+
+export function decodeCardResolution(input: unknown): CardResolution {
+	return decodeCardResolutionValue(parseJsonInput(input), "CardResolution");
+}
+
+export function encodeCardResolution(value: CardResolution): string {
+	return canonicalJson(decodeCardResolutionValue(value, "CardResolution")) + "\n";
+}
+
+function decodeCardResolutionValue(input: unknown, path: string): CardResolution {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["resolutionId"];
+	result["resolutionId"] = expectString(raw0, fieldPath(path, "resolutionId"));
+	const raw1 = value["cardId"];
+	result["cardId"] = expectString(raw1, fieldPath(path, "cardId"));
+	const raw2 = value["revisionId"];
+	result["revisionId"] = expectString(raw2, fieldPath(path, "revisionId"));
+	const raw3 = value["actionId"];
+	result["actionId"] = expectString(raw3, fieldPath(path, "actionId"));
+	const raw4 = value["answers"];
+	result["answers"] = expectArray(raw4, fieldPath(path, "answers")).map((item, index) => decodeCardAnswerValue(item, indexPath(fieldPath(path, "answers"), index)));
+	const raw5 = value["result"];
+	result["result"] = decodeCardResolutionResultValue(raw5, fieldPath(path, "result"));
+	const raw6 = value["createdAt"];
+	result["createdAt"] = expectString(raw6, fieldPath(path, "createdAt"));
+	return result as unknown as CardResolution;
 }
 
 export function decodeCardRevision(input: unknown): CardRevision {
@@ -1721,6 +2097,40 @@ function decodeUnsubscribeStreamFrameValue(input: unknown, path: string): Unsubs
 	return result as unknown as UnsubscribeStreamFrame;
 }
 
+export function decodeWake(input: unknown): Wake {
+	return decodeWakeValue(parseJsonInput(input), "Wake");
+}
+
+export function encodeWake(value: Wake): string {
+	return canonicalJson(decodeWakeValue(value, "Wake")) + "\n";
+}
+
+function decodeWakeValue(input: unknown, path: string): Wake {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["recipient"];
+	result["recipient"] = decodeWakeRecipientValue(raw1, fieldPath(path, "recipient"));
+	const raw2 = value["kind"];
+	result["kind"] = decodeWakeKindValue(raw2, fieldPath(path, "kind"));
+	const raw3 = value["payload"];
+	result["payload"] = decodeWakePayloadValue(raw3, fieldPath(path, "payload"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["status"];
+	result["status"] = decodeWakeStatusValue(raw5, fieldPath(path, "status"));
+	const raw6 = value["batchId"];
+	result["batchId"] = raw6 === undefined || raw6 === null ? null : expectString(raw6, fieldPath(path, "batchId"));
+	const raw7 = value["createdAt"];
+	result["createdAt"] = expectString(raw7, fieldPath(path, "createdAt"));
+	const raw8 = value["deliveredAt"];
+	result["deliveredAt"] = raw8 === undefined || raw8 === null ? null : expectString(raw8, fieldPath(path, "deliveredAt"));
+	const raw9 = value["acknowledgedAt"];
+	result["acknowledgedAt"] = raw9 === undefined || raw9 === null ? null : expectString(raw9, fieldPath(path, "acknowledgedAt"));
+	return result as unknown as Wake;
+}
+
 export function decodeWelcomeFrame(input: unknown): WelcomeFrame {
 	return decodeWelcomeFrameValue(parseJsonInput(input), "WelcomeFrame");
 }
@@ -1813,6 +2223,33 @@ function decodeCardEffectValue(input: unknown, path: string): CardEffect {
 	}
 }
 
+export function decodeCardResolutionResult(input: unknown): CardResolutionResult {
+	return decodeCardResolutionResultValue(parseJsonInput(input), "CardResolutionResult");
+}
+
+export function encodeCardResolutionResult(value: CardResolutionResult): string {
+	return canonicalJson(decodeCardResolutionResultValue(value, "CardResolutionResult")) + "\n";
+}
+
+function decodeCardResolutionResultValue(input: unknown, path: string): CardResolutionResult {
+	const value = expectRecord(input, path);
+	const tag = expectString(value["type"], fieldPath(path, "type"));
+	switch (tag) {
+		case "reply_choice":
+			return { "type": "reply_choice" } as unknown as CardResolutionResult;
+		case "effect_succeeded": {
+			const content = decodeCardEffectSucceededValue(value["content"], fieldPath(path, "content"));
+			return { "type": "effect_succeeded", "content": content } as unknown as CardResolutionResult;
+		}
+		case "effect_failed": {
+			const content = decodeCardEffectFailureValue(value["content"], fieldPath(path, "content"));
+			return { "type": "effect_failed", "content": content } as unknown as CardResolutionResult;
+		}
+		default:
+			throw new ContractDecodeError(`${path}: unknown CardResolutionResult tag ${JSON.stringify(tag)}`);
+	}
+}
+
 export function decodeCommand(input: unknown): Command {
 	return decodeCommandValue(parseJsonInput(input), "Command");
 }
@@ -1828,6 +2265,10 @@ function decodeCommandValue(input: unknown, path: string): Command {
 		case "set_hub_name": {
 			const content = decodeHubNameSetValue(value["content"], fieldPath(path, "content"));
 			return { "type": "set_hub_name", "content": content } as unknown as Command;
+		}
+		case "answer_card": {
+			const content = decodeAnswerCardValue(value["content"], fieldPath(path, "content"));
+			return { "type": "answer_card", "content": content } as unknown as Command;
 		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown Command tag ${JSON.stringify(tag)}`);
@@ -1850,8 +2291,33 @@ function decodeCommandResultValue(input: unknown, path: string): CommandResult {
 			const content = decodeHubNameSetValue(value["content"], fieldPath(path, "content"));
 			return { "type": "hub_name_set", "content": content } as unknown as CommandResult;
 		}
+		case "card_answered": {
+			const content = decodeCardAnsweredValue(value["content"], fieldPath(path, "content"));
+			return { "type": "card_answered", "content": content } as unknown as CommandResult;
+		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown CommandResult tag ${JSON.stringify(tag)}`);
+	}
+}
+
+export function decodeWakePayload(input: unknown): WakePayload {
+	return decodeWakePayloadValue(parseJsonInput(input), "WakePayload");
+}
+
+export function encodeWakePayload(value: WakePayload): string {
+	return canonicalJson(decodeWakePayloadValue(value, "WakePayload")) + "\n";
+}
+
+function decodeWakePayloadValue(input: unknown, path: string): WakePayload {
+	const value = expectRecord(input, path);
+	const tag = expectString(value["type"], fieldPath(path, "type"));
+	switch (tag) {
+		case "card_answered": {
+			const content = decodeCardAnsweredWakePayloadValue(value["content"], fieldPath(path, "content"));
+			return { "type": "card_answered", "content": content } as unknown as WakePayload;
+		}
+		default:
+			throw new ContractDecodeError(`${path}: unknown WakePayload tag ${JSON.stringify(tag)}`);
 	}
 }
 
@@ -1966,6 +2432,7 @@ function dispatchErrorObject(object: Record<string, unknown>): ErrorDispatchOutc
 
 
 export type EventDispatchOutcome =
+	| { kind: "event"; eventType: "card_answered"; event: CardAnsweredEvent }
 	| { kind: "event"; eventType: "card_created"; event: CardCreatedEvent }
 	| { kind: "event"; eventType: "hub_name_set"; event: HubNameSetEvent }
 	| { kind: "snapshot_resync"; reason: string };
@@ -1988,6 +2455,12 @@ export function dispatchEvent(input: unknown): EventDispatchOutcome {
 		return { kind: "snapshot_resync", reason: "missing_or_invalid_event_type" };
 	}
 	switch (eventTypeValue) {
+		case "card_answered":
+			try {
+				return { kind: "event", eventType: "card_answered", event: decodeCardAnsweredEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
 		case "card_created":
 			try {
 				return { kind: "event", eventType: "card_created", event: decodeCardCreatedEventValue(object, "Event") };
@@ -2114,6 +2587,12 @@ export function dispatchCommand(input: unknown): CommandDispatchOutcome {
 			} catch (error) {
 				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
 			}
+		case "answer_card":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
 		default:
 			return { kind: "failure", reason: `unknown_command_type:${String(tag)}` };
 	}
@@ -2142,6 +2621,12 @@ export function dispatchCommandResult(input: unknown): CommandResultDispatchOutc
 	}
 	switch (tag) {
 		case "hub_name_set":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "card_answered":
 			try {
 				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
 			} catch (error) {

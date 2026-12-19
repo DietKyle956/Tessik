@@ -7,9 +7,12 @@ import {
   decodeBridgeTheme,
   decodeCard,
   decodeCardAction,
+  decodeCardAnsweredEvent,
   decodeCardAuthor,
   decodeCardCreatedEvent,
   decodeCardEffect,
+  decodeCardResolution,
+  decodeCardResolutionResult,
   decodeCardRevision,
   decodeCardSnapshot,
   decodeCardStatus,
@@ -27,12 +30,19 @@ import {
   decodeStreamFrame,
   decodeSubscribeStreamFrame,
   decodeUnsubscribeStreamFrame,
+  decodeWake,
+  decodeWakeKind,
+  decodeWakeRecipient,
+  decodeWakeStatus,
   decodeWelcomeFrame,
   encodeCard,
   encodeCardAction,
+  encodeCardAnsweredEvent,
   encodeCardAuthor,
   encodeCardCreatedEvent,
   encodeCardEffect,
+  encodeCardResolution,
+  encodeCardResolutionResult,
   encodeCardRevision,
   encodeCardSnapshot,
   encodeCardStatus,
@@ -50,6 +60,10 @@ import {
   encodeStreamFrame,
   encodeSubscribeStreamFrame,
   encodeUnsubscribeStreamFrame,
+  encodeWake,
+  encodeWakeKind,
+  encodeWakeRecipient,
+  encodeWakeStatus,
   encodeWelcomeFrame,
   encodeBridgeEnvelope,
   encodeBridgeTheme,
@@ -121,6 +135,32 @@ function defineFixture<T>(
 }
 
 const FIXTURES: readonly FixtureCase[] = [
+  defineFixture(
+    "answer_card_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "answer_card_command_answers.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      const content = objectAt(command, "content");
+      addUnknownField(content);
+      addUnknownField(firstItemAt(content, "answers"));
+    },
+  ),
   defineFixture(
     "bridge_activate.json",
     "bridge-activate",
@@ -214,6 +254,67 @@ const FIXTURES: readonly FixtureCase[] = [
     encodeCard,
     (root) => {
       addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "card_answered_event.json",
+    "event",
+    decodeCardAnsweredEvent,
+    encodeCardAnsweredEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "card_answered_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "card_resolution_effect_failed.json",
+    "card-resolution",
+    decodeCardResolution,
+    encodeCardResolution,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "card_resolution_effect_succeeded.json",
+    "card-resolution",
+    decodeCardResolution,
+    encodeCardResolution,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      const content = objectAt(result, "content");
+      addUnknownField(content);
+      addUnknownField(objectAt(content, "effect"));
+    },
+  ),
+  defineFixture(
+    "card_resolution_reply.json",
+    "card-resolution",
+    decodeCardResolution,
+    encodeCardResolution,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(firstItemAt(root, "answers"));
+      addUnknownField(objectAt(root, "result"));
     },
   ),
   defineFixture(
@@ -356,6 +457,22 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "wake_card_answered.json",
+    "wake",
+    decodeWake,
+    encodeWake,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "refs"));
+      const payload = objectAt(root, "payload");
+      addUnknownField(payload);
+      const content = objectAt(payload, "content");
+      addUnknownField(content);
+      addUnknownField(firstItemAt(content, "answers"));
+      addUnknownField(objectAt(content, "result"));
+    },
+  ),
+  defineFixture(
     "ws_hello.json",
     "ws-hello",
     decodeHelloFrame,
@@ -438,9 +555,11 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 30 fixture files and every contract category", () => {
+  test("cover all 38 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
+      "answer_card_command.json",
+      "answer_card_command_answers.json",
       "bridge_activate.json",
       "bridge_init.json",
       "bridge_ping.json",
@@ -450,9 +569,14 @@ describe("canonical fixtures", () => {
       "bridge_theme.json",
       "card.json",
       "card_action.json",
+      "card_answered_event.json",
+      "card_answered_response.json",
       "card_created_event.json",
       "card_effect.json",
       "card_note.json",
+      "card_resolution_effect_failed.json",
+      "card_resolution_effect_succeeded.json",
+      "card_resolution_reply.json",
       "card_revision.json",
       "card_snapshot.json",
       "command.json",
@@ -463,6 +587,7 @@ describe("canonical fixtures", () => {
       "hub_name_set_event.json",
       "meta.json",
       "snapshot.json",
+      "wake_card_answered.json",
       "ws_error.json",
       "ws_event.json",
       "ws_hello.json",
@@ -486,17 +611,25 @@ describe("canonical fixtures", () => {
       "card",
       "card-action",
       "card-effect",
+      "card-resolution",
+      "card-resolution",
+      "card-resolution",
       "card-revision",
       "card-snapshot",
       "command",
+      "command",
+      "command",
+      "command-result",
       "command-result",
       "error",
       "error",
       "event",
       "event",
+      "event",
       "events",
       "meta",
       "snapshot",
+      "wake",
       "ws-error",
       "ws-event",
       "ws-hello",
@@ -655,5 +788,101 @@ describe("bridge contract coverage", () => {
     expect(
       encodeBridgeEnvelope(decoded).includes('"textScale"'),
     ).toBe(false);
+  });
+});
+
+describe("card answer, resolution, and wake contract coverage", () => {
+  test("CardResolutionResult encodes and decodes all wire tags", () => {
+    const reply = decodeCardResolutionResult({ type: "reply_choice" });
+    expect(reply).toEqual({ type: "reply_choice" });
+    expect(encodeCardResolutionResult(reply)).toBe(
+      `${JSON.stringify({ type: "reply_choice" })}\n`,
+    );
+    expect(decodeCardResolutionResult(encodeCardResolutionResult(reply))).toEqual(
+      reply,
+    );
+
+    const succeeded = decodeCardResolutionResult({
+      type: "effect_succeeded",
+      content: { effect: { type: "retry_turn" } },
+    });
+    expect(succeeded).toEqual({
+      type: "effect_succeeded",
+      content: { effect: { type: "retry_turn" } },
+    });
+    expect(encodeCardResolutionResult(succeeded)).toBe(
+      '{"content":{"effect":{"type":"retry_turn"}},"type":"effect_succeeded"}\n',
+    );
+    expect(decodeCardResolutionResult(encodeCardResolutionResult(succeeded))).toEqual(
+      succeeded,
+    );
+
+    const failed = decodeCardResolutionResult({
+      type: "effect_failed",
+      content: {
+        effect: { type: "use_other_provider" },
+        message: "provider is not configured",
+      },
+    });
+    expect(failed).toEqual({
+      type: "effect_failed",
+      content: {
+        effect: { type: "use_other_provider" },
+        message: "provider is not configured",
+      },
+    });
+    expect(encodeCardResolutionResult(failed)).toBe(
+      '{"content":{"effect":{"type":"use_other_provider"},"message":"provider is not configured"},"type":"effect_failed"}\n',
+    );
+
+    expect(() =>
+      decodeCardResolutionResult({ type: "future_result" }),
+    ).toThrow();
+    expect(() => decodeCardResolutionResult({ type: 1 })).toThrow();
+    expect(() => decodeCardResolutionResult({})).toThrow();
+    expect(() =>
+      decodeCardResolutionResult({ type: "effect_succeeded" }),
+    ).toThrow();
+  });
+
+  test("Wake unit enums round-trip documented wire values", () => {
+    for (const wire of ["mind", "drone"]) {
+      const decoded = decodeWakeRecipient(JSON.stringify(wire));
+      expect(decoded).toBe(wire);
+      expect(encodeWakeRecipient(decoded)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeWakeRecipient(JSON.stringify("future_rec")).toThrow());
+
+    const kinds = [
+      "drone_report",
+      "drone_failed",
+      "drone_cancelled",
+      "drone_card",
+      "card_answered",
+      "card_replied",
+    ];
+    for (const wire of kinds) {
+      const decoded = decodeWakeKind(JSON.stringify(wire));
+      expect(decoded).toBe(wire);
+      expect(encodeWakeKind(decoded)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeWakeKind(JSON.stringify("future_kind"))).toThrow();
+
+    for (const wire of ["pending", "delivered", "acknowledged"]) {
+      const decoded = decodeWakeStatus(JSON.stringify(wire));
+      expect(decoded).toBe(wire);
+      expect(encodeWakeStatus(decoded)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeWakeStatus(JSON.stringify("future_status"))).toThrow();
+  });
+
+  test("Wake encodes nullable fields as explicit null", async () => {
+    const raw = await readFixture("wake_card_answered.json");
+    const wake = decodeWake(raw);
+    const encoded = encodeWake(wake);
+    expect(encoded).toBe(raw);
+    for (const key of ["acknowledgedAt", "batchId", "deliveredAt"]) {
+      expect(encoded).toContain(`"${key}":null`);
+    }
   });
 });

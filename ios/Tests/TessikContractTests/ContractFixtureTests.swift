@@ -207,7 +207,42 @@ final class ContractFixtureTests: XCTestCase {
         switch request.command {
         case .setHubName(let payload):
             XCTAssertEqual(payload.hubName, "Studio")
+        case .answerCard:
+            XCTFail("expected set_hub_name command fixture")
         }
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testAnswerCardCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("answer_card_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .answerCard(let payload) = request.command else {
+            XCTFail("expected answer_card command")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(payload.actionId, "action_wait")
+        XCTAssertNil(payload.answers)
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testAnswerCardCommandAnswersFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("answer_card_command_answers.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        guard case .answerCard(let payload) = request.command else {
+            XCTFail("expected answer_card command")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(payload.actionId, "action_wait")
+        XCTAssertEqual(payload.answers?.count, 1)
+        XCTAssertEqual(payload.answers?.first?.name, "q1")
+        XCTAssertEqual(payload.answers?.first?.value, "Yes")
 
         assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
     }
@@ -220,7 +255,24 @@ final class ContractFixtureTests: XCTestCase {
         switch response.result {
         case .hubNameSet(let payload):
             XCTAssertEqual(payload.hubName, "Studio")
+        case .cardAnswered:
+            XCTFail("expected hub_name_set result fixture")
         }
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testCardAnsweredResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_answered_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .cardAnswered(let payload) = response.result else {
+            XCTFail("expected card_answered result")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(payload.resolutionId, "0190d8f0-0000-7000-8000-000000000103")
 
         assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
     }
@@ -241,6 +293,117 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertEqual(event.payload.hubName, "Studio")
 
         assertFixtureBytes(try encodeHubNameSetEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testCardResolutionReplyFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_resolution_reply.json")
+        let resolution = try decodeCardResolution(fixtureText)
+
+        XCTAssertEqual(resolution.resolutionId, "0190d8f0-0000-7000-8000-000000000103")
+        XCTAssertEqual(resolution.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(resolution.revisionId, "0190d8f0-0000-7000-8000-000000000102")
+        XCTAssertEqual(resolution.actionId, "action_wait")
+        XCTAssertEqual(resolution.answers.count, 1)
+        XCTAssertEqual(resolution.answers[0].name, "q1")
+        XCTAssertEqual(resolution.answers[0].value, "Yes")
+        if case .replyChoice = resolution.result {
+        } else {
+            XCTFail("expected reply_choice result")
+        }
+        XCTAssertEqual(resolution.createdAt, "2026-12-16T16:50:20.617Z")
+
+        assertFixtureBytes(try encodeCardResolutionJSON(resolution), equalsFixture: fixtureText)
+    }
+
+    func testCardResolutionEffectSucceededFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_resolution_effect_succeeded.json")
+        let resolution = try decodeCardResolution(fixtureText)
+
+        XCTAssertEqual(resolution.actionId, "action_retry")
+        XCTAssertTrue(resolution.answers.isEmpty)
+        guard case .effectSucceeded(let payload) = resolution.result else {
+            XCTFail("expected effect_succeeded result")
+            return
+        }
+        if case .retryTurn = payload.effect {
+        } else {
+            XCTFail("expected retry_turn effect")
+        }
+
+        assertFixtureBytes(try encodeCardResolutionJSON(resolution), equalsFixture: fixtureText)
+    }
+
+    func testCardResolutionEffectFailedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_resolution_effect_failed.json")
+        let resolution = try decodeCardResolution(fixtureText)
+
+        XCTAssertEqual(resolution.actionId, "action_retry")
+        XCTAssertTrue(resolution.answers.isEmpty)
+        guard case .effectFailed(let payload) = resolution.result else {
+            XCTFail("expected effect_failed result")
+            return
+        }
+        if case .useOtherProvider = payload.effect {
+        } else {
+            XCTFail("expected use_other_provider effect")
+        }
+        XCTAssertEqual(payload.message, "provider is not configured")
+
+        assertFixtureBytes(try encodeCardResolutionJSON(resolution), equalsFixture: fixtureText)
+    }
+
+    func testCardAnsweredEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_answered_event.json")
+        let event = try decodeCardAnsweredEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 2)
+        XCTAssertEqual(event.type, "card_answered")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:50:20.617Z")
+        XCTAssertEqual(event.refs.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.refs.taskId, "0190d8f0-0000-7000-8000-000000000004")
+        XCTAssertEqual(event.refs.sessionId, "0190d8f0-0000-7000-8000-000000000002")
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.revisionId, "0190d8f0-0000-7000-8000-000000000102")
+        XCTAssertEqual(event.payload.actionId, "action_wait")
+        XCTAssertEqual(event.payload.resolutionId, "0190d8f0-0000-7000-8000-000000000103")
+        XCTAssertEqual(event.payload.status.rawValue, "answered")
+
+        assertFixtureBytes(try encodeCardAnsweredEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testWakeCardAnsweredFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("wake_card_answered.json")
+        let wake = try decodeWake(fixtureText)
+
+        XCTAssertEqual(wake.id, "0190d8f0-0000-7000-8000-000000000201")
+        XCTAssertEqual(wake.recipient.rawValue, "mind")
+        XCTAssertEqual(wake.kind.rawValue, "card_answered")
+        XCTAssertEqual(wake.status.rawValue, "pending")
+        XCTAssertNil(wake.batchId)
+        XCTAssertEqual(wake.createdAt, "2026-12-16T16:50:20.617Z")
+        XCTAssertNil(wake.deliveredAt)
+        XCTAssertNil(wake.acknowledgedAt)
+        XCTAssertEqual(wake.refs.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        guard case .cardAnswered(let payload) = wake.payload else {
+            XCTFail("expected card_answered wake payload")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(payload.revisionId, "0190d8f0-0000-7000-8000-000000000102")
+        XCTAssertEqual(payload.actionId, "action_wait")
+        XCTAssertEqual(payload.resolutionId, "0190d8f0-0000-7000-8000-000000000103")
+        XCTAssertEqual(payload.answers.count, 1)
+        XCTAssertEqual(payload.answers[0].name, "q1")
+        XCTAssertEqual(payload.answers[0].value, "Yes")
+        if case .replyChoice = payload.result {
+        } else {
+            XCTFail("expected reply_choice result")
+        }
+
+        assertFixtureBytes(try encodeWakeJSON(wake), equalsFixture: fixtureText)
     }
 
     func testWsHelloFixtureRoundTrip() throws {
@@ -504,6 +667,223 @@ final class ContractFixtureTests: XCTestCase {
             result["content"] = content
             root["result"] = result
         }
+    }
+
+    func testCardAnswerUnknownFieldsIgnored() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "answer_card_command.json",
+            decode: { try decodeCommandRequest($0) },
+            encode: { try encodeCommandRequestJSON($0) }
+        ) { root in
+            root["futureRequestField"] = true
+            var command = try XCTUnwrap(root["command"] as? [String: Any])
+            command["futureCommandField"] = "ignored"
+            var content = try XCTUnwrap(command["content"] as? [String: Any])
+            content["futureContentField"] = 42
+            command["content"] = content
+            root["command"] = command
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "answer_card_command_answers.json",
+            decode: { try decodeCommandRequest($0) },
+            encode: { try encodeCommandRequestJSON($0) }
+        ) { root in
+            var command = try XCTUnwrap(root["command"] as? [String: Any])
+            var content = try XCTUnwrap(command["content"] as? [String: Any])
+            var answers = try XCTUnwrap(content["answers"] as? [[String: Any]])
+            var answer = try XCTUnwrap(answers.first)
+            answer["futureAnswerField"] = true
+            answers[0] = answer
+            content["answers"] = answers
+            command["content"] = content
+            root["command"] = command
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_answered_response.json",
+            decode: { try decodeCommandResponse($0) },
+            encode: { try encodeCommandResponseJSON($0) }
+        ) { root in
+            root["futureResponseField"] = true
+            var result = try XCTUnwrap(root["result"] as? [String: Any])
+            result["futureResultField"] = "ignored"
+            var content = try XCTUnwrap(result["content"] as? [String: Any])
+            content["futureContentField"] = 42
+            result["content"] = content
+            root["result"] = result
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_resolution_reply.json",
+            decode: { try decodeCardResolution($0) },
+            encode: { try encodeCardResolutionJSON($0) }
+        ) { root in
+            root["futureResolutionField"] = true
+            var answers = try XCTUnwrap(root["answers"] as? [[String: Any]])
+            var answer = try XCTUnwrap(answers.first)
+            answer["futureAnswerField"] = true
+            answers[0] = answer
+            root["answers"] = answers
+            var result = try XCTUnwrap(root["result"] as? [String: Any])
+            result["futureResultField"] = true
+            root["result"] = result
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_resolution_effect_succeeded.json",
+            decode: { try decodeCardResolution($0) },
+            encode: { try encodeCardResolutionJSON($0) }
+        ) { root in
+            var result = try XCTUnwrap(root["result"] as? [String: Any])
+            result["futureResultField"] = true
+            var content = try XCTUnwrap(result["content"] as? [String: Any])
+            content["futureContentField"] = true
+            var effect = try XCTUnwrap(content["effect"] as? [String: Any])
+            effect["futureEffectField"] = "ignored"
+            content["effect"] = effect
+            result["content"] = content
+            root["result"] = result
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_resolution_effect_failed.json",
+            decode: { try decodeCardResolution($0) },
+            encode: { try encodeCardResolutionJSON($0) }
+        ) { root in
+            var result = try XCTUnwrap(root["result"] as? [String: Any])
+            var content = try XCTUnwrap(result["content"] as? [String: Any])
+            content["futureContentField"] = true
+            result["content"] = content
+            root["result"] = result
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_answered_event.json",
+            decode: { try decodeCardAnsweredEvent($0) },
+            encode: { try encodeCardAnsweredEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var actor = try XCTUnwrap(root["actor"] as? [String: Any])
+            actor["futureActorField"] = "ignored"
+            root["actor"] = actor
+            var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+            refs["futureRefId"] = "ignored"
+            root["refs"] = refs
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "wake_card_answered.json",
+            decode: { try decodeWake($0) },
+            encode: { try encodeWakeJSON($0) }
+        ) { root in
+            root["futureWakeField"] = true
+            var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+            refs["futureRefId"] = "ignored"
+            root["refs"] = refs
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = "ignored"
+            var content = try XCTUnwrap(payload["content"] as? [String: Any])
+            content["futureContentField"] = 42
+            var answers = try XCTUnwrap(content["answers"] as? [[String: Any]])
+            var answer = try XCTUnwrap(answers.first)
+            answer["futureAnswerField"] = true
+            answers[0] = answer
+            content["answers"] = answers
+            var result = try XCTUnwrap(content["result"] as? [String: Any])
+            result["futureResultField"] = true
+            content["result"] = result
+            payload["content"] = content
+            root["payload"] = payload
+        }
+    }
+
+    func testCardResolutionResultWireValues() throws {
+        let reply = try decodeCardResolutionResult(#"{"type":"reply_choice"}"#)
+        if case .replyChoice = reply {
+        } else {
+            XCTFail("expected reply_choice result")
+        }
+        XCTAssertEqual(
+            try encodeCardResolutionResultJSON(reply),
+            #"{"type":"reply_choice"}"# + "\n"
+        )
+
+        let succeeded = try decodeCardResolutionResult(
+            #"{"type":"effect_succeeded","content":{"effect":{"type":"retry_turn"}}}"#
+        )
+        if case .effectSucceeded(let payload) = succeeded {
+            if case .retryTurn = payload.effect {
+            } else {
+                XCTFail("expected retry_turn effect")
+            }
+        } else {
+            XCTFail("expected effect_succeeded result")
+        }
+        let succeededEncoded = try encodeCardResolutionResultJSON(succeeded)
+        XCTAssertEqual(
+            try encodeCardResolutionResultJSON(
+                try decodeCardResolutionResult(succeededEncoded)
+            ),
+            succeededEncoded
+        )
+
+        let failed = try decodeCardResolutionResult(
+            #"{"type":"effect_failed","content":{"effect":{"type":"use_other_provider"},"message":"provider is not configured"}}"#
+        )
+        if case .effectFailed(let payload) = failed {
+            if case .useOtherProvider = payload.effect {
+            } else {
+                XCTFail("expected use_other_provider effect")
+            }
+            XCTAssertEqual(payload.message, "provider is not configured")
+        } else {
+            XCTFail("expected effect_failed result")
+        }
+        let failedEncoded = try encodeCardResolutionResultJSON(failed)
+        XCTAssertEqual(
+            try encodeCardResolutionResultJSON(
+                try decodeCardResolutionResult(failedEncoded)
+            ),
+            failedEncoded
+        )
+
+        XCTAssertThrowsError(try decodeCardResolutionResult(#"{"type":"future_result"}"#))
+        XCTAssertThrowsError(try decodeCardResolutionResult(#"{"type":"effect_succeeded"}"#))
+        XCTAssertThrowsError(try decodeCardResolutionResult("{}"))
+    }
+
+    func testWakeEnumsWireValues() {
+        for rawValue in ["mind", "drone"] {
+            XCTAssertEqual(WakeRecipient(rawValue: rawValue)?.rawValue, rawValue)
+        }
+        XCTAssertNil(WakeRecipient(rawValue: "future_recipient"))
+
+        for rawValue in [
+            "drone_report",
+            "drone_failed",
+            "drone_cancelled",
+            "drone_card",
+            "card_answered",
+            "card_replied",
+        ] {
+            XCTAssertEqual(WakeKind(rawValue: rawValue)?.rawValue, rawValue)
+        }
+        XCTAssertNil(WakeKind(rawValue: "future_kind"))
+
+        for rawValue in ["pending", "delivered", "acknowledged"] {
+            XCTAssertEqual(WakeStatus(rawValue: rawValue)?.rawValue, rawValue)
+        }
+        XCTAssertNil(WakeStatus(rawValue: "future_status"))
+    }
+
+    func testWakePayloadUnknownTagRejected() {
+        XCTAssertThrowsError(try decodeWakePayload(#"{"type":"future_wake"}"#))
+        XCTAssertThrowsError(try decodeWakePayload(#"{"type":"card_answered"}"#))
+        XCTAssertThrowsError(try decodeWakePayload("{}"))
     }
 
     func testWebSocketFramesUnknownFieldsIgnored() throws {

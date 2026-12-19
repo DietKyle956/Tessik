@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  decodeCardAnsweredEvent,
   decodeCardCreatedEvent,
   decodeCommand,
   decodeCommandResult,
@@ -131,6 +132,22 @@ describe("server frame dispatch", () => {
     expect(eventOutcome.event.type).toBe("card_created");
     expect(eventOutcome.event.payload.cardId).toBe(
       "0190d8f0-0000-7000-8000-000000000101",
+    );
+  });
+
+  test("event frame wrapping card_answered fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("card_answered_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("card_answered");
+    expect(eventOutcome.event).toEqual(decodeCardAnsweredEvent(event));
+    expect(eventOutcome.event.type).toBe("card_answered");
+    expect(eventOutcome.event.payload.resolutionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000103",
     );
   });
 
@@ -281,6 +298,38 @@ describe("event dispatch", () => {
     );
     expect(outcome.event.payload.title).toBe("Could not reach DeepSeek");
     expect(outcome.event.payload.status).toBe("open");
+  });
+
+  test("card_answered_event fixture dispatches as typed card_answered event", async () => {
+    const raw = await readFixture("card_answered_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("card_answered");
+    expect(outcome.event).toEqual(decodeCardAnsweredEvent(raw));
+    expect(outcome.event.seq).toBe(2);
+    expect(outcome.event.type).toBe("card_answered");
+    expect(outcome.event.actor.kind).toBe("host");
+    expect(outcome.event.createdAt).toBe("2026-12-16T16:50:20.617Z");
+    expect(outcome.event.refs.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.revisionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000102",
+    );
+    expect(outcome.event.payload.actionId).toBe("action_wait");
+    expect(outcome.event.payload.resolutionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000103",
+    );
+    expect(outcome.event.payload.status).toBe("answered");
+  });
+
+  test("card_answered event missing payload field requests snapshot resync", async () => {
+    const event = await readFixtureObject("card_answered_event.json");
+    delete objectAt(event, "payload").resolutionId;
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
   });
 
   test("card_created event missing payload field requests snapshot resync", async () => {
@@ -485,6 +534,52 @@ describe("command and result dispatch", () => {
     expect(outcome.result.content.hubName).toBe("Studio");
   });
 
+  test("answer_card command fixture dispatches as typed answer_card command", async () => {
+    const request = await readFixtureObject("answer_card_command.json");
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("answer_card");
+    if (outcome.command.type !== "answer_card") {
+      throw new Error("expected answer_card command");
+    }
+    expect(outcome.command.content.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.command.content.actionId).toBe("action_wait");
+    expect("answers" in outcome.command.content).toBe(false);
+
+    const withAnswers = await readFixtureObject("answer_card_command_answers.json");
+    const withAnswersOutcome = expectKind(
+      dispatchCommand(objectAt(withAnswers, "command")),
+      "command",
+    );
+    expect(withAnswersOutcome.command.type).toBe("answer_card");
+    if (withAnswersOutcome.command.type !== "answer_card") {
+      throw new Error("expected answer_card command");
+    }
+    expect(withAnswersOutcome.command.content.answers).toEqual([
+      { name: "q1", value: "Yes" },
+    ]);
+  });
+
+  test("card_answered_response fixture result dispatches as typed card_answered result", async () => {
+    const response = await readFixtureObject("card_answered_response.json");
+    const result = objectAt(response, "result");
+    const outcome = expectKind(dispatchCommandResult(result), "result");
+    expect(outcome.result).toEqual(decodeCommandResult(result));
+    expect(outcome.result.type).toBe("card_answered");
+    if (outcome.result.type !== "card_answered") {
+      throw new Error("expected card_answered result");
+    }
+    expect(outcome.result.content.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.result.content.resolutionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000103",
+    );
+  });
+
   const commandFailures: ReadonlyArray<{
     label: string;
     input: unknown;
@@ -508,6 +603,19 @@ describe("command and result dispatch", () => {
     {
       label: "known command tag with wrong hubName type",
       input: { type: "set_hub_name", content: { hubName: 42 } },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "answer_card command missing content",
+      input: { type: "answer_card" },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "answer_card command with wrong answers type",
+      input: {
+        type: "answer_card",
+        content: { cardId: "c", actionId: "a", answers: "nope" },
+      },
       reason: "command_decode_failed",
     },
     {
@@ -552,6 +660,16 @@ describe("command and result dispatch", () => {
     {
       label: "known result tag with wrong hubName type",
       input: { type: "hub_name_set", content: { hubName: false } },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "card_answered result missing content",
+      input: { type: "card_answered" },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "card_answered result missing resolutionId",
+      input: { type: "card_answered", content: { cardId: "c" } },
       reason: "commandResult_decode_failed",
     },
     {

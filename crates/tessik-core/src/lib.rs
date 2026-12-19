@@ -20,9 +20,11 @@ pub use artifact::{
 };
 pub use bridge_generated::{FRAME_BRIDGE_SCRIPT, FRAME_BRIDGE_SHA256};
 pub use card::{
-    CardAuthorScope, CardIds, CardValidationError, EmittedCard, NewCard, NewCardRevision,
-    emit_card, emit_card_from_json, new_card_id, new_card_ids, new_card_revision_id,
-    parse_card_authoring_json,
+    CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope, CardIds,
+    CardResolutionError, CardValidationError, EmittedCard, NewCard, NewCardRevision, emit_card,
+    emit_card_from_json, new_card_id, new_card_ids, new_card_resolution_id, new_card_revision_id,
+    new_wake_id, parse_card_authoring_json, plan_card_answer, validate_card_answers,
+    validate_resolution_result,
 };
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).

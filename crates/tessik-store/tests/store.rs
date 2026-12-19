@@ -114,6 +114,8 @@ fn opens_with_required_schema_indexes_and_pragmas() {
         "artifact_links",
         "cards",
         "card_revisions",
+        "card_resolutions",
+        "wakes",
     ] {
         let count: i64 = conn
             .query_row(
@@ -156,7 +158,7 @@ fn opens_with_required_schema_indexes_and_pragmas() {
     assert_eq!(fk.3, "RESTRICT");
     assert_eq!(fk.4, "RESTRICT");
 
-    let expected_indexes: [(&str, &str, &[&str]); 7] = [
+    let expected_indexes: [(&str, &str, &[&str]); 10] = [
         ("idx_events_project_seq", "events", &["project_id", "seq"]),
         ("idx_events_task_seq", "events", &["task_id", "seq"]),
         ("idx_events_drone_seq", "events", &["drone_id", "seq"]),
@@ -168,6 +170,17 @@ fn opens_with_required_schema_indexes_and_pragmas() {
             &["owner_type", "owner_id"],
         ),
         ("idx_card_revisions_card", "card_revisions", &["card_id"]),
+        (
+            "idx_card_resolutions_revision",
+            "card_resolutions",
+            &["revision_id"],
+        ),
+        (
+            "idx_wakes_pending",
+            "wakes",
+            &["status", "created_at", "id"],
+        ),
+        ("idx_wakes_card", "wakes", &["card_id"]),
     ];
     for (index_name, table_name, expected_columns) in expected_indexes {
         let owner_table: Option<String> = conn

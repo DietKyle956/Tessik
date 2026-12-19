@@ -10,6 +10,7 @@
 
 pub mod artifacts;
 pub mod config;
+pub mod effects;
 pub mod error;
 pub mod home;
 pub mod keychain;

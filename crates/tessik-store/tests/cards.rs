@@ -199,7 +199,7 @@ fn migration_v2_schema_enforces_cards_constraints_and_revision_immutability() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user version");
     assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 
     for table in ["cards", "card_revisions"] {
         let count: i64 = conn
