@@ -1,0 +1,89 @@
+<p>Read-only cover body</p>
+<script>
+(function () {
+  var bridge = window.tessikBridge;
+  var documentId = bridge ? bridge.documentId : "";
+  function post(probe, fields) {
+    var message = { tessikProbe: probe };
+    if (fields) {
+      for (var key in fields) {
+        if (Object.prototype.hasOwnProperty.call(fields, key)) {
+          message[key] = fields[key];
+        }
+      }
+    }
+    parent.postMessage(message, "*");
+  }
+  var initial = {
+    documentId: documentId,
+    declaredRaise: bridge ? bridge.raiseAction("cover-action", "x") : false,
+    artifactOpener: bridge ? bridge.requestOpener("artifact_viewer", "cover-artifact") : false,
+    externalOpener: bridge ? bridge.requestOpener("external_link", "https://example.com/safe") : false,
+    draftOpener: bridge ? bridge.requestOpener("draft_insertion", "draft") : false,
+    smallExpand: bridge ? bridge.requestExpand("cover-part", "cover-small-state") : false,
+    oversizeExpand: bridge ? bridge.requestExpand("cover-part", "s".repeat(4097)) : false
+  };
+  if (bridge) {
+    bridge.requestReadText("cover-read").then(
+      function (text) { post("cover-read-text", { text: text }); },
+      function () { post("cover-read-text", { text: null }); }
+    );
+  }
+  post("cover-ready", initial);
+  function postRawForged() {
+    parent.postMessage({
+      type: "action",
+      content: { documentId: documentId, actionId: "cover-action", value: "raw-cover-action" }
+    }, "*");
+    parent.postMessage({
+      type: "opener_request",
+      content: { documentId: documentId, kind: "artifact_viewer", value: "cover-artifact" }
+    }, "*");
+    parent.postMessage({
+      type: "opener_request",
+      content: { documentId: documentId, kind: "external_link", value: "https://example.com/safe" }
+    }, "*");
+    parent.postMessage({
+      type: "opener_request",
+      content: { documentId: documentId, kind: "draft_insertion", value: "raw draft" }
+    }, "*");
+    parent.postMessage({
+      type: "expand_request",
+      content: { documentId: documentId, partId: "cover-part", state: "s".repeat(4097) }
+    }, "*");
+    parent.postMessage({
+      type: "expand_request",
+      content: { documentId: documentId, partId: "undeclared-part", state: "x" }
+    }, "*");
+  }
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || typeof data !== "object" || typeof data.tessikProbeCommand !== "string") {
+      return;
+    }
+    if (data.tessikProbeCommand === "cover-openers-after-press") {
+      var results = {
+        artifact: bridge ? bridge.requestOpener("artifact_viewer", "cover-artifact") : false,
+        external: bridge ? bridge.requestOpener("external_link", "https://example.com/safe") : false,
+        draft: bridge ? bridge.requestOpener("draft_insertion", "draft") : false
+      };
+      post("cover-openers-after-press-result", results);
+    } else if (data.tessikProbeCommand === "cover-raw-forged") {
+      postRawForged();
+      post("cover-raw-forged-sent", {});
+    } else if (data.tessikProbeCommand === "cover-after-surface") {
+      postRawForged();
+      var expandAccepted = bridge
+        ? bridge.requestExpand("cover-part", "cover-next-state")
+        : false;
+      if (bridge) {
+        bridge.requestReadText("cover-read").then(
+          function (text) { post("cover-read-after-surface", { text: text }); },
+          function () { post("cover-read-after-surface", { text: null }); }
+        );
+      }
+      post("cover-after-surface-requested", { expandAccepted: expandAccepted });
+    }
+  }, true);
+})();
+</script>

@@ -1297,6 +1297,63 @@ describe("child theme, ping, activate", () => {
     });
     handle.dispose();
   });
+
+  test("activate restores pre-marked body scripts parsed after attach once", () => {
+    const { doc, win } = makeEnv();
+    const headScript = new FakeElement("script");
+    headScript.setAttribute("type", "text/x-tessik-held");
+    headScript.setAttribute("data-tessik-held", "true");
+    headScript.setAttribute("data-tessik-original-type", "");
+    headScript.setAttribute("id", "head-held");
+    headScript.textContent = "headRan = 1";
+    headScript.text = "headRan = 1";
+    doc.body.appendChild(headScript);
+    doc.scripts.push(headScript);
+
+    const handle = attachChildBridge({ window: win, document: doc });
+    expect(handle.isHeld()).toBe(true);
+
+    const bodyScript = new FakeElement("script");
+    bodyScript.setAttribute("type", "text/x-tessik-held");
+    bodyScript.setAttribute("data-tessik-held", "true");
+    bodyScript.setAttribute("data-tessik-original-type", "module");
+    bodyScript.setAttribute("id", "body-held");
+    bodyScript.textContent = "bodyRan = 1";
+    bodyScript.text = "bodyRan = 1";
+    doc.body.appendChild(bodyScript);
+    doc.scripts.push(bodyScript);
+
+    const dataBlock = new FakeElement("script");
+    dataBlock.setAttribute("type", "application/json");
+    dataBlock.textContent = '{"held":true}';
+    doc.body.appendChild(dataBlock);
+    doc.scripts.push(dataBlock);
+
+    hostMessage(win, { type: "activate", content: { documentId: "doc-1" } });
+    expect(handle.isHeld()).toBe(false);
+    expect(doc.body.children.length).toBe(3);
+
+    const restoredHead = doc.body.children[0];
+    expect(restoredHead).not.toBe(headScript);
+    expect(restoredHead.getAttribute("id")).toBe("head-held");
+    expect(restoredHead.hasAttribute("type")).toBe(false);
+    expect(restoredHead.textContent).toBe("headRan = 1");
+
+    const restoredBody = doc.body.children[1];
+    expect(restoredBody).not.toBe(bodyScript);
+    expect(restoredBody.getAttribute("id")).toBe("body-held");
+    expect(restoredBody.getAttribute("type")).toBe("module");
+    expect(restoredBody.hasAttribute("data-tessik-held")).toBe(false);
+    expect(restoredBody.textContent).toBe("bodyRan = 1");
+
+    expect(doc.body.children[2]).toBe(dataBlock);
+    expect(dataBlock.getAttribute("type")).toBe("application/json");
+
+    const afterFirstActivate = [...doc.body.children];
+    hostMessage(win, { type: "activate", content: { documentId: "doc-1" } });
+    expect(doc.body.children).toEqual(afterFirstActivate);
+    handle.dispose();
+  });
 });
 
 describe("child resize, requestResize, and dispose", () => {

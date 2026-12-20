@@ -3,8 +3,31 @@ import type { ChildDocument, ChildWindow } from "./child";
 import { BRIDGE_PROTOCOL_VERSION } from "./constants";
 import { createBridgeHost, createCoverBridgeHost } from "./parent";
 
+function propertyDescriptor(
+  target: object,
+  name: string,
+): PropertyDescriptor | undefined {
+  let current: object | null = target;
+  while (current !== null) {
+    const descriptor = Object.getOwnPropertyDescriptor(current, name);
+    if (descriptor !== undefined) return descriptor;
+    current = Object.getPrototypeOf(current);
+  }
+  return undefined;
+}
+
 function globalProperty(name: string): unknown {
-  return Object.getOwnPropertyDescriptor(globalThis, name)?.value;
+  const descriptor = propertyDescriptor(globalThis, name);
+  if (descriptor === undefined) return undefined;
+  if ("value" in descriptor) return descriptor.value;
+  if (typeof descriptor.get === "function") {
+    try {
+      return descriptor.get.call(globalThis);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 function hasPropertyKey(

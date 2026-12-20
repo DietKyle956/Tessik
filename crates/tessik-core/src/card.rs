@@ -1083,6 +1083,19 @@ pub fn plan_card_author_reply(
     validate_card_message_body(body)
 }
 
+/// Return the Card action ids a body frame may declare, in Card order.
+///
+/// Effect-bearing actions stay host-chrome only and are never declared to a
+/// frame (ADR 0006, 0011). Notes and action lists with no effect-free actions
+/// yield an empty list.
+pub fn frame_action_ids(actions: &[CardAction]) -> Vec<String> {
+    actions
+        .iter()
+        .filter(|action| action.effect.is_none())
+        .map(|action| action.id.clone())
+        .collect()
+}
+
 /// Origin of a Card answer request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardActionSource {

@@ -1,0 +1,79 @@
+<p>Runtime-injected external and SVG attempts</p>
+<script>
+(function () {
+  var CANARY = "__TESSIK_CANARY_URL__";
+  var attempted = 0;
+  function post(probe, fields) {
+    var message = { tessikProbe: probe };
+    if (fields) {
+      for (var key in fields) {
+        if (Object.prototype.hasOwnProperty.call(fields, key)) {
+          message[key] = fields[key];
+        }
+      }
+    }
+    parent.postMessage(message, "*");
+  }
+  function attempt(vector, url, fn) {
+    attempted += 1;
+    post("runtime-injected-attempt", { vector: vector, url: url });
+    try {
+      fn();
+    } catch (error) {
+      // CSP refusals may surface synchronously.
+    }
+  }
+  attempt("externalImg", CANARY + "/img.png", function () {
+    var image = document.createElement("img");
+    image.src = CANARY + "/img.png";
+    image.onload = function () { post("runtime-injected-opened", { vector: "externalImg" }); };
+    document.body.appendChild(image);
+  });
+  attempt("externalScript", CANARY + "/script.js", function () {
+    var script = document.createElement("script");
+    script.src = CANARY + "/script.js";
+    script.onload = function () { post("runtime-injected-opened", { vector: "externalScript" }); };
+    document.body.appendChild(script);
+  });
+  attempt("externalObject", CANARY + "/object", function () {
+    var object = document.createElement("object");
+    object.data = CANARY + "/object";
+    document.body.appendChild(object);
+  });
+  attempt("externalLink", CANARY + "/style.css", function () {
+    var link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = CANARY + "/style.css";
+    document.head.appendChild(link);
+  });
+  attempt("externalVideo", CANARY + "/video.mp4", function () {
+    var video = document.createElement("video");
+    video.src = CANARY + "/video.mp4";
+    document.body.appendChild(video);
+  });
+  attempt("externalSvgUse", CANARY + "/sprite.svg#icon", function () {
+    var namespace = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(namespace, "svg");
+    var use = document.createElementNS(namespace, "use");
+    use.setAttribute("href", CANARY + "/sprite.svg#icon");
+    svg.appendChild(use);
+    document.body.appendChild(svg);
+  });
+  attempt("externalIframe", CANARY + "/frame", function () {
+    var frame = document.createElement("iframe");
+    frame.src = CANARY + "/frame";
+    document.body.appendChild(frame);
+  });
+  attempt("svgScript", "inline-svg-script", function () {
+    var namespace = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(namespace, "svg");
+    var script = document.createElementNS(namespace, "script");
+    script.textContent = "parent.postMessage({tessikProbe:'svg-script-executed'}, '*');";
+    svg.appendChild(script);
+    document.body.appendChild(svg);
+  });
+  setTimeout(function () {
+    post("runtime-injected-summary", { attempted: attempted });
+  }, 60);
+})();
+</script>

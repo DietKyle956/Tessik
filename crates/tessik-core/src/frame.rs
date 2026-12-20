@@ -12,7 +12,7 @@ use tessik_contract::{
 };
 
 use crate::bridge_generated::{FRAME_BRIDGE_SCRIPT, FRAME_BRIDGE_SHA256};
-use crate::card_body::validate_card_body;
+use crate::card_body::{validate_and_prepare_scripted_body, validate_card_body};
 
 /// Fixed `tessik-frame://` URL of the bundled bridge runtime.
 pub const FRAME_RUNTIME_BRIDGE_URL: &str = "tessik-frame://runtime/bridge.js";
@@ -100,7 +100,7 @@ impl std::fmt::Display for FramePolicyError {
 impl std::error::Error for FramePolicyError {}
 
 /// Format a 64-character lowercase hex SHA-256 digest as a CSP source
-/// (`sha256-<base64>`).
+/// (`'sha256-<base64>'`).
 pub fn csp_sha256_source(hex_digest: &str) -> Result<String, FramePolicyError> {
     if hex_digest.len() != 64 {
         return Err(FramePolicyError::InvalidHash);
@@ -112,7 +112,7 @@ pub fn csp_sha256_source(hex_digest: &str) -> Result<String, FramePolicyError> {
         let low = hex_nibble(chunk[1]).ok_or(FramePolicyError::InvalidHash)?;
         digest[index] = (high << 4) | low;
     }
-    Ok(format!("sha256-{}", STANDARD.encode(digest)))
+    Ok(format!("'sha256-{}'", STANDARD.encode(digest)))
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -194,10 +194,11 @@ pub fn assemble_scripted_document(
     body: &str,
 ) -> Result<AssembledDocument, FramePolicyError> {
     validate_document_id(document_id)?;
-    let analysis = validate_card_body(body).map_err(|_| FramePolicyError::InvalidBody)?;
+    let (analysis, prepared_body) =
+        validate_and_prepare_scripted_body(body).map_err(|_| FramePolicyError::InvalidBody)?;
     let csp = frame_csp(&analysis.script_hashes)?;
     Ok(AssembledDocument {
-        html: render_document(document_id, body, &csp),
+        html: render_document(document_id, &prepared_body, &csp),
         csp,
     })
 }

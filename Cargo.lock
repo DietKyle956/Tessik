@@ -2170,6 +2170,8 @@ dependencies = [
  "tessik-core",
  "tessik-hub",
  "tessik-store",
+ "tokio",
+ "tungstenite",
  "typeshare-core",
 ]
 

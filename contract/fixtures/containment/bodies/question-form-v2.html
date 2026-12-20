@@ -1,0 +1,61 @@
+<p>Question form revision two</p>
+<form>
+  <fieldset>
+    <label><input type="radio" name="choice" value="a"> A</label>
+    <label><input type="radio" name="choice" value="b"> B</label>
+  </fieldset>
+  <textarea name="notes"></textarea>
+  <input type="text" name="extra">
+  <input type="text" name="undeclared-control">
+</form>
+<script>
+(function () {
+  var bridge = window.tessikBridge;
+  function post(probe, fields) {
+    var message = { tessikProbe: probe };
+    if (fields) {
+      for (var key in fields) {
+        if (Object.prototype.hasOwnProperty.call(fields, key)) {
+          message[key] = fields[key];
+        }
+      }
+    }
+    parent.postMessage(message, "*");
+  }
+  function snapshot() {
+    var choice = document.querySelector('input[name="choice"]:checked');
+    var notes = document.querySelector('textarea[name="notes"]');
+    var extra = document.querySelector('input[name="extra"]');
+    var undeclared = document.querySelector('input[name="undeclared-control"]');
+    return {
+      choice: choice ? choice.value : "",
+      notes: notes ? notes.value : "",
+      extra: extra ? extra.value : "",
+      undeclared: undeclared ? undeclared.value : ""
+    };
+  }
+  post("question-fill", {
+    documentId: bridge ? bridge.documentId : "",
+    values: snapshot()
+  });
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || typeof data !== "object" || typeof data.tessikProbeCommand !== "string") {
+      return;
+    }
+    if (data.tessikProbeCommand === "set-oversize-note") {
+      var notes = document.querySelector('textarea[name="notes"]');
+      if (notes) {
+        notes.value = "x".repeat(5000);
+      }
+      post("oversize-note-set", { length: notes ? notes.value.length : 0 });
+    } else if (data.tessikProbeCommand === "set-note") {
+      var textarea = document.querySelector('textarea[name="notes"]');
+      if (textarea) {
+        textarea.value = String(data.value || "");
+      }
+      post("question-note-set", { values: snapshot() });
+    }
+  }, true);
+})();
+</script>

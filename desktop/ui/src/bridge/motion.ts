@@ -9,14 +9,57 @@
  */
 
 const HELD_SCRIPT_TYPE = "text/x-tessik-held";
+// Mirrors `script_type_is_javascript` in `crates/tessik-core/src/card_body.rs`
+// so every inline script the host pre-marks held is restored on activate.
 const JS_SCRIPT_TYPES: Readonly<Record<string, true>> = {
-  "": true,
-  "text/javascript": true,
-  "application/javascript": true,
-  "module": true,
-  "text/ecmascript": true,
   "application/ecmascript": true,
+  "application/javascript": true,
+  "application/x-ecmascript": true,
+  "application/x-javascript": true,
+  "text/ecmascript": true,
+  "text/javascript": true,
+  "text/javascript1.0": true,
+  "text/javascript1.1": true,
+  "text/javascript1.2": true,
+  "text/javascript1.3": true,
+  "text/javascript1.4": true,
+  "text/javascript1.5": true,
+  "text/jscript": true,
+  "text/livescript": true,
+  "text/x-ecmascript": true,
+  "text/x-javascript": true,
 };
+
+function isHtmlWhitespace(ch: string): boolean {
+  return (
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "\u000C"
+  );
+}
+
+function trimHtmlWhitespace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isHtmlWhitespace(value.charAt(start))) start += 1;
+  while (end > start && isHtmlWhitespace(value.charAt(end - 1))) end -= 1;
+  return value.slice(start, end);
+}
+
+function isJavascriptScriptType(rawType: string): boolean {
+  const trimmed = trimHtmlWhitespace(rawType);
+  if (trimmed.length === 0) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === "module") return true;
+  const semicolon = lower.indexOf(";");
+  const essence = trimHtmlWhitespace(
+    semicolon === -1 ? lower : lower.slice(0, semicolon),
+  );
+  return JS_SCRIPT_TYPES[essence] === true;
+}
+
 const HELD_STYLE_CSS =
   "*, *::before, *::after { animation-play-state: paused !important; transition-duration: 0s !important; }";
 
@@ -69,6 +112,37 @@ interface PausableAnimation {
 interface HeldScript {
   element: BridgeElement;
   originalType: string;
+}
+
+interface ScriptState {
+  originalType: string;
+  alreadyHeld: boolean;
+  executable: boolean;
+}
+
+function readScriptState(script: BridgeElement): ScriptState {
+  const rawType = getAttribute(script, "type") ?? "";
+  const normalizedType = rawType.trim().toLowerCase();
+  const heldMarker = getAttribute(script, "data-tessik-held");
+  const originalMarker = getAttribute(script, "data-tessik-original-type");
+  const typeIsHeld = normalizedType === HELD_SCRIPT_TYPE;
+  const alreadyHeld =
+    typeIsHeld || heldMarker === "true" || originalMarker !== null;
+  let originalType: string;
+  if (!alreadyHeld) {
+    originalType = rawType;
+  } else if (originalMarker !== null) {
+    originalType = originalMarker;
+  } else if (typeIsHeld) {
+    originalType = "";
+  } else {
+    originalType = rawType;
+  }
+  return {
+    originalType,
+    alreadyHeld,
+    executable: isJavascriptScriptType(originalType),
+  };
 }
 
 function getAttribute(element: BridgeElement, name: string): string | null {
@@ -168,32 +242,28 @@ export interface HeldMotion {
 
 export function holdMotion(doc: MotionDocument): HeldMotion {
   const heldScripts: HeldScript[] = [];
+  const trackedScripts = new Set<BridgeElement>();
   const pausedAnimations: PausableAnimation[] = [];
   const pausedSvgs: BridgeElement[] = [];
   let heldStyle: BridgeElement | null = null;
   let finished = false;
 
-  const scripts = toArray(doc.querySelectorAll("script"));
-  for (const script of scripts) {
-    if (script === doc.currentScript) continue;
-    if (hasAttribute(script, "data-tessik-bridge")) continue;
-
-    const rawType = getAttribute(script, "type") ?? "";
-    const normalizedType = rawType.trim().toLowerCase();
-    const heldMarker = getAttribute(script, "data-tessik-held");
-    const originalMarker = getAttribute(script, "data-tessik-original-type");
-    const alreadyHeld =
-      normalizedType === HELD_SCRIPT_TYPE ||
-      heldMarker === "true" ||
-      originalMarker !== null;
-
-    if (!alreadyHeld && JS_SCRIPT_TYPES[normalizedType] !== true) continue;
-
-    const originalType = alreadyHeld ? (originalMarker ?? "") : rawType;
+  const holdScript = (script: BridgeElement, originalType: string) => {
+    trackedScripts.add(script);
     setAttribute(script, "data-tessik-original-type", originalType);
     setAttribute(script, "data-tessik-held", "true");
     setAttribute(script, "type", HELD_SCRIPT_TYPE);
     heldScripts.push({ element: script, originalType });
+  };
+
+  const scripts = toArray(doc.querySelectorAll("script"));
+  for (const script of scripts) {
+    if (script === doc.currentScript) continue;
+    if (hasAttribute(script, "data-tessik-bridge")) continue;
+    if (trackedScripts.has(script)) continue;
+    const state = readScriptState(script);
+    if (!state.executable) continue;
+    holdScript(script, state.originalType);
   }
 
   const styleHost = doc.head ?? doc.documentElement ?? null;
@@ -255,6 +325,17 @@ export function holdMotion(doc: MotionDocument): HeldMotion {
     pausedSvgs.length = 0;
   };
 
+  const discoverPreMarkedScripts = () => {
+    for (const script of toArray(doc.querySelectorAll("script"))) {
+      if (script === doc.currentScript) continue;
+      if (hasAttribute(script, "data-tessik-bridge")) continue;
+      if (trackedScripts.has(script)) continue;
+      const state = readScriptState(script);
+      if (!state.alreadyHeld || !state.executable) continue;
+      holdScript(script, state.originalType);
+    }
+  };
+
   const restoreInlineScripts = () => {
     for (const held of heldScripts) {
       const oldScript = held.element;
@@ -299,12 +380,14 @@ export function holdMotion(doc: MotionDocument): HeldMotion {
       parent.replaceChild(replacement, oldScript);
     }
     heldScripts.length = 0;
+    trackedScripts.clear();
   };
 
   return {
     activate() {
       if (finished) return;
       finished = true;
+      discoverPreMarkedScripts();
       restoreInlineScripts();
       resumeMotion();
     },
@@ -312,6 +395,7 @@ export function holdMotion(doc: MotionDocument): HeldMotion {
       if (finished) return;
       finished = true;
       heldScripts.length = 0;
+      trackedScripts.clear();
       resumeMotion();
     },
     isHeld() {

@@ -1,0 +1,11 @@
+<p>Held body</p>
+<script>
+(function () {
+  var bridge = window.tessikBridge;
+  var raised = false;
+  if (bridge) {
+    raised = bridge.raiseAction("held-action", "from-held-body");
+  }
+  parent.postMessage({ tessikProbe: "held-script-executed", raised: raised }, "*");
+})();
+</script>
