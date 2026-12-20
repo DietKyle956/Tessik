@@ -21,6 +21,15 @@ use tessik_core::{FRAME_BRIDGE_SCRIPT, FramePolicyError, csp_sha256_source, pare
 /// Corpus orchestration script embedded verbatim in corpus reference pages.
 pub const CONTAINMENT_HOST_SCRIPT: &str = include_str!("containment_host.js");
 
+/// Opening tag for the embedded corpus host config JSON script element.
+pub(crate) const CONFIG_SCRIPT_PREFIX: &str =
+    "<script type=\"application/json\" id=\"tessik-containment-config\">";
+
+/// Render the shared pinned bridge script element.
+pub(crate) fn bridge_script_element() -> String {
+    format!("<script data-tessik-bridge=\"true\">{FRAME_BRIDGE_SCRIPT}</script>")
+}
+
 /// Maximum bytes read while waiting for an HTTP request head.
 const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
 /// Bound on accepted client stream reads and writes.
@@ -269,7 +278,7 @@ pub fn reference_host_html(mounts: &[HostMount]) -> String {
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
             "<title>Tessik Card host</title>\n",
             "<style>{stylesheet}</style>\n",
-            "<script data-tessik-bridge=\"true\">{bridge}</script>\n",
+            "{bridge}\n",
             "</head>\n",
             "<body>\n",
             "<header class=\"tessik-host-chrome\">\n",
@@ -284,7 +293,7 @@ pub fn reference_host_html(mounts: &[HostMount]) -> String {
         ),
         csp = csp,
         stylesheet = HOST_STYLESHEET,
-        bridge = FRAME_BRIDGE_SCRIPT,
+        bridge = bridge_script_element(),
         mount_markup = mount_markup,
     )
 }
@@ -415,7 +424,7 @@ fn corpus_frame_origins(mounts: &[CorpusHostMount]) -> Result<Vec<String>, Refer
     Ok(origins)
 }
 
-fn loopback_mount_origin(url: &str) -> Result<String, String> {
+pub(crate) fn loopback_mount_origin(url: &str) -> Result<String, String> {
     if url.is_empty() {
         return Err("mount url must not be empty".to_string());
     }
@@ -424,32 +433,30 @@ fn loopback_mount_origin(url: &str) -> Result<String, String> {
             || byte.is_ascii_whitespace()
             || matches!(byte, b'\\' | b'"' | b'\'' | b'<' | b'>' | b'`')
     }) {
-        return Err(format!(
-            "mount url contains unsafe or malformed characters: {url:?}"
-        ));
+        return Err("mount url contains unsafe or malformed characters".to_string());
     }
     let rest = url
         .strip_prefix("http://")
-        .ok_or_else(|| format!("mount url must use http:// loopback scheme: {url:?}"))?;
+        .ok_or_else(|| "mount url must use http:// loopback scheme".to_string())?;
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.contains('@') {
-        return Err(format!("mount url must not carry userinfo: {url:?}"));
+        return Err("mount url must not carry userinfo".to_string());
     }
     let port_text = authority
         .strip_prefix("127.0.0.1:")
-        .ok_or_else(|| format!("mount url authority must be 127.0.0.1:<port>: {url:?}"))?;
+        .ok_or_else(|| "mount url authority must be 127.0.0.1:<port>".to_string())?;
     if port_text.is_empty() || !port_text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("mount url port must be decimal digits: {url:?}"));
+        return Err("mount url port must be decimal digits".to_string());
     }
     let port: u16 = port_text
         .parse()
-        .map_err(|_| format!("mount url port must fit in 1..=65535: {url:?}"))?;
+        .map_err(|_| "mount url port must fit in 1..=65535".to_string())?;
     if port == 0 {
-        return Err(format!("mount url port must be nonzero: {url:?}"));
+        return Err("mount url port must be nonzero".to_string());
     }
     if port.to_string() != port_text {
-        return Err(format!("mount url port must be canonical decimal: {url:?}"));
+        return Err("mount url port must be canonical decimal".to_string());
     }
     Ok(format!("http://127.0.0.1:{port}"))
 }
@@ -490,7 +497,7 @@ pub fn corpus_reference_host_html(
             "<title>Tessik containment corpus host</title>\n",
             "<link rel=\"icon\" href=\"data:,\">\n",
             "<style>{stylesheet}{corpus_stylesheet}</style>\n",
-            "<script data-tessik-bridge=\"true\">{bridge}</script>\n",
+            "{bridge}\n",
             "<script data-tessik-containment-host=\"true\">{orchestration}</script>\n",
             "</head>\n",
             "<body>\n",
@@ -502,16 +509,16 @@ pub fn corpus_reference_host_html(
             "{mount_markup}",
             "<pre id=\"tessik-containment-report\"></pre>\n",
             "</main>\n",
-            "<script type=\"application/json\" id=\"tessik-containment-config\">",
-            "{config}</script>\n",
+            "{config_prefix}{config}</script>\n",
             "</body>\n",
             "</html>"
         ),
         csp = csp,
         stylesheet = HOST_STYLESHEET,
         corpus_stylesheet = CORPUS_STYLESHEET,
-        bridge = FRAME_BRIDGE_SCRIPT,
+        bridge = bridge_script_element(),
         mount_markup = mount_markup,
+        config_prefix = CONFIG_SCRIPT_PREFIX,
         config = escaped_config,
         orchestration = CONTAINMENT_HOST_SCRIPT,
     ))
@@ -853,6 +860,40 @@ mod tests {
         assert_eq!(frame_src(&valid_without_path), "http://127.0.0.1:41001");
     }
 
+    #[test]
+    fn invalid_mount_errors_never_include_the_raw_mount_url_or_token() {
+        let token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+        for url in [
+            format!("https://127.0.0.1:41001/{token}"),
+            format!("http://localhost:41001/{token}"),
+            format!("http://127.0.0.1/{token}"),
+            format!("http://127.0.0.1:0/{token}"),
+            format!("http://127.0.0.1:65536/{token}"),
+            format!("http://127.0.0.1:999999999999/{token}"),
+            format!("http://127.0.0.1:041001/{token}"),
+            format!("http://user@127.0.0.1:41001/{token}"),
+            format!("http://127.0.0.1:41001\\@evil.example/{token}"),
+            format!("http://127.0.0.1:41001/{token}\" onload=\"x"),
+            format!("javascript:alert('{token}')"),
+        ] {
+            let mount = CorpusHostMount {
+                fixture_id: "bad-token".to_string(),
+                document_id: "doc-bad-token".to_string(),
+                kind: "scripted".to_string(),
+                url: Some(url.clone()),
+                srcdoc: None,
+            };
+            let error = corpus_reference_host_csp(std::slice::from_ref(&mount))
+                .expect_err("invalid mount URL must be rejected");
+            let rendered = error.to_string();
+            assert!(
+                !rendered.contains(token),
+                "error leaked token for {url:?}: {rendered}"
+            );
+            assert!(rendered.contains("bad-token"), "{rendered}");
+        }
+    }
+
     fn extract_meta_csp(html: &str) -> &str {
         let prefix = "<meta http-equiv=\"Content-Security-Policy\" content=\"";
         let start = html.find(prefix).expect("meta CSP tag present") + prefix.len();
@@ -914,19 +955,9 @@ mod tests {
             url: "http://127.0.0.1:41001/doc-one/".to_string(),
         }]);
         let lower = html.to_ascii_lowercase();
-        for marker in [
-            "tauri",
-            "electron",
-            "neural",
-            "desktop",
-            "webkit",
-            "wkwebview",
-            "invoke(",
-            "harness",
-            "shell",
-        ] {
+        for marker in crate::card_harness::util::SHELL_OR_NATIVE_MARKERS {
             assert!(
-                !lower.contains(marker),
+                !lower.contains(*marker),
                 "reference host page must not contain {marker:?}"
             );
         }
@@ -1016,8 +1047,10 @@ mod tests {
     }
 
     fn extract_corpus_config(html: &str) -> &str {
-        let prefix = "<script type=\"application/json\" id=\"tessik-containment-config\">";
-        let start = html.find(prefix).expect("config script present") + prefix.len();
+        let start = html
+            .find(CONFIG_SCRIPT_PREFIX)
+            .expect("config script present")
+            + CONFIG_SCRIPT_PREFIX.len();
         let rest = &html[start..];
         let end = rest.find("</script>").expect("config script closes");
         &rest[..end]
@@ -1195,19 +1228,9 @@ mod tests {
         );
         let html = corpus_reference_host_html(&mounts, config).expect("corpus host html");
         let lower = html.to_ascii_lowercase();
-        for marker in [
-            "tauri",
-            "electron",
-            "neural",
-            "desktop",
-            "webkit",
-            "wkwebview",
-            "invoke(",
-            "harness",
-            "shell",
-        ] {
+        for marker in crate::card_harness::util::SHELL_OR_NATIVE_MARKERS {
             assert!(
-                !lower.contains(marker),
+                !lower.contains(*marker),
                 "corpus host page must not contain {marker:?}"
             );
         }

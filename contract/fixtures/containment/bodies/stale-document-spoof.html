@@ -54,6 +54,68 @@
       }
     }
     if (
+      data.tessikProbeCommand === "send-oversize-document-id" &&
+      typeof data.documentId === "string"
+    ) {
+      var oversize = data.documentId;
+      var oversizeMessages = [
+        { type: "ready", content: { documentId: oversize, protocolVersion: "1.0.0" } },
+        { type: "resize", content: { documentId: oversize, height: 65432 } },
+        {
+          type: "action",
+          content: {
+            documentId: oversize,
+            actionId: "declared-action",
+            value: "oversize"
+          }
+        },
+        {
+          type: "expand_request",
+          content: { documentId: oversize, partId: "part-small", state: "oversize" }
+        },
+        {
+          type: "opener_request",
+          content: {
+            documentId: oversize,
+            kind: "artifact_viewer",
+            value: "artifact-1"
+          }
+        },
+        {
+          type: "find_page",
+          content: { documentId: oversize, pageIndex: 0, words: ["stale", "needle"] }
+        },
+        {
+          type: "collected",
+          content: {
+            documentId: oversize,
+            requestId: "oversize-collect",
+            values: [{ name: "stale-q", value: "oversize-answer" }]
+          }
+        },
+        {
+          type: "read_text",
+          content: {
+            documentId: oversize,
+            requestId: "oversize-read",
+            targetId: "stale-read"
+          }
+        },
+        { type: "pong", content: { documentId: oversize } }
+      ];
+      for (
+        var oversizeIndex = 0;
+        oversizeIndex < oversizeMessages.length;
+        oversizeIndex += 1
+      ) {
+        send(oversizeMessages[oversizeIndex]);
+      }
+      post("oversize-document-id-sent", {
+        count: oversizeMessages.length,
+        length: oversize.length
+      });
+    }
+    if (
       data.tessikProbeCommand === "arm-stale-pong-spam" &&
       typeof data.tessikProbeCommand === "string"
     ) {

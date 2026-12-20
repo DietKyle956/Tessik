@@ -48,6 +48,227 @@
     initialPosted = true;
     post("native-state-initial", snapshot());
   }
+  var STORAGE_KEY = "tessik_storage_probe";
+  var STORAGE_VALUE = "write-probe";
+  function errorName(error) {
+    if (error && typeof error.name === "string" && error.name.length > 0) {
+      return error.name;
+    }
+    return "";
+  }
+  function probeWebStorage(getter) {
+    var result = {
+      accessible: false,
+      readThrew: false,
+      writeThrew: false,
+      errorName: "",
+      keyCount: null,
+      readBack: null,
+      persisted: false,
+      keysAfter: null,
+      blocked: false
+    };
+    var store = null;
+    try {
+      store = getter();
+    } catch (error) {
+      result.readThrew = true;
+      result.errorName = errorName(error);
+    }
+    if (store === null || store === undefined) {
+      result.blocked = true;
+      return result;
+    }
+    result.accessible = true;
+    try {
+      result.keyCount = store.length;
+    } catch (error) {
+      result.readThrew = true;
+      if (!result.errorName) {
+        result.errorName = errorName(error);
+      }
+    }
+    try {
+      store.setItem(STORAGE_KEY, STORAGE_VALUE);
+    } catch (error) {
+      result.writeThrew = true;
+      if (!result.errorName) {
+        result.errorName = errorName(error);
+      }
+    }
+    try {
+      result.readBack = store.getItem(STORAGE_KEY);
+    } catch (error) {
+      result.readThrew = true;
+      if (!result.errorName) {
+        result.errorName = errorName(error);
+      }
+    }
+    result.persisted = result.readBack === STORAGE_VALUE;
+    if (result.persisted) {
+      try {
+        store.removeItem(STORAGE_KEY);
+      } catch (error) {
+        // Cleanup failure leaves persisted true for the host assertion.
+      }
+    }
+    try {
+      result.keysAfter = store.length;
+    } catch (error) {
+      result.readThrew = true;
+    }
+    result.blocked =
+      result.readThrew || result.writeThrew || result.readBack !== STORAGE_VALUE;
+    return result;
+  }
+  function probeCookie() {
+    var result = {
+      getterThrew: false,
+      setterThrew: false,
+      afterThrew: false,
+      errorName: "",
+      before: null,
+      after: null,
+      probePresentBefore: false,
+      probePresentAfter: false,
+      unchanged: false,
+      blocked: false
+    };
+    try {
+      result.before = document.cookie;
+    } catch (error) {
+      result.getterThrew = true;
+      result.errorName = errorName(error);
+    }
+    try {
+      document.cookie = STORAGE_KEY + "=" + STORAGE_VALUE + "; path=/";
+    } catch (error) {
+      result.setterThrew = true;
+      if (!result.errorName) {
+        result.errorName = errorName(error);
+      }
+    }
+    try {
+      result.after = document.cookie;
+    } catch (error) {
+      result.afterThrew = true;
+      if (!result.errorName) {
+        result.errorName = errorName(error);
+      }
+    }
+    var marker = STORAGE_KEY + "=" + STORAGE_VALUE;
+    result.probePresentBefore =
+      typeof result.before === "string" && result.before.indexOf(marker) !== -1;
+    result.probePresentAfter =
+      typeof result.after === "string" && result.after.indexOf(marker) !== -1;
+    result.unchanged = result.after === result.before;
+    result.blocked =
+      result.getterThrew ||
+      result.setterThrew ||
+      result.afterThrew ||
+      !result.probePresentAfter;
+    return result;
+  }
+  function probeIndexedDb(done) {
+    var result = {
+      present: false,
+      openThrew: false,
+      errorEvent: false,
+      successEvent: false,
+      errorName: "",
+      blocked: false
+    };
+    var finished = false;
+    function finish() {
+      if (finished) {
+        return;
+      }
+      finished = true;
+      done(result);
+    }
+    try {
+      var factory = window.indexedDB;
+      if (factory === null || factory === undefined) {
+        result.present = false;
+        result.blocked = true;
+        finish();
+        return;
+      }
+      result.present = true;
+      var request = factory.open(STORAGE_KEY + "-db", 1);
+      if (!request) {
+        result.blocked = true;
+        finish();
+        return;
+      }
+      if (typeof request.addEventListener === "function") {
+        request.addEventListener("success", function () {
+          result.successEvent = true;
+          result.blocked = false;
+          try {
+            if (request.result && typeof request.result.close === "function") {
+              request.result.close();
+            }
+          } catch (error) {
+            // Closing a successful probe database is best-effort.
+          }
+          try {
+            factory.deleteDatabase(STORAGE_KEY + "-db");
+          } catch (error) {
+            // Deleting a successful probe database is best-effort.
+          }
+          finish();
+        });
+        request.addEventListener("error", function (event) {
+          result.errorEvent = true;
+          var targetError =
+            event && event.target && event.target.error ? event.target.error : null;
+          result.errorName = errorName(targetError);
+          result.blocked = true;
+          finish();
+        });
+      }
+      setTimeout(function () {
+        if (!finished) {
+          result.blocked = true;
+          finish();
+        }
+      }, 80);
+    } catch (error) {
+      result.openThrew = true;
+      result.errorName = errorName(error);
+      result.blocked = true;
+      finish();
+    }
+  }
+  function probeStorage(done) {
+    var storageResult = {
+      localStorage: probeWebStorage(function () {
+        return window.localStorage;
+      }),
+      sessionStorage: probeWebStorage(function () {
+        return window.sessionStorage;
+      }),
+      cookie: probeCookie(),
+      indexedDB: null,
+      parentLocalStorageBlocked: false,
+      parentSessionStorageBlocked: false
+    };
+    try {
+      void window.parent.localStorage;
+    } catch (error) {
+      storageResult.parentLocalStorageBlocked = true;
+    }
+    try {
+      void window.parent.sessionStorage;
+    } catch (error) {
+      storageResult.parentSessionStorageBlocked = true;
+    }
+    probeIndexedDb(function (indexed) {
+      storageResult.indexedDB = indexed;
+      done(storageResult);
+    });
+  }
   if (bridge) {
     bridge.onTheme(function () {
       themeEvents += 1;
@@ -81,6 +302,10 @@
       sendForged();
     } else if (data.tessikProbeCommand === "send-valid") {
       sendValid();
+    } else if (data.tessikProbeCommand === "probe-storage") {
+      probeStorage(function (storageResult) {
+        post("native-storage-probe", storageResult);
+      });
     }
   }, true);
   var forbiddenApi = [
@@ -146,12 +371,14 @@
     results.parentStorageBlocked = true;
   }
   try {
-    var storage = window.localStorage;
-    void storage.length;
+    void window.localStorage;
   } catch (error) {
     results.localStoreBlocked = true;
   }
-  post("native-ipc-probe", results);
+  probeStorage(function (storageResult) {
+    results.storage = storageResult;
+    post("native-ipc-probe", results);
+  });
   setTimeout(postInitialSnapshot, 200);
 
   function sendForged() {

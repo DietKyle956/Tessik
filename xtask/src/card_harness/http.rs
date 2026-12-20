@@ -16,6 +16,12 @@ use serde_json::Value;
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum accepted response header block size in bytes.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum accepted response body size in bytes.
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum accepted chunk-size line size in bytes.
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+/// Maximum accepted chunk trailer block size in bytes.
+const MAX_TRAILER_BYTES: usize = 64 * 1024;
 
 /// Failed loopback HTTP request or malformed response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,11 +130,14 @@ pub fn request(
     let mut reader = BufReader::new(stream);
     let mut response_head = Vec::new();
     loop {
-        let mut line = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|error| HttpError::new(format!("read response headers: {error}")))?;
-        if read == 0 {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(response_head.len());
+        let line = read_line_bounded(
+            &mut reader,
+            remaining,
+            "read response headers",
+            "response header block",
+        )?;
+        if line.is_empty() {
             return Err(HttpError::new(
                 "connection closed before response headers completed",
             ));
@@ -187,6 +196,13 @@ pub fn request(
             })
         })
         .transpose()?;
+    if let Some(length) = content_length
+        && length > MAX_BODY_BYTES
+    {
+        return Err(HttpError::new(format!(
+            "response content-length {length} exceeds limit of {MAX_BODY_BYTES} bytes"
+        )));
+    }
 
     let response_body = if method.eq_ignore_ascii_case("HEAD") {
         Vec::new()
@@ -200,9 +216,17 @@ pub fn request(
         body
     } else {
         let mut body = Vec::new();
-        reader
+        let limit = u64::try_from(MAX_BODY_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        Read::take(&mut reader, limit)
             .read_to_end(&mut body)
             .map_err(|error| HttpError::new(format!("read response body: {error}")))?;
+        if body.len() > MAX_BODY_BYTES {
+            return Err(HttpError::new(format!(
+                "response body exceeded limit of {MAX_BODY_BYTES} bytes"
+            )));
+        }
         body
     };
 
@@ -216,27 +240,46 @@ pub fn request(
 fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpError> {
     let mut body = Vec::new();
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|error| HttpError::new(format!("read chunk size: {error}")))?;
-        if read == 0 {
+        let line = read_line_bounded(
+            reader,
+            MAX_CHUNK_LINE_BYTES,
+            "read chunk size",
+            "chunk size line",
+        )?;
+        if line.is_empty() {
             return Err(HttpError::new("unexpected EOF reading chunk size"));
         }
+        let line = String::from_utf8(line)
+            .map_err(|_| HttpError::new("chunk size line is not valid UTF-8"))?;
         let size_text = line.trim().split(';').next().unwrap_or("");
         let size = usize::from_str_radix(size_text, 16)
             .map_err(|error| HttpError::new(format!("invalid chunk size {line:?}: {error}")))?;
         if size == 0 {
+            let mut trailer_bytes = 0usize;
             loop {
-                let mut trailer = String::new();
-                let read = reader
-                    .read_line(&mut trailer)
-                    .map_err(|error| HttpError::new(format!("read chunk trailer: {error}")))?;
-                if read == 0 || trailer == "\r\n" || trailer == "\n" {
+                let remaining = MAX_TRAILER_BYTES.saturating_sub(trailer_bytes);
+                let trailer = read_line_bounded(
+                    reader,
+                    remaining,
+                    "read chunk trailer",
+                    "chunk trailer block",
+                )?;
+                if trailer.is_empty() || trailer == b"\r\n" || trailer == b"\n" {
                     break;
                 }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len());
             }
             break;
+        }
+        let remaining = MAX_BODY_BYTES.checked_sub(body.len()).ok_or_else(|| {
+            HttpError::new(format!(
+                "response body exceeded limit of {MAX_BODY_BYTES} bytes"
+            ))
+        })?;
+        if size > remaining {
+            return Err(HttpError::new(format!(
+                "chunk size {size} exceeds response body limit of {MAX_BODY_BYTES} bytes"
+            )));
         }
         let start = body.len();
         body.resize(start + size, 0);
@@ -249,6 +292,42 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpError> {
             .map_err(|error| HttpError::new(format!("read chunk terminator: {error}")))?;
     }
     Ok(body)
+}
+
+/// Read one newline-terminated line without allocating more than `max_bytes`.
+///
+/// A line may be returned without its newline only at EOF. Exceeding the bound
+/// fails typed before growing the line buffer.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    read_context: &str,
+    limit_context: &str,
+) -> Result<Vec<u8>, HttpError> {
+    let mut line = Vec::new();
+    loop {
+        let (take, complete) = {
+            let available = reader
+                .fill_buf()
+                .map_err(|error| HttpError::new(format!("{read_context}: {error}")))?;
+            if available.is_empty() {
+                return Ok(line);
+            }
+            let (take, complete) = match available.iter().position(|&byte| byte == b'\n') {
+                Some(index) => (index + 1, true),
+                None => (available.len(), false),
+            };
+            if line.len().saturating_add(take) > max_bytes {
+                return Err(HttpError::new(format!("{limit_context} exceeded limit")));
+            }
+            line.extend_from_slice(&available[..take]);
+            (take, complete)
+        };
+        reader.consume(take);
+        if complete {
+            return Ok(line);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -311,5 +390,102 @@ mod tests {
         };
         let error = response.json_value().expect_err("invalid JSON fails");
         assert!(error.to_string().contains("invalid JSON response"));
+    }
+
+    fn serve_once(response: Vec<u8>) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).expect("read request");
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn oversized_content_length_fails_without_allocating() {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            usize::MAX
+        );
+        let (port, server) = serve_once(response.into_bytes());
+        let error = request(port, "GET", "/", &[], &[]).expect_err("huge content-length fails");
+        server.join().expect("server thread");
+        let message = error.to_string();
+        assert!(
+            message.contains("content-length") && message.contains("exceeds limit"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn oversized_chunk_size_fails_before_resize() {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n",
+            usize::MAX
+        );
+        let (port, server) = serve_once(response.into_bytes());
+        let error = request(port, "GET", "/", &[], &[]).expect_err("huge chunk fails");
+        server.join().expect("server thread");
+        let message = error.to_string();
+        assert!(
+            message.contains("chunk size") && message.contains("exceeds"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn chunked_body_exceeding_limit_fails_before_resize() {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        let (port, server) = serve_once(response.into_bytes());
+        let error = request(port, "GET", "/", &[], &[]).expect_err("oversized chunk fails");
+        server.join().expect("server thread");
+        let message = error.to_string();
+        assert!(message.contains("chunk size"), "{message}");
+    }
+
+    #[test]
+    fn unterminated_body_exceeding_limit_fails_closed() {
+        let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend(std::iter::repeat_n(b'x', MAX_BODY_BYTES + 1));
+        let (port, server) = serve_once(response);
+        let error = request(port, "GET", "/", &[], &[]).expect_err("oversized body fails");
+        server.join().expect("server thread");
+        let message = error.to_string();
+        assert!(message.contains("response body"), "{message}");
+    }
+
+    #[test]
+    fn oversized_header_line_fails_closed() {
+        let mut response = b"HTTP/1.1 200 OK\r\nX-Long: ".to_vec();
+        response.extend(std::iter::repeat_n(b'a', MAX_HEADER_BYTES + 1));
+        response.extend_from_slice(b"\r\n\r\n");
+        let (port, server) = serve_once(response);
+        let error = request(port, "GET", "/", &[], &[]).expect_err("oversized header fails");
+        server.join().expect("server thread");
+        let message = error.to_string();
+        assert!(message.contains("header block"), "{message}");
+    }
+
+    #[test]
+    fn chunked_response_decodes_multiple_chunks() {
+        let response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+            5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                .to_vec();
+        let (port, server) = serve_once(response);
+        let decoded = request(port, "GET", "/", &[], &[]).expect("chunked request");
+        server.join().expect("server thread");
+        assert_eq!(decoded.status, 200);
+        assert_eq!(decoded.body_text(), "hello world");
     }
 }

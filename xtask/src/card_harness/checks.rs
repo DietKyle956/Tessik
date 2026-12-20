@@ -38,7 +38,7 @@ use super::hub::{
 };
 use super::loopback::{LoopbackCheckOutcome, loopback_containment_checks};
 use super::reference_host::ReferenceHost;
-use super::util::{sandbox_values, sha256_hex};
+use super::util::{SHELL_OR_NATIVE_MARKERS, sandbox_values, sha256_hex};
 
 pub use super::hub::HarnessError;
 
@@ -130,12 +130,11 @@ impl CheckReport {
 }
 
 fn sanitize_detail(detail: &str) -> String {
-    let single_line = detail.replace(['\r', '\n', '\t'], " ");
-    let trimmed = single_line.trim();
-    if trimmed.is_empty() {
+    let sanitized = super::browser::sanitize_detail(detail);
+    if sanitized.is_empty() {
         "failed".to_string()
     } else {
-        trimmed.to_string()
+        sanitized
     }
 }
 
@@ -2439,19 +2438,9 @@ fn check_reference_host_page(_harness: &mut Harness) -> Result<(), String> {
         !lower_html.contains("allow-same-origin"),
         "reference host must never allow same-origin frames",
     )?;
-    for marker in [
-        "tauri",
-        "electron",
-        "neural",
-        "desktop",
-        "wkwebview",
-        "webkit",
-        "withglobaltauri",
-        "__tauri__",
-        "invoke(",
-    ] {
+    for marker in SHELL_OR_NATIVE_MARKERS {
         ensure(
-            !lower_html.contains(marker),
+            !lower_html.contains(*marker),
             format!("reference host page contains forbidden shell/Tauri marker {marker:?}"),
         )?;
     }
@@ -2707,6 +2696,22 @@ mod tests {
         let mut report = CheckReport::new();
         report.fail("setup.fixtures", "   \n  ");
         assert_eq!(report.render(), "FAIL setup.fixtures: failed\n");
+    }
+
+    #[test]
+    fn report_redacts_loopback_path_tokens_in_failure_details() {
+        let token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+        let mut report = CheckReport::new();
+        report.fail(
+            "containment.browser-corpus",
+            format!("scenario failed at http://127.0.0.1:41001/{token}/frame.js"),
+        );
+        let rendered = report.render();
+        assert!(!rendered.contains(token), "{rendered}");
+        assert!(
+            rendered.contains("http://127.0.0.1:41001/[redacted]/[redacted]"),
+            "{rendered}"
+        );
     }
 
     #[test]

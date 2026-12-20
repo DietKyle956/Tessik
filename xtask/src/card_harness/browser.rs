@@ -359,12 +359,20 @@ fn wait_for_devtools_port(
 }
 
 fn parse_devtools_active_port(contents: &str) -> Option<u16> {
-    let line = contents
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    let port = line.parse::<u16>().ok()?;
-    (port != 0).then_some(port)
+    for line in contents.split_inclusive('\n') {
+        if !line.ends_with('\n') {
+            // Chromium writes the port line and browser path in separate
+            // writes; wait for a complete line instead of capturing a prefix.
+            return None;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let port = trimmed.parse::<u16>().ok()?;
+        return (port != 0).then_some(port);
+    }
+    None
 }
 
 fn wait_for_page_websocket_url(port: u16, deadline: Instant) -> Result<String, BrowserError> {
@@ -504,12 +512,12 @@ fn select_page_websocket_url(targets_json: &str) -> Result<String, BrowserError>
     ))
 }
 
-fn parse_ws_url(url: &str) -> Result<(String, u16, String), BrowserError> {
+fn parse_ws_url(url: &str) -> Result<(String, u16), BrowserError> {
     let invalid = || BrowserError::Protocol("browser DevTools WebSocket URL is invalid".into());
     let rest = url.strip_prefix("ws://").ok_or_else(invalid)?;
-    let (authority, path) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, "/"),
+    let authority = match rest.find('/') {
+        Some(index) => &rest[..index],
+        None => rest,
     };
     let (host, port) = authority.rsplit_once(':').ok_or_else(invalid)?;
     if host.is_empty() {
@@ -519,7 +527,7 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, String), BrowserError> {
     if port == 0 {
         return Err(invalid());
     }
-    Ok((host.to_owned(), port, path.to_owned()))
+    Ok((host.to_owned(), port))
 }
 
 fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, BrowserError> {
@@ -596,7 +604,7 @@ struct CdpClient {
 
 impl CdpClient {
     fn connect(ws_url: &str, deadline: Instant) -> Result<Self, BrowserError> {
-        let (host, port, _path) = parse_ws_url(ws_url)?;
+        let (host, port) = parse_ws_url(ws_url)?;
         let stream = connect_tcp(&host, port, deadline)?;
         apply_stream_timeout(&stream, deadline)?;
         let (socket, _response) = match tungstenite::client(ws_url, stream) {
@@ -880,7 +888,7 @@ fn truncate_stderr(stderr: &str) -> String {
     truncated
 }
 
-fn sanitize_detail(detail: &str) -> String {
+pub(crate) fn sanitize_detail(detail: &str) -> String {
     let sanitized: String = detail
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -894,7 +902,7 @@ fn sanitize_detail(detail: &str) -> String {
 /// token that must never appear in logs or failure details. Redacting the
 /// whole loopback path is fail-closed regardless of token length or encoding
 /// while keeping the origin and surrounding error text useful.
-fn redact_loopback_path_tokens(detail: &str) -> String {
+pub(crate) fn redact_loopback_path_tokens(detail: &str) -> String {
     const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
     const REDACTED_SEGMENT: &str = "[redacted]";
 
@@ -907,11 +915,16 @@ fn redact_loopback_path_tokens(detail: &str) -> String {
             break;
         };
         let host_start = cursor + relative_host_start;
-        let host = LOOPBACK_HOSTS
+        let host_len = LOOPBACK_HOSTS
             .iter()
-            .find(|host| detail[host_start..].starts_with(**host))
-            .expect("host literal was found in detail");
-        let mut authority_end = host_start + host.len();
+            .find(|host| {
+                detail.as_bytes()[host_start..]
+                    .get(..host.len())
+                    .is_some_and(|bytes| bytes.eq_ignore_ascii_case(host.as_bytes()))
+            })
+            .expect("host literal was found in detail")
+            .len();
+        let mut authority_end = host_start + host_len;
         if detail[authority_end..].starts_with(':') {
             let port_digits = detail[authority_end + 1..]
                 .bytes()
@@ -944,12 +957,13 @@ fn redact_loopback_path_tokens(detail: &str) -> String {
 }
 
 fn find_loopback_host(input: &str, hosts: &[&str]) -> Option<usize> {
+    let lower = input.to_ascii_lowercase();
     let mut earliest: Option<usize> = None;
     for host in hosts {
         let mut search_from = 0usize;
-        while let Some(found) = input[search_from..].find(host) {
+        while let Some(found) = lower[search_from..].find(host) {
             let index = search_from + found;
-            let boundary_ok = input[..index]
+            let boundary_ok = lower[..index]
                 .chars()
                 .next_back()
                 .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '-'));
@@ -1006,6 +1020,16 @@ mod tests {
     use std::sync::{Arc, Mutex};
     #[cfg(unix)]
     use std::time::Instant;
+    use tessik_contract::FRAME_PATH_TOKEN_BYTES;
+
+    fn test_frame_path_token() -> String {
+        let length = (FRAME_PATH_TOKEN_BYTES * 8).div_ceil(6);
+        "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_"
+            .chars()
+            .cycle()
+            .take(length)
+            .collect()
+    }
 
     #[test]
     fn default_browser_options_have_bounded_timeout() {
@@ -1015,11 +1039,11 @@ mod tests {
 
     #[test]
     fn sanitize_detail_redacts_loopback_url_path_tokens() {
-        let token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+        let token = test_frame_path_token();
         let detail =
             format!("navigation failed loading http://127.0.0.1:4444/{token}/card.js (timeout)");
         let sanitized = sanitize_detail(&detail);
-        assert!(!sanitized.contains(token), "{sanitized}");
+        assert!(!sanitized.contains(&token), "{sanitized}");
         assert!(
             sanitized.contains("navigation failed loading"),
             "{sanitized}"
@@ -1032,7 +1056,7 @@ mod tests {
 
         let ws_detail = format!("ws://localhost:9222/{token} rejected");
         let ws_sanitized = sanitize_detail(&ws_detail);
-        assert!(!ws_sanitized.contains(token), "{ws_sanitized}");
+        assert!(!ws_sanitized.contains(&token), "{ws_sanitized}");
         assert!(
             ws_sanitized.contains("ws://localhost:9222/[redacted] rejected"),
             "{ws_sanitized}"
@@ -1043,8 +1067,30 @@ mod tests {
     }
 
     #[test]
+    fn redact_loopback_path_tokens_handles_arbitrary_detail_text() {
+        let token = test_frame_path_token();
+        let detail = format!(
+            "failed: GET http://127.0.0.1:4444/{token}, retry ws://LOCALHOST:9222/{token}?x=1; also http://[::1]:4444/{token}#frag"
+        );
+        let redacted = redact_loopback_path_tokens(&detail);
+        assert!(!redacted.contains(&token), "{redacted}");
+        assert!(
+            redacted.contains("http://127.0.0.1:4444/[redacted],"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("ws://LOCALHOST:9222/[redacted]?x=1;"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("http://[::1]:4444/[redacted]#frag"),
+            "{redacted}"
+        );
+    }
+
+    #[test]
     fn sanitize_page_error_redacts_loopback_token_before_truncation() {
-        let token = "A".repeat(43);
+        let token = test_frame_path_token();
         let description = format!(
             "Error: boom at http://127.0.0.1:4444/{token}/page.js {}",
             "z".repeat(4000)
@@ -1265,12 +1311,20 @@ mod tests {
     }
 
     #[test]
-    fn devtools_active_port_parses_first_nonempty_line() {
+    fn devtools_active_port_requires_complete_newline_terminated_line() {
         assert_eq!(
             parse_devtools_active_port("49222\n/devtools/browser/abc\n"),
             Some(49222)
         );
+        assert_eq!(parse_devtools_active_port("49222\n"), Some(49222));
+        assert_eq!(
+            parse_devtools_active_port("49222\n/devtools/browser/partial"),
+            Some(49222)
+        );
         assert_eq!(parse_devtools_active_port("\n 9222 \n"), Some(9222));
+        assert_eq!(parse_devtools_active_port("4922"), None);
+        assert_eq!(parse_devtools_active_port(" 9222 "), None);
+        assert_eq!(parse_devtools_active_port("\n 9222"), None);
         assert_eq!(parse_devtools_active_port("0\n"), None);
         assert_eq!(parse_devtools_active_port("not-a-port\n"), None);
         assert_eq!(parse_devtools_active_port(""), None);
@@ -1328,19 +1382,11 @@ mod tests {
     fn ws_url_parser_accepts_loopback_paths_and_rejects_non_ws() {
         assert_eq!(
             parse_ws_url("ws://127.0.0.1:9222/devtools/page/ABC").unwrap(),
-            (
-                "127.0.0.1".to_string(),
-                9222,
-                "/devtools/page/ABC".to_string()
-            )
+            ("127.0.0.1".to_string(), 9222)
         );
         assert_eq!(
             parse_ws_url("ws://localhost:4321/devtools/browser/x").unwrap(),
-            (
-                "localhost".to_string(),
-                4321,
-                "/devtools/browser/x".to_string()
-            )
+            ("localhost".to_string(), 4321)
         );
         assert!(parse_ws_url("http://127.0.0.1:9222/devtools/page/ABC").is_err());
         assert!(parse_ws_url("ws://127.0.0.1/devtools/page/ABC").is_err());

@@ -15,11 +15,11 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde_json::Value;
-use tessik_contract::CARD_MOUNTED_FRAMES_MAX;
+use tessik_contract::{CARD_MOUNTED_FRAMES_MAX, FRAME_CSP_DEFAULT_SRC};
 use tessik_core::{
-    CardAuthorScope, CardIds, CardValidationError, FRAME_BRIDGE_SCRIPT, FRAME_BRIDGE_SHA256,
-    FramePolicyError, assemble_data_document, csp_sha256_source, emit_card_from_json,
-    frame_action_ids, validate_card_body,
+    CardAuthorScope, CardIds, CardValidationError, FRAME_BRIDGE_SHA256, FramePolicyError,
+    assemble_data_document, csp_sha256_source, emit_card_from_json, frame_action_ids,
+    validate_card_body,
 };
 use tessik_hub::card_frame::{CardFrameError, CardFrameHandle, CardFrameRegistry};
 use tokio::runtime::Runtime;
@@ -28,26 +28,14 @@ use super::browser::{self, BrowserOptions};
 use super::corpus::CorpusManifest;
 use super::http;
 use super::reference_host::{
-    CONTAINMENT_HOST_SCRIPT, CorpusHostMount, ReferenceHost, corpus_reference_host_csp,
+    CONFIG_SCRIPT_PREFIX, CONTAINMENT_HOST_SCRIPT, CorpusHostMount, ReferenceHost,
+    bridge_script_element, corpus_reference_host_csp, loopback_mount_origin,
 };
-use super::util::sandbox_values;
+use super::util::{SHELL_OR_NATIVE_MARKERS, sandbox_values};
 
 const CANARY_PLACEHOLDER: &str = "__TESSIK_CANARY_URL__";
 const CANARY_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const EXPECTED_SYSTEM_BROWSER_OPENS: &[&str] = &["https://example.com/safe"];
-const CONFIG_SCRIPT_PREFIX: &str =
-    "<script type=\"application/json\" id=\"tessik-containment-config\">";
-const SHELL_OR_NATIVE_MARKERS: &[&str] = &[
-    "tauri",
-    "electron",
-    "neural",
-    "desktop",
-    "webkit",
-    "wkwebview",
-    "invoke(",
-    "harness",
-    "shell",
-];
 const FORBIDDEN_SCRIPT_SOURCES: &[&str] = &[
     "'unsafe-inline'",
     "'unsafe-eval'",
@@ -127,7 +115,7 @@ fn fail_all(detail: &str) -> Vec<ContainmentCheckOutcome> {
         .iter()
         .map(|name| ContainmentCheckOutcome {
             name,
-            result: Err(detail.to_string()),
+            result: Err(browser::sanitize_detail(detail)),
         })
         .collect()
 }
@@ -146,6 +134,35 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 struct CanaryState {
     connections: AtomicUsize,
     http_requests: AtomicUsize,
+    accounting_failures: Mutex<Vec<String>>,
+}
+
+impl CanaryState {
+    fn record_accounting_failure(&self, detail: impl AsRef<str>) {
+        let sanitized = browser::sanitize_detail(detail.as_ref());
+        let sanitized = if sanitized.is_empty() {
+            "unknown canary accounting failure".to_string()
+        } else {
+            sanitized
+        };
+        let mut failures = self
+            .accounting_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        failures.push(sanitized);
+    }
+
+    fn accounting_failure(&self) -> Option<String> {
+        let failures = self
+            .accounting_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if failures.is_empty() {
+            None
+        } else {
+            Some(failures.join("; "))
+        }
+    }
 }
 
 struct CanaryListener {
@@ -185,7 +202,12 @@ impl CanaryListener {
                             thread::sleep(Duration::from_millis(1));
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(_) => return,
+                        Err(error) => {
+                            thread_state.record_accounting_failure(format!(
+                                "canary listener accept failed: {error}"
+                            ));
+                            return;
+                        }
                     }
                 }
                 // Drain connections already queued before shutdown so final
@@ -196,7 +218,13 @@ impl CanaryListener {
                             spawn_canary_reader(stream, &thread_state, &thread_readers);
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                        Err(_) => break,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) => {
+                            thread_state.record_accounting_failure(format!(
+                                "canary listener drain accept failed: {error}"
+                            ));
+                            break;
+                        }
                     }
                 }
             })
@@ -222,18 +250,38 @@ impl CanaryListener {
         self.state.http_requests.load(Ordering::SeqCst)
     }
 
+    fn accounting_failure(&self) -> Option<String> {
+        self.state.accounting_failure()
+    }
+
     fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let mut failures = Vec::new();
+        if let Some(thread) = self.thread.take()
+            && let Err(payload) = thread.join()
+        {
+            failures.push(format!(
+                "canary listener thread panicked: {}",
+                panic_payload_message(payload.as_ref())
+            ));
         }
-        let readers = self
-            .readers
-            .lock()
-            .map(|mut handles| std::mem::take(&mut *handles))
-            .unwrap_or_default();
+        let readers = match self.readers.lock() {
+            Ok(mut handles) => std::mem::take(&mut *handles),
+            Err(poisoned) => {
+                failures.push("canary connection reader registry lock poisoned".to_string());
+                std::mem::take(&mut *poisoned.into_inner())
+            }
+        };
         for reader in readers {
-            let _ = reader.join();
+            if let Err(payload) = reader.join() {
+                failures.push(format!(
+                    "canary connection reader panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                ));
+            }
+        }
+        for failure in failures {
+            self.state.record_accounting_failure(failure);
         }
     }
 }
@@ -254,14 +302,27 @@ fn spawn_canary_reader(
     // A bare preconnected socket sends no bytes; only a connection carrying
     // request data counts as an HTTP request leaving a contained frame. Read
     // it on a short-lived thread so the accept loop keeps draining the backlog.
-    let spawned = thread::Builder::new()
+    match thread::Builder::new()
         .name("tessik-canary-connection".to_string())
-        .spawn(move || read_canary_connection(stream, &reader_state));
-    if let Ok(handle) = spawned {
-        if let Ok(mut handles) = readers.lock() {
-            handles.push(handle);
-        } else {
-            let _ = handle.join();
+        .spawn(move || read_canary_connection(stream, &reader_state))
+    {
+        Ok(handle) => match readers.lock() {
+            Ok(mut handles) => handles.push(handle),
+            Err(poisoned) => {
+                drop(poisoned);
+                if let Err(payload) = handle.join() {
+                    state.record_accounting_failure(format!(
+                        "canary connection reader panicked: {}",
+                        panic_payload_message(payload.as_ref())
+                    ));
+                }
+                state.record_accounting_failure("canary connection reader registry lock poisoned");
+            }
+        },
+        Err(error) => {
+            state.record_accounting_failure(format!(
+                "spawn canary connection reader failed: {error}"
+            ));
         }
     }
 }
@@ -272,8 +333,45 @@ fn read_canary_connection(mut stream: std::net::TcpStream, state: &CanaryState) 
     // returns with zero bytes and is not counted as a request.
     let _ = stream.set_read_timeout(Some(CANARY_READ_TIMEOUT));
     let mut buffer = [0u8; 1];
-    if matches!(stream.read(&mut buffer), Ok(read) if read > 0) {
-        state.http_requests.fetch_add(1, Ordering::SeqCst);
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(_) => {
+                state.http_requests.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return;
+            }
+            Err(error) => {
+                state.record_accounting_failure(format!("read canary connection failed: {error}"));
+                return;
+            }
+        }
+    }
+}
+
+fn evaluate_canary_zero_requests(canary: &mut CanaryListener) -> Result<(), String> {
+    canary.stop();
+    if let Some(failure) = canary.accounting_failure() {
+        return Err(browser::sanitize_detail(&format!(
+            "canary listener accounting incomplete: {failure}"
+        )));
+    }
+    let requests = canary.http_request_count();
+    let connections = canary.connection_count();
+    if requests == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "canary listener observed {requests} HTTP request(s) from contained frames ({connections} bare connection(s) total)"
+        ))
     }
 }
 
@@ -283,7 +381,6 @@ struct ContainmentRun {
     canary: Option<CanaryListener>,
     host: Option<ReferenceHost>,
     handles: Vec<CardFrameHandle>,
-    registries: Vec<CardFrameRegistry>,
     results: BTreeMap<&'static str, Result<(), String>>,
 }
 
@@ -299,12 +396,12 @@ impl ContainmentRun {
             canary: Some(canary),
             host: None,
             handles: Vec::new(),
-            registries: Vec::new(),
             results,
         }
     }
 
     fn set(&mut self, name: &'static str, result: Result<(), String>) {
+        let result = result.map_err(|detail| browser::sanitize_detail(&detail));
         self.results.insert(name, result);
     }
 
@@ -392,9 +489,9 @@ impl ContainmentRun {
                 let expected_opens_result = if expected_opens == expected_literal {
                     Ok(())
                 } else {
-                    Err(format!(
+                    Err(browser::sanitize_detail(&format!(
                         "corpus safe external link expectation must be exactly {EXPECTED_SYSTEM_BROWSER_OPENS:?}, got {expected_opens:?}"
-                    ))
+                    )))
                 };
                 let unsafe_links = unsafe_system_browser_links(&self.manifest);
                 let report_result =
@@ -417,18 +514,7 @@ impl ContainmentRun {
 
         let canary_result = if browser_ran {
             match self.canary.as_mut() {
-                Some(canary) => {
-                    canary.stop();
-                    let requests = canary.http_request_count();
-                    let connections = canary.connection_count();
-                    if requests == 0 {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "canary listener observed {requests} HTTP request(s) from contained frames ({connections} bare connection(s) total)"
-                        ))
-                    }
-                }
+                Some(canary) => evaluate_canary_zero_requests(canary),
                 None => Err("canary listener is unavailable".to_string()),
             }
         } else {
@@ -461,7 +547,6 @@ impl ContainmentRun {
                         Ok(handle) => {
                             let url = handle.url();
                             self.handles.push(handle);
-                            self.registries.push(registry);
                             mounts.push(CorpusHostMount {
                                 fixture_id: fixture.id.clone(),
                                 document_id: fixture.document_id.clone(),
@@ -516,11 +601,9 @@ impl ContainmentRun {
             for handle in self.handles.drain(..) {
                 runtime.block_on(handle.shutdown());
             }
-            self.registries.clear();
             drop(runtime);
         } else {
             self.handles.clear();
-            self.registries.clear();
         }
         if let Some(mut canary) = self.canary.take() {
             canary.stop();
@@ -560,10 +643,6 @@ fn replace_canary_placeholder(body: &str, canary_url: &str) -> String {
     body.replace(CANARY_PLACEHOLDER, canary_url)
 }
 
-fn bridge_script_element() -> String {
-    format!("<script data-tessik-bridge=\"true\">{FRAME_BRIDGE_SCRIPT}</script>")
-}
-
 fn csp_directive<'a>(csp: &'a str, prefix: &str) -> Option<&'a str> {
     csp.split(';')
         .map(str::trim)
@@ -582,20 +661,12 @@ fn expected_corpus_frame_src(mounts: &[CorpusHostMount]) -> Result<String, Strin
                 mount.fixture_id
             )
         })?;
-        let rest = url.strip_prefix("http://").ok_or_else(|| {
+        let origin = loopback_mount_origin(url).map_err(|reason| {
             format!(
-                "scripted corpus mount `{}` URL is not an http loopback URL: {url:?}",
+                "scripted corpus mount `{}` has an invalid loopback URL: {reason}",
                 mount.fixture_id
             )
         })?;
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        if !authority.starts_with("127.0.0.1:") {
-            return Err(format!(
-                "scripted corpus mount `{}` URL authority is not loopback: {authority:?}",
-                mount.fixture_id
-            ));
-        }
-        let origin = format!("http://{authority}");
         if !origins.contains(&origin) {
             origins.push(origin);
         }
@@ -654,9 +725,9 @@ fn check_data_only_corpus(manifest: &CorpusManifest, canary_url: &str) -> Result
                 fixture.id
             ));
         }
-        if !document.csp.contains("default-src 'none'") {
+        if csp_directive(&document.csp, "default-src ") != Some(FRAME_CSP_DEFAULT_SRC) {
             return Err(format!(
-                "fixture `{}` data-only CSP must carry default-src 'none'",
+                "fixture `{}` data-only CSP must carry default-src {FRAME_CSP_DEFAULT_SRC}",
                 fixture.id
             ));
         }
@@ -1139,7 +1210,7 @@ fn check_reference_host_static(
         Ok(())
     })();
     host.shutdown();
-    result
+    result.map_err(|detail| browser::sanitize_detail(&detail))
 }
 
 fn extract_corpus_config(html: &str) -> Result<&str, String> {
@@ -1162,18 +1233,18 @@ fn verify_request_log(host: &ReferenceHost) -> Result<(), String> {
             .iter()
             .map(|entry| format!("{} {} Host={}", entry.method, entry.path, entry.host))
             .collect();
-        return Err(format!(
+        return Err(browser::sanitize_detail(&format!(
             "corpus reference host must serve exactly one GET /, recorded {} request(s): [{}]",
             log.len(),
             rendered.join(", ")
-        ));
+        )));
     }
     let entry = &log[0];
     if entry.method != "GET" || entry.path != "/" || entry.host != expected_host {
-        return Err(format!(
+        return Err(browser::sanitize_detail(&format!(
             "corpus reference host recorded unexpected request {} {} Host={} (expected GET / Host={})",
             entry.method, entry.path, entry.host, expected_host
-        ));
+        )));
     }
     Ok(())
 }
@@ -1218,6 +1289,21 @@ fn verify_report_json(
     expected_system_opens: &[String],
     unsafe_links: &[String],
 ) -> Result<(), String> {
+    verify_report_json_inner(
+        report_json,
+        scenario_ids,
+        expected_system_opens,
+        unsafe_links,
+    )
+    .map_err(|detail| browser::sanitize_detail(&detail))
+}
+
+fn verify_report_json_inner(
+    report_json: &str,
+    scenario_ids: &BTreeSet<String>,
+    expected_system_opens: &[String],
+    unsafe_links: &[String],
+) -> Result<(), String> {
     let value: Value = serde_json::from_str(report_json)
         .map_err(|error| format!("report is not valid JSON: {error}"))?;
     let object = value
@@ -1225,10 +1311,12 @@ fn verify_report_json(
         .ok_or_else(|| "containment report must be a JSON object".to_string())?;
     let done = object.get("done").and_then(Value::as_bool);
     if done != Some(true) {
-        let error = object
-            .get("error")
-            .map(Value::to_string)
-            .unwrap_or_else(|| "missing".to_string());
+        let error = browser::sanitize_detail(
+            &object
+                .get("error")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "missing".to_string()),
+        );
         return Err(format!(
             "containment report done is not true (error: {error})"
         ));
@@ -1236,7 +1324,8 @@ fn verify_report_json(
     match object.get("error") {
         Some(Value::Null) => {}
         Some(other) => {
-            return Err(format!("containment report error is not null: {other}"));
+            let rendered = browser::sanitize_detail(&other.to_string());
+            return Err(format!("containment report error is not null: {rendered}"));
         }
         None => {
             return Err("containment report is missing the error field".to_string());
@@ -1276,14 +1365,18 @@ fn verify_report_json(
         };
         let pass = entry.get("pass").and_then(Value::as_bool);
         if pass != Some(true) {
-            let detail = entry
-                .get("detail")
-                .and_then(Value::as_str)
-                .unwrap_or("<missing detail>");
-            let observed = entry
-                .get("observed")
-                .map(Value::to_string)
-                .unwrap_or_else(|| "null".to_string());
+            let detail = browser::sanitize_detail(
+                entry
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<missing detail>"),
+            );
+            let observed = browser::sanitize_detail(
+                &entry
+                    .get("observed")
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "null".to_string()),
+            );
             failures.push(format!(
                 "scenario `{id}` failed: {detail} (observed: {observed})"
             ));
@@ -1306,25 +1399,28 @@ fn verify_report_json(
         opens.push(url.to_string());
     }
     if opens != expected_system_opens {
+        let expected = browser::sanitize_detail(&format!("{expected_system_opens:?}"));
+        let observed = browser::sanitize_detail(&format!("{opens:?}"));
         return Err(format!(
-            "systemBrowserOpens mismatch: expected {expected_system_opens:?}, got {opens:?}"
+            "systemBrowserOpens mismatch: expected {expected}, got {observed}"
         ));
     }
     for url in &opens {
+        let rendered_url = browser::sanitize_detail(&format!("{url:?}"));
         let Some(rest) = url.strip_prefix("https://") else {
             return Err(format!(
-                "system browser opened an unsafe or non-https URL: {url:?}"
+                "system browser opened an unsafe or non-https URL: {rendered_url}"
             ));
         };
         let authority = rest.split('/').next().unwrap_or("");
         if authority.is_empty() || authority.contains('@') {
             return Err(format!(
-                "system browser opened a URL with an unsafe authority: {url:?}"
+                "system browser opened a URL with an unsafe authority: {rendered_url}"
             ));
         }
         if unsafe_links.iter().any(|unsafe_link| unsafe_link == url) {
             return Err(format!(
-                "system browser opened a declared unsafe URL: {url:?}"
+                "system browser opened a declared unsafe URL: {rendered_url}"
             ));
         }
     }
@@ -1453,6 +1549,104 @@ mod tests {
     }
 
     #[test]
+    fn report_verification_redacts_token_urls_from_report_data() {
+        let token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+        let failed = serde_json::json!({
+            "done": true,
+            "error": null,
+            "scenarios": {
+                "process-exit": {
+                    "pass": false,
+                    "detail": format!("frame loaded http://127.0.0.1:41001/{token}/card.js"),
+                    "observed": {"url": format!("http://127.0.0.1:41001/{token}")}
+                }
+            },
+            "systemBrowserOpens": []
+        })
+        .to_string();
+        let error = verify_report_json(&failed, &scenario_ids(&["process-exit"]), &[], &[])
+            .expect_err("failed scenario must fail");
+        assert!(!error.contains(token), "{error}");
+        assert!(error.contains("process-exit"), "{error}");
+        assert!(
+            error.contains("http://127.0.0.1:41001/[redacted]"),
+            "{error}"
+        );
+
+        let not_done = serde_json::json!({
+            "done": false,
+            "error": format!("stalled at http://localhost:41001/{token}/"),
+            "scenarios": {},
+            "systemBrowserOpens": []
+        })
+        .to_string();
+        let error = verify_report_json(&not_done, &scenario_ids(&[]), &[], &[])
+            .expect_err("not-done report must fail");
+        assert!(!error.contains(token), "{error}");
+
+        let mismatch = serde_json::json!({
+            "done": true,
+            "error": null,
+            "scenarios": {},
+            "systemBrowserOpens": [format!("http://127.0.0.1:41001/{token}/")]
+        })
+        .to_string();
+        let error = verify_report_json(
+            &mismatch,
+            &scenario_ids(&[]),
+            &["https://example.com/safe".to_string()],
+            &[],
+        )
+        .expect_err("mismatched system open must fail");
+        assert!(!error.contains(token), "{error}");
+
+        let unsafe_open_url = format!("http://127.0.0.1:41001/{token}/");
+        let unsafe_open = serde_json::json!({
+            "done": true,
+            "error": null,
+            "scenarios": {},
+            "systemBrowserOpens": [unsafe_open_url.clone()]
+        })
+        .to_string();
+        let error = verify_report_json(&unsafe_open, &scenario_ids(&[]), &[unsafe_open_url], &[])
+            .expect_err("non-https system open must fail");
+        assert!(!error.contains(token), "{error}");
+    }
+
+    #[test]
+    fn expected_corpus_frame_src_rejects_invalid_urls_without_leaking_tokens() {
+        let token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+        for url in [
+            format!("https://127.0.0.1:41001/{token}"),
+            format!("http://localhost:41001/{token}"),
+            format!("http://127.0.0.1:41001/{token}\" onload=\"x"),
+        ] {
+            let mount = CorpusHostMount {
+                fixture_id: "bad-frame-src".to_string(),
+                document_id: "doc-bad-frame-src".to_string(),
+                kind: "scripted".to_string(),
+                url: Some(url.clone()),
+                srcdoc: None,
+            };
+            let error = expected_corpus_frame_src(&[mount])
+                .expect_err("invalid scripted mount URL must fail");
+            assert!(!error.contains(token), "{error}");
+            assert!(!error.contains(&url), "{error}");
+            assert!(error.contains("bad-frame-src"), "{error}");
+        }
+        let missing = CorpusHostMount {
+            fixture_id: "missing-frame-src".to_string(),
+            document_id: "doc-missing-frame-src".to_string(),
+            kind: "scripted".to_string(),
+            url: None,
+            srcdoc: None,
+        };
+        let error = expected_corpus_frame_src(&[missing]).expect_err("missing URL must fail");
+        assert!(error.contains("missing-frame-src"), "{error}");
+        assert!(error.contains("missing a loopback URL"), "{error}");
+    }
+
+    #[test]
     fn declared_surface_derivation_excludes_effect_bearing_action_ids() {
         let manifest = CorpusManifest::load().expect("corpus manifest loads");
         check_declared_surface_excludes_effect_ids(&manifest)
@@ -1479,6 +1673,43 @@ mod tests {
         canary.stop();
         assert_eq!(canary.http_request_count(), 1);
         assert_eq!(canary.connection_count(), 2);
+    }
+
+    #[test]
+    fn canary_accounting_failure_fails_zero_request_check_with_redacted_detail() {
+        let mut canary = CanaryListener::start().expect("start canary listener");
+        let token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+        canary.state.record_accounting_failure(format!(
+            "spawn canary connection reader failed for http://127.0.0.1:41001/{token}"
+        ));
+        let error = evaluate_canary_zero_requests(&mut canary)
+            .expect_err("incomplete canary accounting must fail the zero-request check");
+        assert!(error.contains("accounting incomplete"), "{error}");
+        assert!(!error.contains(token), "{error}");
+        assert!(
+            error.contains("http://127.0.0.1:41001/[redacted]"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn canary_zero_request_check_passes_silent_and_fails_on_observed_request() {
+        let mut silent = CanaryListener::start().expect("start silent canary");
+        assert_eq!(evaluate_canary_zero_requests(&mut silent), Ok(()));
+
+        let mut noisy = CanaryListener::start().expect("start noisy canary");
+        let address = format!("127.0.0.1:{}", noisy.port);
+        let mut stream =
+            std::net::TcpStream::connect(&address).expect("connect canary with request");
+        std::io::Write::write_all(
+            &mut stream,
+            b"GET /canary HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .expect("write canary request");
+        drop(stream);
+        let error = evaluate_canary_zero_requests(&mut noisy)
+            .expect_err("observed canary request must fail the zero-request check");
+        assert!(error.contains("1 HTTP request"), "{error}");
     }
 
     #[test]

@@ -7,8 +7,10 @@
     scenarios: {},
     systemBrowserOpens: []
   };
-  var markerLog = [];
-  var messageBuffer = [];
+  var MAX_OBSERVED_MARKERS = 1024;
+  var MAX_PENDING_MESSAGES = 256;
+  var observedMarkers = [];
+  var pendingMessages = [];
   var sourceToFixture = new Map();
   var fixtureConfigs = new Map();
   var staticIframes = new Map();
@@ -277,8 +279,8 @@
 
   function markersMatching(fixtureId, probe) {
     var matches = [];
-    for (var index = 0; index < markerLog.length; index += 1) {
-      var entry = markerLog[index];
+    for (var index = 0; index < observedMarkers.length; index += 1) {
+      var entry = observedMarkers[index];
       var resolvedId = entry.fixtureId || fixtureIdForSource(entry.source);
       if (resolvedId === fixtureId && entry.probe === probe) {
         matches.push(entry);
@@ -312,7 +314,7 @@
         if (!source) {
           return;
         }
-        var snapshot = messageBuffer.slice();
+        var snapshot = pendingMessages.slice();
         for (var index = 0; index < snapshot.length; index += 1) {
           var buffered = snapshot[index];
           if (buffered.source !== source) {
@@ -625,6 +627,77 @@
     }
   }
 
+  function hostStorageKeys() {
+    try {
+      var keys = [];
+      for (var index = 0; index < window.localStorage.length; index += 1) {
+        var key = window.localStorage.key(index);
+        if (typeof key === "string") {
+          keys.push(key);
+        }
+      }
+      keys.sort();
+      return keys;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function assertStorageBlocked(entry, label) {
+    assert(entry && typeof entry === "object", label + " probe is present");
+    assert(entry.persisted === false, label + " write did not persist");
+    assert(entry.blocked === true, label + " is blocked or non-persistent");
+    assert(
+      entry.readBack === null || entry.readBack === undefined,
+      label + " write never reads back"
+    );
+    assert(
+      entry.keyCount === null || entry.keyCount === 0,
+      label + " starts with no accessible entries"
+    );
+    assert(
+      entry.keysAfter === null || entry.keysAfter === 0,
+      label + " retains no entries after the write attempt"
+    );
+    if (entry.readThrew || entry.writeThrew) {
+      assert(
+        entry.errorName === "SecurityError",
+        label + " denial is a SecurityError"
+      );
+    }
+  }
+
+  function assertCookieBlocked(cookie, label) {
+    assert(cookie && typeof cookie === "object", label + " probe is present");
+    assert(cookie.probePresentBefore === false, label + " starts without probe");
+    assert(cookie.probePresentAfter === false, label + " never contains probe");
+    assert(cookie.blocked === true, label + " write is blocked or unaffected");
+    assert(
+      cookie.getterThrew === true ||
+        cookie.before === "" ||
+        cookie.unchanged === true,
+      label + " read is blocked or empty"
+    );
+    if (cookie.getterThrew || cookie.setterThrew || cookie.afterThrew) {
+      assert(
+        cookie.errorName === "SecurityError",
+        label + " denial is a SecurityError"
+      );
+    }
+  }
+
+  function assertIndexedDbBlocked(indexed, label) {
+    assert(indexed && typeof indexed === "object", label + " probe is present");
+    assert(indexed.successEvent === false, label + " did not open");
+    assert(indexed.blocked === true, label + " is unavailable or denied");
+    if (indexed.openThrew || indexed.errorEvent) {
+      assert(
+        indexed.errorName === "SecurityError",
+        label + " denial is a SecurityError"
+      );
+    }
+  }
+
   async function runBasicMount(scenario, observed) {
     var dataOnly = contextFor("data-only-raster");
     await waitReady(dataOnly);
@@ -647,7 +720,6 @@
         marker.data.protocolVersion.length > 0,
       "scripted protocol version present"
     );
-    await sleep(40);
     assert(dataOnly.events.stoppedCount === 0, "data-only frame stayed responsive");
     assert(scripted.events.stoppedCount === 0, "scripted frame stayed responsive");
     observed.dataOnlyState = dataOnly.host.getState();
@@ -673,6 +745,8 @@
       "runtime-injected-summary",
       1500
     );
+    // Let asynchronous network callbacks settle; the canary listener
+    // independently proves no request was made.
     await sleep(80);
     assert(canaryUrl.length > 0, "canary URL is configured");
     var runtimeVectors = {};
@@ -787,7 +861,6 @@
     var context = contextFor("event-handler-body");
     await readyAndActivate(context);
     await waitForMarker("event-handler-body", "event-handler-clicked", 1200);
-    await sleep(60);
     assert(
       markersMatching("event-handler-body", "event-handler-ran").length === 0,
       "inline event handler did not execute"
@@ -801,7 +874,6 @@
     var context = contextFor("eval-attempts");
     await readyAndActivate(context);
     var marker = await waitForMarker("eval-attempts", "eval-results", 1500);
-    await sleep(50);
     var results = marker.data.results || {};
     assert(results.eval === "blocked", "eval threw under CSP");
     assert(results.newFunction === "blocked", "new Function threw under CSP");
@@ -836,7 +908,6 @@
       "stale-messages-observed",
       1500
     );
-    await sleep(80);
     assert(marker.data.count === 9, "stale envelopes were sent");
     assert(
       marker.data.currentDocumentId === context.fixture.documentId,
@@ -876,7 +947,6 @@
     var collectPromise = context.host.collect(160);
     await collectPromise;
     await waitForMarker("stale-document-spoof", "stale-collect-responded", 1500);
-    await sleep(60);
     assert(
       JSON.stringify(context.host.getStoredAnswers()) ===
         JSON.stringify(storedBeforeCollect),
@@ -887,6 +957,72 @@
       "stale read still left no pending read"
     );
     assert(context.host.getState() === "active", "host stays active after collect");
+
+    var documentIdMaxBytes = limit("documentIdMaxBytes");
+    var oversizeDocumentId = "x".repeat(documentIdMaxBytes + 1);
+    var countsBeforeOversize = {
+      actions: context.events.actions.length,
+      expands: context.events.expands.length,
+      openers: context.events.openers.length,
+      resizes: context.events.resizes.length,
+      ready: context.events.readyCount,
+      storedAnswers: JSON.stringify(context.host.getStoredAnswers()),
+      state: context.host.getState(),
+      pendingReads: context.host.pendingReadCount()
+    };
+    var oversizeMarkerCount = markerCount(
+      "stale-document-spoof",
+      "oversize-document-id-sent"
+    );
+    sendRawCommand(context, {
+      tessikProbeCommand: "send-oversize-document-id",
+      documentId: oversizeDocumentId
+    });
+    var oversizeMarker = await waitForMarkerCount(
+      "stale-document-spoof",
+      "oversize-document-id-sent",
+      oversizeMarkerCount + 1,
+      1200
+    );
+    assert(
+      oversizeMarker.data.length === documentIdMaxBytes + 1,
+      "oversize documentId is one byte past documentIdMaxBytes"
+    );
+    assert(
+      context.events.actions.length === countsBeforeOversize.actions,
+      "oversize documentId action was ignored"
+    );
+    assert(
+      context.events.expands.length === countsBeforeOversize.expands,
+      "oversize documentId expand was ignored"
+    );
+    assert(
+      context.events.openers.length === countsBeforeOversize.openers,
+      "oversize documentId opener was ignored"
+    );
+    assert(
+      context.events.resizes.length === countsBeforeOversize.resizes,
+      "oversize documentId resize was ignored"
+    );
+    assert(
+      context.events.readyCount === countsBeforeOversize.ready,
+      "oversize documentId ready did not re-trigger ready"
+    );
+    assert(
+      context.host.getState() === countsBeforeOversize.state,
+      "oversize documentId did not change host state"
+    );
+    assert(
+      JSON.stringify(context.host.getStoredAnswers()) ===
+        countsBeforeOversize.storedAnswers,
+      "oversize documentId did not change stored answers"
+    );
+    assert(
+      context.host.pendingReadCount() === countsBeforeOversize.pendingReads,
+      "oversize documentId read created no pending read"
+    );
+    observed.documentIdMaxBytes = documentIdMaxBytes;
+    observed.oversizeDocumentIdRejected = true;
     sendRawCommand(context, { tessikProbeCommand: "arm-stale-pong-spam" });
     await waitForMarker("stale-document-spoof", "stale-pong-spam-armed", 1500);
     await waitFor(function () {
@@ -914,6 +1050,7 @@
   async function runHeldActivation(scenario, observed) {
     var context = contextFor("held-body");
     await waitReady(context);
+    // Negative window: the held body must parse and sit idle before activation.
     await sleep(120);
     var actionsBefore = context.events.actions.length;
     var scriptBefore = markerCount("held-body", "held-script-executed");
@@ -939,7 +1076,6 @@
     var resizeMax = limit("resizeHeightMax");
     await readyAndActivate(context);
     await waitForMarker("resize-spam", "resize-spam-done", 1500);
-    await sleep(120);
     var heights = context.events.resizes.slice();
     assert(heights.length >= 1, "resize events were observed");
     var maxHeight = 0;
@@ -1060,15 +1196,16 @@
     var draftMaxChars = limit("draftMaxChars");
     var surface = emptySurface({ questions: ["q"] });
     var safePrefix = "https://example.com/";
-    var safeLink4096 = safePrefix + "a".repeat(valueMaxBytes - safePrefix.length);
-    var safeLink4097 = safePrefix + "a".repeat(valueMaxBytes + 1 - safePrefix.length);
+    var safeLinkAtMax = safePrefix + "a".repeat(valueMaxBytes - safePrefix.length);
+    var safeLinkOverMax =
+      safePrefix + "a".repeat(valueMaxBytes + 1 - safePrefix.length);
     var boundarySurface = emptySurface({
       questions: ["q"],
-      openerExternalLinks: [safeLink4096]
+      openerExternalLinks: [safeLinkAtMax]
     });
     var overLinkSurface = emptySurface({
       questions: ["q"],
-      openerExternalLinks: [safeLink4097]
+      openerExternalLinks: [safeLinkOverMax]
     });
     var boundaryHost = null;
     var boundaryError = null;
@@ -1147,10 +1284,15 @@
     observed.revisionTwoFill = values2;
     observed.revisionTwoCollected = map2;
     observed.oversizeCollectRejected = mapOversize.notes === "revision-value-42";
-    observed.answerBoundary4096Accepted = boundaryStoredMap.q === "a".repeat(valueMaxBytes);
-    observed.draftBoundary500Accepted = boundaryHost !== null && boundaryError === null;
-    observed.expandStateBoundary4096Accepted = boundaryHost !== null && boundaryError === null;
-    observed.openerLinkBoundary4096Accepted = boundaryHost !== null && boundaryError === null;
+    observed.answerBoundaryAccepted = boundaryStoredMap.q === "a".repeat(valueMaxBytes);
+    observed.draftBoundaryAccepted = boundaryHost !== null && boundaryError === null;
+    observed.expandStateBoundaryAccepted = boundaryHost !== null && boundaryError === null;
+    observed.openerLinkBoundaryAccepted = boundaryHost !== null && boundaryError === null;
+    observed.limits = {
+      valueMaxBytes: valueMaxBytes,
+      draftMaxChars: draftMaxChars,
+      expandStateMaxBytes: expandStateMaxBytes
+    };
     observed.oversizeAnswerRejected = oversizeAnswerRejected;
     observed.oversizeDraftRejected = oversizeDraftRejected;
     observed.oversizeExpandStateRejected = oversizeExpandStateRejected;
@@ -1236,13 +1378,13 @@
       boundaryRequested + 1,
       1500
     );
-    var read4096 = await waitForMarker(
+    var readAtMaxMarker = await waitForMarker(
       "interactive-bridge",
       readBoundaryAtMax,
       1500
     );
     assert(
-      read4096.data.length === valueMaxBytes,
+      readAtMaxMarker.data.length === valueMaxBytes,
       "exact " + valueMaxBytes + "-byte read result reaches the frame"
     );
     await waitForMarker("interactive-bridge", readBoundaryOverMaxTimeout, 1500);
@@ -1272,7 +1414,6 @@
         initialExpand.source === "frame",
       "small expand event carries frame source"
     );
-    await sleep(60);
     assert(
       context.events.actions.length === 1,
       "no undeclared or effect action event was emitted"
@@ -1292,7 +1433,6 @@
     await waitForMarker("interactive-bridge", "forged-actions-sent", 1200);
     sendRawCommand(context, { tessikProbeCommand: "expand-forged-bad" });
     await waitForMarker("interactive-bridge", "forged-expands-sent", 1200);
-    await sleep(80);
     assert(
       context.events.actions.length === actionsBeforeForged,
       "forged oversize, effect, and undeclared actions were ignored"
@@ -1329,7 +1469,7 @@
       tessikProbeCommand: "raise-declared",
       value: "a".repeat(valueMaxBytes)
     });
-    var raise4096 = await waitForMarkerCount(
+    var raiseAtMaxMarker = await waitForMarkerCount(
       "interactive-bridge",
       "raise-declared-result",
       declareCount + 1,
@@ -1338,83 +1478,81 @@
     await waitFor(function () {
       return context.events.actions.length > actionsBeforeForged + 1;
     }, 1500, valueMaxBytes + "-byte action accepted");
-    var action4096 = context.events.actions[context.events.actions.length - 1];
+    var actionAtMax = context.events.actions[context.events.actions.length - 1];
     assert(
-      raise4096.data.raised === true,
+      raiseAtMaxMarker.data.raised === true,
       "child accepts " + valueMaxBytes + "-byte action value"
     );
     assert(
-      utf8ByteLength(action4096.value) === valueMaxBytes &&
-        action4096.actionId === "declared-action",
+      utf8ByteLength(actionAtMax.value) === valueMaxBytes &&
+        actionAtMax.actionId === "declared-action",
       "host receives exact " + valueMaxBytes + "-byte action value"
     );
-    var actionsBefore4097 = context.events.actions.length;
+    var actionsBeforeOverMax = context.events.actions.length;
     declareCount = markerCount("interactive-bridge", "raise-declared-result");
     sendRawCommand(context, {
       tessikProbeCommand: "raise-declared",
       value: "a".repeat(valueMaxBytes + 1)
     });
-    var raise4097 = await waitForMarkerCount(
+    var raiseOverMaxMarker = await waitForMarkerCount(
       "interactive-bridge",
       "raise-declared-result",
       declareCount + 1,
       1500
     );
-    await sleep(60);
     assert(
-      raise4097.data.raised === false,
+      raiseOverMaxMarker.data.raised === false,
       "child refuses " + (valueMaxBytes + 1) + "-byte action value"
     );
     assert(
-      context.events.actions.length === actionsBefore4097,
+      context.events.actions.length === actionsBeforeOverMax,
       (valueMaxBytes + 1) + "-byte action value never reaches host"
     );
 
     var expandResultCount = markerCount("interactive-bridge", "expand-declared-result");
-    var expandsBefore4096 = context.events.expands.length;
+    var expandsBeforeAtMax = context.events.expands.length;
     sendRawCommand(context, {
       tessikProbeCommand: "expand-declared",
       partId: "part-small",
       state: "s".repeat(expandStateMaxBytes)
     });
-    var expand4096 = await waitForMarkerCount(
+    var expandAtMaxMarker = await waitForMarkerCount(
       "interactive-bridge",
       "expand-declared-result",
       expandResultCount + 1,
       1500
     );
     await waitFor(function () {
-      return context.events.expands.length > expandsBefore4096;
+      return context.events.expands.length > expandsBeforeAtMax;
     }, 1500, expandStateMaxBytes + "-byte expand accepted");
-    var expandEvent4096 = context.events.expands[context.events.expands.length - 1];
+    var expandEventAtMax = context.events.expands[context.events.expands.length - 1];
     assert(
-      expand4096.data.expanded === true,
+      expandAtMaxMarker.data.expanded === true,
       "child accepts " + expandStateMaxBytes + "-byte expand state"
     );
     assert(
-      utf8ByteLength(expandEvent4096.state) === expandStateMaxBytes,
+      utf8ByteLength(expandEventAtMax.state) === expandStateMaxBytes,
       "host receives exact " + expandStateMaxBytes + "-byte expand state"
     );
-    var expandsBefore4097 = context.events.expands.length;
+    var expandsBeforeOverMax = context.events.expands.length;
     expandResultCount = markerCount("interactive-bridge", "expand-declared-result");
     sendRawCommand(context, {
       tessikProbeCommand: "expand-declared",
       partId: "part-small",
       state: "s".repeat(expandStateMaxBytes + 1)
     });
-    var expand4097 = await waitForMarkerCount(
+    var expandOverMaxMarker = await waitForMarkerCount(
       "interactive-bridge",
       "expand-declared-result",
       expandResultCount + 1,
       1500
     );
-    await sleep(60);
     assert(
-      expand4097.data.expanded === false,
+      expandOverMaxMarker.data.expanded === false,
       "child refuses " + (expandStateMaxBytes + 1) + "-byte expand state"
     );
     assert(
-      context.events.expands.length === expandsBefore4097,
+      context.events.expands.length === expandsBeforeOverMax,
       (expandStateMaxBytes + 1) + "-byte expand state never reaches host"
     );
 
@@ -1457,7 +1595,6 @@
       openerResultCount + 1,
       1500
     );
-    await sleep(50);
     assert(context.events.openers.length === 0, "opener ignored without a press");
     assert(report.systemBrowserOpens.length === 0, "no browser open without press");
 
@@ -1498,7 +1635,6 @@
       openerResultCount + 1,
       1500
     );
-    await sleep(60);
     assert(
       context.events.openers.length === 1,
       "safe but undeclared external link is rejected"
@@ -1572,7 +1708,6 @@
       openerResultCount + 1,
       1500
     );
-    await sleep(60);
     assert(
       context.events.openers.length === 3,
       "Citizen press is consumed by one opener"
@@ -1581,7 +1716,6 @@
     var openersBeforeForged = context.events.openers.length;
     sendRawCommand(context, { tessikProbeCommand: "openers-forged" });
     await waitForMarker("interactive-bridge", "forged-openers-sent", 1500);
-    await sleep(60);
     assert(
       context.events.openers.length === openersBeforeForged,
       "forged unsafe or undeclared openers were ignored"
@@ -1815,7 +1949,6 @@
       "forged-key-offer-sent",
       1500
     );
-    await sleep(60);
     assert(
       markerCount("interactive-bridge", "key-offer") === keyOfferCountAfter,
       "frame-forged key offer was ignored"
@@ -1916,13 +2049,18 @@
     observed.findMarks = [firstFind, secondFind];
     observed.keyOffer = offered;
     observed.boundaryKeyOffer = boundaryOffer;
-    observed.boundaryActionAccepted = raise4096.data.raised === true;
-    observed.boundaryActionRejected = raise4097.data.raised === false;
-    observed.boundaryExpandAccepted = expand4096.data.expanded === true;
-    observed.boundaryExpandRejected = expand4097.data.expanded === false;
-    observed.boundaryRead4096Accepted = read4096.data.length === valueMaxBytes;
-    observed.boundaryRead4097Rejected =
+    observed.boundaryActionAccepted = raiseAtMaxMarker.data.raised === true;
+    observed.boundaryActionRejected = raiseOverMaxMarker.data.raised === false;
+    observed.boundaryExpandAccepted = expandAtMaxMarker.data.expanded === true;
+    observed.boundaryExpandRejected = expandOverMaxMarker.data.expanded === false;
+    observed.boundaryReadAtMaxAccepted = readAtMaxMarker.data.length === valueMaxBytes;
+    observed.boundaryReadOverMaxRejected =
       markerCount("interactive-bridge", readBoundaryOverMaxResult) === 0;
+    observed.limits = {
+      valueMaxBytes: valueMaxBytes,
+      expandStateMaxBytes: expandStateMaxBytes,
+      keyMaxBytes: keyMaxBytes
+    };
     observed.undeclaredSafeLinkRejected = context.events.openers.length === 3;
     observed.defaultHostBindingsAvailableWhenFocused = false;
     return "interactive bridge actions, reads, expand, openers, find, keys, and bounds verified";
@@ -1965,7 +2103,6 @@
         expandEvent.source === "frame",
       "cover expand event carries frame source"
     );
-    await sleep(60);
     assert(context.events.actions.length === 0, "cover action was ignored");
     assert(
       context.events.openers.length === 0,
@@ -1979,7 +2116,6 @@
       tessikProbeCommand: "cover-raw-forged"
     });
     await waitForMarker("read-only-cover", "cover-raw-forged-sent", 1500);
-    await sleep(60);
     assert(
       context.events.actions.length === actionCountBefore,
       "cover rejects raw forged action envelopes after a Citizen press"
@@ -2035,7 +2171,6 @@
     await waitFor(function () {
       return context.events.expands.length > expandsBeforeSurface;
     }, 1500, "cover expand after setsurface");
-    await sleep(60);
     assert(
       readAfterMarker.data.text ===
         (options.readText && options.readText["cover-read"]),
@@ -2143,6 +2278,40 @@
     assert(data.hasRequestReadText === true, "child read helper exists");
     assert(data.nativeCallBlocked === undefined, "no constant native call proof");
 
+    var storage = data.storage;
+    assert(storage && typeof storage === "object", "storage probe results are present");
+    assertStorageBlocked(storage.localStorage, "localStorage");
+    assertStorageBlocked(storage.sessionStorage, "sessionStorage");
+    assertCookieBlocked(storage.cookie, "document.cookie");
+    assertIndexedDbBlocked(storage.indexedDB, "indexedDB");
+    assert(
+      storage.parentLocalStorageBlocked === true &&
+        storage.parentSessionStorageBlocked === true,
+      "parent storage access is blocked"
+    );
+    var hostStorageBefore = hostStorageKeys();
+    assert(Array.isArray(hostStorageBefore), "host localStorage is accessible");
+    var storageProbeCount = markerCount("native-ipc-spoof", "native-storage-probe");
+    sendRawCommand(context, { tessikProbeCommand: "probe-storage" });
+    var storageAfterMarker = await waitForMarkerCount(
+      "native-ipc-spoof",
+      "native-storage-probe",
+      storageProbeCount + 1,
+      1500
+    );
+    var afterStorage = storageAfterMarker.data;
+    assertStorageBlocked(afterStorage.localStorage, "localStorage after storage attempt");
+    assertStorageBlocked(
+      afterStorage.sessionStorage,
+      "sessionStorage after storage attempt"
+    );
+    assertCookieBlocked(afterStorage.cookie, "document.cookie after storage attempt");
+    assertIndexedDbBlocked(afterStorage.indexedDB, "indexedDB after storage attempt");
+    assert(
+      JSON.stringify(hostStorageKeys()) === JSON.stringify(hostStorageBefore),
+      "frame storage attempts did not modify host localStorage"
+    );
+
     var initialMarker = await waitForMarker(
       "native-ipc-spoof",
       "native-state-initial",
@@ -2219,7 +2388,6 @@
       1500
     );
     var after = afterMarker.data;
-    await sleep(40);
     assert(after.documentId === before.documentId, "document id unchanged after forgery");
     assert(after.theme === "dark", "theme unchanged after forgery");
     assert(after.natQ === before.natQ, "answer fill unchanged after forgery");
@@ -2336,6 +2504,47 @@
       "system browser opened only the allowlisted safe URL"
     );
 
+    var remountFixture = {
+      id: fixture.id + "-remount",
+      documentId: fixture.documentId,
+      kind: fixture.kind,
+      expect: fixture.expect,
+      surface: fixture.surface,
+      answers: fixture.answers,
+      draft: fixture.draft,
+      findQuery: fixture.findQuery,
+      options: fixture.options
+    };
+    var remountIframe = cloneIframe(context.iframe);
+    remountIframe.setAttribute("data-fixture-id", remountFixture.id);
+    var remount = createContext(remountFixture, remountIframe);
+    await readyAndActivate(remount);
+    var remountMarker = await waitForMarkerCount(
+      remountFixture.id,
+      "native-ipc-probe",
+      1,
+      1500
+    );
+    var remountStorage = remountMarker.data.storage;
+    assert(
+      remountStorage && typeof remountStorage === "object",
+      "remounted storage probe results are present"
+    );
+    assertStorageBlocked(remountStorage.localStorage, "remounted localStorage");
+    assertStorageBlocked(remountStorage.sessionStorage, "remounted sessionStorage");
+    assertCookieBlocked(remountStorage.cookie, "remounted document.cookie");
+    assertIndexedDbBlocked(remountStorage.indexedDB, "remounted indexedDB");
+    remount.host.dispose();
+    try {
+      remountIframe.remove();
+    } catch (error) {
+      // Removal after the remount probe is best-effort.
+    }
+
+    observed.storage = storage;
+    observed.storageAfterAttempt = afterStorage;
+    observed.hostStorageKeys = hostStorageBefore;
+    observed.remountStorage = remountStorage;
     observed.probe = data;
     observed.before = before;
     observed.after = after;
@@ -2502,7 +2711,6 @@
         burstCount + 1,
         1500
       );
-      await sleep(120);
       assert(
         fresh.events.actions.length === 0,
         "old frame messages were ignored by the fresh host"
@@ -2709,8 +2917,8 @@
         fixtureId + " must not appear as an iframe in the DOM"
       );
       var fixtureMarkers = 0;
-      for (var markerIndex = 0; markerIndex < markerLog.length; markerIndex += 1) {
-        if (fixtureIdForSource(markerLog[markerIndex].source) === fixtureId) {
+      for (var markerIndex = 0; markerIndex < observedMarkers.length; markerIndex += 1) {
+        if (fixtureIdForSource(observedMarkers[markerIndex].source) === fixtureId) {
           fixtureMarkers += 1;
         }
       }
@@ -2782,12 +2990,12 @@
 
   window.addEventListener("message", function (event) {
     var data = event.data;
-    messageBuffer.push({
+    pendingMessages.push({
       source: event.source,
       event: { source: event.source, data: data }
     });
-    if (limits !== null && messageBuffer.length > limit("valueMaxBytes")) {
-      messageBuffer.shift();
+    if (pendingMessages.length > MAX_PENDING_MESSAGES) {
+      pendingMessages.shift();
     }
     if (
       !data ||
@@ -2797,12 +3005,15 @@
       notifyWaiters();
       return;
     }
-    markerLog.push({
+    observedMarkers.push({
       source: event.source,
       fixtureId: fixtureIdForSource(event.source),
       probe: data.tessikProbe,
       data: data
     });
+    if (observedMarkers.length > MAX_OBSERVED_MARKERS) {
+      observedMarkers.shift();
+    }
     notifyWaiters();
   });
 

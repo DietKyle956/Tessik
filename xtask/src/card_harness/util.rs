@@ -2,6 +2,21 @@
 
 use sha2::{Digest, Sha256};
 
+/// Substrings that must never appear in trusted host or reference pages.
+pub(crate) const SHELL_OR_NATIVE_MARKERS: &[&str] = &[
+    "tauri",
+    "electron",
+    "neural",
+    "desktop",
+    "webkit",
+    "wkwebview",
+    "withglobaltauri",
+    "__tauri__",
+    "invoke(",
+    "harness",
+    "shell",
+];
+
 /// Lowercase hex SHA-256 of `bytes`.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
