@@ -1032,8 +1032,47 @@ fn withdraw_view_command_replays_before_authorization_and_keeps_mind_drone_error
     assert_eq!(replay.result, first.result);
     assert!(replay.committed_events.is_empty());
 
-    let error = StoreError::Forbidden;
-    assert_eq!(error.to_string(), "forbidden");
-    assert!(std::error::Error::source(&error).is_none());
+    let mind_ids = ids(122, 123);
+    store
+        .emit_card(
+            &CardAuthorScope::Mind,
+            &decision_authoring("Replay mind", "mind body"),
+            mind_ids.clone(),
+            1_000,
+        )
+        .expect("emit mind card");
+    let mind_forbidden = store
+        .withdraw_card_command(WithdrawCardInput {
+            command_id: "withdraw-replay-mind".to_string(),
+            payload_hash: "hash-mind".to_string(),
+            card_id: mind_ids.card_id.clone(),
+            created_at_ms: 2_000,
+        })
+        .expect_err("host command cannot withdraw mind card");
+    assert!(matches!(mind_forbidden, StoreError::Forbidden));
+
+    let task_id = entity(950);
+    let drone_id = entity(951);
+    let drone_ids = ids(124, 125);
+    store
+        .emit_card(
+            &CardAuthorScope::Drone {
+                task_id: task_id.clone(),
+                drone_id: drone_id.clone(),
+            },
+            &drone_decision_authoring("Replay drone", &task_id, &drone_id),
+            drone_ids.clone(),
+            1_000,
+        )
+        .expect("emit drone card");
+    let drone_forbidden = store
+        .withdraw_card_command(WithdrawCardInput {
+            command_id: "withdraw-replay-drone".to_string(),
+            payload_hash: "hash-drone".to_string(),
+            card_id: drone_ids.card_id.clone(),
+            created_at_ms: 2_000,
+        })
+        .expect_err("host command cannot withdraw drone card");
+    assert!(matches!(drone_forbidden, StoreError::Forbidden));
     store.close_clean().expect("close clean");
 }
