@@ -17,15 +17,18 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use tessik_contract::{
     ActorKind, CardAction, CardAnswer, CardAnswered, CardAnsweredPayload, CardAnsweredWakePayload,
-    CardAuthor, CardAuthoring, CardResolution, CardResolutionResult, CardStatus, CommandResult,
-    EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_HUB_NAME_SET, EventActor, EventPayload,
-    EventRefs, HubNameSet, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
+    CardAuthor, CardAuthoring, CardResolution, CardResolutionResult, CardRevisedPayload,
+    CardStatus, CardWithdrawn, CardWithdrawnPayload, CommandResult, EVENT_CARD_ANSWERED,
+    EVENT_CARD_CREATED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EventActor,
+    EventPayload, EventRefs, HubNameSet, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{
     Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
-    CardIds, CardResolutionError, EmittedCard, NewArtifact, emit_card as core_emit_card,
-    new_card_resolution_id, new_wake_id, plan_card_answer, validate_artifact,
-    validate_artifact_link, validate_resolution_result,
+    CardIds, CardResolutionError, CardRevisionChange, CardRevisionView, CardValidationError,
+    CardWithdrawView, EmittedCard, NewArtifact, emit_card as core_emit_card,
+    new_card_resolution_id, new_wake_id, plan_card_answer, plan_card_withdraw,
+    revise_card as core_revise_card, validate_artifact, validate_artifact_link,
+    validate_resolution_result,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -38,7 +41,7 @@ pub const META_RECORD_ID: &str = "record_id";
 pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
 
 /// Latest schema version understood by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 3;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 4;
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -59,6 +62,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 3,
         sql: include_str!("../migrations/0003_cards_resolution.sql"),
+    },
+    Migration {
+        version: 4,
+        sql: include_str!("../migrations/0004_card_freeze.sql"),
     },
 ];
 
@@ -152,6 +159,22 @@ pub struct CardOutcome {
     pub committed_events: Vec<StoredEvent>,
 }
 
+/// Result of withdrawing a Card and its committed durable event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardWithdrawOutcome {
+    pub card: StoredCard,
+    pub committed_events: Vec<StoredEvent>,
+}
+
+/// Validated input for committing one `withdraw_card` view command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithdrawCardInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub card_id: String,
+    pub created_at_ms: i64,
+}
+
 /// Validated input for committing one `answer_card` command.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnswerCardInput {
@@ -206,6 +229,7 @@ pub enum StoreError {
     WriterStopped,
     Conflict,
     CardNotOpen,
+    Forbidden,
     NotFound,
     InvalidInput(String),
 }
@@ -227,6 +251,7 @@ impl fmt::Display for StoreError {
             Self::WriterStopped => formatter.write_str("store writer is not running"),
             Self::Conflict => formatter.write_str("command id conflict"),
             Self::CardNotOpen => formatter.write_str("card is not open"),
+            Self::Forbidden => formatter.write_str("forbidden"),
             Self::NotFound => formatter.write_str("not found"),
             Self::InvalidInput(reason) => write!(formatter, "invalid store input: {reason}"),
         }
@@ -245,6 +270,7 @@ impl std::error::Error for StoreError {
             | Self::WriterStopped
             | Self::Conflict
             | Self::CardNotOpen
+            | Self::Forbidden
             | Self::NotFound
             | Self::InvalidInput(_) => None,
         }
@@ -305,6 +331,24 @@ enum WriterCommand {
     },
     AnswerCard {
         input: AnswerCardInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    ReviseCard {
+        author: CardAuthorScope,
+        card_id: String,
+        revision_id: String,
+        change: CardRevisionChange,
+        created_at_ms: i64,
+        reply: Sender<Result<CardOutcome, StoreError>>,
+    },
+    WithdrawCard {
+        author: CardAuthorScope,
+        card_id: String,
+        created_at_ms: i64,
+        reply: Sender<Result<CardWithdrawOutcome, StoreError>>,
+    },
+    WithdrawCardCommand {
+        input: WithdrawCardInput,
         reply: Sender<Result<CommandOutcome, StoreError>>,
     },
     InsertArtifact {
@@ -666,6 +710,102 @@ impl Store {
         }
 
         self.roundtrip_writer(|reply| WriterCommand::AnswerCard { input, reply })
+    }
+
+    /// Revises an open Card in one transaction, appending an immutable
+    /// revision row, updating the Card's current content, and committing a
+    /// compact `card_revised` event. Prior revisions are never edited.
+    pub fn revise_card(
+        &self,
+        author: &CardAuthorScope,
+        card_id: &str,
+        revision_id: &str,
+        change: &CardRevisionChange,
+        created_at_ms: i64,
+    ) -> Result<CardOutcome, StoreError> {
+        if card_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "card id must not be empty".to_string(),
+            ));
+        }
+        if revision_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "card revision id must not be empty".to_string(),
+            ));
+        }
+        if created_at_ms < 0 {
+            return Err(StoreError::InvalidInput(
+                "card timestamp must not be negative".to_string(),
+            ));
+        }
+
+        self.roundtrip_writer(|reply| WriterCommand::ReviseCard {
+            author: author.clone(),
+            card_id: card_id.to_string(),
+            revision_id: revision_id.to_string(),
+            change: change.clone(),
+            created_at_ms,
+            reply,
+        })
+    }
+
+    /// Withdraws an open Card authored by the given scope, committing the
+    /// terminal status transition and compact `card_withdrawn` event in one
+    /// transaction. No command receipt is recorded for shared authoring.
+    pub fn withdraw_card(
+        &self,
+        author: &CardAuthorScope,
+        card_id: &str,
+        created_at_ms: i64,
+    ) -> Result<CardWithdrawOutcome, StoreError> {
+        if card_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "card id must not be empty".to_string(),
+            ));
+        }
+        if created_at_ms < 0 {
+            return Err(StoreError::InvalidInput(
+                "card timestamp must not be negative".to_string(),
+            ));
+        }
+
+        self.roundtrip_writer(|reply| WriterCommand::WithdrawCard {
+            author: author.clone(),
+            card_id: card_id.to_string(),
+            created_at_ms,
+            reply,
+        })
+    }
+
+    /// Commits one View `withdraw_card` command atomically with its terminal
+    /// Card transition, compact `card_withdrawn` event, and command receipt.
+    /// View commands act as the Host author scope.
+    pub fn withdraw_card_command(
+        &self,
+        input: WithdrawCardInput,
+    ) -> Result<CommandOutcome, StoreError> {
+        if input.command_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "command id must not be empty".to_string(),
+            ));
+        }
+        if input.payload_hash.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "payload hash must not be empty".to_string(),
+            ));
+        }
+        if input.card_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "card id must not be empty".to_string(),
+            ));
+        }
+        if input.created_at_ms < 0 {
+            return Err(StoreError::InvalidInput(
+                "command timestamp must not be negative".to_string(),
+            ));
+        }
+
+        self.roundtrip_writer(|reply| WriterCommand::WithdrawCardCommand { input, reply })
     }
 
     /// Reads the single immutable resolution recorded for a Card.
@@ -1263,6 +1403,35 @@ fn map_resolution_error(error: CardResolutionError) -> StoreError {
     }
 }
 
+fn map_card_author_error(error: CardValidationError) -> StoreError {
+    match error {
+        CardValidationError::CardNotOpen => StoreError::CardNotOpen,
+        CardValidationError::NotCardAuthor | CardValidationError::InvalidDroneScope => {
+            StoreError::Forbidden
+        }
+        other => StoreError::InvalidInput(other.message().to_string()),
+    }
+}
+
+fn card_event_actor(author: CardAuthor) -> EventActor {
+    let kind = match author {
+        CardAuthor::Host => ActorKind::Host,
+        CardAuthor::Mind => ActorKind::Mind,
+        CardAuthor::Drone => ActorKind::Drone,
+    };
+    EventActor { kind }
+}
+
+fn card_event_refs(card: &StoredCard) -> EventRefs {
+    EventRefs {
+        project_id: card.project_id.clone(),
+        task_id: card.task_id.clone(),
+        drone_id: card.drone_id.clone(),
+        card_id: Some(card.id.clone()),
+        session_id: card.session_id.clone(),
+    }
+}
+
 fn parse_card_author(raw: &str) -> Result<CardAuthor, StoreError> {
     match raw {
         "mind" => Ok(CardAuthor::Mind),
@@ -1615,6 +1784,39 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
             Ok(WriterCommand::AnswerCard { input, reply }) => {
                 let _ = reply.send(answer_card_command(&mut conn, input));
             }
+            Ok(WriterCommand::ReviseCard {
+                author,
+                card_id,
+                revision_id,
+                change,
+                created_at_ms,
+                reply,
+            }) => {
+                let _ = reply.send(revise_card_command(
+                    &mut conn,
+                    &author,
+                    &card_id,
+                    &revision_id,
+                    &change,
+                    created_at_ms,
+                ));
+            }
+            Ok(WriterCommand::WithdrawCard {
+                author,
+                card_id,
+                created_at_ms,
+                reply,
+            }) => {
+                let _ = reply.send(withdraw_card_authoring_command(
+                    &mut conn,
+                    &author,
+                    &card_id,
+                    created_at_ms,
+                ));
+            }
+            Ok(WriterCommand::WithdrawCardCommand { input, reply }) => {
+                let _ = reply.send(withdraw_card_command(&mut conn, input));
+            }
             Ok(WriterCommand::InsertArtifact { artifact, reply }) => {
                 let _ = reply.send(insert_artifact(&mut conn, artifact));
             }
@@ -1904,22 +2106,13 @@ fn answer_card_command(
         .map_err(map_resolution_error)?;
 
     let resolution_id = new_card_resolution_id();
-    let updated = tx
-        .execute(
-            "UPDATE cards SET status = 'answered', answered_at = ?1, updated_at = ?1 \
-             WHERE id = ?2 AND status = 'open'",
-            params![input.created_at_ms, card.id],
-        )
-        .map_err(constraint_write_error)?;
-    if updated != 1 {
-        return Err(StoreError::CardNotOpen);
-    }
-
     let answers_json = serde_json::to_string(&plan.answers)
         .map_err(|_| StoreError::InvalidInput("card answers are not serializable".to_string()))?;
     let result_json = serde_json::to_string(&input.result).map_err(|_| {
         StoreError::InvalidInput("card resolution result is not serializable".to_string())
     })?;
+    // The resolution is inserted while the Card is still open so terminal Card
+    // freeze triggers accept the legitimate answer transition.
     tx.execute(
         "INSERT INTO card_resolutions (resolution_id, card_id, revision_id, action_id, \
          answers_json, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1934,6 +2127,17 @@ fn answer_card_command(
         ],
     )
     .map_err(closed_card_write_error)?;
+
+    let updated = tx
+        .execute(
+            "UPDATE cards SET status = 'answered', answered_at = ?1, updated_at = ?1 \
+             WHERE id = ?2 AND status = 'open'",
+            params![input.created_at_ms, card.id],
+        )
+        .map_err(constraint_write_error)?;
+    if updated != 1 {
+        return Err(StoreError::CardNotOpen);
+    }
 
     let refs = EventRefs {
         project_id: card.project_id.clone(),
@@ -2050,6 +2254,305 @@ fn answer_card_command(
             refs,
             payload,
         }],
+    })
+}
+
+fn revise_card_command(
+    conn: &mut Connection,
+    author: &CardAuthorScope,
+    card_id: &str,
+    revision_id: &str,
+    change: &CardRevisionChange,
+    created_at_ms: i64,
+) -> Result<CardOutcome, StoreError> {
+    let tx = conn.transaction()?;
+
+    let raw = tx
+        .query_row(
+            "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
+             current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+             created_at, updated_at FROM cards WHERE id = ?1",
+            params![card_id],
+            raw_card_from_row,
+        )
+        .optional()?;
+    let mut card = match raw {
+        Some(raw) => raw.into_stored()?,
+        None => return Err(StoreError::NotFound),
+    };
+
+    let current_body: String = tx
+        .query_row(
+            "SELECT body FROM card_revisions WHERE card_id = ?1 AND revision_id = ?2",
+            params![card.id, card.current_revision_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::Corrupt)?;
+
+    let plan = core_revise_card(
+        CardRevisionView {
+            status: card.status,
+            author: card.author,
+            task_id: card.task_id.as_deref(),
+            drone_id: card.drone_id.as_deref(),
+            title: &card.title,
+            actions: &card.actions,
+            body: &current_body,
+        },
+        author,
+        change,
+    )
+    .map_err(map_card_author_error)?;
+
+    let max_revision_number: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(revision_number), 0) FROM card_revisions WHERE card_id = ?1",
+        params![card.id],
+        |row| row.get(0),
+    )?;
+    let next_revision_number = max_revision_number.checked_add(1).ok_or_else(|| {
+        StoreError::InvalidInput("card revision number is out of range".to_string())
+    })?;
+    let revision_number = u64::try_from(next_revision_number).map_err(|_| {
+        StoreError::InvalidInput("card revision number is out of range".to_string())
+    })?;
+
+    let actions_json = serde_json::to_string(&plan.actions)
+        .map_err(|_| StoreError::InvalidInput("card actions are not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO card_revisions (revision_id, card_id, body, sha256, revision_number, \
+         created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            revision_id,
+            card.id,
+            plan.body,
+            plan.sha256,
+            next_revision_number,
+            created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+
+    let updated = tx
+        .execute(
+            "UPDATE cards SET title = ?1, actions_json = ?2, current_revision_id = ?3, \
+             updated_at = ?4 WHERE id = ?5 AND status = 'open'",
+            params![
+                plan.title,
+                actions_json,
+                revision_id,
+                created_at_ms,
+                card.id,
+            ],
+        )
+        .map_err(constraint_write_error)?;
+    if updated != 1 {
+        return Err(StoreError::CardNotOpen);
+    }
+
+    let refs = card_event_refs(&card);
+    let actor = card_event_actor(card.author);
+    let payload = EventPayload::from_card_revised(&CardRevisedPayload {
+        card_id: card.id.clone(),
+        revision_id: revision_id.to_string(),
+        title: plan.title.clone(),
+        status: plan.status,
+    });
+    let actor_json = serde_json::to_string(&actor)
+        .map_err(|_| StoreError::InvalidInput("event actor is not serializable".to_string()))?;
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|_| StoreError::InvalidInput("event payload is not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO events (type, actor, project_id, task_id, drone_id, card_id, session_id, \
+         payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            EVENT_CARD_REVISED,
+            actor_json,
+            refs.project_id,
+            refs.task_id,
+            refs.drone_id,
+            refs.card_id,
+            refs.session_id,
+            payload_json,
+            created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    let seq_raw = tx.last_insert_rowid();
+    let seq = u64::try_from(seq_raw)
+        .map_err(|_| StoreError::InvalidInput("invalid event sequence".to_string()))?;
+
+    tx.commit()?;
+
+    card.title = plan.title;
+    card.actions = plan.actions;
+    card.status = plan.status;
+    card.current_revision_id = revision_id.to_string();
+    card.updated_at_ms = created_at_ms;
+
+    let revision = StoredCardRevision {
+        revision_id: revision_id.to_string(),
+        card_id: card.id.clone(),
+        body: plan.body,
+        sha256: plan.sha256,
+        revision_number,
+        created_at_ms,
+    };
+    Ok(CardOutcome {
+        card,
+        revision,
+        committed_events: vec![StoredEvent {
+            seq,
+            event_type: EVENT_CARD_REVISED.to_string(),
+            actor,
+            created_at_ms,
+            refs,
+            payload,
+        }],
+    })
+}
+
+fn withdraw_card_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    author: &CardAuthorScope,
+    card_id: &str,
+    created_at_ms: i64,
+) -> Result<(StoredCard, StoredEvent), StoreError> {
+    let raw = tx
+        .query_row(
+            "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
+             current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+             created_at, updated_at FROM cards WHERE id = ?1",
+            params![card_id],
+            raw_card_from_row,
+        )
+        .optional()?;
+    let mut card = match raw {
+        Some(raw) => raw.into_stored()?,
+        None => return Err(StoreError::NotFound),
+    };
+
+    plan_card_withdraw(
+        CardWithdrawView {
+            status: card.status,
+            author: card.author,
+            task_id: card.task_id.as_deref(),
+            drone_id: card.drone_id.as_deref(),
+        },
+        author,
+    )
+    .map_err(map_card_author_error)?;
+
+    let refs = card_event_refs(&card);
+    let actor = card_event_actor(card.author);
+    let updated = tx
+        .execute(
+            "UPDATE cards SET status = 'withdrawn', withdrawn_at = ?1, updated_at = ?1 \
+             WHERE id = ?2 AND status = 'open'",
+            params![created_at_ms, card.id],
+        )
+        .map_err(constraint_write_error)?;
+    if updated != 1 {
+        return Err(StoreError::CardNotOpen);
+    }
+
+    let payload = EventPayload::from_card_withdrawn(&CardWithdrawnPayload {
+        card_id: card.id.clone(),
+        revision_id: card.current_revision_id.clone(),
+        title: card.title.clone(),
+        status: CardStatus::Withdrawn,
+    });
+    let actor_json = serde_json::to_string(&actor)
+        .map_err(|_| StoreError::InvalidInput("event actor is not serializable".to_string()))?;
+    let payload_json = serde_json::to_string(&payload)
+        .map_err(|_| StoreError::InvalidInput("event payload is not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO events (type, actor, project_id, task_id, drone_id, card_id, session_id, \
+         payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            EVENT_CARD_WITHDRAWN,
+            actor_json,
+            refs.project_id,
+            refs.task_id,
+            refs.drone_id,
+            refs.card_id,
+            refs.session_id,
+            payload_json,
+            created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    let seq_raw = tx.last_insert_rowid();
+    let seq = u64::try_from(seq_raw)
+        .map_err(|_| StoreError::InvalidInput("invalid event sequence".to_string()))?;
+
+    card.status = CardStatus::Withdrawn;
+    card.withdrawn_at_ms = Some(created_at_ms);
+    card.updated_at_ms = created_at_ms;
+    let event = StoredEvent {
+        seq,
+        event_type: EVENT_CARD_WITHDRAWN.to_string(),
+        actor,
+        created_at_ms,
+        refs,
+        payload,
+    };
+    Ok((card, event))
+}
+
+fn withdraw_card_authoring_command(
+    conn: &mut Connection,
+    author: &CardAuthorScope,
+    card_id: &str,
+    created_at_ms: i64,
+) -> Result<CardWithdrawOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    let (card, event) = withdraw_card_in_tx(&tx, author, card_id, created_at_ms)?;
+    tx.commit()?;
+    Ok(CardWithdrawOutcome {
+        card,
+        committed_events: vec![event],
+    })
+}
+
+fn withdraw_card_command(
+    conn: &mut Connection,
+    input: WithdrawCardInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+
+    if let Some(result) = lookup_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(CommandOutcome {
+            result,
+            committed_events: Vec::new(),
+        });
+    }
+
+    let (card, event) = withdraw_card_in_tx(
+        &tx,
+        &CardAuthorScope::Host,
+        &input.card_id,
+        input.created_at_ms,
+    )?;
+    let result = CommandResult::CardWithdrawn(CardWithdrawn { card_id: card.id });
+    let receipt_json = serde_json::to_string(&result)
+        .map_err(|_| StoreError::InvalidInput("command result is not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO command_receipts (command_id, payload_hash, result_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            input.command_id,
+            input.payload_hash,
+            receipt_json,
+            input.created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    tx.commit()?;
+
+    Ok(CommandOutcome {
+        result,
+        committed_events: vec![event],
     })
 }
 

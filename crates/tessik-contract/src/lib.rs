@@ -333,6 +333,37 @@ impl EventPayload {
         Self { fields }
     }
 
+    /// Creates the payload for a `card_revised` event.
+    ///
+    /// The payload carries only the compact `cardId`, `revisionId`, `title`,
+    /// and `status` fields; bodies, actions, and evidence never travel in
+    /// event payloads.
+    pub fn from_card_revised(payload: &CardRevisedPayload) -> Self {
+        let status = match payload.status {
+            CardStatus::Open => "open",
+            CardStatus::Answered => "answered",
+            CardStatus::Withdrawn => "withdrawn",
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "cardId".to_string(),
+            serde_json::Value::String(payload.card_id.clone()),
+        );
+        fields.insert(
+            "revisionId".to_string(),
+            serde_json::Value::String(payload.revision_id.clone()),
+        );
+        fields.insert(
+            "title".to_string(),
+            serde_json::Value::String(payload.title.clone()),
+        );
+        fields.insert(
+            "status".to_string(),
+            serde_json::Value::String(status.to_string()),
+        );
+        Self { fields }
+    }
+
     /// Creates the payload for a `card_answered` event.
     ///
     /// The payload carries the compact `cardId`, `revisionId`, `actionId`,
@@ -360,6 +391,37 @@ impl EventPayload {
         fields.insert(
             "resolutionId".to_string(),
             serde_json::Value::String(payload.resolution_id.clone()),
+        );
+        fields.insert(
+            "status".to_string(),
+            serde_json::Value::String(status.to_string()),
+        );
+        Self { fields }
+    }
+
+    /// Creates the payload for a `card_withdrawn` event.
+    ///
+    /// The payload carries only the compact `cardId`, `revisionId`, `title`,
+    /// and `status` fields; bodies, actions, and evidence never travel in
+    /// event payloads.
+    pub fn from_card_withdrawn(payload: &CardWithdrawnPayload) -> Self {
+        let status = match payload.status {
+            CardStatus::Open => "open",
+            CardStatus::Answered => "answered",
+            CardStatus::Withdrawn => "withdrawn",
+        };
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "cardId".to_string(),
+            serde_json::Value::String(payload.card_id.clone()),
+        );
+        fields.insert(
+            "revisionId".to_string(),
+            serde_json::Value::String(payload.revision_id.clone()),
+        );
+        fields.insert(
+            "title".to_string(),
+            serde_json::Value::String(payload.title.clone()),
         );
         fields.insert(
             "status".to_string(),
@@ -661,6 +723,7 @@ pub struct CommandRequest {
 pub enum Command {
     SetHubName(HubNameSet),
     AnswerCard(AnswerCard),
+    WithdrawCard(WithdrawCard),
 }
 
 /// Payload for changing the Hub's displayed name.
@@ -689,6 +752,7 @@ pub struct CommandResponse {
 pub enum CommandResult {
     HubNameSet(HubNameSet),
     CardAnswered(CardAnswered),
+    CardWithdrawn(CardWithdrawn),
 }
 
 /// Wire shape of the durable `hub_name_set` event.
