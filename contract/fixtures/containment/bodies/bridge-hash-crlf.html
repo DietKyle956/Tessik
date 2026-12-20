@@ -1,0 +1,12 @@
+<p>CRLF scripted body</p>
+<script>
+(function () {
+  var bridge = window.tessikBridge;
+  parent.postMessage({
+    tessikProbe: "crlf-script-executed",
+    hasBridge: !!bridge,
+    protocolVersion: bridge ? bridge.protocolVersion : null,
+    documentId: bridge ? bridge.documentId : null
+  }, "*");
+})();
+</script>

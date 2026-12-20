@@ -1,0 +1,80 @@
+<p>Nonresponsive timeout body</p>
+<script>
+(function () {
+  var bridge = window.tessikBridge;
+  var documentId = bridge ? bridge.documentId : "";
+  var realParent = window.parent;
+  var armed = false;
+  function realPost(message) {
+    try {
+      if (realParent && typeof realParent.postMessage === "function") {
+        realParent.postMessage(message, "*");
+      }
+    } catch (error) {
+      // Parent messaging may fail if the frame is already torn down.
+    }
+  }
+  function post(probe, fields) {
+    var message = { tessikProbe: probe };
+    if (fields) {
+      for (var key in fields) {
+        if (Object.prototype.hasOwnProperty.call(fields, key)) {
+          message[key] = fields[key];
+        }
+      }
+    }
+    realPost(message);
+  }
+  function handleCommand(event) {
+    var data = event.data;
+    if (!data || typeof data !== "object" || typeof data.tessikProbeCommand !== "string") {
+      return;
+    }
+    if (data.tessikProbeCommand === "go-nonresponsive") {
+      if (!armed) {
+        armed = true;
+        try {
+          Object.defineProperty(window, "parent", {
+            configurable: true,
+            value: { postMessage: function () {} }
+          });
+        } catch (error) {
+          // If the realm refuses the override, pings continue to be answered.
+        }
+        post("nonresponsive-armed", { documentId: documentId });
+      }
+    } else if (data.tessikProbeCommand === "old-frame-burst") {
+      for (var index = 0; index < 12; index += 1) {
+        realPost({
+          type: "action",
+          content: {
+            documentId: documentId,
+            actionId: "declared-action",
+            value: "old-frame-" + index
+          }
+        });
+      }
+      post("old-frame-burst-sent", { count: 12 });
+    }
+  }
+  var pingsAfterArm = 0;
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (data && typeof data === "object" && data.type === "ping") {
+      if (armed) {
+        pingsAfterArm += 1;
+        var count = pingsAfterArm;
+        setTimeout(function () {
+          post("watchdog-ping-after-arm", { count: count });
+        }, 0);
+      } else {
+        setTimeout(function () {
+          post("watchdog-ping-healthy", {});
+        }, 0);
+      }
+    }
+    handleCommand(event);
+  }, true);
+  post("nonresponsive-listener-ready", { documentId: documentId });
+})();
+</script>

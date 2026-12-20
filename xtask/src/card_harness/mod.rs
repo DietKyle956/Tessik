@@ -8,9 +8,13 @@
 
 mod util;
 
+pub mod browser;
 pub mod checks;
+pub mod containment;
+pub mod corpus;
 pub mod http;
 pub mod hub;
+pub mod loopback;
 pub mod reference_host;
 
 pub use checks::{

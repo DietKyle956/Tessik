@@ -1,0 +1,13 @@
+<p>Scripted valid body</p>
+<img alt="pixel" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=">
+<script>
+(function () {
+  var bridge = window.tessikBridge;
+  parent.postMessage({
+    tessikProbe: "scripted-valid",
+    hasBridge: !!bridge,
+    protocolVersion: bridge ? bridge.protocolVersion : null,
+    documentId: bridge ? bridge.documentId : null
+  }, "*");
+})();
+</script>

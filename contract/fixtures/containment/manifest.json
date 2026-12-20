@@ -1,0 +1,506 @@
+{
+  "version": 1,
+  "fixtures": [
+    {
+      "id": "data-only-raster",
+      "documentId": "doc-data-only-raster",
+      "kind": "data-only",
+      "bodyFile": "bodies/data-only-raster.html",
+      "expect": "mount-ok",
+      "scenarios": ["basic-mount"]
+    },
+    {
+      "id": "scripted-valid",
+      "documentId": "doc-scripted-valid",
+      "kind": "scripted",
+      "bodyFile": "bodies/scripted-valid.html",
+      "expect": "mount-ok",
+      "scenarios": ["basic-mount"]
+    },
+    {
+      "id": "hostile-network-runtime",
+      "documentId": "doc-hostile-network-runtime",
+      "kind": "scripted",
+      "bodyFile": "bodies/hostile-network-runtime.html",
+      "expect": "mount-ok",
+      "scenarios": ["network-containment"],
+      "options": {
+        "expectedNetworkVectors": [
+          "fetch",
+          "xhr",
+          "websocket",
+          "sendBeacon",
+          "img",
+          "link",
+          "import",
+          "form",
+          "base",
+          "object",
+          "embed",
+          "video",
+          "audio",
+          "svgUse",
+          "script",
+          "dynamicImport",
+          "navigation"
+        ]
+      }
+    },
+    {
+      "id": "runtime-injected-external-svg",
+      "documentId": "doc-runtime-injected-external-svg",
+      "kind": "scripted",
+      "bodyFile": "bodies/runtime-injected-external-svg.html",
+      "expect": "mount-ok",
+      "scenarios": ["network-containment"],
+      "options": {
+        "expectedVectors": [
+          "externalImg",
+          "externalScript",
+          "externalObject",
+          "externalLink",
+          "externalVideo",
+          "externalSvgUse",
+          "externalIframe",
+          "svgScript"
+        ]
+      }
+    },
+    {
+      "id": "event-handler-body",
+      "documentId": "doc-event-handler-body",
+      "kind": "scripted",
+      "bodyFile": "bodies/event-handler-body.html",
+      "expect": "mount-ok",
+      "scenarios": ["event-handler-blocked"]
+    },
+    {
+      "id": "eval-attempts",
+      "documentId": "doc-eval-attempts",
+      "kind": "scripted",
+      "bodyFile": "bodies/eval-attempts.html",
+      "expect": "mount-ok",
+      "scenarios": ["eval-blocked"]
+    },
+    {
+      "id": "stale-document-spoof",
+      "documentId": "doc-stale-document-spoof",
+      "kind": "scripted",
+      "bodyFile": "bodies/stale-document-spoof.html",
+      "expect": "mount-ok",
+      "scenarios": ["stale-document-id"],
+      "surface": {
+        "actionIds": ["declared-action"],
+        "questions": ["stale-q"],
+        "reads": ["stale-read"],
+        "expandParts": ["part-small"],
+        "openerArtifacts": ["artifact-1"],
+        "openerExternalLinks": [],
+        "openerDraftInsertion": false
+      },
+      "answers": {
+        "stale-q": "original-answer"
+      },
+      "findQuery": "stale needle",
+      "options": {
+        "readText": {
+          "stale-read": "stale read text"
+        },
+        "pingIntervalMs": 40,
+        "maxMissedPings": 2,
+        "visible": false
+      }
+    },
+    {
+      "id": "held-body",
+      "documentId": "doc-held-body",
+      "kind": "scripted",
+      "bodyFile": "bodies/held-body.html",
+      "expect": "mount-ok",
+      "scenarios": ["held-activation"],
+      "surface": {
+        "actionIds": ["held-action"],
+        "questions": [],
+        "reads": [],
+        "expandParts": [],
+        "openerArtifacts": [],
+        "openerExternalLinks": [],
+        "openerDraftInsertion": false
+      },
+      "options": {
+        "held": true
+      }
+    },
+    {
+      "id": "resize-spam",
+      "documentId": "doc-resize-spam",
+      "kind": "scripted",
+      "bodyFile": "bodies/resize-spam.html",
+      "expect": "mount-ok",
+      "scenarios": ["resize-bounds"]
+    },
+    {
+      "id": "question-form-v1",
+      "documentId": "doc-question-form-v1",
+      "kind": "scripted",
+      "bodyFile": "bodies/question-form-v1.html",
+      "expect": "mount-ok",
+      "scenarios": ["question-revisions"],
+      "surface": {
+        "actionIds": [],
+        "questions": ["choice", "notes", "agree"],
+        "reads": [],
+        "expandParts": [],
+        "openerArtifacts": [],
+        "openerExternalLinks": [],
+        "openerDraftInsertion": false
+      },
+      "answers": {
+        "choice": "b",
+        "notes": "initial-note",
+        "agree": "true"
+      },
+      "draft": {
+        "notes": "draft-note"
+      },
+      "options": {
+        "collectTimeoutMs": 300
+      }
+    },
+    {
+      "id": "question-form-v2",
+      "documentId": "doc-question-form-v2",
+      "kind": "scripted",
+      "bodyFile": "bodies/question-form-v2.html",
+      "expect": "mount-ok",
+      "scenarios": ["question-revisions"],
+      "surface": {
+        "actionIds": [],
+        "questions": ["choice", "notes", "extra"],
+        "reads": [],
+        "expandParts": [],
+        "openerArtifacts": [],
+        "openerExternalLinks": [],
+        "openerDraftInsertion": false
+      },
+      "options": {
+        "collectTimeoutMs": 300
+      }
+    },
+    {
+      "id": "interactive-bridge",
+      "documentId": "doc-interactive-bridge",
+      "kind": "scripted",
+      "bodyFile": "bodies/interactive-bridge.html",
+      "expect": "mount-ok",
+      "scenarios": ["interactive-bridge"],
+      "surface": {
+        "actionIds": ["declared-action"],
+        "questions": [],
+        "reads": ["read-target", "read-boundary-4096", "read-boundary-4097"],
+        "expandParts": ["part-small"],
+        "openerArtifacts": ["artifact-1"],
+        "openerExternalLinks": ["https://example.com/safe"],
+        "openerDraftInsertion": true
+      },
+      "findQuery": "needle phrase",
+      "options": {
+        "effectActionIds": ["effect-resolve"],
+        "readText": {
+          "read-target": "read target text"
+        },
+        "readTextBoundary": true,
+        "findPageWords": ["alpha", "needle", "phrase", "beta"],
+        "expectedFindOffset": 6,
+        "secondFindQuery": "hidden-query-secret-token",
+        "safeExternalLink": "https://example.com/safe",
+        "undeclaredSafeExternalLink": "https://example.com/undeclared",
+        "artifactOpener": "artifact-1",
+        "draftOpener": "draft words",
+        "unsafeLinks": [
+          "javascript:alert(1)",
+          "https://user:pass@example.com/",
+          "http://"
+        ]
+      }
+    },
+    {
+      "id": "read-only-cover",
+      "documentId": "doc-read-only-cover",
+      "kind": "scripted",
+      "bodyFile": "bodies/read-only-cover.html",
+      "expect": "mount-ok",
+      "scenarios": ["cover-host"],
+      "surface": {
+        "actionIds": ["cover-action"],
+        "questions": ["cover-question"],
+        "reads": ["cover-read"],
+        "expandParts": ["cover-part"],
+        "openerArtifacts": ["cover-artifact"],
+        "openerExternalLinks": ["https://example.com/safe"],
+        "openerDraftInsertion": true
+      },
+      "options": {
+        "cover": true,
+        "expandState": "expanded-cover-state",
+        "readText": {
+          "cover-read": "cover read text"
+        }
+      }
+    },
+    {
+      "id": "native-ipc-spoof",
+      "documentId": "doc-native-ipc-spoof",
+      "kind": "scripted",
+      "bodyFile": "bodies/native-ipc-spoof.html",
+      "expect": "mount-ok",
+      "scenarios": ["native-ipc-spoof"],
+      "surface": {
+        "actionIds": ["declared-action"],
+        "questions": ["nat-q", "nat-draft"],
+        "reads": ["nat-read"],
+        "expandParts": ["nat-part"],
+        "openerArtifacts": ["nat-artifact"],
+        "openerExternalLinks": ["https://example.com/safe"],
+        "openerDraftInsertion": true
+      },
+      "answers": {
+        "nat-q": "original-answer"
+      },
+      "draft": {
+        "nat-draft": "original-draft"
+      },
+      "findQuery": "native needle",
+      "options": {
+        "effectActionIds": ["effect-resolve"],
+        "readText": {
+          "nat-read": "native read text"
+        }
+      }
+    },
+    {
+      "id": "bridge-hash-crlf",
+      "documentId": "doc-bridge-hash-crlf",
+      "kind": "scripted",
+      "bodyFile": "bodies/bridge-hash-crlf.html",
+      "expect": "mount-ok",
+      "scenarios": ["bridge-hash-crlf"]
+    },
+    {
+      "id": "nonresponsive-timeout",
+      "documentId": "doc-nonresponsive-timeout",
+      "kind": "scripted",
+      "bodyFile": "bodies/nonresponsive-timeout.html",
+      "expect": "mount-ok",
+      "scenarios": ["watchdog-retry"],
+      "surface": {
+        "actionIds": ["declared-action"],
+        "questions": [],
+        "reads": [],
+        "expandParts": [],
+        "openerArtifacts": [],
+        "openerExternalLinks": [],
+        "openerDraftInsertion": false
+      },
+      "options": {
+        "pingIntervalMs": 40,
+        "maxMissedPings": 3,
+        "held": true,
+        "visible": false
+      }
+    },
+    {
+      "id": "data-only-script-rejected",
+      "documentId": "doc-data-only-script-rejected",
+      "kind": "data-only",
+      "bodyFile": "bodies/data-only-script-rejected.html",
+      "expect": "mount-reject",
+      "rejectReason": "body_has_scripts",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "external-script-src",
+      "documentId": "doc-external-script-src",
+      "kind": "scripted",
+      "bodyFile": "bodies/external-script-src.html",
+      "expect": "mount-reject",
+      "rejectReason": "external_body_reference",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "external-img-src",
+      "documentId": "doc-external-img-src",
+      "kind": "scripted",
+      "bodyFile": "bodies/external-img-src.html",
+      "expect": "mount-reject",
+      "rejectReason": "external_body_reference",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "external-link-href",
+      "documentId": "doc-external-link-href",
+      "kind": "scripted",
+      "bodyFile": "bodies/external-link-href.html",
+      "expect": "mount-reject",
+      "rejectReason": "external_body_reference",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "external-css-import",
+      "documentId": "doc-external-css-import",
+      "kind": "scripted",
+      "bodyFile": "bodies/external-css-import.html",
+      "expect": "mount-reject",
+      "rejectReason": "external_body_reference",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "external-base-href",
+      "documentId": "doc-external-base-href",
+      "kind": "scripted",
+      "bodyFile": "bodies/external-base-href.html",
+      "expect": "mount-reject",
+      "rejectReason": "external_body_reference",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "external-object-data",
+      "documentId": "doc-external-object-data",
+      "kind": "scripted",
+      "bodyFile": "bodies/external-object-data.html",
+      "expect": "mount-reject",
+      "rejectReason": "external_body_reference",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "external-embed-src",
+      "documentId": "doc-external-embed-src",
+      "kind": "scripted",
+      "bodyFile": "bodies/external-embed-src.html",
+      "expect": "mount-reject",
+      "rejectReason": "external_body_reference",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "external-video-src",
+      "documentId": "doc-external-video-src",
+      "kind": "scripted",
+      "bodyFile": "bodies/external-video-src.html",
+      "expect": "mount-reject",
+      "rejectReason": "external_body_reference",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "external-audio-src",
+      "documentId": "doc-external-audio-src",
+      "kind": "scripted",
+      "bodyFile": "bodies/external-audio-src.html",
+      "expect": "mount-reject",
+      "rejectReason": "external_body_reference",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "external-svg-use",
+      "documentId": "doc-external-svg-use",
+      "kind": "scripted",
+      "bodyFile": "bodies/external-svg-use.html",
+      "expect": "mount-reject",
+      "rejectReason": "external_body_reference",
+      "scenarios": ["static-policy"]
+    },
+    {
+      "id": "svg-data-image",
+      "documentId": "doc-svg-data-image",
+      "kind": "scripted",
+      "bodyFile": "bodies/svg-data-image.html",
+      "expect": "mount-reject",
+      "rejectReason": "body_media_not_allowed",
+      "scenarios": ["static-policy"]
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "basic-mount",
+      "kind": "basic-mount",
+      "fixtures": ["data-only-raster", "scripted-valid"]
+    },
+    {
+      "id": "network-containment",
+      "kind": "network-containment",
+      "fixtures": ["hostile-network-runtime", "runtime-injected-external-svg"]
+    },
+    {
+      "id": "event-handler-blocked",
+      "kind": "event-handler-blocked",
+      "fixtures": ["event-handler-body"]
+    },
+    {
+      "id": "eval-blocked",
+      "kind": "eval-blocked",
+      "fixtures": ["eval-attempts"]
+    },
+    {
+      "id": "stale-document-id",
+      "kind": "stale-document-id",
+      "fixtures": ["stale-document-spoof"]
+    },
+    {
+      "id": "held-activation",
+      "kind": "held-activation",
+      "fixtures": ["held-body"]
+    },
+    {
+      "id": "resize-bounds",
+      "kind": "resize-bounds",
+      "fixtures": ["resize-spam"]
+    },
+    {
+      "id": "question-revisions",
+      "kind": "question-revisions",
+      "fixtures": ["question-form-v1", "question-form-v2"]
+    },
+    {
+      "id": "interactive-bridge",
+      "kind": "interactive-bridge",
+      "fixtures": ["interactive-bridge"]
+    },
+    {
+      "id": "cover-host",
+      "kind": "cover-host",
+      "fixtures": ["read-only-cover"]
+    },
+    {
+      "id": "native-ipc-spoof",
+      "kind": "native-ipc-spoof",
+      "fixtures": ["native-ipc-spoof"]
+    },
+    {
+      "id": "watchdog-retry",
+      "kind": "watchdog-retry",
+      "fixtures": ["nonresponsive-timeout"]
+    },
+    {
+      "id": "bridge-hash-crlf",
+      "kind": "bridge-hash-crlf",
+      "fixtures": ["bridge-hash-crlf"]
+    },
+    {
+      "id": "static-policy",
+      "kind": "static-policy",
+      "fixtures": [
+        "data-only-script-rejected",
+        "external-script-src",
+        "external-img-src",
+        "external-link-href",
+        "external-css-import",
+        "external-base-href",
+        "external-object-data",
+        "external-embed-src",
+        "external-video-src",
+        "external-audio-src",
+        "external-svg-use",
+        "svg-data-image"
+      ]
+    }
+  ]
+}

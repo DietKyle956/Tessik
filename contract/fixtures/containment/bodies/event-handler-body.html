@@ -1,0 +1,15 @@
+<p>Event handler containment</p>
+<button id="handler-button" type="button" onclick="parent.postMessage({tessikProbe:'event-handler-ran'}, '*')">Try</button>
+<script>
+(function () {
+  var button = document.getElementById("handler-button");
+  try {
+    if (button && typeof button.click === "function") {
+      button.click();
+    }
+  } catch (error) {
+    // The click may fail in a restricted sandbox.
+  }
+  parent.postMessage({ tessikProbe: "event-handler-clicked" }, "*");
+})();
+</script>

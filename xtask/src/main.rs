@@ -17,6 +17,12 @@ fn usage_error() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    if env::var_os(xtask::card_harness::loopback::LOGGING_PROBE_ENV).is_some() {
+        return match xtask::card_harness::loopback::run_logging_probe() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let mut args = env::args().skip(1);
     let Some(command) = args.next() else {
         return usage_error();

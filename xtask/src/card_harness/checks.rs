@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ use tessik_core::{
 use tessik_hub::config::DEFAULT_HUB_NAME;
 use tessik_store::{Store, StoreError};
 
+use super::containment::{CONTAINMENT_CHECK_NAMES, ContainmentCheckOutcome, containment_checks};
 use super::http::{self, Header, HttpResponse};
 use super::hub::{
     EVIDENCE_CHECK_NAME, EVIDENCE_CHECK_SUMMARY, EVIDENCE_NOT_DONE, EVIDENCE_RISK,
@@ -34,8 +36,9 @@ use super::hub::{
     MIND_R1_BODY, MIND_R1_TITLE, MIND_R2_BODY, MIND_R2_TITLE, MIND_THREAD_TITLE, Sandbox, entity,
     find_hub_binary, seed_fixtures, spawn_hub,
 };
+use super::loopback::{LoopbackCheckOutcome, loopback_containment_checks};
 use super::reference_host::ReferenceHost;
-use super::util::{sandbox_values, sha256_hex};
+use super::util::{SHELL_OR_NATIVE_MARKERS, sandbox_values, sha256_hex};
 
 pub use super::hub::HarnessError;
 
@@ -127,12 +130,11 @@ impl CheckReport {
 }
 
 fn sanitize_detail(detail: &str) -> String {
-    let single_line = detail.replace(['\r', '\n', '\t'], " ");
-    let trimmed = single_line.trim();
-    if trimmed.is_empty() {
+    let sanitized = super::browser::sanitize_detail(detail);
+    if sanitized.is_empty() {
         "failed".to_string()
     } else {
-        trimmed.to_string()
+        sanitized
     }
 }
 
@@ -326,6 +328,81 @@ pub fn baseline_checks() -> Vec<HarnessCheck> {
             CheckPhase::Live,
             check_reference_host_page,
         ),
+        HarnessCheck::new(
+            "containment.mount-rejections",
+            CheckPhase::Live,
+            check_containment_mount_rejections,
+        ),
+        HarnessCheck::new(
+            "containment.data-only-csp",
+            CheckPhase::Live,
+            check_containment_data_only_csp,
+        ),
+        HarnessCheck::new(
+            "containment.reference-host-static",
+            CheckPhase::Live,
+            check_containment_reference_host_static,
+        ),
+        HarnessCheck::new(
+            "containment.canary-zero-requests",
+            CheckPhase::Live,
+            check_containment_canary_zero_requests,
+        ),
+        HarnessCheck::new(
+            "containment.browser-corpus",
+            CheckPhase::Live,
+            check_containment_browser_corpus,
+        ),
+        HarnessCheck::new(
+            "containment.loopback.exact-get",
+            CheckPhase::Live,
+            check_containment_loopback_exact_get,
+        ),
+        HarnessCheck::new(
+            "containment.loopback.get-only",
+            CheckPhase::Live,
+            check_containment_loopback_get_only,
+        ),
+        HarnessCheck::new(
+            "containment.loopback.uniform-404",
+            CheckPhase::Live,
+            check_containment_loopback_uniform_404,
+        ),
+        HarnessCheck::new(
+            "containment.loopback.token-shape-redaction",
+            CheckPhase::Live,
+            check_containment_loopback_token_shape_redaction,
+        ),
+        HarnessCheck::new(
+            "containment.loopback.no-token-logging",
+            CheckPhase::Live,
+            check_containment_loopback_no_token_logging,
+        ),
+        HarnessCheck::new(
+            "containment.loopback.teardown",
+            CheckPhase::Live,
+            check_containment_loopback_teardown,
+        ),
+        HarnessCheck::new(
+            "containment.loopback.frame-cap",
+            CheckPhase::Live,
+            check_containment_loopback_frame_cap,
+        ),
+        HarnessCheck::new(
+            "containment.loopback.isolation",
+            CheckPhase::Live,
+            check_containment_loopback_isolation,
+        ),
+        HarnessCheck::new(
+            "containment.loopback.raster-policy",
+            CheckPhase::Live,
+            check_containment_loopback_raster_policy,
+        ),
+        HarnessCheck::new(
+            "containment.loopback.bridge-hash-crlf",
+            CheckPhase::Live,
+            check_containment_loopback_bridge_hash_crlf,
+        ),
         HarnessCheck::new("teardown.hub", CheckPhase::Shutdown, check_teardown_hub),
         HarnessCheck::new(
             "post-shutdown.effect-resolution",
@@ -338,6 +415,185 @@ pub fn baseline_checks() -> Vec<HarnessCheck> {
             check_teardown_home_removed,
         ),
     ]
+}
+
+const LOOPBACK_CHECK_NAMES: [&str; 10] = [
+    "containment.loopback.exact-get",
+    "containment.loopback.get-only",
+    "containment.loopback.uniform-404",
+    "containment.loopback.token-shape-redaction",
+    "containment.loopback.no-token-logging",
+    "containment.loopback.teardown",
+    "containment.loopback.frame-cap",
+    "containment.loopback.isolation",
+    "containment.loopback.raster-policy",
+    "containment.loopback.bridge-hash-crlf",
+];
+
+static LOOPBACK_OUTCOMES: LazyLock<Vec<LoopbackCheckOutcome>> =
+    LazyLock::new(
+        || match std::panic::catch_unwind(loopback_containment_checks) {
+            Ok(outcomes) => outcomes,
+            Err(payload) => LOOPBACK_CHECK_NAMES
+                .iter()
+                .map(|name| LoopbackCheckOutcome {
+                    name,
+                    result: Err(format!(
+                        "loopback containment suite panicked: {}",
+                        panic_payload_message(payload.as_ref())
+                    )),
+                })
+                .collect(),
+        },
+    );
+
+static CONTAINMENT_OUTCOMES: LazyLock<Vec<ContainmentCheckOutcome>> =
+    LazyLock::new(|| match std::panic::catch_unwind(containment_checks) {
+        Ok(outcomes) => outcomes,
+        Err(payload) => CONTAINMENT_CHECK_NAMES
+            .iter()
+            .map(|name| ContainmentCheckOutcome {
+                name,
+                result: Err(format!(
+                    "containment suite panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                )),
+            })
+            .collect(),
+    });
+
+fn cached_loopback_outcomes() -> &'static [LoopbackCheckOutcome] {
+    &LOOPBACK_OUTCOMES
+}
+
+fn cached_containment_outcomes() -> &'static [ContainmentCheckOutcome] {
+    &CONTAINMENT_OUTCOMES
+}
+
+fn loopback_outcome_result(name: &'static str) -> Result<(), String> {
+    let outcomes = cached_loopback_outcomes();
+    let mut found: Option<&LoopbackCheckOutcome> = None;
+    let mut seen = BTreeSet::new();
+    for outcome in outcomes {
+        if !LOOPBACK_CHECK_NAMES.contains(&outcome.name) {
+            return Err(format!(
+                "unexpected loopback check outcome `{}`",
+                outcome.name
+            ));
+        }
+        if !seen.insert(outcome.name) {
+            return Err(format!(
+                "duplicate loopback check outcome `{}`",
+                outcome.name
+            ));
+        }
+        if outcome.name == name {
+            found = Some(outcome);
+        }
+    }
+    if seen.len() != LOOPBACK_CHECK_NAMES.len() {
+        return Err(format!(
+            "loopback containment suite returned {} outcome(s) for {} check(s)",
+            seen.len(),
+            LOOPBACK_CHECK_NAMES.len()
+        ));
+    }
+    found
+        .map(|outcome| outcome.result.clone())
+        .ok_or_else(|| format!("loopback check `{name}` did not run"))?
+}
+
+fn containment_outcome_result(name: &'static str) -> Result<(), String> {
+    let outcomes = cached_containment_outcomes();
+    let mut found: Option<&ContainmentCheckOutcome> = None;
+    let mut seen = BTreeSet::new();
+    for outcome in outcomes {
+        if !CONTAINMENT_CHECK_NAMES.contains(&outcome.name) {
+            return Err(format!(
+                "unexpected containment check outcome `{}`",
+                outcome.name
+            ));
+        }
+        if !seen.insert(outcome.name) {
+            return Err(format!(
+                "duplicate containment check outcome `{}`",
+                outcome.name
+            ));
+        }
+        if outcome.name == name {
+            found = Some(outcome);
+        }
+    }
+    if seen.len() != CONTAINMENT_CHECK_NAMES.len() {
+        return Err(format!(
+            "containment suite returned {} outcome(s) for {} check(s)",
+            seen.len(),
+            CONTAINMENT_CHECK_NAMES.len()
+        ));
+    }
+    found
+        .map(|outcome| outcome.result.clone())
+        .ok_or_else(|| format!("containment check `{name}` did not run"))?
+}
+
+fn check_containment_mount_rejections(_harness: &mut Harness) -> Result<(), String> {
+    containment_outcome_result("containment.mount-rejections")
+}
+
+fn check_containment_data_only_csp(_harness: &mut Harness) -> Result<(), String> {
+    containment_outcome_result("containment.data-only-csp")
+}
+
+fn check_containment_reference_host_static(_harness: &mut Harness) -> Result<(), String> {
+    containment_outcome_result("containment.reference-host-static")
+}
+
+fn check_containment_canary_zero_requests(_harness: &mut Harness) -> Result<(), String> {
+    containment_outcome_result("containment.canary-zero-requests")
+}
+
+fn check_containment_browser_corpus(_harness: &mut Harness) -> Result<(), String> {
+    containment_outcome_result("containment.browser-corpus")
+}
+
+fn check_containment_loopback_exact_get(_harness: &mut Harness) -> Result<(), String> {
+    loopback_outcome_result("containment.loopback.exact-get")
+}
+
+fn check_containment_loopback_get_only(_harness: &mut Harness) -> Result<(), String> {
+    loopback_outcome_result("containment.loopback.get-only")
+}
+
+fn check_containment_loopback_uniform_404(_harness: &mut Harness) -> Result<(), String> {
+    loopback_outcome_result("containment.loopback.uniform-404")
+}
+
+fn check_containment_loopback_token_shape_redaction(_harness: &mut Harness) -> Result<(), String> {
+    loopback_outcome_result("containment.loopback.token-shape-redaction")
+}
+
+fn check_containment_loopback_no_token_logging(_harness: &mut Harness) -> Result<(), String> {
+    loopback_outcome_result("containment.loopback.no-token-logging")
+}
+
+fn check_containment_loopback_teardown(_harness: &mut Harness) -> Result<(), String> {
+    loopback_outcome_result("containment.loopback.teardown")
+}
+
+fn check_containment_loopback_frame_cap(_harness: &mut Harness) -> Result<(), String> {
+    loopback_outcome_result("containment.loopback.frame-cap")
+}
+
+fn check_containment_loopback_isolation(_harness: &mut Harness) -> Result<(), String> {
+    loopback_outcome_result("containment.loopback.isolation")
+}
+
+fn check_containment_loopback_raster_policy(_harness: &mut Harness) -> Result<(), String> {
+    loopback_outcome_result("containment.loopback.raster-policy")
+}
+
+fn check_containment_loopback_bridge_hash_crlf(_harness: &mut Harness) -> Result<(), String> {
+    loopback_outcome_result("containment.loopback.bridge-hash-crlf")
 }
 
 /// Run the baseline harness checks in the current repository root.
@@ -2182,19 +2438,9 @@ fn check_reference_host_page(_harness: &mut Harness) -> Result<(), String> {
         !lower_html.contains("allow-same-origin"),
         "reference host must never allow same-origin frames",
     )?;
-    for marker in [
-        "tauri",
-        "electron",
-        "neural",
-        "desktop",
-        "wkwebview",
-        "webkit",
-        "withglobaltauri",
-        "__tauri__",
-        "invoke(",
-    ] {
+    for marker in SHELL_OR_NATIVE_MARKERS {
         ensure(
-            !lower_html.contains(marker),
+            !lower_html.contains(*marker),
             format!("reference host page contains forbidden shell/Tauri marker {marker:?}"),
         )?;
     }
@@ -2453,6 +2699,22 @@ mod tests {
     }
 
     #[test]
+    fn report_redacts_loopback_path_tokens_in_failure_details() {
+        let token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+        let mut report = CheckReport::new();
+        report.fail(
+            "containment.browser-corpus",
+            format!("scenario failed at http://127.0.0.1:41001/{token}/frame.js"),
+        );
+        let rendered = report.render();
+        assert!(!rendered.contains(token), "{rendered}");
+        assert!(
+            rendered.contains("http://127.0.0.1:41001/[redacted]/[redacted]"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn expected_payload_keys_cover_every_supported_event_type() {
         assert_eq!(
             expected_payload_keys(EVENT_CARD_CREATED),
@@ -2475,6 +2737,28 @@ mod tests {
             Some(&["hubName"][..])
         );
         assert_eq!(expected_payload_keys("unknown_event"), None);
+    }
+
+    #[test]
+    fn baseline_check_names_are_unique_and_cover_containment() {
+        let checks = baseline_checks();
+        let mut seen = BTreeSet::new();
+        for check in &checks {
+            assert!(
+                seen.insert(check.name.clone()),
+                "duplicate harness check name {}",
+                check.name
+            );
+        }
+        for name in CONTAINMENT_CHECK_NAMES
+            .iter()
+            .chain(LOOPBACK_CHECK_NAMES.iter())
+        {
+            assert!(
+                seen.contains(*name),
+                "baseline checks missing containment check {name}"
+            );
+        }
     }
 
     #[test]

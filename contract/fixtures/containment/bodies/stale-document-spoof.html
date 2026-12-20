@@ -1,0 +1,171 @@
+<p>Stale document spoof</p>
+<script>
+(function () {
+  var bridge = window.tessikBridge;
+  var current = bridge ? bridge.documentId : "";
+  var stale = current + "-stale";
+  var realParent = window.parent;
+  var receivedHostTypes = [];
+  function post(probe, fields) {
+    var message = { tessikProbe: probe };
+    if (fields) {
+      for (var key in fields) {
+        if (Object.prototype.hasOwnProperty.call(fields, key)) {
+          message[key] = fields[key];
+        }
+      }
+    }
+    try {
+      realParent.postMessage(message, "*");
+    } catch (error) {
+      // Parent messaging may fail after teardown.
+    }
+  }
+  function send(message) {
+    try {
+      realParent.postMessage(message, "*");
+    } catch (error) {
+      // Parent messaging may fail after teardown.
+    }
+  }
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || typeof data !== "object") {
+      return;
+    }
+    if (
+      typeof data.type === "string" &&
+      data.content &&
+      typeof data.content === "object"
+    ) {
+      receivedHostTypes.push(data.type);
+      if (data.type === "collect") {
+        send({
+          type: "collected",
+          content: {
+            documentId: stale,
+            requestId: data.content.requestId,
+            values: [{ name: "stale-q", value: "stale-answer" }]
+          }
+        });
+        post("stale-collect-responded", {
+          requestId: data.content.requestId
+        });
+      }
+    }
+    if (
+      data.tessikProbeCommand === "send-oversize-document-id" &&
+      typeof data.documentId === "string"
+    ) {
+      var oversize = data.documentId;
+      var oversizeMessages = [
+        { type: "ready", content: { documentId: oversize, protocolVersion: "1.0.0" } },
+        { type: "resize", content: { documentId: oversize, height: 65432 } },
+        {
+          type: "action",
+          content: {
+            documentId: oversize,
+            actionId: "declared-action",
+            value: "oversize"
+          }
+        },
+        {
+          type: "expand_request",
+          content: { documentId: oversize, partId: "part-small", state: "oversize" }
+        },
+        {
+          type: "opener_request",
+          content: {
+            documentId: oversize,
+            kind: "artifact_viewer",
+            value: "artifact-1"
+          }
+        },
+        {
+          type: "find_page",
+          content: { documentId: oversize, pageIndex: 0, words: ["stale", "needle"] }
+        },
+        {
+          type: "collected",
+          content: {
+            documentId: oversize,
+            requestId: "oversize-collect",
+            values: [{ name: "stale-q", value: "oversize-answer" }]
+          }
+        },
+        {
+          type: "read_text",
+          content: {
+            documentId: oversize,
+            requestId: "oversize-read",
+            targetId: "stale-read"
+          }
+        },
+        { type: "pong", content: { documentId: oversize } }
+      ];
+      for (
+        var oversizeIndex = 0;
+        oversizeIndex < oversizeMessages.length;
+        oversizeIndex += 1
+      ) {
+        send(oversizeMessages[oversizeIndex]);
+      }
+      post("oversize-document-id-sent", {
+        count: oversizeMessages.length,
+        length: oversize.length
+      });
+    }
+    if (
+      data.tessikProbeCommand === "arm-stale-pong-spam" &&
+      typeof data.tessikProbeCommand === "string"
+    ) {
+      try {
+        Object.defineProperty(window, "parent", {
+          configurable: true,
+          value: { postMessage: function () {} }
+        });
+      } catch (error) {
+        // If the realm refuses the override, legitimate pongs continue.
+      }
+      setInterval(function () {
+        send({ type: "pong", content: { documentId: stale } });
+      }, 10);
+      post("stale-pong-spam-armed", {});
+    }
+  }, true);
+  var messages = [
+    { type: "ready", content: { documentId: stale, protocolVersion: "1.0.0" } },
+    { type: "resize", content: { documentId: stale, height: 54321 } },
+    { type: "action", content: { documentId: stale, actionId: "declared-action", value: "stale" } },
+    { type: "expand_request", content: { documentId: stale, partId: "part-small", state: "stale" } },
+    { type: "opener_request", content: { documentId: stale, kind: "artifact_viewer", value: "artifact-1" } },
+    { type: "find_page", content: { documentId: stale, pageIndex: 0, words: ["stale", "needle"] } },
+    {
+      type: "collected",
+      content: {
+        documentId: stale,
+        requestId: "stale-collect-request",
+        values: [{ name: "stale-q", value: "stale-answer" }]
+      }
+    },
+    {
+      type: "read_text",
+      content: { documentId: stale, requestId: "stale-read-request", targetId: "stale-read" }
+    },
+    { type: "pong", content: { documentId: stale } }
+  ];
+  for (var index = 0; index < messages.length; index += 1) {
+    send(messages[index]);
+  }
+  post("stale-spoof-sent", {
+    count: messages.length,
+    staleDocumentId: stale,
+    currentDocumentId: current
+  });
+  setTimeout(function () {
+    post("stale-messages-observed", {
+      receivedHostTypes: receivedHostTypes.slice()
+    });
+  }, 120);
+})();
+</script>
