@@ -1086,13 +1086,13 @@ async fn check_isolation() -> Result<(), String> {
             &[("Host", host_b.as_str())],
         )?;
         assert_404_response(&cross_ab, &tokens)?;
-        let cross_ba = send_request(
+        let cross_host_response = send_request(
             port_a,
             "GET",
             &format!("/{token_b}"),
             &[("Host", host_a.as_str())],
         )?;
-        assert_404_response(&cross_ba, &tokens)?;
+        assert_404_response(&cross_host_response, &tokens)?;
         Ok(())
     }
     .await;

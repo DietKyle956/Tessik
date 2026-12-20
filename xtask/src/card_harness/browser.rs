@@ -140,18 +140,18 @@ fn is_usable_browser(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    metadata.is_file() && executable_mode(&metadata)
+}
+
+#[cfg(unix)]
+fn executable_mode(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable_mode(_metadata: &std::fs::Metadata) -> bool {
+    true
 }
 
 fn base_launch_args() -> Vec<OsString> {
@@ -215,6 +215,10 @@ fn should_disable_sandbox(env_value: Option<&str>, running_as_root: bool) -> boo
     env_value == Some("1") || running_as_root
 }
 
+fn stderr_indicates_no_sandbox(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("no usable sandbox")
+}
+
 fn current_user_is_root() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -257,6 +261,40 @@ fn load_containment_report_with_browser(
     options: &BrowserOptions,
 ) -> Result<String, BrowserError> {
     let deadline = Instant::now() + options.timeout;
+    let no_sandbox_env = std::env::var(NO_SANDBOX_ENV).ok();
+    let running_as_root = no_sandbox_env.as_deref() != Some("1") && current_user_is_root();
+    let no_sandbox = should_disable_sandbox(no_sandbox_env.as_deref(), running_as_root);
+    load_containment_report_with_sandbox_policy(browser, url, deadline, no_sandbox)
+}
+
+fn load_containment_report_with_sandbox_policy(
+    browser: &Path,
+    url: &str,
+    deadline: Instant,
+    no_sandbox: bool,
+) -> Result<String, BrowserError> {
+    match load_containment_report_attempt(browser, url, deadline, no_sandbox) {
+        Ok(report) => Ok(report),
+        // Unprivileged user namespaces are restricted on some hosts (for
+        // example Ubuntu with AppArmor); Chromium then exits before writing
+        // DevToolsActivePort. Retry once with --no-sandbox on the same deadline.
+        Err(failure) if failure.sandbox_blocked && !no_sandbox => {
+            if Instant::now() >= deadline {
+                return Err(BrowserError::TimedOut);
+            }
+            load_containment_report_attempt(browser, url, deadline, true)
+                .map_err(AttemptFailure::into_error)
+        }
+        Err(failure) => Err(failure.into_error()),
+    }
+}
+
+fn load_containment_report_attempt(
+    browser: &Path,
+    url: &str,
+    deadline: Instant,
+    no_sandbox: bool,
+) -> Result<String, AttemptFailure> {
     let workspace = tempfile::tempdir().map_err(BrowserError::Spawn)?;
     let profile_dir = workspace.path().join("profile");
     std::fs::create_dir_all(&profile_dir).map_err(BrowserError::Spawn)?;
@@ -264,9 +302,6 @@ fn load_containment_report_with_browser(
     let stdout_file =
         std::fs::File::create(workspace.path().join("stdout")).map_err(BrowserError::Spawn)?;
     let stderr_file = std::fs::File::create(&stderr_path).map_err(BrowserError::Spawn)?;
-    let no_sandbox_env = std::env::var(NO_SANDBOX_ENV).ok();
-    let running_as_root = no_sandbox_env.as_deref() != Some("1") && current_user_is_root();
-    let no_sandbox = should_disable_sandbox(no_sandbox_env.as_deref(), running_as_root);
     let args = build_cdp_launch_args(&profile_dir, no_sandbox);
     let mut command = std::process::Command::new(browser);
     command
@@ -285,6 +320,26 @@ fn load_containment_report_with_browser(
     drop(cdp);
     child.terminate();
     Ok(report)
+}
+
+struct AttemptFailure {
+    error: BrowserError,
+    sandbox_blocked: bool,
+}
+
+impl AttemptFailure {
+    fn into_error(self) -> BrowserError {
+        self.error
+    }
+}
+
+impl From<BrowserError> for AttemptFailure {
+    fn from(error: BrowserError) -> Self {
+        Self {
+            error,
+            sandbox_blocked: false,
+        }
+    }
 }
 
 struct BrowserChild {
@@ -336,7 +391,7 @@ fn wait_for_devtools_port(
     profile_dir: &Path,
     stderr_path: &Path,
     deadline: Instant,
-) -> Result<u16, BrowserError> {
+) -> Result<u16, AttemptFailure> {
     let active_port_path = profile_dir.join(DEVTOOLS_ACTIVE_PORT_FILE);
     loop {
         if let Ok(contents) = std::fs::read_to_string(&active_port_path)
@@ -345,14 +400,19 @@ fn wait_for_devtools_port(
             return Ok(port);
         }
         if let Some(status) = browser.try_wait().map_err(BrowserError::Spawn)? {
-            let stderr = std::fs::read(stderr_path).unwrap_or_default();
-            return Err(BrowserError::Exit {
-                code: status.code(),
-                stderr: sanitize_detail(&String::from_utf8_lossy(&stderr)),
+            let stderr_bytes = std::fs::read(stderr_path).unwrap_or_default();
+            let raw_stderr = String::from_utf8_lossy(&stderr_bytes);
+            let sandbox_blocked = stderr_indicates_no_sandbox(&raw_stderr);
+            return Err(AttemptFailure {
+                error: BrowserError::Exit {
+                    code: status.code(),
+                    stderr: sanitize_detail(&raw_stderr),
+                },
+                sandbox_blocked,
             });
         }
         if Instant::now() >= deadline {
-            return Err(BrowserError::TimedOut);
+            return Err(BrowserError::TimedOut.into());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1310,6 +1370,36 @@ mod tests {
         (directory, path)
     }
 
+    #[cfg(unix)]
+    fn write_mock_script(directory: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = directory.join(name);
+        std::fs::write(&path, script).expect("write mock script");
+        let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).expect("chmod mock script");
+        path
+    }
+
+    #[cfg(unix)]
+    fn parse_run_log(log_path: &Path) -> (Vec<Vec<String>>, Vec<String>) {
+        let log = std::fs::read_to_string(log_path).expect("read run log");
+        let mut runs: Vec<Vec<String>> = Vec::new();
+        let mut profile_dirs = Vec::new();
+        for line in log.lines() {
+            if line == "run" {
+                runs.push(Vec::new());
+            } else if let Some(arg) = line.strip_prefix("arg:") {
+                runs.last_mut()
+                    .expect("argument logged before run marker")
+                    .push(arg.to_owned());
+            } else if let Some(dir) = line.strip_prefix("dir:") {
+                profile_dirs.push(dir.to_owned());
+            }
+        }
+        (runs, profile_dirs)
+    }
+
     #[test]
     fn devtools_active_port_requires_complete_newline_terminated_line() {
         assert_eq!(
@@ -1731,13 +1821,26 @@ exec sleep 30
             !Path::new(profile.trim()).exists(),
             "profile directory was not cleaned"
         );
+        let pid = std::fs::read_to_string(&fixture.pid_file).expect("pid marker");
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "mock browser pid marker is empty");
         #[cfg(target_os = "linux")]
         {
-            let pid = std::fs::read_to_string(&fixture.pid_file).expect("pid marker");
-            let pid = pid.trim();
-            assert!(!pid.is_empty(), "mock browser pid marker is empty");
             assert!(
                 !Path::new("/proc").join(pid).exists(),
+                "mock browser process {pid} was not killed and reaped"
+            );
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let status = std::process::Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run kill -0");
+            assert!(
+                !status.success(),
                 "mock browser process {pid} was not killed and reaped"
             );
         }
@@ -1890,6 +1993,137 @@ exec sleep 30
         };
         assert_eq!(code, Some(4));
         assert!(stderr.contains("cdp-start-failed"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_containment_report_retries_without_sandbox_after_sandbox_failure() {
+        let server = MockCdpServer::start(MockEvaluate::Report(r#"{"ok":true}"#.into()));
+        let directory = tempfile::tempdir().expect("tempdir");
+        let log_path = directory.path().join("runs.log");
+        let script = format!(
+            r#"#!/bin/sh
+log='{log}'
+printf 'run\n' >> "$log"
+dir=""
+no_sandbox=0
+for arg in "$@"; do
+  printf 'arg:%s\n' "$arg" >> "$log"
+  case "$arg" in
+    --user-data-dir=*) dir="${{arg#--user-data-dir=}}" ;;
+    --no-sandbox) no_sandbox=1 ;;
+  esac
+done
+printf 'dir:%s\n' "$dir" >> "$log"
+mkdir -p "$dir"
+if [ "$no_sandbox" -eq 0 ]; then
+  printf 'No usable sandbox! Update your kernel or try --no-sandbox.\n' >&2
+  exit 1
+fi
+printf '%s\n/devtools/browser/MOCK\n' '{port}' > "$dir/DevToolsActivePort"
+exec sleep 30
+"#,
+            log = log_path.display(),
+            port = server.http_port,
+        );
+        let browser = write_mock_script(directory.path(), "mock-sandbox-browser", &script);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let report = load_containment_report_with_sandbox_policy(
+            &browser,
+            "data:text/html,test",
+            deadline,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report, r#"{"ok":true}"#);
+
+        let (runs, profile_dirs) = parse_run_log(&log_path);
+        assert_eq!(runs.len(), 2, "expected exactly one sandbox retry");
+        assert!(!runs[0].iter().any(|arg| arg == "--no-sandbox"));
+        assert!(runs[1].iter().any(|arg| arg == "--no-sandbox"));
+        assert_eq!(profile_dirs.len(), 2);
+        for dir in profile_dirs {
+            assert!(
+                !Path::new(&dir).exists(),
+                "profile directory {dir} was not cleaned up"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_containment_report_does_not_retry_on_other_browser_exits() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let log_path = directory.path().join("runs.log");
+        let script = format!(
+            r#"#!/bin/sh
+log='{log}'
+printf 'run\n' >> "$log"
+for arg in "$@"; do
+  printf 'arg:%s\n' "$arg" >> "$log"
+done
+printf 'other-start-failed\n' >&2
+exit 4
+"#,
+            log = log_path.display(),
+        );
+        let browser = write_mock_script(directory.path(), "mock-failing-browser", &script);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = load_containment_report_with_sandbox_policy(
+            &browser,
+            "data:text/html,test",
+            deadline,
+            false,
+        )
+        .unwrap_err();
+        let BrowserError::Exit { code, stderr } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(code, Some(4));
+        assert!(stderr.contains("other-start-failed"));
+        let (runs, _) = parse_run_log(&log_path);
+        assert_eq!(
+            runs.len(),
+            1,
+            "other exits must not trigger a sandbox retry"
+        );
+        assert!(!runs[0].iter().any(|arg| arg == "--no-sandbox"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_containment_report_does_not_retry_when_no_sandbox_is_already_enabled() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let log_path = directory.path().join("runs.log");
+        let script = format!(
+            r#"#!/bin/sh
+log='{log}'
+printf 'run\n' >> "$log"
+for arg in "$@"; do
+  printf 'arg:%s\n' "$arg" >> "$log"
+done
+printf 'No usable sandbox\n' >&2
+exit 2
+"#,
+            log = log_path.display(),
+        );
+        let browser = write_mock_script(directory.path(), "mock-sandbox-browser", &script);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = load_containment_report_with_sandbox_policy(
+            &browser,
+            "data:text/html,test",
+            deadline,
+            true,
+        )
+        .unwrap_err();
+        let BrowserError::Exit { code, stderr } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(code, Some(2));
+        assert!(stderr.contains("No usable sandbox"));
+        let (runs, _) = parse_run_log(&log_path);
+        assert_eq!(runs.len(), 1, "already-disabled sandbox must not retry");
+        assert!(runs[0].iter().any(|arg| arg == "--no-sandbox"));
     }
 
     #[test]
