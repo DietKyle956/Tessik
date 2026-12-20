@@ -209,6 +209,41 @@ pub struct CardCreatedEvent {
 /// Wire event type string for the durable `card_created` event.
 pub const EVENT_CARD_CREATED: &str = "card_created";
 
+/// Compact payload carried by the durable `card_revised` event.
+///
+/// Carries only ids, title, and status; never a body, actions, or evidence.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardRevisedPayload {
+    pub card_id: EntityId,
+    pub revision_id: EntityId,
+    pub title: String,
+    pub status: CardStatus,
+}
+
+/// Wire shape of the durable `card_revised` event.
+///
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields through [`crate::EventPayload::from_card_revised`]; this
+/// specialized type makes the event schema explicit for clients and
+/// fixtures.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardRevisedEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: CardRevisedPayload,
+}
+
+/// Wire event type string for the durable `card_revised` event.
+pub const EVENT_CARD_REVISED: &str = "card_revised";
+
 /// One named question answer collected from a Card body.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +271,22 @@ pub struct AnswerCard {
 pub struct CardAnswered {
     pub card_id: EntityId,
     pub resolution_id: EntityId,
+}
+
+/// Command payload for withdrawing an open Card.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WithdrawCard {
+    pub card_id: EntityId,
+}
+
+/// Command result payload for a withdrawn Card.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardWithdrawn {
+    pub card_id: EntityId,
 }
 
 /// Outcome recorded for a Card resolution.
@@ -312,6 +363,41 @@ pub struct CardAnsweredEvent {
 
 /// Wire event type string for the durable `card_answered` event.
 pub const EVENT_CARD_ANSWERED: &str = "card_answered";
+
+/// Compact payload carried by the durable `card_withdrawn` event.
+///
+/// Carries only ids, title, and status; never a body, actions, or evidence.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardWithdrawnPayload {
+    pub card_id: EntityId,
+    pub revision_id: EntityId,
+    pub title: String,
+    pub status: CardStatus,
+}
+
+/// Wire shape of the durable `card_withdrawn` event.
+///
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields through [`crate::EventPayload::from_card_withdrawn`]; this
+/// specialized type makes the event schema explicit for clients and
+/// fixtures.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardWithdrawnEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: CardWithdrawnPayload,
+}
+
+/// Wire event type string for the durable `card_withdrawn` event.
+pub const EVENT_CARD_WITHDRAWN: &str = "card_withdrawn";
 
 /// Recipient of a durable Wake.
 #[typeshare]
@@ -425,4 +511,109 @@ pub struct CardAuthoring {
     pub body: String,
     #[serde(default)]
     pub actions: Vec<CardActionAuthoring>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ActorKind, Command, CommandResult};
+
+    #[test]
+    fn withdraw_command_and_result_round_trip() {
+        let withdraw = WithdrawCard {
+            card_id: "card-id".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&withdraw).expect("withdraw encodes"),
+            serde_json::json!({ "cardId": "card-id" })
+        );
+        assert_eq!(
+            serde_json::from_value::<WithdrawCard>(serde_json::json!({ "cardId": "card-id" }))
+                .expect("withdraw decodes"),
+            withdraw
+        );
+        assert_eq!(
+            serde_json::to_value(Command::WithdrawCard(withdraw.clone()))
+                .expect("withdraw command encodes"),
+            serde_json::json!({ "type": "withdraw_card", "content": { "cardId": "card-id" } })
+        );
+        assert_eq!(
+            serde_json::to_value(CommandResult::CardWithdrawn(CardWithdrawn {
+                card_id: "card-id".to_string(),
+            }))
+            .expect("withdraw result encodes"),
+            serde_json::json!({ "type": "card_withdrawn", "content": { "cardId": "card-id" } })
+        );
+    }
+
+    #[test]
+    fn revised_and_withdrawn_event_wire_shapes_round_trip() {
+        let revised = CardRevisedEvent {
+            seq: Sequence::from(7u32),
+            event_type: EVENT_CARD_REVISED.to_string(),
+            actor: EventActor {
+                kind: ActorKind::Mind,
+            },
+            created_at: "2026-12-16T16:50:20.617Z".to_string(),
+            refs: EventRefs {
+                card_id: Some("card-id".to_string()),
+                ..Default::default()
+            },
+            payload: CardRevisedPayload {
+                card_id: "card-id".to_string(),
+                revision_id: "revision-id".to_string(),
+                title: "Revised".to_string(),
+                status: CardStatus::Open,
+            },
+        };
+        let value = serde_json::to_value(&revised).expect("revised event encodes");
+        assert_eq!(value["type"], "card_revised");
+        assert_eq!(
+            value["payload"],
+            serde_json::json!({
+                "cardId": "card-id",
+                "revisionId": "revision-id",
+                "title": "Revised",
+                "status": "open",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<CardRevisedEvent>(value).expect("revised event decodes"),
+            revised
+        );
+
+        let withdrawn = CardWithdrawnEvent {
+            seq: Sequence::from(8u32),
+            event_type: EVENT_CARD_WITHDRAWN.to_string(),
+            actor: EventActor {
+                kind: ActorKind::Host,
+            },
+            created_at: "2026-12-16T16:51:20.617Z".to_string(),
+            refs: EventRefs {
+                card_id: Some("card-id".to_string()),
+                ..Default::default()
+            },
+            payload: CardWithdrawnPayload {
+                card_id: "card-id".to_string(),
+                revision_id: "revision-id".to_string(),
+                title: "Withdrawn".to_string(),
+                status: CardStatus::Withdrawn,
+            },
+        };
+        let value = serde_json::to_value(&withdrawn).expect("withdrawn event encodes");
+        assert_eq!(value["type"], "card_withdrawn");
+        assert_eq!(
+            value["payload"],
+            serde_json::json!({
+                "cardId": "card-id",
+                "revisionId": "revision-id",
+                "title": "Withdrawn",
+                "status": "withdrawn",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<CardWithdrawnEvent>(value).expect("withdrawn event decodes"),
+            withdrawn
+        );
+    }
 }

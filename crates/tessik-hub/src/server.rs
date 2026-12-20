@@ -26,7 +26,7 @@ use tessik_contract::{
     CardEffectSucceeded, CardResolutionResult, CardRevision, CardSnapshot, Command, CommandRequest,
     CommandResponse, ErrorBody, ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet,
     MetaResponse, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Sequence, Settings, Snapshot,
-    protocol_major_matches,
+    WithdrawCard, protocol_major_matches,
 };
 use tessik_core::{
     CardActionSource, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES,
@@ -34,7 +34,7 @@ use tessik_core::{
 };
 use tessik_store::{
     AnswerCardInput, AnswerCardPreparation, EventsQuery, Store, StoreError, StoredCard,
-    StoredCardRevision, StoredEvent,
+    StoredCardRevision, StoredEvent, WithdrawCardInput,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -347,6 +347,7 @@ async fn execute_command(
                 .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
         }
         Command::AnswerCard(AnswerCard { .. }) => {}
+        Command::WithdrawCard(WithdrawCard { .. }) => {}
     }
 
     // Held across commit and publication so concurrent commands broadcast in
@@ -377,6 +378,9 @@ async fn execute_command(
                 created_at_ms,
             )
             .await
+        }
+        Command::WithdrawCard(WithdrawCard { card_id }) => {
+            execute_withdraw_card(state, command_id, payload_hash, card_id, created_at_ms).await
         }
     }
 }
@@ -439,7 +443,7 @@ async fn execute_answer_card(
     .await
     {
         Ok(Ok(preparation)) => preparation,
-        Ok(Err(error)) => return Err(map_answer_store_error(error)),
+        Ok(Err(error)) => return Err(map_card_command_store_error(error)),
         Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
     };
 
@@ -482,7 +486,7 @@ async fn execute_answer_card(
     let store = state.store.clone();
     let outcome = match tokio::task::spawn_blocking(move || store.answer_card(input)).await {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => return Err(map_answer_store_error(error)),
+        Ok(Err(error)) => return Err(map_card_command_store_error(error)),
         Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
     };
 
@@ -494,17 +498,47 @@ async fn execute_answer_card(
     })
 }
 
-fn map_answer_store_error(error: StoreError) -> (ErrorCode, String) {
+fn map_card_command_store_error(error: StoreError) -> (ErrorCode, String) {
     match error {
         StoreError::Conflict => (
             ErrorCode::Conflict,
             "commandId already used with a different payload".to_string(),
         ),
         StoreError::CardNotOpen => (ErrorCode::Conflict, "card is not open".to_string()),
+        StoreError::Forbidden => (ErrorCode::Forbidden, "forbidden".to_string()),
         StoreError::NotFound => (ErrorCode::NotFound, "not found".to_string()),
         StoreError::InvalidInput(message) => (ErrorCode::InvalidCommand, message),
         _ => (ErrorCode::Internal, "internal error".to_string()),
     }
+}
+
+async fn execute_withdraw_card(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    card_id: String,
+    created_at_ms: i64,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    let input = WithdrawCardInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        card_id,
+        created_at_ms,
+    };
+    let store = state.store.clone();
+    let outcome =
+        match tokio::task::spawn_blocking(move || store.withdraw_card_command(input)).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => return Err(map_card_command_store_error(error)),
+            Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
+        };
+
+    publish_committed_events(state, outcome.committed_events)?;
+
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
 }
 
 fn dispatch_host_effect(

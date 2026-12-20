@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   decodeCardAnsweredEvent,
   decodeCardCreatedEvent,
+  decodeCardRevisedEvent,
+  decodeCardWithdrawnEvent,
   decodeCommand,
   decodeCommandResult,
   decodeErrorBody,
@@ -149,6 +151,34 @@ describe("server frame dispatch", () => {
     expect(eventOutcome.event.payload.resolutionId).toBe(
       "0190d8f0-0000-7000-8000-000000000103",
     );
+  });
+
+  test("event frame wrapping card_revised fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("card_revised_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("card_revised");
+    expect(eventOutcome.event).toEqual(decodeCardRevisedEvent(event));
+    expect(eventOutcome.event.type).toBe("card_revised");
+    expect(eventOutcome.event.payload.status).toBe("open");
+  });
+
+  test("event frame wrapping card_withdrawn fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("card_withdrawn_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("card_withdrawn");
+    expect(eventOutcome.event).toEqual(decodeCardWithdrawnEvent(event));
+    expect(eventOutcome.event.type).toBe("card_withdrawn");
+    expect(eventOutcome.event.payload.status).toBe("withdrawn");
   });
 
   test("ws_event fixture with unknown example_event requests snapshot resync", async () => {
@@ -335,6 +365,64 @@ describe("event dispatch", () => {
   test("card_created event missing payload field requests snapshot resync", async () => {
     const event = await readFixtureObject("card_created_event.json");
     delete objectAt(event, "payload").title;
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("card_revised_event fixture dispatches as typed card_revised event", async () => {
+    const raw = await readFixture("card_revised_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("card_revised");
+    expect(outcome.event).toEqual(decodeCardRevisedEvent(raw));
+    expect(outcome.event.seq).toBe(2);
+    expect(outcome.event.type).toBe("card_revised");
+    expect(outcome.event.actor.kind).toBe("host");
+    expect(outcome.event.createdAt).toBe("2026-12-16T16:50:20.617Z");
+    expect(outcome.event.refs.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.revisionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000102",
+    );
+    expect(outcome.event.payload.title).toBe("Could not reach DeepSeek");
+    expect(outcome.event.payload.status).toBe("open");
+  });
+
+  test("card_withdrawn_event fixture dispatches as typed card_withdrawn event", async () => {
+    const raw = await readFixture("card_withdrawn_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("card_withdrawn");
+    expect(outcome.event).toEqual(decodeCardWithdrawnEvent(raw));
+    expect(outcome.event.seq).toBe(3);
+    expect(outcome.event.type).toBe("card_withdrawn");
+    expect(outcome.event.actor.kind).toBe("host");
+    expect(outcome.event.createdAt).toBe("2026-12-16T16:50:20.617Z");
+    expect(outcome.event.refs.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.revisionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000102",
+    );
+    expect(outcome.event.payload.title).toBe("Could not reach DeepSeek");
+    expect(outcome.event.payload.status).toBe("withdrawn");
+  });
+
+  test("card_revised event missing payload field requests snapshot resync", async () => {
+    const event = await readFixtureObject("card_revised_event.json");
+    delete objectAt(event, "payload").title;
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("card_withdrawn event with unknown payload status requests snapshot resync", async () => {
+    const event = await readFixtureObject("card_withdrawn_event.json");
+    objectAt(event, "payload").status = "future_status";
     const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
     expect(outcome.reason).toContain("event_payload_decode_failed");
   });
@@ -580,6 +668,34 @@ describe("command and result dispatch", () => {
     );
   });
 
+  test("withdraw_card command fixture dispatches as typed withdraw_card command", async () => {
+    const request = await readFixtureObject("withdraw_card_command.json");
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("withdraw_card");
+    if (outcome.command.type !== "withdraw_card") {
+      throw new Error("expected withdraw_card command");
+    }
+    expect(outcome.command.content.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+  });
+
+  test("card_withdrawn_response fixture result dispatches as typed card_withdrawn result", async () => {
+    const response = await readFixtureObject("card_withdrawn_response.json");
+    const result = objectAt(response, "result");
+    const outcome = expectKind(dispatchCommandResult(result), "result");
+    expect(outcome.result).toEqual(decodeCommandResult(result));
+    expect(outcome.result.type).toBe("card_withdrawn");
+    if (outcome.result.type !== "card_withdrawn") {
+      throw new Error("expected card_withdrawn result");
+    }
+    expect(outcome.result.content.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+  });
+
   const commandFailures: ReadonlyArray<{
     label: string;
     input: unknown;
@@ -616,6 +732,16 @@ describe("command and result dispatch", () => {
         type: "answer_card",
         content: { cardId: "c", actionId: "a", answers: "nope" },
       },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "withdraw_card command missing content",
+      input: { type: "withdraw_card" },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "withdraw_card command with wrong cardId type",
+      input: { type: "withdraw_card", content: { cardId: 42 } },
       reason: "command_decode_failed",
     },
     {
@@ -670,6 +796,16 @@ describe("command and result dispatch", () => {
     {
       label: "card_answered result missing resolutionId",
       input: { type: "card_answered", content: { cardId: "c" } },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "card_withdrawn result missing content",
+      input: { type: "card_withdrawn" },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "card_withdrawn result missing cardId",
+      input: { type: "card_withdrawn", content: {} },
       reason: "commandResult_decode_failed",
     },
     {

@@ -122,6 +122,48 @@ final class DispatchTests: XCTestCase {
         XCTAssertEqual(event.payload.status.rawValue, "answered")
     }
 
+    func testDispatchServerCardRevisedEventFrame() throws {
+        let frameJSON = try eventFrameJSON(eventFixture: "card_revised_event.json")
+        guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
+            XCTFail("expected event outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "event")
+        XCTAssertEqual(frame.event.seq, 2)
+        XCTAssertEqual(frame.event.type, "card_revised")
+
+        guard case .cardRevised(let event) = outcome else {
+            XCTFail("expected card_revised event outcome")
+            return
+        }
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.revisionId, "0190d8f0-0000-7000-8000-000000000102")
+        XCTAssertEqual(event.payload.title, "Could not reach DeepSeek")
+        XCTAssertEqual(event.payload.status.rawValue, "open")
+    }
+
+    func testDispatchServerCardWithdrawnEventFrame() throws {
+        let frameJSON = try eventFrameJSON(eventFixture: "card_withdrawn_event.json")
+        guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
+            XCTFail("expected event outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "event")
+        XCTAssertEqual(frame.event.seq, 3)
+        XCTAssertEqual(frame.event.type, "card_withdrawn")
+
+        guard case .cardWithdrawn(let event) = outcome else {
+            XCTFail("expected card_withdrawn event outcome")
+            return
+        }
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.revisionId, "0190d8f0-0000-7000-8000-000000000102")
+        XCTAssertEqual(event.payload.title, "Could not reach DeepSeek")
+        XCTAssertEqual(event.payload.status.rawValue, "withdrawn")
+    }
+
     func testDispatchServerEventFrameWithUnrecognizedEventTypeRequestsResync() throws {
         let fixtureText = try loadFixture("ws_event.json")
         guard case .snapshotResync = dispatchServerFrame(json: fixtureText) else {
@@ -245,6 +287,68 @@ final class DispatchTests: XCTestCase {
             "0190d8f0-0000-7000-8000-000000000103"
         )
         XCTAssertEqual(event.payload.status.rawValue, "answered")
+    }
+
+    func testDispatchCardRevisedEventFixture() throws {
+        let fixtureText = try loadFixture("card_revised_event.json")
+        guard case .cardRevised(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected cardRevised outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 2)
+        XCTAssertEqual(event.type, "card_revised")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.refs.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(
+            event.payload.revisionId,
+            "0190d8f0-0000-7000-8000-000000000102"
+        )
+        XCTAssertEqual(event.payload.title, "Could not reach DeepSeek")
+        XCTAssertEqual(event.payload.status.rawValue, "open")
+    }
+
+    func testDispatchCardWithdrawnEventFixture() throws {
+        let fixtureText = try loadFixture("card_withdrawn_event.json")
+        guard case .cardWithdrawn(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected cardWithdrawn outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 3)
+        XCTAssertEqual(event.type, "card_withdrawn")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.refs.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(
+            event.payload.revisionId,
+            "0190d8f0-0000-7000-8000-000000000102"
+        )
+        XCTAssertEqual(event.payload.title, "Could not reach DeepSeek")
+        XCTAssertEqual(event.payload.status.rawValue, "withdrawn")
+    }
+
+    func testDispatchMalformedCardRevisedAndWithdrawnEventPayloadsRequestResync() throws {
+        let revisedMissingTitle = try mutatedFixture("card_revised_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload.removeValue(forKey: "title")
+            root["payload"] = payload
+        }
+        guard case .snapshotResync = dispatchEvent(json: revisedMissingTitle) else {
+            XCTFail("expected snapshotResync outcome for missing card_revised payload field")
+            return
+        }
+
+        let withdrawnUnknownStatus = try mutatedFixture("card_withdrawn_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["status"] = "future_status"
+            root["payload"] = payload
+        }
+        guard case .snapshotResync = dispatchEvent(json: withdrawnUnknownStatus) else {
+            XCTFail("expected snapshotResync outcome for unknown card_withdrawn status")
+            return
+        }
     }
 
     func testDispatchMalformedCardAnsweredEventPayloadRequestsResync() throws {
@@ -453,6 +557,68 @@ final class DispatchTests: XCTestCase {
             payload.resolutionId,
             "0190d8f0-0000-7000-8000-000000000103"
         )
+    }
+
+    func testDispatchWithdrawCardCommandFixture() throws {
+        let fixtureText = try loadFixture("withdraw_card_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+        let commandJSON = try encodeCommandJSON(request.command)
+
+        guard case .command(let command) = dispatchCommand(json: commandJSON) else {
+            XCTFail("expected command outcome")
+            return
+        }
+        guard case .withdrawCard(let payload) = command else {
+            XCTFail("expected withdrawCard command")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+    }
+
+    func testDispatchCardWithdrawnResultFixture() throws {
+        let fixtureText = try loadFixture("card_withdrawn_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+        let resultJSON = try encodeCommandResultJSON(response.result)
+
+        guard case .result(let result) = dispatchCommandResult(json: resultJSON) else {
+            XCTFail("expected command result outcome")
+            return
+        }
+        guard case .cardWithdrawn(let payload) = result else {
+            XCTFail("expected cardWithdrawn result")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+    }
+
+    func testDispatchMalformedWithdrawCommandAndResultPayloadsFail() {
+        guard case .failure = dispatchCommand(
+            json: #"{"type":"withdraw_card"}"#
+        ) else {
+            XCTFail("expected failure outcome for missing withdraw_card content")
+            return
+        }
+
+        guard case .failure = dispatchCommand(
+            json: #"{"type":"withdraw_card","content":{"cardId":42}}"#
+        ) else {
+            XCTFail("expected failure outcome for wrong withdraw_card cardId type")
+            return
+        }
+
+        guard case .failure = dispatchCommandResult(
+            json: #"{"type":"card_withdrawn"}"#
+        ) else {
+            XCTFail("expected failure outcome for missing card_withdrawn content")
+            return
+        }
+
+        guard case .failure = dispatchCommandResult(
+            json: #"{"type":"card_withdrawn","content":{}}"#
+        ) else {
+            XCTFail("expected failure outcome for missing card_withdrawn cardId")
+            return
+        }
     }
 
     func testDispatchUnknownCommandAndResultTagsFail() {

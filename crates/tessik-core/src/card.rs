@@ -145,7 +145,8 @@ impl EmittedCard {
     }
 }
 
-/// Validation failure for Card authoring, parsing, or emission.
+/// Validation failure for Card authoring, revision, withdrawal, parsing, or
+/// emission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardValidationError {
     /// The authoring JSON contained a field outside the strict schema.
@@ -192,6 +193,10 @@ pub enum CardValidationError {
     InvalidTimestamp,
     /// The Card or revision id was not a structurally valid UUID.
     InvalidIds,
+    /// The Card was already answered or withdrawn.
+    CardNotOpen,
+    /// The actor is not the author of the Card.
+    NotCardAuthor,
 }
 
 impl CardValidationError {
@@ -234,6 +239,8 @@ impl CardValidationError {
             }
             CardValidationError::InvalidTimestamp => "card timestamp must not be negative",
             CardValidationError::InvalidIds => "card ids must be valid UUIDs",
+            CardValidationError::CardNotOpen => "card is not open",
+            CardValidationError::NotCardAuthor => "actor is not the card author",
         }
     }
 }
@@ -341,51 +348,16 @@ pub fn emit_card(
     validate_scope_reference(authoring.task_id.as_deref())?;
     validate_scope_reference(authoring.drone_id.as_deref())?;
     validate_scope_reference(authoring.session_id.as_deref())?;
-    if let CardAuthorScope::Drone { task_id, drone_id } = author {
-        if !is_valid_entity_id(task_id) || !is_valid_entity_id(drone_id) {
-            return Err(CardValidationError::InvalidScopeReference);
-        }
-        let matches_scope = authoring.task_id.as_deref() == Some(task_id.as_str())
-            && authoring.drone_id.as_deref() == Some(drone_id.as_str());
-        if !matches_scope {
-            return Err(CardValidationError::InvalidDroneScope);
-        }
-    }
+    validate_drone_author_scope(
+        author,
+        authoring.task_id.as_deref(),
+        authoring.drone_id.as_deref(),
+    )?;
 
-    if authoring.title.trim().is_empty() {
-        return Err(CardValidationError::EmptyTitle);
-    }
-    if authoring.title.chars().count() > CARD_TITLE_MAX_CHARS {
-        return Err(CardValidationError::TitleTooLong);
-    }
+    validate_card_title(&authoring.title)?;
     crate::card_body::validate_card_body(&authoring.body)?;
-    if authoring.actions.len() > CARD_ACTIONS_MAX {
-        return Err(CardValidationError::TooManyActions);
-    }
-
     let stamped_author = author.author();
-    let mut seen_action_ids = BTreeSet::new();
-    let mut default_count = 0usize;
-    let mut actions = Vec::with_capacity(authoring.actions.len());
-    for action in &authoring.actions {
-        validate_action(
-            action,
-            stamped_author,
-            &mut seen_action_ids,
-            &mut default_count,
-        )?;
-        actions.push(CardAction {
-            id: action.id.clone(),
-            label: action.label.clone(),
-            default: action.default,
-            danger: action.danger,
-            declines: action.declines,
-            effect: action.effect,
-        });
-    }
-    if !actions.is_empty() && default_count != 1 {
-        return Err(CardValidationError::InvalidDefaultCount);
-    }
+    let actions = validate_card_actions(stamped_author, &authoring.actions)?;
 
     let sha256 = sha256_hex(&authoring.body);
     let revision_number = U53::from(1u32);
@@ -423,6 +395,81 @@ pub fn emit_card(
         revision,
         created_payload,
     })
+}
+
+fn validate_card_title(title: &str) -> Result<(), CardValidationError> {
+    if title.trim().is_empty() {
+        return Err(CardValidationError::EmptyTitle);
+    }
+    if title.chars().count() > CARD_TITLE_MAX_CHARS {
+        return Err(CardValidationError::TitleTooLong);
+    }
+    Ok(())
+}
+
+fn validate_card_actions(
+    author: CardAuthor,
+    actions: &[CardActionAuthoring],
+) -> Result<Vec<CardAction>, CardValidationError> {
+    if actions.len() > CARD_ACTIONS_MAX {
+        return Err(CardValidationError::TooManyActions);
+    }
+    let mut seen_action_ids = BTreeSet::new();
+    let mut default_count = 0usize;
+    let mut validated = Vec::with_capacity(actions.len());
+    for action in actions {
+        validate_action(action, author, &mut seen_action_ids, &mut default_count)?;
+        validated.push(CardAction {
+            id: action.id.clone(),
+            label: action.label.clone(),
+            default: action.default,
+            danger: action.danger,
+            declines: action.declines,
+            effect: action.effect,
+        });
+    }
+    if !validated.is_empty() && default_count != 1 {
+        return Err(CardValidationError::InvalidDefaultCount);
+    }
+    Ok(validated)
+}
+
+fn validate_drone_author_scope(
+    author: &CardAuthorScope,
+    task_id: Option<&str>,
+    drone_id: Option<&str>,
+) -> Result<(), CardValidationError> {
+    if let CardAuthorScope::Drone {
+        task_id: scope_task_id,
+        drone_id: scope_drone_id,
+    } = author
+    {
+        if !is_valid_entity_id(scope_task_id) || !is_valid_entity_id(scope_drone_id) {
+            return Err(CardValidationError::InvalidScopeReference);
+        }
+        let matches_scope =
+            task_id == Some(scope_task_id.as_str()) && drone_id == Some(scope_drone_id.as_str());
+        if !matches_scope {
+            return Err(CardValidationError::InvalidDroneScope);
+        }
+    }
+    Ok(())
+}
+
+fn authorize_card_author(
+    status: CardStatus,
+    card_author: CardAuthor,
+    task_id: Option<&str>,
+    drone_id: Option<&str>,
+    author: &CardAuthorScope,
+) -> Result<(), CardValidationError> {
+    if status != CardStatus::Open {
+        return Err(CardValidationError::CardNotOpen);
+    }
+    if author.author() != card_author {
+        return Err(CardValidationError::NotCardAuthor);
+    }
+    validate_drone_author_scope(author, task_id, drone_id)
 }
 
 fn validate_action(
@@ -488,6 +535,111 @@ pub fn emit_card_from_json(
 ) -> Result<EmittedCard, CardValidationError> {
     let authoring = parse_card_authoring_json(json)?;
     emit_card(author, &authoring, ids, created_at_ms)
+}
+
+/// Borrowed view of the Card state needed to plan a revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardRevisionView<'a> {
+    pub status: CardStatus,
+    pub author: CardAuthor,
+    pub task_id: Option<&'a str>,
+    pub drone_id: Option<&'a str>,
+    pub title: &'a str,
+    pub actions: &'a [CardAction],
+    pub body: &'a str,
+}
+
+/// Requested changes to an open Card's current content.
+///
+/// Omitted fields retain the Card's current title, actions, and body. Body
+/// changes apply the same media and script policy as [`emit_card`], and an
+/// omitted body validates and stores the current revision body verbatim.
+/// Evidence belongs to TES-57 and will extend this struct as an optional
+/// field applied atomically with the new revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardRevisionChange {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub actions: Option<Vec<CardActionAuthoring>>,
+}
+
+/// Validated content plan for the next immutable Card revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardRevisionPlan {
+    pub title: String,
+    pub actions: Vec<CardAction>,
+    pub body: String,
+    pub sha256: String,
+}
+
+/// Validate a revision to an open Card and return the new content plan.
+///
+/// The store assigns the monotonic revision number and appends the immutable
+/// revision row in its transaction. The Card stays open.
+pub fn revise_card(
+    card: CardRevisionView<'_>,
+    author: &CardAuthorScope,
+    change: &CardRevisionChange,
+) -> Result<CardRevisionPlan, CardValidationError> {
+    authorize_card_author(
+        card.status,
+        card.author,
+        card.task_id,
+        card.drone_id,
+        author,
+    )?;
+
+    let title = match &change.title {
+        Some(title) => title.clone(),
+        None => card.title.to_string(),
+    };
+    validate_card_title(&title)?;
+
+    let body = match &change.body {
+        Some(body) => body.clone(),
+        None => card.body.to_string(),
+    };
+    crate::card_body::validate_card_body(&body)?;
+
+    let actions = match &change.actions {
+        Some(actions) => validate_card_actions(author.author(), actions)?,
+        None => card.actions.to_vec(),
+    };
+
+    let sha256 = sha256_hex(&body);
+    Ok(CardRevisionPlan {
+        title,
+        actions,
+        body,
+        sha256,
+    })
+}
+
+/// Borrowed view of the Card state needed to plan withdrawal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardWithdrawView<'a> {
+    pub status: CardStatus,
+    pub author: CardAuthor,
+    pub task_id: Option<&'a str>,
+    pub drone_id: Option<&'a str>,
+}
+
+/// Validate that the actor may withdraw an open Card.
+///
+/// The Card must be open and authored by the actor; Drone actors must match
+/// the Card's stored task and drone scope. View commands act as
+/// [`CardAuthorScope::Host`], so they may withdraw Host-authored Cards only.
+pub fn plan_card_withdraw(
+    card: CardWithdrawView<'_>,
+    author: &CardAuthorScope,
+) -> Result<(), CardValidationError> {
+    authorize_card_author(
+        card.status,
+        card.author,
+        card.task_id,
+        card.drone_id,
+        author,
+    )
 }
 
 /// Origin of a Card answer request.
