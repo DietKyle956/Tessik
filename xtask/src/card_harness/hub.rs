@@ -333,11 +333,7 @@ impl HubProcess {
         };
 
         #[cfg(unix)]
-        let forced = false;
-        #[cfg(not(unix))]
-        let mut forced = false;
-        #[cfg(unix)]
-        {
+        let forced = {
             use nix::sys::signal::{Signal, kill};
             use nix::unistd::Pid;
             let raw = i32::try_from(child.id())
@@ -345,14 +341,15 @@ impl HubProcess {
             kill(Pid::from_raw(raw), Signal::SIGTERM).map_err(|error| {
                 HarnessError::new(format!("sending SIGTERM to hub process: {error}"))
             })?;
-        }
+            false
+        };
         #[cfg(not(unix))]
-        {
+        let forced = {
             child
                 .kill()
                 .map_err(|error| HarnessError::new(format!("stopping hub process: {error}")))?;
-            forced = true;
-        }
+            true
+        };
 
         let status = match wait_child(child, SHUTDOWN_TIMEOUT) {
             Ok(status) => status,
