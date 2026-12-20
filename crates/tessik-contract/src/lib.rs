@@ -32,6 +32,8 @@ mod bridge;
 pub use bridge::*;
 mod card;
 pub use card::*;
+mod frame;
+pub use frame::*;
 
 fn decode_frame_value<T, E>(value: serde_json::Value) -> Result<T, E>
 where
