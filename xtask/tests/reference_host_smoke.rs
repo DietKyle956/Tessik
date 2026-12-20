@@ -115,6 +115,52 @@ fn live_reference_host_404s_other_paths_and_methods_without_reflection() {
 }
 
 #[test]
+fn live_reference_host_rejects_wrong_missing_and_duplicate_host_without_reflection() {
+    let host = ReferenceHost::start().expect("start reference host");
+    let port = host.port();
+    let wrong_port_host = format!("127.0.0.1:{}", port + 1);
+    let requests = [
+        (
+            format!("GET / HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"),
+            "evil.example",
+        ),
+        (
+            format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+            "localhost",
+        ),
+        (
+            format!("GET / HTTP/1.1\r\nHost: {wrong_port_host}\r\n\r\n"),
+            wrong_port_host.as_str(),
+        ),
+        (
+            "GET / HTTP/1.1\r\nConnection: close\r\n\r\n".to_string(),
+            "",
+        ),
+        (
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            "",
+        ),
+    ];
+    for (request, secret) in requests {
+        let raw = http_request(port, &request);
+        let (status, headers, body) = parse_response(&raw);
+        assert_eq!(status, 404, "request: {request:?}");
+        assert_eq!(body, "Not found");
+        if !secret.is_empty() {
+            assert!(
+                !raw.contains(secret),
+                "response must not reflect {secret:?}"
+            );
+        }
+        assert_eq!(header(&headers, "x-content-type-options"), Some("nosniff"));
+        assert_eq!(header(&headers, "cache-control"), Some("no-store"));
+        assert_eq!(header(&headers, "referrer-policy"), Some("no-referrer"));
+        assert_eq!(header(&headers, "access-control-allow-origin"), None);
+        assert_eq!(header(&headers, "set-cookie"), None);
+    }
+}
+
+#[test]
 fn shutdown_and_drop_close_the_listener_cleanly() {
     let mut host = ReferenceHost::start().expect("start reference host");
     let port = host.port();

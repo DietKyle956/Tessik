@@ -143,7 +143,7 @@ writes the new outputs and `check-gen` checks them automatically.
 
 Checks are registered as `HarnessCheck` values in `baseline_checks()` with a
 `Live`, `Shutdown`, `PostShutdown`, or `Cleanup` phase. `run_in_repo_root`
-accepts additional checks, and `Harness` exposes the ephemeral sandbox,
+runs the registered checks at an explicit repository path, and `Harness` exposes the ephemeral sandbox,
 fixtures, authenticated request helpers, and `start_reference_host`; the
 `reference_host` module exposes `ReferenceHost::start_with_mounts` and
 `HostMount` for TES-60 sandboxed frame containment checks. Failures are

@@ -22,6 +22,7 @@ use tessik_core::{
     CardAuthorScope, CardRevisionChange, FRAME_BRIDGE_SCRIPT, FRAME_BRIDGE_SHA256,
     csp_sha256_source, is_activity_visible_event, parent_app_csp,
 };
+use tessik_hub::config::DEFAULT_HUB_NAME;
 use tessik_store::{Store, StoreError};
 
 use super::http::{self, Header, HttpResponse};
@@ -342,7 +343,7 @@ pub fn baseline_checks() -> Vec<HarnessCheck> {
 /// Run the baseline harness checks in the current repository root.
 pub fn run() -> CheckReport {
     match env::current_dir() {
-        Ok(repo_root) => run_in_repo_root(repo_root, Vec::new()),
+        Ok(repo_root) => run_in_repo_root(repo_root),
         Err(error) => {
             let mut report = CheckReport::new();
             report.fail(
@@ -355,7 +356,7 @@ pub fn run() -> CheckReport {
 }
 
 /// Run the harness rooted at an explicit repository path.
-pub fn run_in_repo_root(repo_root: PathBuf, extra: Vec<HarnessCheck>) -> CheckReport {
+pub fn run_in_repo_root(repo_root: PathBuf) -> CheckReport {
     let mut report = CheckReport::new();
 
     let mut sandbox = match Sandbox::new() {
@@ -394,7 +395,6 @@ pub fn run_in_repo_root(repo_root: PathBuf, extra: Vec<HarnessCheck>) -> CheckRe
     };
 
     let mut checks = baseline_checks();
-    checks.extend(extra);
     checks.sort_by_key(|check| check.phase);
 
     let mut harness = Harness {
@@ -814,9 +814,9 @@ fn check_meta_auth(harness: &mut Harness) -> Result<(), String> {
         ),
     )?;
     ensure(
-        meta.hub_name == "Tessik",
+        meta.hub_name == DEFAULT_HUB_NAME,
         format!(
-            "GET /api/meta: expected default hub name Tessik, got {:?}",
+            "GET /api/meta: expected default hub name {DEFAULT_HUB_NAME}, got {:?}",
             meta.hub_name
         ),
     )?;
@@ -939,9 +939,19 @@ fn check_card_detail_revisions(harness: &mut Harness) -> Result<(), String> {
         .evidence
         .as_ref()
         .ok_or_else(|| "mind decision card missing evidence".to_string())?;
+    let before_picture = mind_evidence
+        .pictures
+        .before
+        .first()
+        .ok_or_else(|| "mind decision evidence missing before picture".to_string())?;
+    let after_picture = mind_evidence
+        .pictures
+        .after
+        .first()
+        .ok_or_else(|| "mind decision evidence missing after picture".to_string())?;
     ensure(
-        mind_evidence.pictures.before[0].artifact_id == fixtures.picture_artifact.id
-            && mind_evidence.pictures.after[0].artifact_id == fixtures.picture_artifact.id,
+        before_picture.artifact_id == fixtures.picture_artifact.id
+            && after_picture.artifact_id == fixtures.picture_artifact.id,
         "mind decision evidence picture artifact id mismatch",
     )?;
     ensure(
@@ -1081,6 +1091,17 @@ fn check_card_detail_revisions(harness: &mut Harness) -> Result<(), String> {
     Ok(())
 }
 
+fn request_with_range(
+    harness: &mut Harness,
+    path: &str,
+    range: &str,
+) -> Result<HttpResponse, String> {
+    let info = harness.info()?.clone();
+    let mut headers = base_headers(&info);
+    headers.push(("Range".to_string(), range.to_string()));
+    harness.request("GET", path, &headers, &[])
+}
+
 fn assert_artifact_headers(
     response: &HttpResponse,
     media_type: &str,
@@ -1145,17 +1166,7 @@ fn check_artifact_delivery(harness: &mut Harness) -> Result<(), String> {
         "GET artifact full must not carry Content-Range",
     )?;
 
-    let range = harness.request(
-        "GET",
-        &path,
-        &{
-            let info = harness.info()?.clone();
-            let mut headers = base_headers(&info);
-            headers.push(("Range".to_string(), "bytes=0-3".to_string()));
-            headers
-        },
-        &[],
-    )?;
+    let range = request_with_range(harness, &path, "bytes=0-3")?;
     expect_status(&range, 206, "GET artifact range 0-3")?;
     ensure(
         range.body == fixture.bytes[..4],
@@ -1181,17 +1192,7 @@ fn check_artifact_delivery(harness: &mut Harness) -> Result<(), String> {
         "GET artifact range 0-3 content-length mismatch",
     )?;
 
-    let suffix = harness.request(
-        "GET",
-        &path,
-        &{
-            let info = harness.info()?.clone();
-            let mut headers = base_headers(&info);
-            headers.push(("Range".to_string(), "bytes=-4".to_string()));
-            headers
-        },
-        &[],
-    )?;
+    let suffix = request_with_range(harness, &path, "bytes=-4")?;
     expect_status(&suffix, 206, "GET artifact suffix range")?;
     let expected_suffix_start = fixture.bytes.len() - 4;
     ensure(
@@ -1212,20 +1213,7 @@ fn check_artifact_delivery(harness: &mut Harness) -> Result<(), String> {
         "GET artifact suffix range Content-Range mismatch",
     )?;
 
-    let invalid = harness.request(
-        "GET",
-        &path,
-        &{
-            let info = harness.info()?.clone();
-            let mut headers = base_headers(&info);
-            headers.push((
-                "Range".to_string(),
-                format!("bytes={}-", fixture.bytes.len()),
-            ));
-            headers
-        },
-        &[],
-    )?;
+    let invalid = request_with_range(harness, &path, &format!("bytes={}-", fixture.bytes.len()))?;
     expect_error(
         &invalid,
         416,
@@ -2211,7 +2199,6 @@ fn check_reference_host_page(_harness: &mut Harness) -> Result<(), String> {
         )?;
     }
 
-    host.shutdown();
     host.shutdown();
     let after_shutdown = http::request(
         port,

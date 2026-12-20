@@ -199,6 +199,7 @@ impl Sandbox {
             "TESSIK_PORT",
             "TESSIK_DEV_ORIGIN",
             "TESSIK_TEST_ARTIFACT_GC_PERIOD_MS",
+            "TESSIK_TEST_WS_PING_INTERVAL_MS",
             "XDG_DATA_HOME",
             "LOCALAPPDATA",
         ] {
@@ -253,10 +254,19 @@ impl Drop for Sandbox {
 }
 
 /// Parsed `hub.json` connection facts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HubInfo {
     pub token: String,
     pub port: u16,
+}
+
+impl fmt::Debug for HubInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubInfo")
+            .field("token", &"[redacted]")
+            .field("port", &self.port)
+            .finish()
+    }
 }
 
 impl HubInfo {
@@ -965,6 +975,16 @@ mod tests {
                 String::from_utf8_lossy(invalid)
             );
         }
+    }
+
+    #[test]
+    fn hub_info_debug_redacts_token() {
+        let info =
+            parse_hub_info(br#"{"baseUrl":"http://127.0.0.1:4123","token":"top-secret-token"}"#)
+                .expect("valid hub info");
+        let rendered = format!("{info:?}");
+        assert!(rendered.contains("[redacted]"));
+        assert!(!rendered.contains("top-secret-token"));
     }
 
     #[test]

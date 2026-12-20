@@ -101,9 +101,10 @@ impl ReferenceHost {
         let csp = Arc::new(parent_app_csp());
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let expected_host = format!("127.0.0.1:{port}");
         let thread = thread::Builder::new()
             .name(format!("tessik-reference-host-{port}"))
-            .spawn(move || serve(listener, html, csp, thread_stop))
+            .spawn(move || serve(listener, html, csp, expected_host, thread_stop))
             .map_err(ReferenceHostError::Spawn)?;
         Ok(Self {
             url: format!("http://127.0.0.1:{port}/"),
@@ -236,7 +237,13 @@ fn escape_html_attribute(value: &str) -> String {
     escaped
 }
 
-fn serve(listener: TcpListener, html: Arc<String>, csp: Arc<String>, stop: Arc<AtomicBool>) {
+fn serve(
+    listener: TcpListener,
+    html: Arc<String>,
+    csp: Arc<String>,
+    expected_host: String,
+    stop: Arc<AtomicBool>,
+) {
     while !stop.load(Ordering::SeqCst) {
         let (mut stream, _) = match listener.accept() {
             Ok(pair) => pair,
@@ -248,11 +255,11 @@ fn serve(listener: TcpListener, html: Arc<String>, csp: Arc<String>, stop: Arc<A
         }
         let _ = stream.set_read_timeout(Some(STREAM_TIMEOUT));
         let _ = stream.set_write_timeout(Some(STREAM_TIMEOUT));
-        handle_connection(&mut stream, &html, &csp);
+        handle_connection(&mut stream, &html, &csp, &expected_host);
     }
 }
 
-fn handle_connection(stream: &mut TcpStream, html: &str, csp: &str) {
+fn handle_connection(stream: &mut TcpStream, html: &str, csp: &str, expected_host: &str) {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -275,13 +282,31 @@ fn handle_connection(stream: &mut TcpStream, html: &str, csp: &str) {
         return;
     }
     let request_text = String::from_utf8_lossy(&buffer);
-    let request_line = request_text.lines().next().unwrap_or("");
+    let head = request_text
+        .split_once("\r\n\r\n")
+        .map_or(request_text.as_ref(), |(head, _)| head);
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut host_count = 0usize;
+    let mut host_matches = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("host") {
+            host_count += 1;
+            host_matches = value.trim() == expected_host;
+        }
+    }
+    let has_exact_host = host_count == 1 && host_matches;
     let mut parts = request_line.split_ascii_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
-    let is_page_request =
-        method == "GET" && target == "/" && (version == "HTTP/1.1" || version == "HTTP/1.0");
+    let is_page_request = method == "GET"
+        && target == "/"
+        && (version == "HTTP/1.1" || version == "HTTP/1.0")
+        && has_exact_host;
     if is_page_request {
         write_response(
             stream,
