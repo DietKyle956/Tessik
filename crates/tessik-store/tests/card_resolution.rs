@@ -1351,7 +1351,7 @@ fn insert_raw_wake(conn: &Connection, wake: RawWake<'_>) -> rusqlite::Result<usi
 }
 
 #[test]
-fn schema_v5_rejects_revision_and_resolution_inserts_for_terminal_cards() {
+fn schema_v6_rejects_revision_and_resolution_inserts_for_terminal_cards() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     let store = Store::open(&db).expect("open store");
@@ -1502,7 +1502,7 @@ fn schema_v5_rejects_revision_and_resolution_inserts_for_terminal_cards() {
 }
 
 #[test]
-fn schema_v5_enforces_resolution_wake_constraints_triggers_and_card_freeze() {
+fn schema_v6_enforces_resolution_wake_constraints_triggers_and_card_freeze() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     let store = Store::open(&db).expect("open store");
@@ -2062,7 +2062,7 @@ fn schema_v5_enforces_resolution_wake_constraints_triggers_and_card_freeze() {
 }
 
 #[test]
-fn upgrades_version_4_database_to_version_5() {
+fn upgrades_version_4_database_to_version_6() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     {
@@ -2166,7 +2166,7 @@ fn upgrades_version_4_database_to_version_5() {
 }
 
 #[test]
-fn upgrades_version_2_database_to_version_5() {
+fn upgrades_version_2_database_to_version_6() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     {
@@ -2222,7 +2222,7 @@ fn upgrades_version_2_database_to_version_5() {
 }
 
 #[test]
-fn upgrades_version_3_database_to_version_5() {
+fn upgrades_version_3_database_to_version_6() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     {

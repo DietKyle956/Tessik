@@ -841,8 +841,7 @@ pub struct CardAuthoring {
 mod tests {
     use super::*;
     use crate::{
-        ACTIVITY_VISIBLE_EVENT_TYPES, ActorKind, Command, CommandResult, EVENT_HUB_NAME_SET, Event,
-        EventPayload,
+        ACTIVITY_VISIBLE_EVENT_TYPES, ActorKind, Command, CommandResult, Event, EventPayload,
     };
 
     #[test]
@@ -1015,32 +1014,6 @@ mod tests {
                 },
             })
         );
-    }
-
-    #[test]
-    fn activity_visible_event_types_match_contract() {
-        assert_eq!(
-            ACTIVITY_VISIBLE_EVENT_TYPES,
-            &[
-                EVENT_CARD_CREATED,
-                EVENT_CARD_ANSWERED,
-                EVENT_CARD_WITHDRAWN,
-            ]
-        );
-        assert_eq!(EVENT_CARD_CREATED, "card_created");
-        assert_eq!(EVENT_CARD_ANSWERED, "card_answered");
-        assert_eq!(EVENT_CARD_WITHDRAWN, "card_withdrawn");
-        for excluded in [
-            EVENT_CARD_REVISED,
-            EVENT_CARD_REPLIED,
-            EVENT_CARD_READ,
-            EVENT_HUB_NAME_SET,
-        ] {
-            assert!(
-                !ACTIVITY_VISIBLE_EVENT_TYPES.contains(&excluded),
-                "{excluded} must stay out of Activity"
-            );
-        }
     }
 
     #[test]

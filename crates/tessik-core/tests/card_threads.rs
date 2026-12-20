@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use tessik_contract::{
-    ACTIVITY_VISIBLE_EVENT_TYPES, CARD_MESSAGE_BODY_MAX_BYTES, CardAuthor, CardStatus,
-    EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED,
-    EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
+    ACTIVITY_VISIBLE_EVENT_TYPES, CARD_MESSAGE_BODY_MAX_BYTES, CardAuthor, EVENT_CARD_ANSWERED,
+    EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED,
+    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
 };
 use tessik_core::{
     CardAuthorScope, CardReplyView, CardValidationError, DEFAULT_CARD_MESSAGES_LIMIT,
@@ -95,7 +95,7 @@ fn card_message_body_bounds_are_enforced_and_body_is_preserved_verbatim() {
 
     let exact = "a".repeat(CARD_MESSAGE_BODY_MAX_BYTES);
     assert_eq!(exact.len(), 8_192);
-    validate_card_message_body(&exact).expect("8292-byte body is the inclusive bound");
+    validate_card_message_body(&exact).expect("8192-byte body is the inclusive bound");
 
     let multibyte = "é".repeat(CARD_MESSAGE_BODY_MAX_BYTES / 2);
     assert_eq!(multibyte.chars().count(), 4_096);
@@ -145,54 +145,39 @@ fn unread_is_derived_from_absent_read_at() {
 }
 
 #[test]
-fn author_reply_is_allowed_on_open_and_closed_authored_cards() {
+fn author_reply_is_allowed_for_card_authors() {
     let mind = CardAuthorScope::Mind;
-    for status in [
-        CardStatus::Open,
-        CardStatus::Answered,
-        CardStatus::Withdrawn,
-    ] {
-        plan_card_author_reply(
-            CardReplyView {
-                status,
-                author: CardAuthor::Mind,
-                task_id: None,
-                drone_id: None,
-            },
-            &mind,
-            "Mind reply",
-        )
-        .expect("Mind may reply to its own card in any status");
-    }
+    plan_card_author_reply(
+        CardReplyView {
+            author: CardAuthor::Mind,
+            task_id: None,
+            drone_id: None,
+        },
+        &mind,
+        "Mind reply",
+    )
+    .expect("Mind may reply to its own card");
 
     let drone = CardAuthorScope::Drone {
         task_id: TASK_ID.to_string(),
         drone_id: DRONE_ID.to_string(),
     };
-    for status in [
-        CardStatus::Open,
-        CardStatus::Answered,
-        CardStatus::Withdrawn,
-    ] {
-        plan_card_author_reply(
-            CardReplyView {
-                status,
-                author: CardAuthor::Drone,
-                task_id: Some(TASK_ID),
-                drone_id: Some(DRONE_ID),
-            },
-            &drone,
-            "Drone reply",
-        )
-        .expect("Drone may reply to its own scoped card in any status");
-    }
+    plan_card_author_reply(
+        CardReplyView {
+            author: CardAuthor::Drone,
+            task_id: Some(TASK_ID),
+            drone_id: Some(DRONE_ID),
+        },
+        &drone,
+        "Drone reply",
+    )
+    .expect("Drone may reply to its own scoped card");
 }
 
 #[test]
 fn author_reply_refuses_non_authors_host_scope_and_invalid_bodies() {
     let mind = CardAuthorScope::Mind;
     let card = CardReplyView {
-        status: CardStatus::Open,
         author: CardAuthor::Mind,
         task_id: None,
         drone_id: None,
@@ -207,7 +192,6 @@ fn author_reply_refuses_non_authors_host_scope_and_invalid_bodies() {
                 author: CardAuthor::Drone,
                 task_id: Some(TASK_ID),
                 drone_id: Some(DRONE_ID),
-                ..card
             },
             &mind,
             "Wrong author",
@@ -224,7 +208,6 @@ fn author_reply_refuses_non_authors_host_scope_and_invalid_bodies() {
                 author: CardAuthor::Drone,
                 task_id: Some(TASK_ID),
                 drone_id: Some("0190d8f0-0000-7000-8000-000000000099"),
-                ..card
             },
             &drone,
             "Wrong scope",

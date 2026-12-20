@@ -1057,10 +1057,9 @@ pub fn plan_card_withdraw(
     )
 }
 
-/// Borrowed view of the Card state needed to plan an agent thread reply.
+/// Borrowed view of the Card authorship state needed to plan an agent thread reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CardReplyView<'a> {
-    pub status: CardStatus,
     pub author: CardAuthor,
     pub task_id: Option<&'a str>,
     pub drone_id: Option<&'a str>,
@@ -1080,7 +1079,6 @@ pub fn plan_card_author_reply(
     if matches!(author, CardAuthorScope::Host) {
         return Err(CardValidationError::AgentAuthorRequired);
     }
-    let _ = card.status;
     authorize_card_author_identity(card.author, card.task_id, card.drone_id, author)?;
     validate_card_message_body(body)
 }

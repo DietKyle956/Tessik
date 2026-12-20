@@ -3094,7 +3094,6 @@ fn author_reply_card_command(
     let card = load_card_in_tx(&tx, &input.card_id)?;
     plan_card_author_reply(
         CardReplyView {
-            status: card.status,
             author: card.author,
             task_id: card.task_id.as_deref(),
             drone_id: card.drone_id.as_deref(),

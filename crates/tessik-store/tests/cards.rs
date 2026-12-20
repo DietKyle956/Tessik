@@ -324,7 +324,7 @@ fn emit_card_with_evidence_persists_through_card_by_id_snapshot_and_compact_even
 }
 
 #[test]
-fn migration_v5_adds_validated_evidence_column_and_refreshes_terminal_freeze_trigger() {
+fn schema_v6_adds_validated_evidence_column_and_refreshes_terminal_freeze_trigger() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     let store = Store::open(&db).expect("open store");
