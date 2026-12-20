@@ -9,16 +9,18 @@ use tessik_core::{
 };
 
 // Independently computed base64 SHA-256 CSP sources for known inputs.
-const BRIDGE_CSP_SOURCE: &str = "sha256-lX05QcvvgdqNQUt/emzsYp0ONPmF1FXXwq+HZZpW7oc=";
+const BRIDGE_CSP_SOURCE: &str = "'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE='";
 const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-const EMPTY_CSP_SOURCE: &str = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+const EMPTY_CSP_SOURCE: &str = "'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='";
 const HELLO_SHA256_HEX: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-const HELLO_CSP_SOURCE: &str = "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=";
+const HELLO_CSP_SOURCE: &str = "'sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ='";
 const ALERT_SHA256_HEX: &str = "6e11c72f7cf6bc383152dd16ddd5903aba6bb1c99d6b6639a4bb0b838185fa92";
-const ALERT_CSP_SOURCE: &str = "sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI=";
+const ALERT_CSP_SOURCE: &str = "'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='";
 const LET_A_B_SHA256_HEX: &str = "c19cea1997435d52e1c2a0e919c58fb9a749b317027ba204102cd9daa1e252d2";
-const LET_A_B_CSP_SOURCE: &str = "sha256-wZzqGZdDXVLhwqDpGcWPuadJsxcCe6IEECzZ2qHiUtI=";
+const LET_A_B_CSP_SOURCE: &str = "'sha256-wZzqGZdDXVLhwqDpGcWPuadJsxcCe6IEECzZ2qHiUtI='";
 const CONST_S_SHA256_HEX: &str = "28be6fe9039d0526d40800ce4286bcd317c80e9ceafb0d9e14d1085acdd0d910";
+const CONST_S_CSP_SOURCE: &str = "'sha256-KL5v6QOdBSbUCADOQoa80xfIDpzq+w2eFNEIWs3Q2RA='";
+const LINE1_LINE2_CSP_SOURCE: &str = "'sha256-aDN24pCCm0gsJlV0XK/6eh3M+hCvqmLawrQt1saND4M='";
 
 const FORBIDDEN_SCRIPT_SOURCES: &[&str] = &[
     "'unsafe-inline'",
@@ -68,6 +70,21 @@ fn csp_sha256_source_matches_independent_known_vectors() {
 }
 
 #[test]
+fn known_inline_script_hash_is_single_quoted_in_csp() {
+    let body = "<script>alert(1)</script>";
+    let document = assemble_scripted_document(DOCUMENT_ID, body).expect("scripted document");
+    assert_eq!(
+        script_src(&document.csp),
+        "'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE=' \
+         'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='"
+    );
+    assert!(
+        !document.csp.contains("''"),
+        "CSP sources must not be double quoted"
+    );
+}
+
+#[test]
 fn csp_sha256_source_rejects_malformed_hex() {
     let too_short = &EMPTY_SHA256_HEX[..63];
     let too_long = format!("{EMPTY_SHA256_HEX}0");
@@ -98,7 +115,7 @@ fn frame_csp_for_bridge_only_is_exact() {
         csp,
         concat!(
             "default-src 'none'; ",
-            "script-src sha256-lX05QcvvgdqNQUt/emzsYp0ONPmF1FXXwq+HZZpW7oc=; ",
+            "script-src 'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE='; ",
             "style-src 'unsafe-inline'; ",
             "img-src data:; ",
             "font-src tessik-frame://fonts; ",
@@ -132,10 +149,10 @@ fn frame_csp_orders_bridge_before_body_script_hashes() {
         csp,
         concat!(
             "default-src 'none'; ",
-            "script-src sha256-lX05QcvvgdqNQUt/emzsYp0ONPmF1FXXwq+HZZpW7oc= ",
-            "sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI= ",
-            "sha256-wZzqGZdDXVLhwqDpGcWPuadJsxcCe6IEECzZ2qHiUtI= ",
-            "sha256-KL5v6QOdBSbUCADOQoa80xfIDpzq+w2eFNEIWs3Q2RA=; ",
+            "script-src 'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE=' ",
+            "'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI=' ",
+            "'sha256-wZzqGZdDXVLhwqDpGcWPuadJsxcCe6IEECzZ2qHiUtI=' ",
+            "'sha256-KL5v6QOdBSbUCADOQoa80xfIDpzq+w2eFNEIWs3Q2RA='; ",
             "style-src 'unsafe-inline'; ",
             "img-src data:; ",
             "font-src tessik-frame://fonts; ",
@@ -157,9 +174,9 @@ fn frame_csp_deduplicates_sources_preserving_first_seen_order() {
     let csp = frame_csp(&hashes).expect("deduplicated CSP");
     assert_eq!(
         script_src(&csp),
-        "sha256-lX05QcvvgdqNQUt/emzsYp0ONPmF1FXXwq+HZZpW7oc= \
-         sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI= \
-         sha256-wZzqGZdDXVLhwqDpGcWPuadJsxcCe6IEECzZ2qHiUtI="
+        "'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE=' \
+         'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI=' \
+         'sha256-wZzqGZdDXVLhwqDpGcWPuadJsxcCe6IEECzZ2qHiUtI='"
     );
 }
 
@@ -176,7 +193,7 @@ fn parent_app_csp_is_exact_and_strict() {
         csp,
         concat!(
             "default-src 'none'; ",
-            "script-src sha256-lX05QcvvgdqNQUt/emzsYp0ONPmF1FXXwq+HZZpW7oc=; ",
+            "script-src 'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE='; ",
             "style-src 'unsafe-inline'; ",
             "img-src data:; ",
             "font-src tessik-frame://fonts; ",
@@ -366,10 +383,17 @@ fn scripted_document_names_bridge_then_body_hashes_in_order() {
         format!("{BRIDGE_CSP_SOURCE} {ALERT_CSP_SOURCE} {LET_A_B_CSP_SOURCE}")
     );
     let document = assemble_scripted_document(DOCUMENT_ID, body).expect("scripted document");
+    let held_body = concat!(
+        "<p>Scripted</p>",
+        "<script type=\"text/x-tessik-held\" data-tessik-held=\"true\" ",
+        "data-tessik-original-type=\"\">alert(1)</script>",
+        "<script type=\"text/x-tessik-held\" data-tessik-held=\"true\" ",
+        "data-tessik-original-type=\"\">let a = 1;\nlet b = 2;\n</script>"
+    );
     assert_eq!(
         document,
         AssembledDocument {
-            html: expected_document(DOCUMENT_ID, &csp, body),
+            html: expected_document(DOCUMENT_ID, &csp, held_body),
             csp: csp.clone(),
         }
     );
@@ -377,7 +401,88 @@ fn scripted_document_names_bridge_then_body_hashes_in_order() {
         "<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">"
     )));
     assert!(document.html.contains(FRAME_BRIDGE_SCRIPT));
-    assert!(document.html.contains(body));
+    assert!(document.html.contains(">alert(1)</script>"));
+    assert!(document.html.contains(">let a = 1;\nlet b = 2;\n</script>"));
+}
+
+#[test]
+fn scripted_document_marks_inline_scripts_held_without_changing_text() {
+    let body = "<p>Scripted</p><script>alert(1)</script>";
+    let document = assemble_scripted_document(DOCUMENT_ID, body).expect("scripted document");
+    let expected_body = concat!(
+        "<p>Scripted</p>",
+        "<script type=\"text/x-tessik-held\" data-tessik-held=\"true\" ",
+        "data-tessik-original-type=\"\">alert(1)</script>"
+    );
+    assert!(
+        document
+            .html
+            .contains(&format!("<body>\n{expected_body}\n</body>")),
+        "html: {}",
+        document.html
+    );
+    assert!(script_src(&document.csp).contains(ALERT_CSP_SOURCE));
+}
+
+#[test]
+fn scripted_document_holds_multiple_scripts_and_leaves_non_executable_blocks_untouched() {
+    let body = concat!(
+        "<p>Body</p>",
+        "<script>let a = 1;\nlet b = 2;\n</script>",
+        "<script type=\"module\" id=\"entry\">const s = \"&amp;\";</script>",
+        "<script type=\"application/json\">{\"ok\":true}</script>",
+        "<script type=\"text/x-tessik-held\">export {}</script>"
+    );
+    let document = assemble_scripted_document(DOCUMENT_ID, body).expect("scripted document");
+    let expected_body = concat!(
+        "<p>Body</p>",
+        "<script type=\"text/x-tessik-held\" data-tessik-held=\"true\" ",
+        "data-tessik-original-type=\"\">let a = 1;\nlet b = 2;\n</script>",
+        "<script id=\"entry\" type=\"text/x-tessik-held\" data-tessik-held=\"true\" ",
+        "data-tessik-original-type=\"module\">const s = \"&amp;\";</script>",
+        "<script type=\"application/json\">{\"ok\":true}</script>",
+        "<script type=\"text/x-tessik-held\">export {}</script>"
+    );
+    assert!(
+        document
+            .html
+            .contains(&format!("<body>\n{expected_body}\n</body>")),
+        "html: {}",
+        document.html
+    );
+    assert_eq!(
+        script_src(&document.csp),
+        format!("{BRIDGE_CSP_SOURCE} {LET_A_B_CSP_SOURCE} {CONST_S_CSP_SOURCE}")
+    );
+}
+
+#[test]
+fn scripted_document_preserves_crlf_script_text_and_hashes_normalized_text() {
+    let body = "<p>line\r\n</p><script>line1\r\nline2</script>";
+    let document = assemble_scripted_document(DOCUMENT_ID, body).expect("scripted document");
+    let expected_body = concat!(
+        "<p>line\r\n</p>",
+        "<script type=\"text/x-tessik-held\" data-tessik-held=\"true\" ",
+        "data-tessik-original-type=\"\">line1\r\nline2</script>"
+    );
+    assert!(
+        document
+            .html
+            .contains(&format!("<body>\n{expected_body}\n</body>")),
+        "html: {}",
+        document.html
+    );
+    assert_eq!(
+        script_src(&document.csp),
+        format!("{BRIDGE_CSP_SOURCE} {LINE1_LINE2_CSP_SOURCE}")
+    );
+}
+
+#[test]
+fn data_only_document_leaves_non_executable_script_blocks_verbatim() {
+    let body = "<p>Note</p><script type=\"application/json\">{\"ok\":true}</script>";
+    let document = assemble_data_document(DOCUMENT_ID, body).expect("data-only document");
+    assert!(document.html.contains(&format!("<body>\n{body}\n</body>")));
 }
 
 #[test]

@@ -8,8 +8,8 @@ use tessik_contract::{
     CardCreatedPayload, CardEffect, CardStatus, EventActor, EventRefs, Sequence,
 };
 use tessik_core::{
-    CardAuthorScope, CardIds, CardValidationError, emit_card, emit_card_from_json, new_card_id,
-    new_card_ids, new_card_revision_id, parse_card_authoring_json,
+    CardAuthorScope, CardIds, CardValidationError, emit_card, emit_card_from_json,
+    frame_action_ids, new_card_id, new_card_ids, new_card_revision_id, parse_card_authoring_json,
 };
 use uuid::Uuid;
 
@@ -683,6 +683,72 @@ fn title_body_label_and_action_bounds_are_enforced() {
     unicode_label.actions = vec![action("a", "Oui, café 日本", Some(true))];
     emit_card(&host, &unicode_label, ids(), CREATED_AT_MS)
         .expect("ordinary Unicode labels must remain valid");
+}
+
+#[test]
+fn frame_action_ids_excludes_effect_bearing_actions_and_preserves_order() {
+    let actions = vec![
+        CardAction {
+            id: "reply".to_string(),
+            label: "Reply".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: None,
+        },
+        CardAction {
+            id: "retry".to_string(),
+            label: "Retry".to_string(),
+            default: Some(true),
+            danger: Some(false),
+            declines: None,
+            effect: Some(CardEffect::RetryTurn),
+        },
+        CardAction {
+            id: "choose".to_string(),
+            label: "Choose".to_string(),
+            default: None,
+            danger: None,
+            declines: Some(true),
+            effect: None,
+        },
+        CardAction {
+            id: "settings".to_string(),
+            label: "Settings".to_string(),
+            default: None,
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings),
+        },
+    ];
+    assert_eq!(
+        frame_action_ids(&actions),
+        vec!["reply".to_string(), "choose".to_string()]
+    );
+}
+
+#[test]
+fn frame_action_ids_for_notes_and_empty_actions_is_empty() {
+    let note = Card {
+        id: CARD_ID.to_string(),
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        session_id: None,
+        author: CardAuthor::Mind,
+        title: "Note".to_string(),
+        status: CardStatus::Open,
+        current_revision_id: REVISION_ID.to_string(),
+        actions: Vec::new(),
+        evidence: None,
+        read_at: None,
+        answered_at: None,
+        withdrawn_at: None,
+        created_at: "2026-12-20T00:00:00.000Z".to_string(),
+        updated_at: "2026-12-20T00:00:00.000Z".to_string(),
+    };
+    assert!(frame_action_ids(&note.actions).is_empty());
+    assert!(frame_action_ids(&[]).is_empty());
 }
 
 #[test]

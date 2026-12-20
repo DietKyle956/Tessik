@@ -25,11 +25,11 @@ pub use card::{
     CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope, CardIds, CardReplyView,
     CardResolutionError, CardRevisionChange, CardRevisionPlan, CardRevisionView,
     CardValidationError, CardWithdrawView, EmittedCard, NewCard, NewCardRevision, emit_card,
-    emit_card_from_json, is_card_unread, new_card_id, new_card_ids, new_card_message_id,
-    new_card_resolution_id, new_card_revision_id, new_wake_id, parse_card_authoring_json,
-    plan_card_answer, plan_card_author_reply, plan_card_withdraw, project_check_facts, revise_card,
-    validate_card_answers, validate_card_evidence, validate_card_message_body, validate_check_fact,
-    validate_resolution_result,
+    emit_card_from_json, frame_action_ids, is_card_unread, new_card_id, new_card_ids,
+    new_card_message_id, new_card_resolution_id, new_card_revision_id, new_wake_id,
+    parse_card_authoring_json, plan_card_answer, plan_card_author_reply, plan_card_withdraw,
+    project_check_facts, revise_card, validate_card_answers, validate_card_evidence,
+    validate_card_message_body, validate_check_fact, validate_resolution_result,
 };
 pub use card_body::{CardBodyAnalysis, card_body_script_hashes, validate_card_body};
 pub use frame::{

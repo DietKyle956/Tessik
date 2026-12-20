@@ -28,6 +28,7 @@ pub fn validate_card_body(body: &str) -> Result<CardBodyAnalysis, CardValidation
     let normalized = normalize_newlines(body);
     let mut validator = BodyValidator {
         script_hashes: Vec::new(),
+        held_scripts: Vec::new(),
     };
     validator.scan_document(&normalized)?;
     Ok(CardBodyAnalysis {
@@ -38,6 +39,49 @@ pub fn validate_card_body(body: &str) -> Result<CardBodyAnalysis, CardValidation
 /// Validate a Card body and return its inline script hashes.
 pub fn card_body_script_hashes(body: &str) -> Result<Vec<String>, CardValidationError> {
     Ok(validate_card_body(body)?.script_hashes)
+}
+
+/// Validate a scripted Card body and return its inline script hashes together
+/// with the body prepared for a held-until-shown frame document.
+///
+/// Executable inline scripts are pre-marked with `type="text/x-tessik-held"`,
+/// `data-tessik-held="true"`, and `data-tessik-original-type` at assembly time
+/// because a script running in the head cannot intercept scripts the parser
+/// executes later in the body. Script source text and all other attributes are
+/// preserved verbatim; non-executable script blocks are left untouched.
+pub(crate) fn validate_and_prepare_scripted_body(
+    body: &str,
+) -> Result<(CardBodyAnalysis, String), CardValidationError> {
+    if body.len() > CARD_BODY_MAX_BYTES {
+        return Err(CardValidationError::BodyTooLong);
+    }
+
+    let (normalized, offsets) = normalize_newlines_with_offsets(body);
+    let mut validator = BodyValidator {
+        script_hashes: Vec::new(),
+        held_scripts: Vec::new(),
+    };
+    validator.scan_document(&normalized)?;
+    let prepared = apply_held_scripts(body, &offsets, &validator.held_scripts);
+    Ok((
+        CardBodyAnalysis {
+            script_hashes: validator.script_hashes,
+        },
+        prepared,
+    ))
+}
+
+const HELD_SCRIPT_TYPE: &str = "text/x-tessik-held";
+
+#[derive(Debug)]
+struct HeldScriptTag {
+    tag_start: usize,
+    tag_end: usize,
+    tag_name_start: usize,
+    tag_name_end: usize,
+    keep_attr_spans: Vec<(usize, usize)>,
+    self_closing: bool,
+    original_type: String,
 }
 
 fn normalize_newlines(input: &str) -> String {
@@ -56,8 +100,77 @@ fn normalize_newlines(input: &str) -> String {
     out
 }
 
+fn normalize_newlines_with_offsets(input: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(input.len());
+    let mut offsets = Vec::with_capacity(input.len() + 1);
+    let mut chars = input.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\r' {
+            if matches!(chars.peek(), Some(&(_, '\n'))) {
+                chars.next();
+            }
+            out.push('\n');
+            offsets.push(index);
+        } else {
+            let mut buffer = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut buffer);
+            out.push_str(encoded);
+            for byte_offset in 0..encoded.len() {
+                offsets.push(index + byte_offset);
+            }
+        }
+    }
+    offsets.push(input.len());
+    (out, offsets)
+}
+
+fn apply_held_scripts(original: &str, offsets: &[usize], held: &[HeldScriptTag]) -> String {
+    if held.is_empty() {
+        return original.to_string();
+    }
+    let mut out = String::with_capacity(original.len() + held.len() * 64);
+    let mut cursor = 0usize;
+    for mark in held {
+        let tag_start = offsets[mark.tag_start];
+        let tag_end = offsets[mark.tag_end];
+        out.push_str(&original[cursor..tag_start]);
+        out.push('<');
+        out.push_str(&original[offsets[mark.tag_name_start]..offsets[mark.tag_name_end]]);
+        for &(attr_start, attr_end) in &mark.keep_attr_spans {
+            out.push(' ');
+            out.push_str(&original[offsets[attr_start]..offsets[attr_end]]);
+        }
+        out.push_str(" type=\"");
+        out.push_str(HELD_SCRIPT_TYPE);
+        out.push_str("\" data-tessik-held=\"true\" data-tessik-original-type=\"");
+        push_escaped_attribute_value(&mut out, &mark.original_type);
+        out.push('"');
+        if mark.self_closing {
+            out.push_str("/>");
+        } else {
+            out.push('>');
+        }
+        cursor = tag_end;
+    }
+    out.push_str(&original[cursor..]);
+    out
+}
+
+fn push_escaped_attribute_value(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+}
+
 struct BodyValidator {
     script_hashes: Vec<String>,
+    held_scripts: Vec<HeldScriptTag>,
 }
 
 impl BodyValidator {
@@ -129,20 +242,24 @@ impl BodyValidator {
                     }
                 }
                 next if next.is_ascii_alphabetic() => {
-                    let (tag, attrs, after_tag, self_closing) = parse_start_tag(input, i);
-                    self.validate_tag_attributes(&tag, &attrs)?;
+                    let parsed = parse_start_tag(input, i);
+                    let tag = parsed.tag.as_str();
+                    let attrs = &parsed.attrs;
+                    let after_tag = parsed.after;
+                    let self_closing = parsed.self_closing;
+                    self.validate_tag_attributes(tag, attrs)?;
 
                     let in_foreign = !foreign_stack.is_empty();
-                    if matches!(tag.as_str(), "svg" | "math") && !self_closing {
-                        foreign_stack.push(tag.clone());
+                    if matches!(tag, "svg" | "math") && !self_closing {
+                        foreign_stack.push(tag.to_string());
                     }
 
-                    match tag.as_str() {
+                    match tag {
                         // WHATWG HTML "in foreign content": a script start tag in
                         // SVG/MathML inserts a foreign element without entering the
                         // script data tokenizer state, so its contents are markup.
                         "script" if in_foreign => {
-                            if !self_closing && script_type_is_javascript(&attrs) {
+                            if !self_closing && script_type_is_javascript(attrs) {
                                 let (content_end, _) =
                                     find_raw_text_end(input, after_tag, "script");
                                 if self.script_hashes.len() >= CARD_BODY_SCRIPTS_MAX {
@@ -150,11 +267,14 @@ impl BodyValidator {
                                 }
                                 let text = &input[after_tag..content_end];
                                 self.script_hashes.push(sha256_hex(text));
+                                if parsed.closed {
+                                    self.record_held_script(i, &parsed);
+                                }
                             }
                             i = after_tag;
                         }
                         "script" => {
-                            let executable = script_type_is_javascript(&attrs);
+                            let executable = script_type_is_javascript(attrs);
                             let (content_end, after_script) = scan_script_data(input, after_tag);
                             if executable {
                                 if self.script_hashes.len() >= CARD_BODY_SCRIPTS_MAX {
@@ -162,6 +282,9 @@ impl BodyValidator {
                                 }
                                 let text = &input[after_tag..content_end];
                                 self.script_hashes.push(sha256_hex(text));
+                                if parsed.closed {
+                                    self.record_held_script(i, &parsed);
+                                }
                             }
                             i = after_script;
                         }
@@ -190,7 +313,7 @@ impl BodyValidator {
                         | "noscript"
                             if !in_foreign =>
                         {
-                            let (_, after_raw) = find_raw_text_end(input, after_tag, &tag);
+                            let (_, after_raw) = find_raw_text_end(input, after_tag, tag);
                             i = after_raw;
                         }
                         "plaintext" if !in_foreign => {
@@ -210,24 +333,53 @@ impl BodyValidator {
         Ok(())
     }
 
+    fn record_held_script(&mut self, tag_start: usize, parsed: &ParsedStartTag) {
+        let original_type = parsed
+            .attrs
+            .iter()
+            .find(|attr| attr.name == "type")
+            .and_then(|attr| attr.value.clone())
+            .unwrap_or_default();
+        let keep_attr_spans = parsed
+            .attrs
+            .iter()
+            .filter(|attr| {
+                !matches!(
+                    attr.name.as_str(),
+                    "type" | "data-tessik-held" | "data-tessik-original-type"
+                )
+            })
+            .map(|attr| (attr.start, attr.end))
+            .collect();
+        self.held_scripts.push(HeldScriptTag {
+            tag_start,
+            tag_end: parsed.after,
+            tag_name_start: parsed.name_start,
+            tag_name_end: parsed.name_end,
+            keep_attr_spans,
+            self_closing: parsed.self_closing,
+            original_type,
+        });
+    }
+
     fn validate_tag_attributes(
         &self,
         tag: &str,
-        attrs: &[(String, Option<String>)],
+        attrs: &[ParsedAttribute],
     ) -> Result<(), CardValidationError> {
-        for (name, value) in attrs {
-            match name.as_str() {
+        for attr in attrs {
+            match attr.name.as_str() {
                 // SVG/CSS presentation attributes may carry `url(...)` values.
                 // Route them through the same CSS reference validator as
                 // `style` so external references fail closed.
                 "style" | "fill" | "stroke" | "mask" | "clip-path" | "filter" | "marker-start"
                 | "marker-mid" | "marker-end" | "marker" | "cursor" => {
-                    if let Some(value) = value {
+                    if let Some(value) = attr.value.as_deref() {
                         validate_css(value)?;
                     }
                 }
                 "background" => {
-                    validate_media_reference(value.as_deref().unwrap_or(""))?;
+                    validate_media_reference(attr.value.as_deref().unwrap_or(""))?;
                 }
                 "srcdoc" => {
                     return Err(CardValidationError::ExternalBodyReference);
@@ -237,9 +389,9 @@ impl BodyValidator {
         }
 
         if tag == "meta" {
-            for (name, value) in attrs {
-                if name == "http-equiv" {
-                    let value = value.as_deref().unwrap_or("");
+            for attr in attrs {
+                if attr.name == "http-equiv" {
+                    let value = attr.value.as_deref().unwrap_or("");
                     if value
                         .trim_matches(is_ascii_whitespace_char)
                         .eq_ignore_ascii_case("refresh")
@@ -264,40 +416,40 @@ impl BodyValidator {
             _ => &[],
         };
 
-        for (name, value) in attrs {
-            if resource_attrs.contains(&name.as_str()) {
-                validate_media_reference(value.as_deref().unwrap_or(""))?;
+        for attr in attrs {
+            if resource_attrs.contains(&attr.name.as_str()) {
+                validate_media_reference(attr.value.as_deref().unwrap_or(""))?;
             }
         }
 
         if tag == "img" || tag == "source" {
-            for (name, value) in attrs {
-                if name == "srcset" {
-                    validate_srcset(value.as_deref().unwrap_or(""))?;
+            for attr in attrs {
+                if attr.name == "srcset" {
+                    validate_srcset(attr.value.as_deref().unwrap_or(""))?;
                 }
             }
         }
 
         if tag == "link" {
-            for (name, value) in attrs {
-                if name == "imagesrcset" {
-                    validate_srcset(value.as_deref().unwrap_or(""))?;
+            for attr in attrs {
+                if attr.name == "imagesrcset" {
+                    validate_srcset(attr.value.as_deref().unwrap_or(""))?;
                 }
             }
         }
 
         if matches!(tag, "image" | "use" | "feimage") {
-            for (name, value) in attrs {
-                if name == "href" || name == "xlink:href" {
-                    validate_media_reference(value.as_deref().unwrap_or(""))?;
+            for attr in attrs {
+                if attr.name == "href" || attr.name == "xlink:href" {
+                    validate_media_reference(attr.value.as_deref().unwrap_or(""))?;
                 }
             }
         }
 
         if tag == "script" {
-            for (name, value) in attrs {
-                if matches!(name.as_str(), "src" | "href" | "xlink:href") {
-                    validate_script_reference(value.as_deref().unwrap_or(""))?;
+            for attr in attrs {
+                if matches!(attr.name.as_str(), "src" | "href" | "xlink:href") {
+                    validate_script_reference(attr.value.as_deref().unwrap_or(""))?;
                 }
             }
         }
@@ -306,10 +458,24 @@ impl BodyValidator {
     }
 }
 
-fn parse_start_tag(
-    input: &str,
+struct ParsedAttribute {
+    name: String,
+    value: Option<String>,
     start: usize,
-) -> (String, Vec<(String, Option<String>)>, usize, bool) {
+    end: usize,
+}
+
+struct ParsedStartTag {
+    tag: String,
+    name_start: usize,
+    name_end: usize,
+    attrs: Vec<ParsedAttribute>,
+    after: usize,
+    self_closing: bool,
+    closed: bool,
+}
+
+fn parse_start_tag(input: &str, start: usize) -> ParsedStartTag {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = start + 1;
@@ -318,6 +484,7 @@ fn parse_start_tag(
     while i < len && !is_html_whitespace(bytes[i]) && bytes[i] != b'/' && bytes[i] != b'>' {
         i += 1;
     }
+    let name_end = i;
     let tag = input[name_start..i].to_ascii_lowercase();
     let mut attrs = Vec::new();
 
@@ -326,13 +493,39 @@ fn parse_start_tag(
             i += 1;
         }
         if i >= len {
-            return (tag, attrs, len, false);
+            return ParsedStartTag {
+                tag,
+                name_start,
+                name_end,
+                attrs,
+                after: len,
+                self_closing: false,
+                closed: false,
+            };
         }
         match bytes[i] {
-            b'>' => return (tag, attrs, i + 1, false),
+            b'>' => {
+                return ParsedStartTag {
+                    tag,
+                    name_start,
+                    name_end,
+                    attrs,
+                    after: i + 1,
+                    self_closing: false,
+                    closed: true,
+                };
+            }
             b'/' => {
                 if i + 1 < len && bytes[i + 1] == b'>' {
-                    return (tag, attrs, i + 2, true);
+                    return ParsedStartTag {
+                        tag,
+                        name_start,
+                        name_end,
+                        attrs,
+                        after: i + 2,
+                        self_closing: true,
+                        closed: true,
+                    };
                 }
                 i += 1;
                 continue;
@@ -349,6 +542,7 @@ fn parse_start_tag(
             i += 1;
             continue;
         }
+        let attr_name_end = i;
         let attr_name = input[attr_start..i].to_ascii_lowercase();
 
         while i < len && is_html_whitespace(bytes[i]) {
@@ -371,17 +565,32 @@ fn parse_start_tag(
                 if i < len {
                     i += 1;
                 }
-                attrs.push((attr_name, Some(decode_html_entities(raw))));
+                attrs.push(ParsedAttribute {
+                    name: attr_name,
+                    value: Some(decode_html_entities(raw)),
+                    start: attr_start,
+                    end: i,
+                });
             } else {
                 let value_start = i;
                 while i < len && !is_html_whitespace(bytes[i]) && bytes[i] != b'>' {
                     i += 1;
                 }
                 let raw = &input[value_start..i];
-                attrs.push((attr_name, Some(decode_html_entities(raw))));
+                attrs.push(ParsedAttribute {
+                    name: attr_name,
+                    value: Some(decode_html_entities(raw)),
+                    start: attr_start,
+                    end: i,
+                });
             }
         } else {
-            attrs.push((attr_name, None));
+            attrs.push(ParsedAttribute {
+                name: attr_name,
+                value: None,
+                start: attr_start,
+                end: attr_name_end,
+            });
         }
     }
 }
@@ -415,11 +624,11 @@ fn skip_end_tag(input: &str, start: usize) -> (String, usize) {
     (name, after)
 }
 
-fn script_type_is_javascript(attrs: &[(String, Option<String>)]) -> bool {
+fn script_type_is_javascript(attrs: &[ParsedAttribute]) -> bool {
     let type_value = attrs
         .iter()
-        .find(|(name, _)| name == "type")
-        .and_then(|(_, value)| value.as_deref())
+        .find(|attr| attr.name == "type")
+        .and_then(|attr| attr.value.as_deref())
         .unwrap_or("");
     let trimmed = type_value.trim_matches(is_ascii_whitespace_char);
     if trimmed.is_empty() {

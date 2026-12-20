@@ -95,6 +95,83 @@ describe("holdMotion", () => {
     expect(replacement.textContent).toBe("console.log(1)");
   });
 
+  test("discovered pre-marked body scripts restore on activate only once", () => {
+    const doc = new FakeDocument();
+    const motion = holdMotion(doc);
+
+    const classic = addScript(doc, {
+      id: "body-classic",
+      type: "text/x-tessik-held",
+      held: true,
+      originalType: "",
+      text: "bodyClassic()",
+    });
+    const moduleScript = addScript(doc, {
+      id: "body-module",
+      type: "text/x-tessik-held",
+      held: true,
+      originalType: "module",
+      text: "export {}",
+    });
+    const data = addScript(doc, {
+      id: "data",
+      type: "application/json",
+      text: '{"a":1}',
+    });
+    const plain = addScript(doc, {
+      id: "plain",
+      type: "text/javascript",
+      text: "notPreMarked()",
+    });
+    const external = addScript(doc, {
+      id: "external",
+      type: "text/x-tessik-held",
+      held: true,
+      originalType: "text/javascript",
+      src: "https://example.test/held.js",
+      text: "ignored",
+    });
+    const heldData = addScript(doc, {
+      id: "held-data",
+      type: "text/x-tessik-held",
+      held: true,
+      originalType: "application/json",
+      text: '{"b":2}',
+    });
+
+    motion.activate();
+    expect(motion.isHeld()).toBe(false);
+    expect(doc.body.children.length).toBe(6);
+
+    const restoredClassic = doc.body.children[0];
+    expect(restoredClassic).not.toBe(classic);
+    expect(restoredClassic.getAttribute("id")).toBe("body-classic");
+    expect(restoredClassic.hasAttribute("type")).toBe(false);
+    expect(restoredClassic.hasAttribute("data-tessik-held")).toBe(false);
+    expect(restoredClassic.hasAttribute("data-tessik-original-type")).toBe(false);
+    expect(restoredClassic.textContent).toBe("bodyClassic()");
+
+    const restoredModule = doc.body.children[1];
+    expect(restoredModule).not.toBe(moduleScript);
+    expect(restoredModule.getAttribute("id")).toBe("body-module");
+    expect(restoredModule.getAttribute("type")).toBe("module");
+    expect(restoredModule.textContent).toBe("export {}");
+
+    expect(doc.body.children[2]).toBe(data);
+    expect(data.getAttribute("type")).toBe("application/json");
+    expect(doc.body.children[3]).toBe(plain);
+    expect(plain.getAttribute("type")).toBe("text/javascript");
+    expect(doc.body.children[4]).toBe(external);
+    expect(external.getAttribute("type")).toBe("text/x-tessik-held");
+    expect(doc.body.children[5]).toBe(heldData);
+    expect(heldData.getAttribute("type")).toBe("text/x-tessik-held");
+
+    const afterFirstActivate = [...doc.body.children];
+    motion.activate();
+    expect(doc.body.children).toEqual(afterFirstActivate);
+    motion.dispose();
+  });
+
   test("injects a held stylesheet and removes it on activate", () => {
     const doc = new FakeDocument();
     const motion = holdMotion(doc);
