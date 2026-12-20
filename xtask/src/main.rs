@@ -1,31 +1,50 @@
-//! Command-line entry point for `cargo xtask gen` and `cargo xtask check-gen`.
+//! Command-line entry point for `cargo xtask`.
+//!
+//! Supported commands: `gen`, `check-gen`, and `card-harness --check`.
 
 use std::env;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use xtask::GeneratorRegistry;
 
-const USAGE: &str = "usage: xtask <gen|check-gen>";
+const USAGE: &str = "usage: xtask <gen|check-gen|card-harness --check>";
+
+fn usage_error() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(command) = args.next() else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+        return usage_error();
     };
-    if args.next().is_some() {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
 
     match command.as_str() {
-        "gen" => gen_command(),
-        "check-gen" => check_gen_command(),
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
+        "gen" => {
+            if args.next().is_some() {
+                return usage_error();
+            }
+            gen_command()
         }
+        "check-gen" => {
+            if args.next().is_some() {
+                return usage_error();
+            }
+            check_gen_command()
+        }
+        "card-harness" => {
+            let Some(flag) = args.next() else {
+                return usage_error();
+            };
+            if flag != "--check" || args.next().is_some() {
+                return usage_error();
+            }
+            card_harness_check_command()
+        }
+        _ => usage_error(),
     }
 }
 
@@ -77,5 +96,19 @@ fn check_gen_command() -> ExitCode {
             eprintln!("xtask: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn card_harness_check_command() -> ExitCode {
+    let report = xtask::card_harness::run();
+    let rendered = report.render();
+    if let Err(error) = std::io::stdout().write_all(rendered.as_bytes()) {
+        eprintln!("xtask: failed to write harness report: {error}");
+        return ExitCode::FAILURE;
+    }
+    if report.is_success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }

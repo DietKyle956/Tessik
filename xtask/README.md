@@ -11,8 +11,16 @@ directory as the repository root, so run it from the repository root.
 - `cargo xtask check-gen`: regenerate every output in memory and compare it with
   the committed files. Missing or drifted paths are printed to stderr and the
   command exits nonzero without writing. A matching tree exits zero.
+- `cargo xtask card-harness --check`: boot an ephemeral real `tessik-hub`
+  against a temporary home and Record, seed fixture Cards/evidence/Artifacts,
+  exercise the authenticated HTTP Card, thread, revision, event, Activity, and
+  artifact surface, serve the minimal reference host page, and verify clean
+  shutdown and temp-home removal. Every check prints one structured
+  `PASS <name>` or `FAIL <name>: <detail>` line; the command exits zero only
+  when every check passes.
 
-Unknown commands exit nonzero and print usage to stderr.
+Unknown commands, missing flags, and extra arguments exit nonzero and print
+usage to stderr with exit code 2.
 
 ## Generated contract files
 
@@ -103,6 +111,44 @@ To add one, implement `Generator`, return its outputs from `generate`, and
 register it in `GeneratorRegistry::baseline()` (or through `register`). `gen`
 writes the new outputs and `check-gen` checks them automatically.
 
+## Card harness
+
+`src/card_harness/` implements `cargo xtask card-harness --check`. The command:
+
+- discovers the compiled `tessik-hub` binary next to the current executable or
+  under the workspace `target/` directory, building it with
+  `cargo build -p tessik-hub --locked` when absent;
+- creates a temporary `TESSIK_HOME` with isolated Hub environment variables,
+  opens the real durable Record before Hub startup, and seeds Artifacts,
+  artifact-linked evidence, a revised Mind decision Card with a stale old
+  action, a Host effect Card (`retry_turn`), a Host withdrawable Card, and a
+  Mind note Card for thread replies/read state;
+- spawns the real Hub on `port = 0`, parses `hub.json`, waits for its listener,
+  and drives authenticated HTTP commands and reads with a raw synchronous
+  loopback client that asserts Host, bearer, content-type, and response hygiene;
+- checks Card detail (no body), immutable revisions, revision mismatch 404s,
+  Card/thread commands with replay/conflict/refusal semantics, message
+  pagination and `hasMore`, full and Range artifact delivery (`200`, `206`,
+  `416`) with required headers, compact event payload key sets and values,
+  event filters (`afterSeq`, `beforeSeq`, `limit`, `cardId`), and the exact
+  Activity-visible event set;
+- starts the minimal reference host page from `reference_host.rs`, verifying
+  the exact parent app CSP with the loopback `frame-src` and pinned shared
+  bridge hash, the shared bridge runtime, `sandbox="allow-scripts"` without
+  `allow-same-origin`, absence of Desktop/Neural Lace/Tauri shell markers, and
+  listener shutdown;
+- stops the Hub with SIGTERM on Unix, verifies exit 0 and `hub.json` removal,
+  reopens the Record to verify the stored typed effect failure and frozen-card
+  revision refusal, and removes and verifies removal of the temporary home.
+
+Checks are registered as `HarnessCheck` values in `baseline_checks()` with a
+`Live`, `Shutdown`, `PostShutdown`, or `Cleanup` phase. `run_with_checks` and
+`run_in_repo_root` accept additional checks, and `Harness` exposes the
+ephemeral sandbox, fixtures, authenticated request helpers, and
+`start_reference_host_with_mounts` for TES-60 sandboxed frame containment
+checks. Failures are recorded as structured `FAIL <name>: <detail>` lines
+instead of panicking so teardown still runs and the command exits nonzero.
+
 ## Tests
 
 `tests/check_gen.rs` spawns the real `xtask` binary in a temporary repository
@@ -110,3 +156,9 @@ to verify generation of the contract outputs, bridge pins, and generated bridge
 constants; drift detection without rewriting; fail-closed handling of missing
 or unresolvable bridge constants; missing-file detection; and recovery after
 regeneration.
+
+`tests/card_harness.rs` spawns the real `xtask` binary to verify that
+`card-harness --check` exits zero with structured `PASS` lines and that
+missing, unknown, or extra arguments exit 2 with usage on stderr. Module unit
+tests cover structured report/failure formatting, `hub.json` parsing, HTTP
+response parsing, fixture shape, and reference host page policy.
