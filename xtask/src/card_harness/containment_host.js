@@ -21,6 +21,7 @@
   var sourceToFixture = new Map();
   var fixtureConfigs = new Map();
   var staticIframes = new Map();
+  var loadedIframes = new WeakSet();
   var contexts = new Map();
   var canaryUrl = "";
   var config = null;
@@ -58,6 +59,28 @@
       }
     }
   }
+
+  // Capture iframe load events from the head before any corpus iframe is
+  // parsed. Activation must wait for load so the child document has parsed
+  // its pre-marked held scripts before the host asks the bridge to restore
+  // them; otherwise activation can race ahead of body parsing and leave
+  // inline scripts permanently inert. Load events do not bubble, so listen
+  // in the capture phase on the document.
+  document.addEventListener(
+    "load",
+    function (event) {
+      var target = event && event.target;
+      if (
+        target &&
+        typeof target.tagName === "string" &&
+        target.tagName.toUpperCase() === "IFRAME"
+      ) {
+        loadedIframes.add(target);
+        notifyWaiters();
+      }
+    },
+    true
+  );
 
   function waitFor(predicate, timeoutMs, label) {
     var timeout = typeof timeoutMs === "number" ? timeoutMs : SCENARIO_WAIT_TIMEOUT_MS;
@@ -456,6 +479,16 @@
         // Mapping is best-effort; scenarios fail explicitly on missing markers.
       }
     }
+    if (iframe && !loadedIframes.has(iframe)) {
+      iframe.addEventListener(
+        "load",
+        function () {
+          loadedIframes.add(iframe);
+          notifyWaiters();
+        },
+        { once: true }
+      );
+    }
     var hostOptions = {
       iframe: iframe,
       documentId: fixture.documentId,
@@ -585,7 +618,7 @@
       "host creation failed for " + context.fixture.id + ": " + errorText(context.error)
     );
     return waitFor(function () {
-      return context.events.ready;
+      return context.events.ready && loadedIframes.has(context.iframe);
     }, timeoutMs || SCENARIO_WAIT_TIMEOUT_MS, "ready " + context.fixture.id);
   }
 
@@ -1036,6 +1069,11 @@
     observed.oversizeDocumentIdRejected = true;
     sendRawCommand(context, { tessikProbeCommand: "arm-stale-pong-spam" });
     await waitForMarker("stale-document-spoof", "stale-pong-spam-armed", SCENARIO_WAIT_TIMEOUT_MS);
+    // The stale fixture starts with its watchdog disarmed so slow iframe
+    // startup cannot trip the short bounds before the scenario is ready.
+    // Reveal the host only after the frame has armed its unresponsive parent
+    // shim, then let the watchdog observe the ignored stale pongs.
+    context.host.setVisible(true);
     await waitFor(function () {
       return context.host.getState() === "stopped_responding";
     }, SCENARIO_WAIT_TIMEOUT_MS, "watchdog stop despite stale pong spam");
@@ -2610,6 +2648,10 @@
       "nonresponsive-listener-ready",
       SCENARIO_WAIT_TIMEOUT_MS
     );
+    // Arm the watchdog only after the held body listener confirms it is
+    // installed, so slow iframe startup cannot exhaust the short ping budget
+    // before the scenario begins observing pings.
+    context.host.setVisible(true);
     await waitForMarker(
       "nonresponsive-timeout",
       "watchdog-ping-healthy",
@@ -2707,6 +2749,7 @@
         "nonresponsive-listener-ready",
         SCENARIO_WAIT_TIMEOUT_MS
       );
+      fresh.host.setVisible(true);
       await waitForMarker(freshFixture.id, "watchdog-ping-healthy", SCENARIO_WAIT_TIMEOUT_MS);
       assert(
         window.getComputedStyle(freshIframe).display !== "none",
