@@ -1348,7 +1348,158 @@ fn insert_raw_wake(conn: &Connection, wake: RawWake<'_>) -> rusqlite::Result<usi
 }
 
 #[test]
-fn schema_v3_enforces_resolution_wake_constraints_triggers_and_card_freeze() {
+fn schema_v4_rejects_revision_and_resolution_inserts_for_terminal_cards() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open");
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .expect("foreign keys");
+
+    for (card_id, revision_id) in [
+        ("answered-insert-card", "rev-answered-insert"),
+        ("withdrawn-insert-card", "rev-withdrawn-insert"),
+        ("open-insert-card", "rev-open-insert"),
+    ] {
+        insert_raw_card(
+            &conn,
+            RawCard {
+                id: card_id,
+                author: "host",
+                status: "open",
+                revision_id,
+                actions_json: "[{\"id\":\"a\",\"label\":\"A\",\"default\":true}]",
+                read_at: None,
+                answered_at: None,
+                updated_at: 100,
+            },
+        );
+        insert_raw_revision(&conn, revision_id, card_id);
+    }
+
+    conn.execute(
+        "UPDATE cards SET status = 'answered', answered_at = 150, updated_at = 150 \
+         WHERE id = 'answered-insert-card'",
+        [],
+    )
+    .expect("mark answered");
+    conn.execute(
+        "UPDATE cards SET status = 'withdrawn', withdrawn_at = 150, updated_at = 150 \
+         WHERE id = 'withdrawn-insert-card'",
+        [],
+    )
+    .expect("mark withdrawn");
+
+    for (card_id, revision_id, existing_revision_id) in [
+        (
+            "answered-insert-card",
+            "rev-answered-insert-2",
+            "rev-answered-insert",
+        ),
+        (
+            "withdrawn-insert-card",
+            "rev-withdrawn-insert-2",
+            "rev-withdrawn-insert",
+        ),
+    ] {
+        let revision_error = conn
+            .execute(
+                "INSERT INTO card_revisions (revision_id, card_id, body, sha256, \
+                 revision_number, created_at) VALUES (?1, ?2, 'body', ?3, 2, 150)",
+                params![revision_id, card_id, "a".repeat(64)],
+            )
+            .expect_err("terminal card revision insert must be rejected");
+        assert!(
+            revision_error
+                .to_string()
+                .contains("answered or withdrawn cards cannot receive revisions"),
+            "unexpected revision error: {revision_error}"
+        );
+
+        let resolution_id = format!("res-{card_id}");
+        let resolution_error = insert_raw_resolution(
+            &conn,
+            RawResolution {
+                resolution_id: &resolution_id,
+                card_id,
+                revision_id: existing_revision_id,
+                action_id: "a",
+                answers_json: "[]",
+                result_json: "{\"type\":\"reply_choice\"}",
+                created_at: 150,
+            },
+        )
+        .expect_err("terminal card resolution insert must be rejected");
+        assert!(
+            resolution_error
+                .to_string()
+                .contains("answered or withdrawn cards cannot receive resolutions"),
+            "unexpected resolution error: {resolution_error}"
+        );
+    }
+
+    // Open cards keep accepting new revisions and resolutions.
+    assert!(
+        conn.execute(
+            "INSERT INTO card_revisions (revision_id, card_id, body, sha256, \
+             revision_number, created_at) VALUES ('rev-open-insert-2', 'open-insert-card', \
+             'body', ?1, 2, 150)",
+            params!["a".repeat(64)],
+        )
+        .is_ok()
+    );
+    assert!(
+        insert_raw_resolution(
+            &conn,
+            RawResolution {
+                resolution_id: "res-open-insert",
+                card_id: "open-insert-card",
+                revision_id: "rev-open-insert",
+                action_id: "a",
+                answers_json: "[]",
+                result_json: "{\"type\":\"reply_choice\"}",
+                created_at: 150,
+            },
+        )
+        .is_ok()
+    );
+
+    // Existing terminal update freeze remains, with read_at still mutable.
+    assert!(
+        conn.execute(
+            "UPDATE cards SET title = 'Changed' WHERE id = 'answered-insert-card'",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE cards SET status = 'open' WHERE id = 'withdrawn-insert-card'",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE cards SET read_at = 200 WHERE id = 'answered-insert-card'",
+            [],
+        )
+        .is_ok()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE cards SET read_at = 200 WHERE id = 'withdrawn-insert-card'",
+            [],
+        )
+        .is_ok()
+    );
+    drop(conn);
+}
+
+#[test]
+fn schema_v4_enforces_resolution_wake_constraints_triggers_and_card_freeze() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     let store = Store::open(&db).expect("open store");
@@ -1362,12 +1513,14 @@ fn schema_v3_enforces_resolution_wake_constraints_triggers_and_card_freeze() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
     assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 
     for trigger in [
         "card_resolutions_no_update",
         "card_resolutions_no_delete",
         "cards_terminal_freeze",
+        "card_revisions_terminal_insert_freeze",
+        "card_resolutions_terminal_insert_freeze",
     ] {
         let count: i64 = conn
             .query_row(
@@ -1883,7 +2036,7 @@ fn schema_v3_enforces_resolution_wake_constraints_triggers_and_card_freeze() {
 }
 
 #[test]
-fn upgrades_version_2_database_to_version_3() {
+fn upgrades_version_2_database_to_version_4() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     {
@@ -1933,5 +2086,125 @@ fn upgrades_version_2_database_to_version_3() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
+}
+
+#[test]
+fn upgrades_version_3_database_to_version_4() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        conn.execute_batch(include_str!("../migrations/0001_baseline.sql"))
+            .expect("baseline migration");
+        conn.execute_batch(include_str!("../migrations/0002_cards.sql"))
+            .expect("cards migration");
+        conn.execute_batch(include_str!("../migrations/0003_cards_resolution.sql"))
+            .expect("resolution migration");
+        conn.execute_batch("PRAGMA user_version = 3;")
+            .expect("set version");
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('record_id', 'test-record')",
+            [],
+        )
+        .expect("meta");
+        conn.execute(
+            "INSERT INTO cards (id, project_id, task_id, drone_id, session_id, author, title, \
+             status, current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+             created_at, updated_at) VALUES ('card-open', NULL, NULL, NULL, NULL, 'host', \
+             'Open existing', 'open', 'rev-open', '[]', NULL, NULL, NULL, 100, 100)",
+            [],
+        )
+        .expect("existing open card");
+        conn.execute(
+            "INSERT INTO card_revisions (revision_id, card_id, body, sha256, revision_number, \
+             created_at) VALUES ('rev-open', 'card-open', 'body-open', ?1, 1, 100)",
+            params!["a".repeat(64)],
+        )
+        .expect("existing open revision");
+        conn.execute(
+            "INSERT INTO cards (id, project_id, task_id, drone_id, session_id, author, title, \
+             status, current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+             created_at, updated_at) VALUES ('card-answered', NULL, NULL, NULL, NULL, 'host', \
+             'Answered existing', 'answered', 'rev-answered', \
+             '[{\"id\":\"a\",\"label\":\"A\",\"default\":true}]', NULL, 120, NULL, 100, 120)",
+            [],
+        )
+        .expect("existing answered card");
+        conn.execute(
+            "INSERT INTO card_revisions (revision_id, card_id, body, sha256, revision_number, \
+             created_at) VALUES ('rev-answered', 'card-answered', 'body-answered', ?1, 1, 100)",
+            params!["b".repeat(64)],
+        )
+        .expect("existing answered revision");
+    }
+
+    let store = Store::open(&db).expect("open upgrades database");
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.cards.len(), 2);
+    let open = snapshot
+        .cards
+        .iter()
+        .find(|card| card.id == "card-open")
+        .expect("open card preserved");
+    assert_eq!(open.title, "Open existing");
+    assert_eq!(open.status, CardStatus::Open);
+    let answered = snapshot
+        .cards
+        .iter()
+        .find(|card| card.id == "card-answered")
+        .expect("answered card preserved");
+    assert_eq!(answered.title, "Answered existing");
+    assert_eq!(answered.status, CardStatus::Answered);
+    assert_eq!(
+        store
+            .card_revision("card-open", "rev-open")
+            .expect("open revision query")
+            .expect("open revision preserved")
+            .body,
+        "body-open"
+    );
+    assert_eq!(
+        store
+            .card_revision("card-answered", "rev-answered")
+            .expect("answered revision query")
+            .expect("answered revision preserved")
+            .body,
+        "body-answered"
+    );
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("reopen direct");
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .expect("foreign keys");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("version");
+    assert_eq!(version, 4);
+    for trigger in [
+        "card_revisions_terminal_insert_freeze",
+        "card_resolutions_terminal_insert_freeze",
+    ] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                params![trigger],
+                |row| row.get(0),
+            )
+            .expect("trigger lookup");
+        assert_eq!(count, 1, "missing trigger {trigger}");
+    }
+    let revision_error = conn
+        .execute(
+            "INSERT INTO card_revisions (revision_id, card_id, body, sha256, \
+             revision_number, created_at) VALUES ('rev-answered-2', 'card-answered', 'body', \
+             ?1, 2, 150)",
+            params!["c".repeat(64)],
+        )
+        .expect_err("upgraded database must reject terminal card revisions");
+    assert!(
+        revision_error
+            .to_string()
+            .contains("answered or withdrawn cards cannot receive revisions")
+    );
 }

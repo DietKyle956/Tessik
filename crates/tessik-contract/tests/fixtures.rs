@@ -25,16 +25,18 @@ use tessik_contract::{
     CARD_PICTURES_MAX, CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS, Card, CardAction,
     CardActionAuthoring, CardAnswer, CardAnswered, CardAnsweredEvent, CardAnsweredPayload,
     CardAnsweredWakePayload, CardAuthor, CardAuthoring, CardCreatedEvent, CardEffect,
-    CardEffectFailure, CardEffectSucceeded, CardResolution, CardResolutionResult, CardRevision,
-    CardSnapshot, CardStatus, ClientFrame, ClientFrameKind, Command, CommandRequest,
-    CommandResponse, CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_HUB_NAME_SET,
-    ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload,
-    EventRefs, EventsResponse, HelloFrame, HubNameSet, HubNameSetEvent, MetaResponse,
-    PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence, ServerFrame, ServerFrameKind,
-    Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame,
-    UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
-    WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
-    bridge_direction, parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
+    CardEffectFailure, CardEffectSucceeded, CardResolution, CardResolutionResult, CardRevisedEvent,
+    CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn, CardWithdrawnEvent,
+    CardWithdrawnPayload, ClientFrame, ClientFrameKind, Command, CommandRequest, CommandResponse,
+    CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_REVISED,
+    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame,
+    Event, EventActor, EventFrame, EventPayload, EventRefs, EventsResponse, HelloFrame, HubNameSet,
+    HubNameSetEvent, MetaResponse, PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence,
+    ServerFrame, ServerFrameKind, Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind,
+    SubscribeStreamFrame, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
+    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
+    WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
+    parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
     validate_bridge_envelope,
 };
 
@@ -3805,6 +3807,210 @@ fn generic_event_decodes_card_answered_fixture_preserving_payload() {
     assert_eq!(
         serde_json::to_string(&generic.payload).expect("payload must encode"),
         serde_json::to_string(&fixture_value("card_answered_event.json")["payload"])
+            .expect("fixture payload must encode")
+    );
+}
+
+#[test]
+fn withdraw_card_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("withdraw_card_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::WithdrawCard(WithdrawCard {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+        })
+    );
+    let encoded = serde_json::to_string(&request.command).expect("command must encode");
+    assert_eq!(
+        encoded,
+        r#"{"type":"withdraw_card","content":{"cardId":"0190d8f0-0000-7000-8000-000000000101"}}"#
+    );
+}
+
+#[test]
+fn card_withdrawn_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("card_withdrawn_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::CardWithdrawn(CardWithdrawn {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+        })
+    );
+    let encoded = serde_json::to_string(&response.result).expect("result must encode");
+    assert_eq!(
+        encoded,
+        r#"{"type":"card_withdrawn","content":{"cardId":"0190d8f0-0000-7000-8000-000000000101"}}"#
+    );
+}
+
+#[test]
+fn card_revised_event_fixture_round_trips_and_matches_literals() {
+    let event: CardRevisedEvent = assert_canonical_round_trip("card_revised_event.json");
+    assert_eq!(event.seq, sequence(2));
+    assert_eq!(event.event_type, EVENT_CARD_REVISED);
+    assert_eq!(event.event_type, "card_revised");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(
+        event.refs.card_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000101")
+    );
+    assert_eq!(
+        event.refs.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        event.refs.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(
+        event.refs.session_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000002")
+    );
+    assert_eq!(event.refs.drone_id, None);
+    assert_eq!(
+        event.payload,
+        CardRevisedPayload {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+            revision_id: "0190d8f0-0000-7000-8000-000000000102".to_string(),
+            title: "Could not reach DeepSeek".to_string(),
+            status: CardStatus::Open,
+        }
+    );
+}
+
+#[test]
+fn card_withdrawn_event_fixture_round_trips_and_matches_literals() {
+    let event: CardWithdrawnEvent = assert_canonical_round_trip("card_withdrawn_event.json");
+    assert_eq!(event.seq, sequence(3));
+    assert_eq!(event.event_type, EVENT_CARD_WITHDRAWN);
+    assert_eq!(event.event_type, "card_withdrawn");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(
+        event.refs.card_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000101")
+    );
+    assert_eq!(
+        event.refs.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        event.refs.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(
+        event.refs.session_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000002")
+    );
+    assert_eq!(event.refs.drone_id, None);
+    assert_eq!(
+        event.payload,
+        CardWithdrawnPayload {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+            revision_id: "0190d8f0-0000-7000-8000-000000000102".to_string(),
+            title: "Could not reach DeepSeek".to_string(),
+            status: CardStatus::Withdrawn,
+        }
+    );
+}
+
+#[test]
+fn generic_event_decodes_card_revised_fixture_preserving_payload() {
+    let event: CardRevisedEvent = decode_fixture("card_revised_event.json");
+    let generic: Event = decode_fixture("card_revised_event.json");
+    assert_eq!(generic.seq, sequence(2));
+    assert_eq!(generic.event_type, EVENT_CARD_REVISED);
+    assert_eq!(generic.event_type, "card_revised");
+    assert_eq!(
+        generic.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(generic.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(generic.refs, event.refs);
+
+    let payload = EventPayload::from_card_revised(&event.payload);
+    assert_eq!(payload.fields.len(), 4);
+    assert_eq!(
+        payload.fields.get("cardId"),
+        Some(&serde_json::Value::String(event.payload.card_id.clone()))
+    );
+    assert_eq!(
+        payload.fields.get("revisionId"),
+        Some(&serde_json::Value::String(
+            event.payload.revision_id.clone()
+        ))
+    );
+    assert_eq!(
+        payload.fields.get("title"),
+        Some(&serde_json::Value::String(event.payload.title.clone()))
+    );
+    assert_eq!(
+        payload.fields.get("status"),
+        Some(&serde_json::Value::String("open".to_string()))
+    );
+    assert_eq!(generic.payload, payload);
+    assert_eq!(
+        serde_json::to_string(&generic.payload).expect("payload must encode"),
+        serde_json::to_string(&fixture_value("card_revised_event.json")["payload"])
+            .expect("fixture payload must encode")
+    );
+}
+
+#[test]
+fn generic_event_decodes_card_withdrawn_fixture_preserving_payload() {
+    let event: CardWithdrawnEvent = decode_fixture("card_withdrawn_event.json");
+    let generic: Event = decode_fixture("card_withdrawn_event.json");
+    assert_eq!(generic.seq, sequence(3));
+    assert_eq!(generic.event_type, EVENT_CARD_WITHDRAWN);
+    assert_eq!(generic.event_type, "card_withdrawn");
+    assert_eq!(
+        generic.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(generic.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(generic.refs, event.refs);
+
+    let payload = EventPayload::from_card_withdrawn(&event.payload);
+    assert_eq!(payload.fields.len(), 4);
+    assert_eq!(
+        payload.fields.get("cardId"),
+        Some(&serde_json::Value::String(event.payload.card_id.clone()))
+    );
+    assert_eq!(
+        payload.fields.get("revisionId"),
+        Some(&serde_json::Value::String(
+            event.payload.revision_id.clone()
+        ))
+    );
+    assert_eq!(
+        payload.fields.get("title"),
+        Some(&serde_json::Value::String(event.payload.title.clone()))
+    );
+    assert_eq!(
+        payload.fields.get("status"),
+        Some(&serde_json::Value::String("withdrawn".to_string()))
+    );
+    assert_eq!(generic.payload, payload);
+    assert_eq!(
+        serde_json::to_string(&generic.payload).expect("payload must encode"),
+        serde_json::to_string(&fixture_value("card_withdrawn_event.json")["payload"])
             .expect("fixture payload must encode")
     );
 }

@@ -16,8 +16,10 @@ import {
   decodeCardResolution,
   decodeCardResolutionResult,
   decodeCardRevision,
+  decodeCardRevisedEvent,
   decodeCardSnapshot,
   decodeCardStatus,
+  decodeCardWithdrawnEvent,
   decodeCommandRequest,
   decodeCommandResponse,
   decodeErrorEnvelope,
@@ -46,8 +48,10 @@ import {
   encodeCardResolution,
   encodeCardResolutionResult,
   encodeCardRevision,
+  encodeCardRevisedEvent,
   encodeCardSnapshot,
   encodeCardStatus,
+  encodeCardWithdrawnEvent,
   encodeCommandRequest,
   encodeCommandResponse,
   encodeErrorEnvelope,
@@ -483,6 +487,54 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "card_revised_event.json",
+    "event",
+    decodeCardRevisedEvent,
+    encodeCardRevisedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "card_withdrawn_event.json",
+    "event",
+    decodeCardWithdrawnEvent,
+    encodeCardWithdrawnEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "card_withdrawn_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "withdraw_card_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
     "meta.json",
     "meta",
     decodeMetaResponse,
@@ -670,7 +722,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 49 fixture files and every contract category", () => {
+  test("cover all 53 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -702,9 +754,12 @@ describe("canonical fixtures", () => {
       "card_resolution_effect_failed.json",
       "card_resolution_effect_succeeded.json",
       "card_resolution_reply.json",
+      "card_revised_event.json",
       "card_revision.json",
       "card_revision_media_scripts.json",
       "card_snapshot.json",
+      "card_withdrawn_event.json",
+      "card_withdrawn_response.json",
       "command.json",
       "command_response.json",
       "error.json",
@@ -714,6 +769,7 @@ describe("canonical fixtures", () => {
       "meta.json",
       "snapshot.json",
       "wake_card_answered.json",
+      "withdraw_card_command.json",
       "ws_error.json",
       "ws_event.json",
       "ws_hello.json",
@@ -756,10 +812,14 @@ describe("canonical fixtures", () => {
       "command",
       "command",
       "command",
+      "command",
+      "command-result",
       "command-result",
       "command-result",
       "error",
       "error",
+      "event",
+      "event",
       "event",
       "event",
       "event",
@@ -1053,5 +1113,41 @@ describe("card answer, resolution, and wake contract coverage", () => {
     for (const key of ["acknowledgedAt", "batchId", "deliveredAt"]) {
       expect(encoded).toContain(`"${key}":null`);
     }
+  });
+
+  test("card revision, withdrawal, and withdrawal command fixtures decode typed fields", async () => {
+    const revised = decodeCardRevisedEvent(
+      await readFixture("card_revised_event.json"),
+    );
+    expect(revised.seq).toBe(2);
+    expect(revised.type).toBe("card_revised");
+    expect(revised.payload.status).toBe("open");
+    expect(revised.payload.title).toBe("Could not reach DeepSeek");
+
+    const withdrawn = decodeCardWithdrawnEvent(
+      await readFixture("card_withdrawn_event.json"),
+    );
+    expect(withdrawn.seq).toBe(3);
+    expect(withdrawn.type).toBe("card_withdrawn");
+    expect(withdrawn.payload.status).toBe("withdrawn");
+    expect(withdrawn.payload.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+
+    const commandRequest = decodeCommandRequest(
+      await readFixture("withdraw_card_command.json"),
+    );
+    expect(commandRequest.command).toEqual({
+      type: "withdraw_card",
+      content: { cardId: "0190d8f0-0000-7000-8000-000000000101" },
+    });
+
+    const commandResponse = decodeCommandResponse(
+      await readFixture("card_withdrawn_response.json"),
+    );
+    expect(commandResponse.result).toEqual({
+      type: "card_withdrawn",
+      content: { cardId: "0190d8f0-0000-7000-8000-000000000101" },
+    });
   });
 });

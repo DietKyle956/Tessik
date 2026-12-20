@@ -18,10 +18,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
     Card, CardActionAuthoring, CardAnsweredPayload, CardAuthoring, CardEffect, CardEffectFailure,
-    CardResolutionResult, CardStatus, CommandResponse, CommandResult, ErrorCode, ErrorEnvelope,
-    EventPayload, EventsResponse,
+    CardResolutionResult, CardRevisedPayload, CardRevision, CardStatus, CardWithdrawnPayload,
+    CommandResponse, CommandResult, ErrorCode, ErrorEnvelope, EventPayload, EventsResponse,
+    Sequence,
 };
-use tessik_core::{CardAuthorScope, CardIds};
+use tessik_core::{CardAuthorScope, CardIds, CardRevisionChange};
 use tessik_store::Store;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
@@ -33,6 +34,10 @@ const COMMAND_ID_A: &str = "0190d8f0-0000-7000-8000-00000000010a";
 const COMMAND_ID_B: &str = "0190d8f0-0000-7000-8000-00000000010b";
 const COMMAND_ID_C: &str = "0190d8f0-0000-7000-8000-00000000010c";
 const COMMAND_ID_D: &str = "0190d8f0-0000-7000-8000-00000000010d";
+const COMMAND_ID_E: &str = "0190d8f0-0000-7000-8000-00000000010e";
+const COMMAND_ID_F: &str = "0190d8f0-0000-7000-8000-00000000010f";
+const COMMAND_ID_G: &str = "0190d8f0-0000-7000-8000-000000000110";
+const COMMAND_ID_H: &str = "0190d8f0-0000-7000-8000-000000000111";
 
 type Header = (String, String);
 type HeaderList = Vec<Header>;
@@ -502,6 +507,10 @@ fn answer_body(command_id: &str, card_id: &str, action_id: &str) -> Vec<u8> {
 }
 
 fn post_answer(info: &HubInfo, body: &[u8]) -> HttpResponse {
+    post_command(info, body)
+}
+
+fn post_command(info: &HubInfo, body: &[u8]) -> HttpResponse {
     http_request(
         info.port,
         "POST",
@@ -509,6 +518,34 @@ fn post_answer(info: &HubInfo, body: &[u8]) -> HttpResponse {
         &json_headers(info),
         body,
     )
+}
+
+fn withdraw_body(command_id: &str, card_id: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "commandId": command_id,
+        "command": {
+            "type": "withdraw_card",
+            "content": {
+                "cardId": card_id,
+            },
+        },
+    }))
+    .expect("serialize withdraw command")
+}
+
+fn get_revision(info: &HubInfo, card_id: &str, revision_id: &str) -> CardRevision {
+    let path = format!("/api/cards/{card_id}/revisions/{revision_id}");
+    let response = http_request(info.port, "GET", &path, &base_headers(info), &[]);
+    assert_eq!(
+        response.status,
+        200,
+        "GET {path} returned {}: {}",
+        response.status,
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(&info.token);
+    serde_json::from_slice(&response.body).expect("CardRevision decode")
 }
 
 fn get_card(info: &HubInfo, card_id: &str) -> Card {
@@ -765,5 +802,287 @@ fn answer_host_effect_card_over_http_records_typed_failure_and_replays() {
         })
     );
     assert!(store.wakes_for_card(&card_id).expect("wakes").is_empty());
-    store.close_clean().expect("close reopened store");
+    store.close_clean().expect("close closed reopened store");
+}
+
+#[test]
+fn withdraw_host_card_over_http_commits_replays_conflicts_and_forbids_mind_card() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let host_card_id = entity(30);
+    let host_revision_id = entity(31);
+    let mind_card_id = entity(40);
+    let mind_revision_id = entity(41);
+    {
+        let store = sandbox.seed_store();
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &host_card_id,
+            &host_revision_id,
+            vec![action("approve", "Approve", None)],
+            1_700_000_000_000,
+        );
+        seed_card(
+            &store,
+            CardAuthorScope::Mind,
+            &mind_card_id,
+            &mind_revision_id,
+            vec![action("approve", "Approve", None)],
+            1_700_000_000_000,
+        );
+        store.close_clean().expect("close seeded store");
+    }
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+
+    let body = withdraw_body(COMMAND_ID_E, &host_card_id);
+    let first = post_command(&info, &body);
+    assert_eq!(
+        first.status,
+        200,
+        "withdraw_card returned {}: {}",
+        first.status,
+        first.body_text()
+    );
+    first.assert_safe_headers();
+    let first_response: CommandResponse =
+        serde_json::from_slice(&first.body).expect("CommandResponse decode");
+    assert_eq!(first_response.command_id, COMMAND_ID_E);
+    match &first_response.result {
+        CommandResult::CardWithdrawn(withdrawn) => assert_eq!(withdrawn.card_id, host_card_id),
+        other => panic!("expected card_withdrawn result, got {other:?}"),
+    }
+
+    let card = get_card(&info, &host_card_id);
+    assert_eq!(card.status, CardStatus::Withdrawn);
+    assert!(card.withdrawn_at.is_some(), "withdrawnAt must be set");
+    assert_eq!(card.title, "Smoke card");
+    assert_eq!(card.current_revision_id, host_revision_id);
+    let withdrawn_at = card.withdrawn_at.clone();
+
+    let events = get_events(&info, &host_card_id);
+    assert_eq!(
+        events.events.len(),
+        2,
+        "card_created and card_withdrawn only"
+    );
+    let withdrawn_event = events
+        .events
+        .iter()
+        .find(|event| event.event_type == "card_withdrawn")
+        .expect("card_withdrawn event present");
+    assert_eq!(
+        withdrawn_event.payload,
+        EventPayload::from_card_withdrawn(&CardWithdrawnPayload {
+            card_id: host_card_id.clone(),
+            revision_id: host_revision_id.clone(),
+            title: "Smoke card".to_string(),
+            status: CardStatus::Withdrawn,
+        })
+    );
+    assert_eq!(withdrawn_event.payload.fields.len(), 4);
+
+    let replay = post_command(&info, &body);
+    assert_eq!(replay.status, 200, "replay failed: {}", replay.body_text());
+    let replay_response: CommandResponse =
+        serde_json::from_slice(&replay.body).expect("replay CommandResponse decode");
+    assert_eq!(replay_response, first_response);
+    assert_eq!(
+        get_events(&info, &host_card_id),
+        events,
+        "replay must not append a duplicate event"
+    );
+
+    let payload_conflict = post_command(&info, &withdraw_body(COMMAND_ID_E, &mind_card_id));
+    assert_eq!(
+        payload_conflict.status,
+        409,
+        "reused commandId with a different payload must conflict: {}",
+        payload_conflict.body_text()
+    );
+    let payload_conflict_envelope: ErrorEnvelope =
+        serde_json::from_slice(&payload_conflict.body).expect("error decode");
+    assert_eq!(payload_conflict_envelope.error.code, ErrorCode::Conflict);
+    assert_eq!(
+        payload_conflict_envelope.error.message,
+        "commandId already used with a different payload"
+    );
+    assert_eq!(get_card(&info, &mind_card_id).status, CardStatus::Open);
+
+    let closed_conflict = post_command(&info, &withdraw_body(COMMAND_ID_F, &host_card_id));
+    assert_eq!(
+        closed_conflict.status,
+        409,
+        "different commandId must conflict: {}",
+        closed_conflict.body_text()
+    );
+    let closed_envelope: ErrorEnvelope =
+        serde_json::from_slice(&closed_conflict.body).expect("error decode");
+    assert_eq!(closed_envelope.error.code, ErrorCode::Conflict);
+    assert_eq!(closed_envelope.error.message, "card is not open");
+    let card_after_conflicts = get_card(&info, &host_card_id);
+    assert_eq!(card_after_conflicts.status, CardStatus::Withdrawn);
+    assert_eq!(card_after_conflicts.withdrawn_at, withdrawn_at);
+    assert_eq!(
+        get_events(&info, &host_card_id),
+        events,
+        "conflicts must not append events"
+    );
+
+    let forbidden = post_command(&info, &withdraw_body(COMMAND_ID_G, &mind_card_id));
+    assert_eq!(
+        forbidden.status,
+        403,
+        "view must not withdraw mind card: {}",
+        forbidden.body_text()
+    );
+    let forbidden_envelope: ErrorEnvelope =
+        serde_json::from_slice(&forbidden.body).expect("error decode");
+    assert_eq!(forbidden_envelope.error.code, ErrorCode::Forbidden);
+    assert_eq!(forbidden_envelope.error.message, "forbidden");
+    let mind_card = get_card(&info, &mind_card_id);
+    assert_eq!(mind_card.status, CardStatus::Open);
+    assert!(mind_card.withdrawn_at.is_none());
+    let mind_events = get_events(&info, &mind_card_id);
+    assert_eq!(mind_events.events.len(), 1, "only card_created remains");
+
+    let missing = post_command(&info, &withdraw_body(COMMAND_ID_H, &entity(999)));
+    assert_eq!(
+        missing.status,
+        404,
+        "unknown card must be not found: {}",
+        missing.body_text()
+    );
+    let missing_envelope: ErrorEnvelope =
+        serde_json::from_slice(&missing.body).expect("error decode");
+    assert_eq!(missing_envelope.error.code, ErrorCode::NotFound);
+    assert_eq!(missing_envelope.error.message, "not found");
+
+    shutdown_process(guard);
+}
+
+#[test]
+fn revised_card_revisions_are_readable_and_detail_tracks_latest_revision_over_http() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let card_id = entity(50);
+    let revision_id_1 = entity(51);
+    let revision_id_2 = entity(52);
+    let revision_id_3 = entity(53);
+    {
+        let store = sandbox.seed_store();
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &card_id,
+            &revision_id_1,
+            vec![action("approve", "Approve", None)],
+            1_700_000_000_000,
+        );
+        store
+            .revise_card(
+                &CardAuthorScope::Host,
+                &card_id,
+                &revision_id_2,
+                &CardRevisionChange {
+                    title: Some("Updated title".to_string()),
+                    body: Some("Updated body".to_string()),
+                    actions: None,
+                },
+                1_700_000_001_000,
+            )
+            .expect("first revision");
+        store
+            .revise_card(
+                &CardAuthorScope::Host,
+                &card_id,
+                &revision_id_3,
+                &CardRevisionChange {
+                    title: None,
+                    body: Some("Final body".to_string()),
+                    actions: None,
+                },
+                1_700_000_002_000,
+            )
+            .expect("second revision");
+        store.close_clean().expect("close seeded store");
+    }
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+
+    let card = get_card(&info, &card_id);
+    assert_eq!(card.status, CardStatus::Open);
+    assert_eq!(card.title, "Updated title");
+    assert_eq!(card.current_revision_id, revision_id_3);
+    assert_eq!(card.actions.len(), 1);
+    assert_eq!(card.actions[0].id, "approve");
+
+    let first_revision = get_revision(&info, &card_id, &revision_id_1);
+    assert_eq!(
+        first_revision,
+        CardRevision {
+            revision_id: revision_id_1.clone(),
+            card_id: card_id.clone(),
+            body: "Smoke card body".to_string(),
+            sha256: "7de1a9d37a1482594a3aef24d79561583a5e4684a75b003cc2231f96288e0a63".to_string(),
+            revision_number: Sequence::try_from(1u64).expect("one fits U53"),
+            created_at: "2023-11-14T22:13:20.000Z".to_string(),
+        }
+    );
+    let second_revision = get_revision(&info, &card_id, &revision_id_2);
+    assert_eq!(
+        second_revision,
+        CardRevision {
+            revision_id: revision_id_2.clone(),
+            card_id: card_id.clone(),
+            body: "Updated body".to_string(),
+            sha256: "6be504ae222a09df530484cf5ca049b8b0937dc78bcc33f38d887529b02b296c".to_string(),
+            revision_number: Sequence::try_from(2u64).expect("two fits U53"),
+            created_at: "2023-11-14T22:13:21.000Z".to_string(),
+        }
+    );
+    let third_revision = get_revision(&info, &card_id, &revision_id_3);
+    assert_eq!(
+        third_revision,
+        CardRevision {
+            revision_id: revision_id_3.clone(),
+            card_id: card_id.clone(),
+            body: "Final body".to_string(),
+            sha256: "21dcabeb1d24e9a82924d66af0edd86ff4b229739c5f660028f518d59ce86575".to_string(),
+            revision_number: Sequence::try_from(3u64).expect("three fits U53"),
+            created_at: "2023-11-14T22:13:22.000Z".to_string(),
+        }
+    );
+
+    let missing_path = format!("/api/cards/{card_id}/revisions/{}", entity(999));
+    let missing = http_request(info.port, "GET", &missing_path, &base_headers(&info), &[]);
+    assert_eq!(missing.status, 404, "unknown revision must be not found");
+
+    let events = get_events(&info, &card_id);
+    assert_eq!(events.events.len(), 3, "created and two revisions");
+    let revised = events
+        .events
+        .iter()
+        .filter(|event| event.event_type == "card_revised")
+        .collect::<Vec<_>>();
+    assert_eq!(revised.len(), 2);
+    assert_eq!(
+        revised[0].payload,
+        EventPayload::from_card_revised(&CardRevisedPayload {
+            card_id: card_id.clone(),
+            revision_id: revision_id_2.clone(),
+            title: "Updated title".to_string(),
+            status: CardStatus::Open,
+        })
+    );
+    assert_eq!(
+        revised[1].payload,
+        EventPayload::from_card_revised(&CardRevisedPayload {
+            card_id: card_id.clone(),
+            revision_id: revision_id_3.clone(),
+            title: "Updated title".to_string(),
+            status: CardStatus::Open,
+        })
+    );
+
+    shutdown_process(guard);
 }
