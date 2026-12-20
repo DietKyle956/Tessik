@@ -56,6 +56,7 @@ fn open_card_view<'a>(
         title,
         actions,
         body,
+        evidence: None,
     }
 }
 
@@ -75,6 +76,7 @@ fn open_card_revision_accepts_valid_changes_and_retains_omitted_fields() {
         title: Some("New title".to_string()),
         body: Some("hello".to_string()),
         actions: Some(vec![action("accept", "Accept", Some(true))]),
+        evidence: None,
     };
     let plan = revise_card(view, &CardAuthorScope::Host, &change)
         .expect("valid revision on open card must plan");
@@ -98,6 +100,7 @@ fn open_card_revision_accepts_valid_changes_and_retains_omitted_fields() {
         title: None,
         body: None,
         actions: None,
+        evidence: None,
     };
     let plan = revise_card(view, &CardAuthorScope::Host, &unchanged)
         .expect("omitted fields must retain current card content");
@@ -121,6 +124,7 @@ fn revision_body_applies_media_and_script_policy() {
             title: None,
             body: Some(body.to_string()),
             actions: None,
+            evidence: None,
         };
         let error = revise_card(view, &CardAuthorScope::Host, &change)
             .expect_err("disallowed body must be refused");
@@ -144,6 +148,7 @@ fn revision_body_applies_media_and_script_policy() {
         title: None,
         body: None,
         actions: None,
+        evidence: None,
     };
     assert_eq!(
         revise_card(disallowed_current, &CardAuthorScope::Host, &omitted),
@@ -161,6 +166,7 @@ fn answered_and_withdrawn_cards_refuse_revisions() {
             title: Some("New".to_string()),
             body: None,
             actions: None,
+            evidence: None,
         };
         assert_eq!(
             revise_card(view, &CardAuthorScope::Host, &change),
@@ -176,6 +182,7 @@ fn revision_requires_matching_author_and_drone_scope() {
         title: Some("New".to_string()),
         body: None,
         actions: None,
+        evidence: None,
     };
 
     let host_view = open_card_view(CardAuthor::Host, "Title", &current_actions, "body");
@@ -238,6 +245,7 @@ fn revision_applies_action_bounds_and_effect_author_gates() {
             effect: Some(CardEffect::RetryTurn),
             ..action("retry", "Retry", Some(true))
         }]),
+        evidence: None,
     };
     assert_eq!(
         revise_card(mind_view, &CardAuthorScope::Mind, &effect_change),
@@ -256,6 +264,7 @@ fn revision_applies_action_bounds_and_effect_author_gates() {
             action("same", "One", Some(true)),
             action("same", "Two", None),
         ]),
+        evidence: None,
     };
     assert_eq!(
         revise_card(host_view, &CardAuthorScope::Host, &duplicate_change),
@@ -266,6 +275,7 @@ fn revision_applies_action_bounds_and_effect_author_gates() {
         title: Some("   ".to_string()),
         body: None,
         actions: None,
+        evidence: None,
     };
     assert_eq!(
         revise_card(host_view, &CardAuthorScope::Host, &empty_title),

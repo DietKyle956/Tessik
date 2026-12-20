@@ -4,6 +4,9 @@ import {
   BridgeTheme,
   CardAuthor,
   CardStatus,
+  CheckSource,
+  CheckStatus,
+  ErrorCode,
   decodeBridgeEnvelope,
   decodeBridgeOpenerKind,
   decodeBridgeTheme,
@@ -11,8 +14,11 @@ import {
   decodeCardAction,
   decodeCardAnsweredEvent,
   decodeCardAuthor,
+  decodeCardCheck,
   decodeCardCreatedEvent,
   decodeCardEffect,
+  decodeCardEvidence,
+  decodeCardEvidenceSnapshot,
   decodeCardResolution,
   decodeCardResolutionResult,
   decodeCardRevision,
@@ -20,8 +26,12 @@ import {
   decodeCardSnapshot,
   decodeCardStatus,
   decodeCardWithdrawnEvent,
+  decodeCheckFact,
+  decodeCheckSource,
+  decodeCheckStatus,
   decodeCommandRequest,
   decodeCommandResponse,
+  decodeErrorCode,
   decodeErrorEnvelope,
   decodeErrorFrame,
   decodeEventFrame,
@@ -45,6 +55,7 @@ import {
   encodeCardAuthor,
   encodeCardCreatedEvent,
   encodeCardEffect,
+  encodeCardEvidence,
   encodeCardResolution,
   encodeCardResolutionResult,
   encodeCardRevision,
@@ -52,8 +63,12 @@ import {
   encodeCardSnapshot,
   encodeCardStatus,
   encodeCardWithdrawnEvent,
+  encodeCheckFact,
+  encodeCheckSource,
+  encodeCheckStatus,
   encodeCommandRequest,
   encodeCommandResponse,
+  encodeErrorCode,
   encodeErrorEnvelope,
   encodeErrorFrame,
   encodeEventFrame,
@@ -465,6 +480,20 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "card_evidence.json",
+    "card-evidence",
+    decodeCardEvidence,
+    encodeCardEvidence,
+    (root) => {
+      addUnknownField(root);
+      const pictures = objectAt(root, "pictures");
+      addUnknownField(pictures);
+      addUnknownField(firstItemAt(pictures, "before"));
+      addUnknownField(firstItemAt(pictures, "after"));
+      addUnknownField(firstItemAt(root, "checks"));
+    },
+  ),
+  defineFixture(
     "card_snapshot.json",
     "card-snapshot",
     decodeCardSnapshot,
@@ -472,6 +501,23 @@ const FIXTURES: readonly FixtureCase[] = [
     (root) => {
       addUnknownField(root);
       addUnknownField(firstItemAt(root, "actions"));
+    },
+  ),
+  defineFixture(
+    "card_snapshot_with_evidence.json",
+    "card-snapshot",
+    decodeCardSnapshot,
+    encodeCardSnapshot,
+    (root) => {
+      addUnknownField(root);
+      const evidence = objectAt(root, "evidence");
+      addUnknownField(evidence);
+      addUnknownField(evidence, "whatChanged");
+      const pictures = objectAt(evidence, "pictures");
+      addUnknownField(pictures);
+      addUnknownField(firstItemAt(pictures, "before"));
+      addUnknownField(firstItemAt(pictures, "after"));
+      addUnknownField(firstItemAt(evidence, "checks"));
     },
   ),
   defineFixture(
@@ -499,6 +545,23 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "card_with_evidence.json",
+    "card",
+    decodeCard,
+    encodeCard,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(firstItemAt(root, "actions"));
+      const evidence = objectAt(root, "evidence");
+      addUnknownField(evidence);
+      const pictures = objectAt(evidence, "pictures");
+      addUnknownField(pictures);
+      addUnknownField(firstItemAt(pictures, "before"));
+      addUnknownField(firstItemAt(pictures, "after"));
+      addUnknownField(firstItemAt(evidence, "checks"));
+    },
+  ),
+  defineFixture(
     "card_withdrawn_event.json",
     "event",
     decodeCardWithdrawnEvent,
@@ -520,6 +583,24 @@ const FIXTURES: readonly FixtureCase[] = [
       const result = objectAt(root, "result");
       addUnknownField(result);
       addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "check_fact_github.json",
+    "check-fact",
+    decodeCheckFact,
+    encodeCheckFact,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "check_fact_local.json",
+    "check-fact",
+    decodeCheckFact,
+    encodeCheckFact,
+    (root) => {
+      addUnknownField(root);
     },
   ),
   defineFixture(
@@ -722,7 +803,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 53 fixture files and every contract category", () => {
+  test("cover all 58 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -750,6 +831,7 @@ describe("canonical fixtures", () => {
       "card_answered_response.json",
       "card_created_event.json",
       "card_effect.json",
+      "card_evidence.json",
       "card_note.json",
       "card_resolution_effect_failed.json",
       "card_resolution_effect_succeeded.json",
@@ -758,8 +840,12 @@ describe("canonical fixtures", () => {
       "card_revision.json",
       "card_revision_media_scripts.json",
       "card_snapshot.json",
+      "card_snapshot_with_evidence.json",
+      "card_with_evidence.json",
       "card_withdrawn_event.json",
       "card_withdrawn_response.json",
+      "check_fact_github.json",
+      "check_fact_local.json",
       "command.json",
       "command_response.json",
       "error.json",
@@ -801,14 +887,19 @@ describe("canonical fixtures", () => {
       "bridge-theme",
       "card",
       "card",
+      "card",
       "card-action",
       "card-effect",
+      "card-evidence",
       "card-resolution",
       "card-resolution",
       "card-resolution",
       "card-revision",
       "card-revision",
       "card-snapshot",
+      "card-snapshot",
+      "check-fact",
+      "check-fact",
       "command",
       "command",
       "command",
@@ -898,6 +989,44 @@ describe("card contract coverage", () => {
     expect(() => decodeCardStatus(JSON.stringify("future_status"))).toThrow();
   });
 
+  test("CheckStatus wire values round-trip", () => {
+    const cases: readonly [CheckStatus, string][] = [
+      [CheckStatus.Running, "running"],
+      [CheckStatus.Passed, "passed"],
+      [CheckStatus.Failed, "failed"],
+      [CheckStatus.Skipped, "skipped"],
+      [CheckStatus.Unknown, "unknown"],
+    ];
+    for (const [value, wire] of cases) {
+      expect(decodeCheckStatus(JSON.stringify(wire))).toBe(value);
+      expect(encodeCheckStatus(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeCheckStatus(JSON.stringify("future_status"))).toThrow();
+    expect(() => decodeCheckStatus(JSON.stringify("Passed"))).toThrow();
+    expect(() => decodeCheckStatus(JSON.stringify(""))).toThrow();
+    expect(() => decodeCheckStatus(1)).toThrow();
+    expect(() => decodeCheckStatus(null)).toThrow();
+    expect(() =>
+      decodeCardCheck({ name: "ci", status: "flaky" }),
+    ).toThrow();
+  });
+
+  test("CheckSource wire values round-trip", () => {
+    const cases: readonly [CheckSource, string][] = [
+      [CheckSource.Local, "local"],
+      [CheckSource.Github, "github"],
+    ];
+    for (const [value, wire] of cases) {
+      expect(decodeCheckSource(JSON.stringify(wire))).toBe(value);
+      expect(encodeCheckSource(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeCheckSource(JSON.stringify("future_source"))).toThrow();
+    expect(() => decodeCheckSource(JSON.stringify("GitHub"))).toThrow();
+    expect(() => decodeCheckSource(JSON.stringify(""))).toThrow();
+    expect(() => decodeCheckSource(1)).toThrow();
+    expect(() => decodeCheckSource(null)).toThrow();
+  });
+
   test("CardEffect encodes and decodes all four wire tags", () => {
     const tags = [
       "open_provider_settings",
@@ -956,6 +1085,175 @@ describe("card contract coverage", () => {
     expect(mediaRevision.body).toContain("data:image/webp;base64,");
     expect(mediaRevision.body).toContain("<script>");
     expect(created.type).toBe("card_created");
+  });
+
+  test("evidence is omitted from cards and snapshots that lack it", async () => {
+    const card = decodeCard(await readFixture("card.json"));
+    const note = decodeCard(await readFixture("card_note.json"));
+    const snapshot = decodeCardSnapshot(await readFixture("card_snapshot.json"));
+
+    expect(card).not.toHaveProperty("evidence");
+    expect(note).not.toHaveProperty("evidence");
+    expect(snapshot).not.toHaveProperty("evidence");
+    expect(encodeCard(card)).not.toContain('"evidence"');
+    expect(encodeCard(note)).not.toContain('"evidence"');
+    expect(encodeCardSnapshot(snapshot)).not.toContain('"evidence"');
+  });
+
+  test("card evidence fixtures decode typed fields and snapshot omits narrative", async () => {
+    const evidenceRaw = await readFixture("card_evidence.json");
+    const evidence = decodeCardEvidence(evidenceRaw);
+
+    expect(evidence.whatChanged).toBe(
+      "Added typed Card evidence and check projection",
+    );
+    expect(evidence.verified).toBe("Rust contract and core tests pass");
+    expect(evidence.risk).toBe(
+      "Low; additive fields with absent-by-default encoding",
+    );
+    expect(evidence.notDone).toBe("Desktop and iOS host chrome rendering");
+    expect(evidence.pictures.before).toEqual([
+      {
+        artifactId: "0190d8f0-0000-7000-8000-000000000201",
+        caption: "Before",
+        alt: "Card without evidence",
+      },
+    ]);
+    expect(evidence.pictures.before[0]).not.toHaveProperty("isNew");
+    expect(evidence.pictures.after).toEqual([
+      {
+        artifactId: "0190d8f0-0000-7000-8000-000000000202",
+        caption: "After",
+        alt: "Card showing evidence rows",
+        isNew: true,
+      },
+    ]);
+    expect(evidence.checks).toEqual([
+      {
+        name: "cargo test -p tessik-core",
+        status: CheckStatus.Passed,
+        summary: "All core tests passed",
+        logArtifactId: "0190d8f0-0000-7000-8000-000000000203",
+      },
+      {
+        name: "swift test",
+        status: CheckStatus.Skipped,
+        summary: "Updated in a later unit",
+      },
+    ]);
+    expect(evidence.checks[1]).not.toHaveProperty("logArtifactId");
+    expect(encodeCardEvidence(evidence)).toBe(evidenceRaw);
+
+    const card = decodeCard(await readFixture("card_with_evidence.json"));
+    expect(card.id).toBe("0190d8f0-0000-7000-8000-000000000101");
+    expect(card.evidence).toEqual(evidence);
+
+    const snapshotRaw = JSON.parse(
+      await readFixture("card_snapshot_with_evidence.json"),
+    ) as { evidence: unknown };
+    const snapshot = decodeCardSnapshot(
+      await readFixture("card_snapshot_with_evidence.json"),
+    );
+    expect(snapshot.evidence).toEqual({
+      pictures: evidence.pictures,
+      checks: evidence.checks,
+    });
+    expect(decodeCardEvidenceSnapshot(snapshotRaw.evidence)).toEqual({
+      pictures: evidence.pictures,
+      checks: evidence.checks,
+    });
+
+    for (const narrative of [
+      "whatChanged",
+      "verified",
+      "risk",
+      "notDone",
+    ]) {
+      expect(snapshot.evidence).not.toHaveProperty(narrative);
+    }
+    const encodedSnapshot = JSON.parse(encodeCardSnapshot(snapshot)) as {
+      evidence: Record<string, unknown>;
+    };
+    expect(Object.keys(encodedSnapshot.evidence).sort()).toEqual([
+      "checks",
+      "pictures",
+    ]);
+  });
+
+  test("check fact fixtures decode typed fields and explicit nulls", async () => {
+    const localRaw = await readFixture("check_fact_local.json");
+    const local = decodeCheckFact(localRaw);
+    expect(local).toEqual({
+      id: "0190d8f0-0000-7000-8000-000000000301",
+      repoId: "0190d8f0-0000-7000-8000-000000000310",
+      taskId: null,
+      droneId: null,
+      commitSha: "0123456789abcdef0123456789abcdef01234567",
+      source: CheckSource.Local,
+      name: "cargo test -p tessik-core",
+      status: CheckStatus.Passed,
+      summary: "All core tests passed",
+      logArtifactId: "0190d8f0-0000-7000-8000-000000000203",
+      observedAt: "2026-12-20T10:15:30.000Z",
+    });
+    expect(local).not.toHaveProperty("externalId");
+    expect(local).not.toHaveProperty("changeRef");
+    expect(localRaw).toContain('"taskId":null');
+    expect(localRaw).toContain('"droneId":null');
+    expect(localRaw).not.toContain("externalId");
+    expect(localRaw).not.toContain("changeRef");
+    expect(encodeCheckFact(local)).toBe(localRaw);
+
+    const github = decodeCheckFact(await readFixture("check_fact_github.json"));
+    expect(github).toEqual({
+      id: "0190d8f0-0000-7000-8000-000000000302",
+      repoId: "0190d8f0-0000-7000-8000-000000000310",
+      taskId: "0190d8f0-0000-7000-8000-000000000004",
+      droneId: "0190d8f0-0000-7000-8000-000000000005",
+      commitSha: "fedcba9876543210fedcba9876543210fedcba98",
+      source: CheckSource.Github,
+      name: "CI / build",
+      status: CheckStatus.Failed,
+      summary: "1 failing job",
+      externalId: "check-run:98765",
+      logArtifactId: "0190d8f0-0000-7000-8000-000000000203",
+      changeRef: "owner/repo#42",
+      observedAt: "2026-12-20T11:00:00.000Z",
+    });
+
+    const localRawObject = JSON.parse(localRaw) as Record<string, unknown>;
+    expect(() =>
+      decodeCheckFact({ ...localRawObject, status: "flaky" }),
+    ).toThrow();
+    expect(() =>
+      decodeCheckFact({ ...localRawObject, source: "gitlab" }),
+    ).toThrow();
+    const missingSummary = { ...localRawObject };
+    delete missingSummary.summary;
+    expect(() => decodeCheckFact(missingSummary)).toThrow();
+  });
+});
+
+describe("error contract coverage", () => {
+  test("ErrorCode wire values round-trip", () => {
+    const cases: readonly [ErrorCode, string][] = [
+      [ErrorCode.InvalidCommand, "invalid_command"],
+      [ErrorCode.Unauthorized, "unauthorized"],
+      [ErrorCode.Forbidden, "forbidden"],
+      [ErrorCode.NotFound, "not_found"],
+      [ErrorCode.Conflict, "conflict"],
+      [ErrorCode.ProtocolIncompatible, "protocol_incompatible"],
+      [ErrorCode.RateLimited, "rate_limited"],
+      [ErrorCode.UnsupportedTopic, "unsupported_topic"],
+      [ErrorCode.SubscriptionLimit, "subscription_limit"],
+      [ErrorCode.RangeNotSatisfiable, "range_not_satisfiable"],
+      [ErrorCode.Internal, "internal"],
+    ];
+    for (const [value, wire] of cases) {
+      expect(decodeErrorCode(JSON.stringify(wire))).toBe(value);
+      expect(encodeErrorCode(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeErrorCode(JSON.stringify("future_error_code"))).toThrow();
   });
 });
 

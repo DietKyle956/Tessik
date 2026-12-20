@@ -24,22 +24,24 @@ use tessik_contract::{
     CARD_MESSAGE_BODY_MAX_BYTES, CARD_MOUNTED_FRAMES_MAX, CARD_PENDING_READS_MAX,
     CARD_PICTURES_MAX, CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS, Card, CardAction,
     CardActionAuthoring, CardAnswer, CardAnswered, CardAnsweredEvent, CardAnsweredPayload,
-    CardAnsweredWakePayload, CardAuthor, CardAuthoring, CardCreatedEvent, CardEffect,
-    CardEffectFailure, CardEffectSucceeded, CardResolution, CardResolutionResult, CardRevisedEvent,
-    CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn, CardWithdrawnEvent,
-    CardWithdrawnPayload, ClientFrame, ClientFrameKind, Command, CommandRequest, CommandResponse,
-    CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_REVISED,
-    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame,
-    Event, EventActor, EventFrame, EventPayload, EventRefs, EventsResponse, FRAME_CSP_BASE_URI,
-    FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC, FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC,
-    FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN, FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES,
-    FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX, HelloFrame, HubNameSet, HubNameSetEvent, MetaResponse,
-    PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence, ServerFrame, ServerFrameKind,
-    Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame,
-    UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
-    WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
-    WithdrawCard, bridge_direction, parse_bridge_envelope_strict, parse_protocol_major,
-    protocol_major_matches, validate_bridge_envelope,
+    CardAnsweredWakePayload, CardAuthor, CardAuthoring, CardCheck, CardCreatedEvent, CardEffect,
+    CardEffectFailure, CardEffectSucceeded, CardEvidence, CardEvidenceAuthoring,
+    CardEvidenceSnapshot, CardPicture, CardPictures, CardResolution, CardResolutionResult,
+    CardRevisedEvent, CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn,
+    CardWithdrawnEvent, CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus, ClientFrame,
+    ClientFrameKind, Command, CommandRequest, CommandResponse, CommandResult, EVENT_CARD_ANSWERED,
+    EVENT_CARD_CREATED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, ErrorBody,
+    ErrorCode, ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs,
+    EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC,
+    FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN,
+    FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX,
+    HelloFrame, HubNameSet, HubNameSetEvent, MetaResponse, PROTOCOL_VERSION, ResyncReason,
+    ResyncRequiredFrame, Sequence, ServerFrame, ServerFrameKind, Settings, Snapshot, StreamFrame,
+    StreamTopic, StreamTopicKind, SubscribeStreamFrame, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
+    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
+    WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
+    parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
+    validate_bridge_envelope,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -206,6 +208,7 @@ fn every_error_code_maps_between_variant_and_wire_string() {
         (ErrorCode::RateLimited, "rate_limited"),
         (ErrorCode::UnsupportedTopic, "unsupported_topic"),
         (ErrorCode::SubscriptionLimit, "subscription_limit"),
+        (ErrorCode::RangeNotSatisfiable, "range_not_satisfiable"),
         (ErrorCode::Internal, "internal"),
     ];
 
@@ -667,6 +670,7 @@ fn card_fixture_round_trips_and_matches_literals() {
         card.current_revision_id,
         "0190d8f0-0000-7000-8000-000000000102"
     );
+    assert_eq!(card.evidence, None);
     assert_eq!(card.read_at, None);
     assert_eq!(card.answered_at, None);
     assert_eq!(card.withdrawn_at, None);
@@ -712,6 +716,7 @@ fn card_note_fixture_round_trips_and_matches_literals() {
     assert_eq!(card.withdrawn_at, None);
     assert_eq!(card.drone_id, None);
     assert_eq!(card.session_id, None);
+    assert_eq!(card.evidence, None);
     assert!(card.actions.is_empty());
     // Empty actions make this fixture a note.
 }
@@ -796,6 +801,7 @@ fn card_snapshot_fixture_round_trips_and_matches_literals() {
     assert_eq!(snapshot.actions.len(), 1);
     assert_eq!(snapshot.actions[0].id, "action_acknowledge");
     assert_eq!(snapshot.actions[0].default, Some(true));
+    assert_eq!(snapshot.evidence, None);
     assert_eq!(snapshot.read_at, None);
     assert_eq!(snapshot.answered_at, None);
     assert_eq!(snapshot.withdrawn_at, None);
@@ -806,7 +812,270 @@ fn card_snapshot_fixture_round_trips_and_matches_literals() {
     let object = value.as_object().expect("snapshot encodes as object");
     assert!(!object.contains_key("kind"));
     assert!(!object.contains_key("body"));
-    assert!(!object.contains_key("evidence"));
+    assert!(
+        !object.contains_key("evidence"),
+        "absent snapshot evidence is omitted"
+    );
+}
+
+#[test]
+fn card_evidence_fixture_round_trips_and_matches_literals() {
+    let evidence: CardEvidence = assert_canonical_round_trip("card_evidence.json");
+    assert_eq!(
+        evidence.what_changed,
+        "Added typed Card evidence and check projection"
+    );
+    assert_eq!(evidence.verified, "Rust contract and core tests pass");
+    assert_eq!(
+        evidence.risk,
+        "Low; additive fields with absent-by-default encoding"
+    );
+    assert_eq!(evidence.not_done, "Desktop and iOS host chrome rendering");
+    assert_eq!(
+        evidence.pictures,
+        CardPictures {
+            before: vec![CardPicture {
+                artifact_id: "0190d8f0-0000-7000-8000-000000000201".to_string(),
+                caption: "Before".to_string(),
+                alt: "Card without evidence".to_string(),
+                is_new: None,
+            }],
+            after: vec![CardPicture {
+                artifact_id: "0190d8f0-0000-7000-8000-000000000202".to_string(),
+                caption: "After".to_string(),
+                alt: "Card showing evidence rows".to_string(),
+                is_new: Some(true),
+            }],
+        }
+    );
+    assert_eq!(
+        evidence.checks,
+        vec![
+            CardCheck {
+                name: "cargo test -p tessik-core".to_string(),
+                status: CheckStatus::Passed,
+                summary: Some("All core tests passed".to_string()),
+                log_artifact_id: Some("0190d8f0-0000-7000-8000-000000000203".to_string()),
+            },
+            CardCheck {
+                name: "swift test".to_string(),
+                status: CheckStatus::Skipped,
+                summary: Some("Updated in a later unit".to_string()),
+                log_artifact_id: None,
+            },
+        ]
+    );
+
+    let snapshot = evidence.snapshot();
+    assert_eq!(snapshot.pictures, evidence.pictures);
+    assert_eq!(snapshot.checks, evidence.checks);
+}
+
+#[test]
+fn card_with_evidence_fixture_round_trips_and_matches_literals() {
+    let card: Card = assert_canonical_round_trip("card_with_evidence.json");
+    let evidence: CardEvidence = decode_fixture("card_evidence.json");
+    assert_eq!(card.id, "0190d8f0-0000-7000-8000-000000000101");
+    assert_eq!(card.evidence, Some(evidence));
+    assert_eq!(card.actions.len(), 2);
+}
+
+#[test]
+fn card_snapshot_with_evidence_fixture_round_trips_and_matches_literals() {
+    let snapshot: CardSnapshot = assert_canonical_round_trip("card_snapshot_with_evidence.json");
+    let full: CardEvidence = decode_fixture("card_evidence.json");
+    let evidence: CardEvidenceSnapshot = snapshot.evidence.clone().expect("snapshot evidence");
+    assert_eq!(evidence.pictures, full.pictures);
+    assert_eq!(evidence.checks, full.checks);
+    assert_eq!(evidence, full.snapshot());
+
+    let value = serde_json::to_value(&snapshot).expect("snapshot must encode");
+    let encoded_evidence = value["evidence"]
+        .as_object()
+        .expect("snapshot evidence encodes as object");
+    assert!(encoded_evidence.contains_key("pictures"));
+    assert!(encoded_evidence.contains_key("checks"));
+    for narrative in ["whatChanged", "verified", "risk", "notDone"] {
+        assert!(
+            !encoded_evidence.contains_key(narrative),
+            "snapshot evidence must omit {narrative}"
+        );
+    }
+}
+
+#[test]
+fn check_fact_local_fixture_round_trips_and_matches_literals() {
+    let fact: CheckFact = assert_canonical_round_trip("check_fact_local.json");
+    assert_eq!(fact.id, "0190d8f0-0000-7000-8000-000000000301");
+    assert_eq!(fact.repo_id, "0190d8f0-0000-7000-8000-000000000310");
+    assert_eq!(fact.task_id, None);
+    assert_eq!(fact.drone_id, None);
+    assert_eq!(fact.commit_sha, "0123456789abcdef0123456789abcdef01234567");
+    assert_eq!(fact.source, CheckSource::Local);
+    assert_eq!(fact.name, "cargo test -p tessik-core");
+    assert_eq!(fact.status, CheckStatus::Passed);
+    assert_eq!(fact.summary, "All core tests passed");
+    assert_eq!(fact.external_id, None);
+    assert_eq!(
+        fact.log_artifact_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000203")
+    );
+    assert_eq!(fact.change_ref, None);
+    assert_eq!(fact.observed_at, "2026-12-20T10:15:30.000Z");
+
+    let raw = fixture_trimmed("check_fact_local.json");
+    assert!(raw.contains(r#""taskId":null"#));
+    assert!(raw.contains(r#""droneId":null"#));
+    assert!(!raw.contains("externalId"));
+    assert!(!raw.contains("changeRef"));
+}
+
+#[test]
+fn check_fact_github_fixture_round_trips_and_matches_literals() {
+    let fact: CheckFact = assert_canonical_round_trip("check_fact_github.json");
+    assert_eq!(fact.id, "0190d8f0-0000-7000-8000-000000000302");
+    assert_eq!(
+        fact.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(
+        fact.drone_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000005")
+    );
+    assert_eq!(fact.source, CheckSource::Github);
+    assert_eq!(fact.status, CheckStatus::Failed);
+    assert_eq!(fact.external_id.as_deref(), Some("check-run:98765"));
+    assert_eq!(
+        fact.log_artifact_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000203")
+    );
+    assert_eq!(fact.change_ref.as_deref(), Some("owner/repo#42"));
+    assert_eq!(fact.observed_at, "2026-12-20T11:00:00.000Z");
+}
+
+#[test]
+fn check_status_and_source_wire_values_match_documented_values() {
+    let statuses = [
+        (CheckStatus::Passed, "passed"),
+        (CheckStatus::Failed, "failed"),
+        (CheckStatus::Skipped, "skipped"),
+        (CheckStatus::Running, "running"),
+        (CheckStatus::Unknown, "unknown"),
+    ];
+    for (status, wire) in statuses {
+        let value = serde_json::to_value(status).expect("status must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: CheckStatus = serde_json::from_value(value).expect("status must deserialize");
+        assert_eq!(decoded, status);
+    }
+    for invalid in [r#""future""#, r#""Passed""#, r#""""#, "1", "null"] {
+        assert!(
+            serde_json::from_str::<CheckStatus>(invalid).is_err(),
+            "invalid check status must fail: {invalid}"
+        );
+    }
+
+    let sources = [
+        (CheckSource::Local, "local"),
+        (CheckSource::Github, "github"),
+    ];
+    for (source, wire) in sources {
+        let value = serde_json::to_value(source).expect("source must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: CheckSource = serde_json::from_value(value).expect("source must deserialize");
+        assert_eq!(decoded, source);
+    }
+    for invalid in [r#""future""#, r#""GitHub""#, r#""""#, "1", "null"] {
+        assert!(
+            serde_json::from_str::<CheckSource>(invalid).is_err(),
+            "invalid check source must fail: {invalid}"
+        );
+    }
+
+    let mut fact_value = fixture_value("check_fact_local.json");
+    fact_value["status"] = serde_json::json!("flaky");
+    assert!(
+        serde_json::from_value::<CheckFact>(fact_value).is_err(),
+        "CheckFact must refuse an unknown check status"
+    );
+    let mut fact_value = fixture_value("check_fact_local.json");
+    fact_value["source"] = serde_json::json!("gitlab");
+    assert!(
+        serde_json::from_value::<CheckFact>(fact_value).is_err(),
+        "CheckFact must refuse an unknown check source"
+    );
+    let mut fact_value = fixture_value("check_fact_local.json");
+    fact_value
+        .as_object_mut()
+        .expect("object")
+        .remove("summary");
+    assert!(
+        serde_json::from_value::<CheckFact>(fact_value).is_err(),
+        "CheckFact summary is required"
+    );
+}
+
+#[test]
+fn card_evidence_wire_types_tolerate_unknown_fields_on_decode() {
+    let mut card_value = fixture_value("card_with_evidence.json");
+    card_value["evidence"]["futureEvidenceField"] = serde_json::json!(1);
+    card_value["evidence"]["pictures"]["after"][0]["futurePictureField"] = serde_json::json!(2);
+    card_value["evidence"]["checks"][0]["futureCheckField"] = serde_json::json!(3);
+    let card: Card = serde_json::from_value(card_value).expect("unknown evidence fields ignored");
+    assert_eq!(card, decode_fixture::<Card>("card_with_evidence.json"));
+
+    let mut snapshot_value = fixture_value("card_snapshot_with_evidence.json");
+    snapshot_value["evidence"]["whatChanged"] = serde_json::json!("ignored narrative");
+    snapshot_value["evidence"]["futureEvidenceField"] = serde_json::json!(true);
+    snapshot_value["evidence"]["pictures"]["before"][0]["futurePictureField"] =
+        serde_json::json!(1);
+    snapshot_value["evidence"]["checks"][0]["futureCheckField"] = serde_json::json!(1);
+    let snapshot: CardSnapshot =
+        serde_json::from_value(snapshot_value).expect("unknown snapshot evidence fields ignored");
+    assert_eq!(
+        snapshot,
+        decode_fixture::<CardSnapshot>("card_snapshot_with_evidence.json")
+    );
+
+    let mut fact_value = fixture_value("check_fact_local.json");
+    fact_value["futureCheckFactField"] = serde_json::json!("ignored");
+    let fact: CheckFact =
+        serde_json::from_value(fact_value).expect("unknown check fact fields ignored");
+    assert_eq!(fact, decode_fixture::<CheckFact>("check_fact_local.json"));
+
+    let mut evidence_value = fixture_value("card_evidence.json");
+    evidence_value["futureEvidenceField"] = serde_json::json!({"nested": true});
+    let evidence: CardEvidence =
+        serde_json::from_value(evidence_value).expect("unknown evidence fields ignored");
+    assert_eq!(
+        evidence,
+        decode_fixture::<CardEvidence>("card_evidence.json")
+    );
+}
+
+#[test]
+fn events_and_revisions_carry_no_evidence() {
+    for name in [
+        "card_created_event.json",
+        "card_revised_event.json",
+        "card_answered_event.json",
+        "card_withdrawn_event.json",
+    ] {
+        let value = fixture_value(name);
+        let payload = value["payload"].as_object().expect("event payload object");
+        assert!(!payload.contains_key("evidence"), "{name}");
+        assert!(!payload.contains_key("body"), "{name}");
+        assert!(
+            !serde_json::to_string(&value)
+                .expect("event encodes")
+                .contains("evidence"),
+            "{name}"
+        );
+    }
+
+    let revision: CardRevision = decode_fixture("card_revision.json");
+    let value = serde_json::to_value(&revision).expect("revision encodes");
+    assert!(value.get("evidence").is_none());
 }
 
 #[test]
@@ -857,7 +1126,6 @@ fn card_wire_types_tolerate_unknown_fields_on_decode() {
     let mut mutated = card_value.clone();
     mutated["kind"] = serde_json::json!("decision");
     mutated["body"] = serde_json::json!("ignored");
-    mutated["evidence"] = serde_json::json!({"ignored": true});
     mutated["futureCardField"] = serde_json::json!({"nested": true});
     mutated["actions"][0]["futureActionField"] = serde_json::json!(true);
     mutated["actions"][0]["effect"]["futureEffectField"] = serde_json::json!("ignored");
@@ -920,7 +1188,7 @@ fn card_has_no_kind_field_and_actions_derive_decision_or_note() {
     assert_eq!(decoded, decode_fixture::<Card>("card.json"));
 
     // Exhaustive destructuring proves Card has exactly these wire fields and
-    // no `kind`, `body`, or `evidence` field.
+    // no `kind` or `body` field.
     let Card {
         id: _,
         project_id: _,
@@ -932,6 +1200,7 @@ fn card_has_no_kind_field_and_actions_derive_decision_or_note() {
         status: _,
         current_revision_id: _,
         actions: _,
+        evidence: _,
         read_at: _,
         answered_at: _,
         withdrawn_at: _,
@@ -1179,6 +1448,47 @@ fn card_authoring_accepts_adr_0007_shape_and_refuses_unknown_fields() {
 }
 
 #[test]
+fn card_evidence_authoring_accepts_strict_shape_and_refuses_unknown_fields() {
+    let valid = r#"{"title":"With evidence","body":"<p>Body</p>","actions":[],"evidence":{"whatChanged":"Changed","verified":"Verified","risk":"Low","notDone":"Nothing","pictures":{"before":[{"artifactId":"0190d8f0-0000-7000-8000-000000000201","caption":"Before","alt":"Before alt"}],"after":[{"artifactId":"0190d8f0-0000-7000-8000-000000000202","caption":"After","alt":"After alt","isNew":true}]},"checks":[{"name":"cargo test","status":"passed","summary":"ok","logArtifactId":"0190d8f0-0000-7000-8000-000000000203"}]}}"#;
+    let authoring: CardAuthoring =
+        serde_json::from_str(valid).expect("strict evidence authoring must parse");
+    let evidence: &CardEvidenceAuthoring = authoring.evidence.as_ref().expect("evidence present");
+    assert_eq!(evidence.what_changed, "Changed");
+    assert_eq!(evidence.verified, "Verified");
+    assert_eq!(evidence.risk, "Low");
+    assert_eq!(evidence.not_done, "Nothing");
+    assert_eq!(evidence.pictures.before.len(), 1);
+    assert_eq!(evidence.pictures.after.len(), 1);
+    assert_eq!(evidence.pictures.after[0].is_new, Some(true));
+    assert_eq!(evidence.checks.len(), 1);
+    assert_eq!(evidence.checks[0].name, "cargo test");
+    assert_eq!(evidence.checks[0].status, CheckStatus::Passed);
+
+    let minimal: CardAuthoring = serde_json::from_str(
+        r#"{"title":"Note","body":"Text","evidence":{"whatChanged":"C","verified":"V","risk":"R","notDone":"N"}}"#,
+    )
+    .expect("pictures and checks default to empty");
+    let evidence = minimal.evidence.expect("evidence present");
+    assert!(evidence.pictures.before.is_empty());
+    assert!(evidence.pictures.after.is_empty());
+    assert!(evidence.checks.is_empty());
+
+    for invalid in [
+        r#"{"title":"T","body":"B","evidence":{"whatChanged":"C","verified":"V","risk":"R","notDone":"N","futureEvidenceField":1}}"#,
+        r#"{"title":"T","body":"B","evidence":{"whatChanged":"C","verified":"V","risk":"R","notDone":"N","pictures":{"after":[{"artifactId":"0190d8f0-0000-7000-8000-000000000202","caption":"C","alt":"A","futurePictureField":true}]}}}"#,
+        r#"{"title":"T","body":"B","evidence":{"whatChanged":"C","verified":"V","risk":"R","notDone":"N","checks":[{"name":"ci","status":"passed","futureCheckField":true}]}}"#,
+        r#"{"title":"T","body":"B","evidence":{"whatChanged":"C","verified":"V","risk":"R"}}"#,
+        r#"{"title":"T","body":"B","evidence":{"whatChanged":"C","verified":"V","risk":"R","notDone":"N","pictures":{"after":[{"artifactId":"0190d8f0-0000-7000-8000-000000000202","caption":"C"}]}}}"#,
+        r#"{"title":"T","body":"B","evidence":{"whatChanged":"C","verified":"V","risk":"R","notDone":"N","pictures":{"after":[{"artifactId":"0190d8f0-0000-7000-8000-000000000202","alt":"A"}]}}}"#,
+        r#"{"title":"T","body":"B","evidence":{"whatChanged":"C","verified":"V","risk":"R","notDone":"N","checks":[{"name":"ci","status":"flaky"}]}}"#,
+    ] {
+        let error = serde_json::from_str::<CardAuthoring>(invalid)
+            .expect_err("invalid evidence authoring must be refused");
+        assert!(!error.to_string().is_empty());
+    }
+}
+
+#[test]
 fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
     // Refused at the strict schema parse boundary by `CardAuthoring` /
     // `CardActionAuthoring` (missing required field, unknown field, or
@@ -1189,10 +1499,17 @@ fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
         "card_unknown_effect.json",
         "card_unknown_flag.json",
         "card_caller_author.json",
+        "card_evidence_missing_text.json",
+        "card_evidence_picture_missing_alt.json",
+        "card_evidence_picture_missing_caption.json",
+        "card_evidence_unknown_check_status.json",
+        "card_evidence_unknown_field.json",
+        "card_evidence_picture_unknown_field.json",
+        "card_evidence_check_unknown_field.json",
     ];
     // Parse cleanly as `CardAuthoring` and are refused by `tessik-core`
     // semantic validation (bounds, action ids, defaults, effect author gate,
-    // drone scope).
+    // drone scope, evidence bounds, checks author gate).
     let core_refused = [
         "card_oversized_title.json",
         "card_oversized_body.json",
@@ -1213,6 +1530,12 @@ fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
         "card_external_media.json",
         "card_external_script.json",
         "card_too_many_scripts.json",
+        "card_evidence_empty_text.json",
+        "card_evidence_oversized_text.json",
+        "card_evidence_is_new_on_before.json",
+        "card_evidence_too_many_pictures.json",
+        "card_evidence_too_many_checks.json",
+        "card_evidence_agent_checks.json",
     ];
 
     for name in schema_refused {
@@ -1317,6 +1640,33 @@ fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
             }
             "card_too_many_scripts.json" => {
                 assert!(authoring.body.matches("<script").count() > CARD_BODY_SCRIPTS_MAX);
+            }
+            "card_evidence_empty_text.json" => {
+                let evidence = authoring.evidence.as_ref().expect("evidence present");
+                assert!(evidence.what_changed.trim().is_empty());
+            }
+            "card_evidence_oversized_text.json" => {
+                let evidence = authoring.evidence.as_ref().expect("evidence present");
+                assert!(evidence.verified.len() > CARD_EVIDENCE_TEXT_MAX_BYTES);
+            }
+            "card_evidence_is_new_on_before.json" => {
+                let evidence = authoring.evidence.as_ref().expect("evidence present");
+                assert!(evidence.pictures.before.iter().any(|p| p.is_new.is_some()));
+            }
+            "card_evidence_too_many_pictures.json" => {
+                let evidence = authoring.evidence.as_ref().expect("evidence present");
+                assert!(
+                    evidence.pictures.before.len() + evidence.pictures.after.len()
+                        > CARD_PICTURES_MAX
+                );
+            }
+            "card_evidence_too_many_checks.json" => {
+                let evidence = authoring.evidence.as_ref().expect("evidence present");
+                assert!(evidence.checks.len() > CARD_CHECKS_MAX);
+            }
+            "card_evidence_agent_checks.json" => {
+                let evidence = authoring.evidence.as_ref().expect("evidence present");
+                assert!(!evidence.checks.is_empty());
             }
             other => panic!("unclassified core-refused fixture: {other}"),
         }

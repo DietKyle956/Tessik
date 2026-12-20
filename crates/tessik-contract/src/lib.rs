@@ -131,6 +131,7 @@ pub enum ErrorCode {
     RateLimited,
     UnsupportedTopic,
     SubscriptionLimit,
+    RangeNotSatisfiable,
     Internal,
 }
 

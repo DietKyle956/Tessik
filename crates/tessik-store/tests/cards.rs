@@ -1,8 +1,10 @@
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
 use tessik_contract::{
-    ActorKind, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring, CardCreatedPayload,
-    CardEffect, CardStatus, EVENT_CARD_CREATED, EventActor, EventPayload, EventRefs,
+    ActorKind, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring, CardCheck,
+    CardCheckAuthoring, CardCreatedPayload, CardEffect, CardEvidence, CardEvidenceAuthoring,
+    CardPicture, CardPictureAuthoring, CardPictures, CardPicturesAuthoring, CardStatus,
+    CheckStatus, EVENT_CARD_CREATED, EventActor, EventPayload, EventRefs,
 };
 use tessik_core::{CardAuthorScope, CardIds, CardValidationError};
 use tessik_store::{
@@ -34,6 +36,7 @@ fn note_authoring(title: &str, body: &str) -> CardAuthoring {
         title: title.to_string(),
         body: body.to_string(),
         actions: Vec::new(),
+        evidence: None,
     }
 }
 
@@ -81,6 +84,65 @@ fn host_decision_authoring(title: &str, body: &str) -> CardAuthoring {
                 None,
             ),
         ],
+        evidence: None,
+    }
+}
+
+fn evidence_authoring(what_changed: &str) -> CardEvidenceAuthoring {
+    CardEvidenceAuthoring {
+        what_changed: what_changed.to_string(),
+        verified: "cargo test -p tessik-store".to_string(),
+        risk: "Low risk: store-only change".to_string(),
+        not_done: "No deployment".to_string(),
+        pictures: CardPicturesAuthoring {
+            before: vec![CardPictureAuthoring {
+                artifact_id: entity(701),
+                caption: "Before".to_string(),
+                alt: "Before screenshot".to_string(),
+                is_new: None,
+            }],
+            after: vec![CardPictureAuthoring {
+                artifact_id: entity(702),
+                caption: "After".to_string(),
+                alt: "After screenshot".to_string(),
+                is_new: Some(true),
+            }],
+        },
+        checks: vec![CardCheckAuthoring {
+            name: "cargo test -p tessik-store".to_string(),
+            status: CheckStatus::Passed,
+            summary: Some("all store tests passed".to_string()),
+            log_artifact_id: Some(entity(703)),
+        }],
+    }
+}
+
+fn expected_evidence(what_changed: &str) -> CardEvidence {
+    CardEvidence {
+        what_changed: what_changed.to_string(),
+        verified: "cargo test -p tessik-store".to_string(),
+        risk: "Low risk: store-only change".to_string(),
+        not_done: "No deployment".to_string(),
+        pictures: CardPictures {
+            before: vec![CardPicture {
+                artifact_id: entity(701),
+                caption: "Before".to_string(),
+                alt: "Before screenshot".to_string(),
+                is_new: None,
+            }],
+            after: vec![CardPicture {
+                artifact_id: entity(702),
+                caption: "After".to_string(),
+                alt: "After screenshot".to_string(),
+                is_new: Some(true),
+            }],
+        },
+        checks: vec![CardCheck {
+            name: "cargo test -p tessik-store".to_string(),
+            status: CheckStatus::Passed,
+            summary: Some("all store tests passed".to_string()),
+            log_artifact_id: Some(entity(703)),
+        }],
     }
 }
 
@@ -108,6 +170,7 @@ fn drone_decision_authoring(
                 None,
             ),
         ],
+        evidence: None,
     }
 }
 
@@ -188,6 +251,208 @@ fn insert_revision_raw(
 }
 
 #[test]
+fn emit_card_with_evidence_persists_through_card_by_id_snapshot_and_compact_events() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let mut authoring = host_decision_authoring("Evidence card", "hello");
+    authoring.evidence = Some(evidence_authoring("Store evidence"));
+    let card_ids = ids(130, 131);
+    let outcome = store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &authoring,
+            card_ids.clone(),
+            1_700_000_000_000i64,
+        )
+        .expect("emit evidence card");
+    let expected = expected_evidence("Store evidence");
+
+    assert_eq!(outcome.card.evidence, Some(expected.clone()));
+    assert_eq!(
+        store
+            .card_by_id(&card_ids.card_id)
+            .expect("read card by id"),
+        Some(outcome.card.clone())
+    );
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.cards, vec![outcome.card.clone()]);
+
+    assert_eq!(outcome.committed_events.len(), 1);
+    let event = &outcome.committed_events[0];
+    let keys: Vec<&str> = event.payload.fields.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["cardId", "revisionId", "status", "title"]);
+    let payload_json = serde_json::to_string(&event.payload).expect("serialize payload");
+    assert!(!event.payload.fields.contains_key("evidence"));
+    assert!(!payload_json.contains("Store evidence"));
+    assert!(!payload_json.contains("Low risk"));
+    assert!(!payload_json.contains("No deployment"));
+    assert!(!payload_json.contains(&entity(701)));
+    assert!(!payload_json.contains(&entity(702)));
+    assert!(!payload_json.contains(&entity(703)));
+    assert!(!payload_json.contains("cargo test -p tessik-store"));
+    assert!(!payload_json.contains("hello"));
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open");
+    let stored_json: Option<String> = conn
+        .query_row(
+            "SELECT evidence_json FROM cards WHERE id = ?1",
+            params![card_ids.card_id],
+            |row| row.get(0),
+        )
+        .expect("stored evidence json");
+    assert_eq!(
+        stored_json,
+        Some(serde_json::to_string(&expected).expect("serialize expected evidence"))
+    );
+    drop(conn);
+
+    let reopened = Store::open(&db).expect("reopen store");
+    assert_eq!(
+        reopened
+            .card_by_id(&card_ids.card_id)
+            .expect("reopened card"),
+        Some(outcome.card.clone())
+    );
+    assert_eq!(
+        reopened.snapshot().expect("reopened snapshot").cards,
+        vec![outcome.card]
+    );
+    reopened.close_clean().expect("close reopened");
+}
+
+#[test]
+fn migration_v5_adds_validated_evidence_column_and_refreshes_terminal_freeze_trigger() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open");
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .expect("foreign keys");
+
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("version");
+    assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
+    assert_eq!(version, 5);
+
+    let column_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('cards') WHERE name = 'evidence_json'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("evidence column lookup");
+    assert_eq!(column_count, 1);
+    let column: (String, i64, i64) = conn
+        .query_row(
+            "SELECT type, \"notnull\", pk FROM pragma_table_info('cards') \
+             WHERE name = 'evidence_json'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("evidence column shape");
+    assert_eq!(column, ("TEXT".to_string(), 0, 0));
+
+    assert!(
+        insert_card_raw(
+            &conn,
+            RawCard {
+                id: "evidence-card",
+                revision_id: "rev-evidence",
+                ..Default::default()
+            },
+        )
+        .is_ok()
+    );
+    for invalid in ["not-json", "[]", "\"text\"", "1"] {
+        let result = conn.execute(
+            "UPDATE cards SET evidence_json = ?1 WHERE id = 'evidence-card'",
+            params![invalid],
+        );
+        assert!(
+            result.is_err(),
+            "invalid evidence JSON must be refused: {invalid}"
+        );
+    }
+    assert!(
+        conn.execute(
+            "UPDATE cards SET evidence_json = NULL WHERE id = 'evidence-card'",
+            [],
+        )
+        .is_ok()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE cards SET evidence_json = '{}' WHERE id = 'evidence-card'",
+            [],
+        )
+        .is_ok()
+    );
+
+    let decision_actions = "[{\"id\":\"a\",\"label\":\"A\",\"default\":true}]";
+    for (card_id, revision_id) in [
+        ("answered-evidence", "rev-answered-evidence"),
+        ("withdrawn-evidence", "rev-withdrawn-evidence"),
+    ] {
+        assert!(
+            insert_card_raw(
+                &conn,
+                RawCard {
+                    id: card_id,
+                    revision_id,
+                    actions_json: decision_actions,
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+        assert!(
+            conn.execute(
+                "UPDATE cards SET evidence_json = '{\"whatChanged\":\"before\"}' WHERE id = ?1",
+                params![card_id],
+            )
+            .is_ok()
+        );
+    }
+    assert!(
+        conn.execute(
+            "UPDATE cards SET status = 'answered', answered_at = 110, updated_at = 110 \
+             WHERE id = 'answered-evidence'",
+            [],
+        )
+        .is_ok()
+    );
+    assert!(
+        conn.execute(
+            "UPDATE cards SET status = 'withdrawn', withdrawn_at = 110, updated_at = 110 \
+             WHERE id = 'withdrawn-evidence'",
+            [],
+        )
+        .is_ok()
+    );
+    for card_id in ["answered-evidence", "withdrawn-evidence"] {
+        let error = conn
+            .execute(
+                "UPDATE cards SET evidence_json = '{\"whatChanged\":\"after\"}' WHERE id = ?1",
+                params![card_id],
+            )
+            .expect_err("terminal card evidence mutation must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("answered or withdrawn cards are immutable"),
+            "unexpected freeze error for {card_id}: {error}"
+        );
+    }
+    drop(conn);
+}
+
+#[test]
 fn migration_v2_schema_enforces_cards_constraints_and_revision_immutability() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
@@ -202,7 +467,7 @@ fn migration_v2_schema_enforces_cards_constraints_and_revision_immutability() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user version");
     assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 
     for table in ["cards", "card_revisions"] {
         let count: i64 = conn
@@ -530,6 +795,7 @@ fn emit_card_host_decision_creates_card_revision_and_compact_event() {
             status: CardStatus::Open,
             current_revision_id: card_ids.revision_id.clone(),
             actions: expected_actions,
+            evidence: None,
             read_at_ms: None,
             answered_at_ms: None,
             withdrawn_at_ms: None,
@@ -630,6 +896,17 @@ fn emit_card_host_decision_creates_card_revision_and_compact_event() {
     assert_eq!(snapshot.seq, 1);
     assert_eq!(snapshot.cards, vec![outcome.card.clone()]);
     store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open");
+    let stored_evidence: Option<String> = conn
+        .query_row(
+            "SELECT evidence_json FROM cards WHERE id = ?1",
+            params![card_ids.card_id],
+            |row| row.get(0),
+        )
+        .expect("stored evidence json");
+    assert_eq!(stored_evidence, None);
+    drop(conn);
 
     let reopened = Store::open(&db).expect("reopen store");
     assert_eq!(
@@ -1144,6 +1421,7 @@ fn read_methods_validate_inputs_refuse_closed_and_map_corrupt_rows() {
             status: CardStatus::Open,
             current_revision_id: card_ids.revision_id.clone(),
             actions: Vec::new(),
+            evidence: None,
             read_at_ms: None,
             answered_at_ms: None,
             withdrawn_at_ms: None,
@@ -1155,6 +1433,73 @@ fn read_methods_validate_inputs_refuse_closed_and_map_corrupt_rows() {
         reopened.card_revision(&card_ids.card_id, &card_ids.revision_id),
         Err(StoreError::Corrupt)
     ));
+    reopened.close_clean().expect("close clean");
+}
+
+#[test]
+fn card_reads_map_corrupt_evidence_json_to_corrupt_error() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let card_ids = ids(95, 96);
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &note_authoring("Evidence corruption target", "hello"),
+            card_ids.clone(),
+            2_000,
+        )
+        .expect("emit card");
+    store.close_clean().expect("close clean");
+
+    let admin = Connection::open(&db).expect("admin connection");
+    admin
+        .execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .expect("ignore checks");
+
+    admin
+        .execute(
+            "UPDATE cards SET evidence_json = '{' WHERE id = ?1",
+            params![card_ids.card_id],
+        )
+        .expect("corrupt evidence json");
+    let reopened = Store::open(&db).expect("reopen corrupt evidence json");
+    assert!(matches!(
+        reopened.card_by_id(&card_ids.card_id),
+        Err(StoreError::Corrupt)
+    ));
+    assert!(matches!(reopened.snapshot(), Err(StoreError::Corrupt)));
+    reopened.close_clean().expect("close clean");
+
+    admin
+        .execute(
+            "UPDATE cards SET evidence_json = '{\"whatChanged\":\"missing required fields\"}' \
+             WHERE id = ?1",
+            params![card_ids.card_id],
+        )
+        .expect("malformed evidence shape");
+    let reopened = Store::open(&db).expect("reopen malformed evidence shape");
+    assert!(matches!(
+        reopened.card_by_id(&card_ids.card_id),
+        Err(StoreError::Corrupt)
+    ));
+    assert!(matches!(reopened.snapshot(), Err(StoreError::Corrupt)));
+    reopened.close_clean().expect("close clean");
+
+    admin
+        .execute(
+            "UPDATE cards SET evidence_json = NULL WHERE id = ?1",
+            params![card_ids.card_id],
+        )
+        .expect("restore null evidence");
+    drop(admin);
+    let reopened = Store::open(&db).expect("reopen restored evidence");
+    assert!(
+        reopened
+            .card_by_id(&card_ids.card_id)
+            .expect("card readable")
+            .is_some()
+    );
     reopened.close_clean().expect("close clean");
 }
 

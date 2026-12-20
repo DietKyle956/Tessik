@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
-    ActorKind, EventActor, EventPayload, EventRefs, PROTOCOL_VERSION, WS_CLOSE_FORBIDDEN,
-    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED,
+    ActorKind, CardAuthoring, CardCheckAuthoring, CardEvidenceAuthoring, CardPictureAuthoring,
+    CardPicturesAuthoring, CheckStatus, EventActor, EventPayload, EventRefs, PROTOCOL_VERSION,
+    WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED,
 };
 use tessik_core::{
-    MAX_MISSED_PONGS, MAX_REPLAY_BATCH_BYTES, MAX_REPLAY_BATCH_EVENTS, MAX_STREAM_SUBSCRIPTIONS,
-    MAX_WS_FRAME_BYTES,
+    CardAuthorScope, CardIds, MAX_MISSED_PONGS, MAX_REPLAY_BATCH_BYTES, MAX_REPLAY_BATCH_EVENTS,
+    MAX_STREAM_SUBSCRIPTIONS, MAX_WS_FRAME_BYTES,
 };
 use tessik_store::{NewEvent, Store};
 
@@ -31,6 +32,15 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_INTERVAL_ENV: &str = "TESSIK_TEST_WS_PING_INTERVAL_MS";
 const WS_CLOSE_NORMAL: u16 = 1000;
+const WS_EVIDENCE_CARD_ID: &str = "0190d8f0-0000-7000-8000-000000000901";
+const WS_EVIDENCE_REVISION_ID: &str = "0190d8f0-0000-7000-8000-000000000902";
+const WS_EVIDENCE_BEFORE_ARTIFACT: &str = "0190d8f0-0000-7000-8000-000000000903";
+const WS_EVIDENCE_LOG_ARTIFACT: &str = "0190d8f0-0000-7000-8000-000000000904";
+const WS_EVIDENCE_BODY: &str = "WS-EVIDENCE-BODY <p>evidence</p>";
+const WS_EVIDENCE_WHAT_CHANGED: &str = "WS-EVIDENCE-WHAT-CHANGED: ws replay";
+const WS_EVIDENCE_VERIFIED: &str = "WS-EVIDENCE-VERIFIED: ws tests";
+const WS_EVIDENCE_RISK: &str = "WS-EVIDENCE-RISK: none";
+const WS_EVIDENCE_NOT_DONE: &str = "WS-EVIDENCE-NOT-DONE: nothing";
 const WS_CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
 
 type Header = (String, String);
@@ -126,6 +136,55 @@ impl Sandbox {
         store.close_clean().expect("close seeded store");
         (snapshot.record_id, snapshot.seq)
     }
+}
+
+fn seed_evidence_card(sandbox: &Sandbox) -> (String, u64) {
+    fs::create_dir_all(&sandbox.home).expect("create temp home");
+    let store = Store::open(&sandbox.home.join("hub.db")).expect("open store for seeding");
+    let authoring = CardAuthoring {
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        session_id: None,
+        title: "WS evidence card".to_string(),
+        body: WS_EVIDENCE_BODY.to_string(),
+        actions: Vec::new(),
+        evidence: Some(CardEvidenceAuthoring {
+            what_changed: WS_EVIDENCE_WHAT_CHANGED.to_string(),
+            verified: WS_EVIDENCE_VERIFIED.to_string(),
+            risk: WS_EVIDENCE_RISK.to_string(),
+            not_done: WS_EVIDENCE_NOT_DONE.to_string(),
+            pictures: CardPicturesAuthoring {
+                before: vec![CardPictureAuthoring {
+                    artifact_id: WS_EVIDENCE_BEFORE_ARTIFACT.to_string(),
+                    caption: "Before".to_string(),
+                    alt: "Before alt".to_string(),
+                    is_new: None,
+                }],
+                after: Vec::new(),
+            },
+            checks: vec![CardCheckAuthoring {
+                name: "ws check".to_string(),
+                status: CheckStatus::Passed,
+                summary: Some("summary".to_string()),
+                log_artifact_id: Some(WS_EVIDENCE_LOG_ARTIFACT.to_string()),
+            }],
+        }),
+    };
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &authoring,
+            CardIds {
+                card_id: WS_EVIDENCE_CARD_ID.to_string(),
+                revision_id: WS_EVIDENCE_REVISION_ID.to_string(),
+            },
+            1_797_439_850_617,
+        )
+        .expect("emit evidence card");
+    let snapshot = store.snapshot().expect("snapshot seeded store");
+    store.close_clean().expect("close seeded store");
+    (snapshot.record_id, snapshot.seq)
 }
 
 #[derive(Debug, Clone)]
@@ -1855,6 +1914,58 @@ fn live_broadcast_lag_emits_gap_detected_resync_and_normal_close() {
     fresh
         .send_close(WS_CLOSE_NORMAL, "done")
         .expect("send close");
+
+    drop(guard);
+}
+
+#[test]
+fn card_evidence_never_rides_ws_event_frames() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let (store_record_id, store_seq) = seed_evidence_card(&sandbox);
+    assert_eq!(store_seq, 1);
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+    let home = sandbox.home.as_path();
+    let (record_id, seq) = fetch_snapshot_identity(&info);
+    assert_eq!(record_id, store_record_id);
+    assert_eq!(seq, store_seq);
+
+    let mut ws = open_ws(info.port, &base_ws_headers(&info));
+    ws.send_text(&hello_frame(&record_id, 0, PROTOCOL_VERSION));
+    let (text, welcome) = ws.read_json_frame(WS_TIMEOUT);
+    assert_welcome_frame(&text, &welcome, &record_id, seq, &info.token, home);
+    let (event_text, event_value) = ws.read_json_frame(WS_TIMEOUT);
+    let event = assert_event_frame(&event_text, &event_value, 1, &info.token, home);
+    assert_eq!(event["type"], json!("card_created"));
+    assert_keys(
+        &event["payload"],
+        &["cardId", "revisionId", "status", "title"],
+    );
+    assert_eq!(event["payload"]["cardId"], json!(WS_EVIDENCE_CARD_ID));
+    assert_eq!(
+        event["payload"]["revisionId"],
+        json!(WS_EVIDENCE_REVISION_ID)
+    );
+    for forbidden in [
+        WS_EVIDENCE_WHAT_CHANGED,
+        WS_EVIDENCE_VERIFIED,
+        WS_EVIDENCE_RISK,
+        WS_EVIDENCE_NOT_DONE,
+        WS_EVIDENCE_BODY,
+        WS_EVIDENCE_BEFORE_ARTIFACT,
+        WS_EVIDENCE_LOG_ARTIFACT,
+        "\"evidence\"",
+        "\"whatChanged\"",
+        "\"pictures\"",
+        "\"checks\"",
+    ] {
+        assert!(
+            !event_text.contains(forbidden),
+            "WS event frame leaked evidence content {forbidden:?}: {event_text}"
+        );
+    }
+    ws.expect_no_frame_for(Duration::from_millis(150));
+    ws.send_close(WS_CLOSE_NORMAL, "done").expect("send close");
 
     drop(guard);
 }

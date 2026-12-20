@@ -3,8 +3,9 @@
 //! Cards have one strict shape with no `kind` field: non-empty `actions`
 //! make a decision and an empty action list makes a note (ADR 0006). The
 //! freeform body lives in an immutable [`CardRevision`] and never rides on
-//! the Card, snapshot, or event wire frames. Evidence belongs to a later
-//! subsystem specification (TES-57) and is intentionally absent here.
+//! the Card, snapshot, or event wire frames. Card evidence rides the Card as
+//! typed text, ordered picture references, and check rows (ADR 0006, 0012);
+//! snapshots carry only its structured picture and check metadata.
 
 use serde::{Deserialize, Serialize};
 use typeshare::{U53, typeshare};
@@ -93,6 +94,135 @@ pub enum CardEffect {
     StartNewSession,
 }
 
+/// Status of one evidence check row or check fact.
+///
+/// Unknown statuses are refused on decode (ADR 0006, ADR 0012).
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Running,
+    Passed,
+    Failed,
+    Skipped,
+    Unknown,
+}
+
+/// Origin of a recorded check fact.
+///
+/// Unknown sources are refused on decode (ADR 0012).
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckSource {
+    Local,
+    Github,
+}
+
+/// One ordered evidence picture reference.
+///
+/// Artifacts are referenced by id only, never embedded bytes. `isNew` is
+/// allowed only on an after picture (ADR 0006).
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardPicture {
+    pub artifact_id: EntityId,
+    pub caption: String,
+    pub alt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_new: Option<bool>,
+}
+
+/// Ordered before and after evidence picture lists.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardPictures {
+    pub before: Vec<CardPicture>,
+    pub after: Vec<CardPicture>,
+}
+
+/// One bounded check row carried by Card evidence.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardCheck {
+    pub name: String,
+    pub status: CheckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_artifact_id: Option<EntityId>,
+}
+
+/// Typed evidence bundle carried by a Card (ADR 0006).
+///
+/// The four narrative text fields are required when evidence is present;
+/// pictures and checks reference artifacts by id only.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardEvidence {
+    pub what_changed: String,
+    pub verified: String,
+    pub risk: String,
+    pub not_done: String,
+    pub pictures: CardPictures,
+    pub checks: Vec<CardCheck>,
+}
+
+impl CardEvidence {
+    /// Structured evidence projection for snapshots.
+    ///
+    /// Omits the four narrative text fields so Card prose never rides in
+    /// snapshot frames (ADR 0006).
+    pub fn snapshot(&self) -> CardEvidenceSnapshot {
+        CardEvidenceSnapshot {
+            pictures: self.pictures.clone(),
+            checks: self.checks.clone(),
+        }
+    }
+}
+
+/// Structured evidence metadata carried by a Card snapshot.
+///
+/// Exposes picture references and check rows without the narrative
+/// `whatChanged`, `verified`, `risk`, or `notDone` text (ADR 0006).
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardEvidenceSnapshot {
+    pub pictures: CardPictures,
+    pub checks: Vec<CardCheck>,
+}
+
+/// One host-recorded check fact keyed to one commit SHA (ADR 0012).
+///
+/// Nullable `taskId` and `droneId` encode as explicit `null`; optional
+/// `externalId`, `logArtifactId`, and `changeRef` are omitted when absent.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckFact {
+    pub id: EntityId,
+    pub repo_id: EntityId,
+    pub task_id: Option<EntityId>,
+    pub drone_id: Option<EntityId>,
+    pub commit_sha: String,
+    pub source: CheckSource,
+    pub name: String,
+    pub status: CheckStatus,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_artifact_id: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_ref: Option<String>,
+    pub observed_at: Timestamp,
+}
+
 /// One typed action on a decision Card.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,8 +243,8 @@ pub struct CardAction {
 /// Current state of a Card on the wire.
 ///
 /// Nullable scope references and lifecycle timestamps encode as explicit
-/// `null`, matching [`EventRefs`]. There is no body, evidence, or `kind`
-/// field.
+/// `null`, matching [`EventRefs`]. There is no body or `kind` field;
+/// evidence is present only when the Card carries it.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +259,8 @@ pub struct Card {
     pub status: CardStatus,
     pub current_revision_id: EntityId,
     pub actions: Vec<CardAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CardEvidence>,
     pub read_at: Option<Timestamp>,
     pub answered_at: Option<Timestamp>,
     pub withdrawn_at: Option<Timestamp>,
@@ -151,8 +283,9 @@ pub struct CardRevision {
 
 /// Card current-state snapshot entry.
 ///
-/// Mirrors [`Card`] without bodies or evidence. Nullable scope references
-/// and lifecycle timestamps encode as explicit `null`.
+/// Mirrors [`Card`] without bodies or evidence narrative text. Evidence,
+/// when present, carries only pictures and checks. Nullable scope
+/// references and lifecycle timestamps encode as explicit `null`.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,6 +300,8 @@ pub struct CardSnapshot {
     pub status: CardStatus,
     pub current_revision_id: EntityId,
     pub actions: Vec<CardAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CardEvidenceSnapshot>,
     pub read_at: Option<Timestamp>,
     pub answered_at: Option<Timestamp>,
     pub withdrawn_at: Option<Timestamp>,
@@ -490,12 +625,67 @@ pub struct CardActionAuthoring {
     pub effect: Option<CardEffect>,
 }
 
+/// Strict evidence picture schema for authoring input.
+///
+/// Authoring-only, not a wire type: unknown fields are refused at the parse
+/// boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CardPictureAuthoring {
+    pub artifact_id: EntityId,
+    pub caption: String,
+    pub alt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_new: Option<bool>,
+}
+
+/// Strict evidence pictures schema for authoring input.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CardPicturesAuthoring {
+    #[serde(default)]
+    pub before: Vec<CardPictureAuthoring>,
+    #[serde(default)]
+    pub after: Vec<CardPictureAuthoring>,
+}
+
+/// Strict evidence check row schema for authoring input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CardCheckAuthoring {
+    pub name: String,
+    pub status: CheckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_artifact_id: Option<EntityId>,
+}
+
+/// Strict evidence bundle schema for authoring input.
+///
+/// Authoring-only, not a wire type: unknown fields are refused at the parse
+/// boundary and the four narrative texts are required when evidence is
+/// present (ADR 0006).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CardEvidenceAuthoring {
+    pub what_changed: String,
+    pub verified: String,
+    pub risk: String,
+    pub not_done: String,
+    #[serde(default)]
+    pub pictures: CardPicturesAuthoring,
+    #[serde(default)]
+    pub checks: Vec<CardCheckAuthoring>,
+}
+
 /// Strict host-tool input schema for `emit_card` (ADR 0007).
 ///
 /// Authoring-only, not a wire type: unknown fields, including caller-supplied
 /// `author` or `kind` flags, are refused at the parse boundary. Core owns
 /// semantic validation (bounds, duplicate action ids, default count, author
-/// effect gate, drone scope) and stamps the author, ids, and timestamps.
+/// effect gate, drone scope, evidence bounds, and the checks author gate)
+/// and stamps the author, ids, and timestamps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CardAuthoring {
@@ -511,6 +701,8 @@ pub struct CardAuthoring {
     pub body: String,
     #[serde(default)]
     pub actions: Vec<CardActionAuthoring>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<CardEvidenceAuthoring>,
 }
 
 #[cfg(test)]
