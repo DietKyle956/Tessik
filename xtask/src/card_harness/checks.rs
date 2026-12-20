@@ -7,11 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tessik_contract::{
     ACTIVITY_VISIBLE_EVENT_TYPES, Card, CardAnswer, CardAuthor, CardEffect, CardEffectFailure,
     CardMessagesResponse, CardResolutionResult, CardRevision, CardStatus, CommandResponse,
@@ -34,7 +33,8 @@ use super::hub::{
     MIND_R1_BODY, MIND_R1_TITLE, MIND_R2_BODY, MIND_R2_TITLE, MIND_THREAD_TITLE, Sandbox, entity,
     find_hub_binary, seed_fixtures, spawn_hub,
 };
-use super::reference_host::{HostMount, ReferenceHost};
+use super::reference_host::ReferenceHost;
+use super::util::{sandbox_values, sha256_hex};
 
 pub use super::hub::HarnessError;
 
@@ -171,14 +171,9 @@ pub struct Harness {
     hub: Option<HubProcess>,
     sandbox: Sandbox,
     fixtures: HarnessFixtures,
-    repo_root: PathBuf,
 }
 
 impl Harness {
-    pub fn repo_root(&self) -> &Path {
-        &self.repo_root
-    }
-
     pub fn sandbox(&self) -> &Sandbox {
         &self.sandbox
     }
@@ -274,14 +269,6 @@ impl Harness {
     pub fn start_reference_host(&self) -> Result<ReferenceHost, String> {
         ReferenceHost::start().map_err(|error| error.to_string())
     }
-
-    /// Start the reference host with caller-supplied Card mounts (TES-60).
-    pub fn start_reference_host_with_mounts(
-        &self,
-        mounts: &[HostMount],
-    ) -> Result<ReferenceHost, String> {
-        ReferenceHost::start_with_mounts(mounts).map_err(|error| error.to_string())
-    }
 }
 
 /// Baseline check registry in execution order.
@@ -354,13 +341,8 @@ pub fn baseline_checks() -> Vec<HarnessCheck> {
 
 /// Run the baseline harness checks in the current repository root.
 pub fn run() -> CheckReport {
-    run_with_checks(Vec::new())
-}
-
-/// Run the baseline harness checks plus additional caller-registered checks.
-pub fn run_with_checks(extra: Vec<HarnessCheck>) -> CheckReport {
     match env::current_dir() {
-        Ok(repo_root) => run_in_repo_root(repo_root, extra),
+        Ok(repo_root) => run_in_repo_root(repo_root, Vec::new()),
         Err(error) => {
             let mut report = CheckReport::new();
             report.fail(
@@ -402,7 +384,7 @@ pub fn run_in_repo_root(repo_root: PathBuf, extra: Vec<HarnessCheck>) -> CheckRe
             return report;
         }
     };
-    let hub_process = match spawn_hub(&binary, &sandbox, &repo_root) {
+    let hub_process = match spawn_hub(&binary, &sandbox) {
         Ok(process) => process,
         Err(error) => {
             report.fail("setup.hub", error.to_string());
@@ -419,7 +401,6 @@ pub fn run_in_repo_root(repo_root: PathBuf, extra: Vec<HarnessCheck>) -> CheckRe
         hub: Some(hub_process),
         sandbox,
         fixtures,
-        repo_root,
     };
     for check in &checks {
         let result =
@@ -2129,22 +2110,6 @@ fn check_activity_visibility(harness: &mut Harness) -> Result<(), String> {
     Ok(())
 }
 
-fn sandbox_attribute_values(html: &str) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut rest = html;
-    while let Some(index) = rest.find("sandbox=\"") {
-        rest = &rest[index + "sandbox=\"".len()..];
-        match rest.find('"') {
-            Some(end) => {
-                values.push(rest[..end].to_string());
-                rest = &rest[end + 1..];
-            }
-            None => break,
-        }
-    }
-    values
-}
-
 fn check_reference_host_page(_harness: &mut Harness) -> Result<(), String> {
     let mut host =
         ReferenceHost::start().map_err(|error| format!("start reference host: {error}"))?;
@@ -2209,7 +2174,7 @@ fn check_reference_host_page(_harness: &mut Harness) -> Result<(), String> {
         "reference host must inline the shared bridge runtime verbatim",
     )?;
 
-    let sandboxes = sandbox_attribute_values(&html);
+    let sandboxes = sandbox_values(&html);
     ensure(
         !sandboxes.is_empty(),
         "reference host must render at least one sandboxed iframe",
@@ -2367,20 +2332,25 @@ fn verify_post_shutdown_store(store: &Store, fixtures: &HarnessFixtures) -> Resu
     )?;
 
     let attempted_revision = entity(1199);
-    let revise_error = store
-        .revise_card(
-            &CardAuthorScope::Host,
-            &fixtures.host_effect_card_id,
-            &attempted_revision,
-            &CardRevisionChange {
-                title: Some("Attempted revision after freeze".to_string()),
-                body: None,
-                actions: None,
-                evidence: None,
-            },
-            1_700_000_100_000,
-        )
-        .expect_err("answered card must refuse revisions");
+    let revise_error = match store.revise_card(
+        &CardAuthorScope::Host,
+        &fixtures.host_effect_card_id,
+        &attempted_revision,
+        &CardRevisionChange {
+            title: Some("Attempted revision after freeze".to_string()),
+            body: None,
+            actions: None,
+            evidence: None,
+        },
+        1_700_000_100_000,
+    ) {
+        Ok(_) => {
+            return Err(
+                "answered card must refuse revisions, but revise_card succeeded".to_string(),
+            );
+        }
+        Err(error) => error,
+    };
     ensure(
         matches!(revise_error, StoreError::CardNotOpen),
         format!("answered card revise must fail CardNotOpen, got {revise_error:?}"),
@@ -2402,20 +2372,25 @@ fn verify_post_shutdown_store(store: &Store, fixtures: &HarnessFixtures) -> Resu
         "answered card must remain frozen at its current revision",
     )?;
 
-    let withdraw_error = store
-        .revise_card(
-            &CardAuthorScope::Host,
-            &fixtures.host_withdraw_card_id,
-            &entity(1299),
-            &CardRevisionChange {
-                title: Some("Attempted revision after withdraw".to_string()),
-                body: None,
-                actions: None,
-                evidence: None,
-            },
-            1_700_000_101_000,
-        )
-        .expect_err("withdrawn card must refuse revisions");
+    let withdraw_error = match store.revise_card(
+        &CardAuthorScope::Host,
+        &fixtures.host_withdraw_card_id,
+        &entity(1299),
+        &CardRevisionChange {
+            title: Some("Attempted revision after withdraw".to_string()),
+            body: None,
+            actions: None,
+            evidence: None,
+        },
+        1_700_000_101_000,
+    ) {
+        Ok(_) => {
+            return Err(
+                "withdrawn card must refuse revisions, but revise_card succeeded".to_string(),
+            );
+        }
+        Err(error) => error,
+    };
     ensure(
         matches!(withdraw_error, StoreError::CardNotOpen),
         format!("withdrawn card revise must fail CardNotOpen, got {withdraw_error:?}"),
@@ -2439,17 +2414,6 @@ fn check_teardown_home_removed(harness: &mut Harness) -> Result<(), String> {
         ),
     )?;
     Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in digest {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    encoded
 }
 
 #[cfg(test)]
@@ -2530,12 +2494,12 @@ mod tests {
     fn sandbox_parser_extracts_every_sandbox_attribute_value() {
         let html = r#"<iframe sandbox="allow-scripts"></iframe><iframe sandbox="allow-scripts allow-forms"></iframe>"#;
         assert_eq!(
-            sandbox_attribute_values(html),
+            sandbox_values(html),
             vec![
                 "allow-scripts".to_string(),
                 "allow-scripts allow-forms".to_string()
             ]
         );
-        assert!(sandbox_attribute_values("<iframe></iframe>").is_empty());
+        assert!(sandbox_values("<iframe></iframe>").is_empty());
     }
 }

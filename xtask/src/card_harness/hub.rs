@@ -474,8 +474,7 @@ fn candidate_hub_binary(repo_root: &Path) -> Option<PathBuf> {
 }
 
 /// Spawn the real Hub binary against `sandbox` and wait for readiness.
-pub fn spawn_hub(binary: &Path, sandbox: &Sandbox, repo_root: &Path) -> Result<HubProcess> {
-    let _ = repo_root;
+pub fn spawn_hub(binary: &Path, sandbox: &Sandbox) -> Result<HubProcess> {
     let mut cmd = sandbox.command(binary);
     let mut child = cmd.spawn().map_err(|error| {
         HarnessError::new(format!("spawning hub binary {}: {error}", binary.display()))

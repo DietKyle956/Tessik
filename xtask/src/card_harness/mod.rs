@@ -6,6 +6,8 @@
 //! events, Activity visibility, the minimal reference host page, and clean
 //! teardown.
 
+mod util;
+
 pub mod checks;
 pub mod http;
 pub mod hub;
@@ -13,7 +15,7 @@ pub mod reference_host;
 
 pub use checks::{
     CheckPhase, CheckReport, Harness, HarnessCheck, HarnessError, baseline_checks, run,
-    run_in_repo_root, run_with_checks,
+    run_in_repo_root,
 };
 pub use hub::{HarnessFixtures, HubInfo, Sandbox, find_hub_binary};
 pub use reference_host::{HostMount, ReferenceHost, ReferenceHostError};

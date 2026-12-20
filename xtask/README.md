@@ -142,12 +142,13 @@ writes the new outputs and `check-gen` checks them automatically.
   revision refusal, and removes and verifies removal of the temporary home.
 
 Checks are registered as `HarnessCheck` values in `baseline_checks()` with a
-`Live`, `Shutdown`, `PostShutdown`, or `Cleanup` phase. `run_with_checks` and
-`run_in_repo_root` accept additional checks, and `Harness` exposes the
-ephemeral sandbox, fixtures, authenticated request helpers, and
-`start_reference_host_with_mounts` for TES-60 sandboxed frame containment
-checks. Failures are recorded as structured `FAIL <name>: <detail>` lines
-instead of panicking so teardown still runs and the command exits nonzero.
+`Live`, `Shutdown`, `PostShutdown`, or `Cleanup` phase. `run_in_repo_root`
+accepts additional checks, and `Harness` exposes the ephemeral sandbox,
+fixtures, authenticated request helpers, and `start_reference_host`; the
+`reference_host` module exposes `ReferenceHost::start_with_mounts` and
+`HostMount` for TES-60 sandboxed frame containment checks. Failures are
+recorded as structured `FAIL <name>: <detail>` lines instead of panicking so
+teardown still runs and the command exits nonzero.
 
 ## Tests
 
@@ -158,7 +159,8 @@ or unresolvable bridge constants; missing-file detection; and recovery after
 regeneration.
 
 `tests/card_harness.rs` spawns the real `xtask` binary to verify that
-`card-harness --check` exits zero with structured `PASS` lines and that
-missing, unknown, or extra arguments exit 2 with usage on stderr. Module unit
-tests cover structured report/failure formatting, `hub.json` parsing, HTTP
-response parsing, fixture shape, and reference host page policy.
+missing, unknown, or extra arguments exit 2 with usage on stderr.
+`tests/card_harness_smoke.rs` spawns the real `xtask` binary to verify that
+`card-harness --check` boots the Hub, exits zero, and prints structured `PASS`
+lines. Module unit tests cover structured report/failure formatting, `hub.json`
+parsing, HTTP response parsing, fixture shape, and reference host page policy.
