@@ -17,10 +17,11 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use tessik_contract::{
     ActorKind, CardAction, CardAnswer, CardAnswered, CardAnsweredPayload, CardAnsweredWakePayload,
-    CardAuthor, CardAuthoring, CardResolution, CardResolutionResult, CardRevisedPayload,
-    CardStatus, CardWithdrawn, CardWithdrawnPayload, CommandResult, EVENT_CARD_ANSWERED,
-    EVENT_CARD_CREATED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EventActor,
-    EventPayload, EventRefs, HubNameSet, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
+    CardAuthor, CardAuthoring, CardEvidence, CardResolution, CardResolutionResult,
+    CardRevisedPayload, CardStatus, CardWithdrawn, CardWithdrawnPayload, CommandResult,
+    EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN,
+    EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet, Wake, WakeKind,
+    WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{
     Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
@@ -41,7 +42,7 @@ pub const META_RECORD_ID: &str = "record_id";
 pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
 
 /// Latest schema version understood by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 4;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 5;
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -66,6 +67,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 4,
         sql: include_str!("../migrations/0004_card_freeze.sql"),
+    },
+    Migration {
+        version: 5,
+        sql: include_str!("../migrations/0005_card_evidence.sql"),
     },
 ];
 
@@ -133,6 +138,7 @@ pub struct StoredCard {
     pub status: CardStatus,
     pub current_revision_id: String,
     pub actions: Vec<CardAction>,
+    pub evidence: Option<CardEvidence>,
     pub read_at_ms: Option<i64>,
     pub answered_at_ms: Option<i64>,
     pub withdrawn_at_ms: Option<i64>,
@@ -663,7 +669,7 @@ impl Store {
         let raw = tx
             .query_row(
                 "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
-                 current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+                 current_revision_id, actions_json, evidence_json, read_at, answered_at, withdrawn_at, \
                  created_at, updated_at FROM cards WHERE id = ?1",
                 params![card_id],
                 raw_card_from_row,
@@ -865,7 +871,7 @@ impl Store {
         let raw = conn
             .query_row(
                 "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
-                 current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+                 current_revision_id, actions_json, evidence_json, read_at, answered_at, withdrawn_at, \
                  created_at, updated_at FROM cards WHERE id = ?1",
                 params![card_id],
                 raw_card_from_row,
@@ -1148,6 +1154,7 @@ struct RawCardRow {
     status: String,
     current_revision_id: String,
     actions_json: String,
+    evidence_json: Option<String>,
     read_at_ms: Option<i64>,
     answered_at_ms: Option<i64>,
     withdrawn_at_ms: Option<i64>,
@@ -1167,11 +1174,12 @@ fn raw_card_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawCardRow> {
         status: row.get(7)?,
         current_revision_id: row.get(8)?,
         actions_json: row.get(9)?,
-        read_at_ms: row.get(10)?,
-        answered_at_ms: row.get(11)?,
-        withdrawn_at_ms: row.get(12)?,
-        created_at_ms: row.get(13)?,
-        updated_at_ms: row.get(14)?,
+        evidence_json: row.get(10)?,
+        read_at_ms: row.get(11)?,
+        answered_at_ms: row.get(12)?,
+        withdrawn_at_ms: row.get(13)?,
+        created_at_ms: row.get(14)?,
+        updated_at_ms: row.get(15)?,
     })
 }
 
@@ -1181,6 +1189,11 @@ impl RawCardRow {
         let status = parse_card_status(&self.status)?;
         let actions: Vec<CardAction> =
             serde_json::from_str(&self.actions_json).map_err(|_| StoreError::Corrupt)?;
+        let evidence = self
+            .evidence_json
+            .as_deref()
+            .map(|json| serde_json::from_str::<CardEvidence>(json).map_err(|_| StoreError::Corrupt))
+            .transpose()?;
         Ok(StoredCard {
             id: self.id,
             project_id: self.project_id,
@@ -1192,6 +1205,7 @@ impl RawCardRow {
             status,
             current_revision_id: self.current_revision_id,
             actions,
+            evidence,
             read_at_ms: self.read_at_ms,
             answered_at_ms: self.answered_at_ms,
             withdrawn_at_ms: self.withdrawn_at_ms,
@@ -1469,7 +1483,7 @@ fn card_status_str(status: CardStatus) -> &'static str {
 fn query_cards(conn: &Connection) -> Result<Vec<StoredCard>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
-         current_revision_id, actions_json, read_at, answered_at, withdrawn_at, created_at, \
+         current_revision_id, actions_json, evidence_json, read_at, answered_at, withdrawn_at, created_at, \
          updated_at FROM cards ORDER BY created_at ASC, id ASC",
     )?;
     let rows = stmt.query_map([], raw_card_from_row)?;
@@ -1957,6 +1971,12 @@ fn emit_card_command(
 
     let actions_json = serde_json::to_string(&new_card.actions)
         .map_err(|_| StoreError::InvalidInput("card actions are not serializable".to_string()))?;
+    let evidence_json = match &new_card.evidence {
+        Some(evidence) => Some(serde_json::to_string(evidence).map_err(|_| {
+            StoreError::InvalidInput("card evidence is not serializable".to_string())
+        })?),
+        None => None,
+    };
     let actor_json = serde_json::to_string(&actor)
         .map_err(|_| StoreError::InvalidInput("event actor is not serializable".to_string()))?;
     let payload_json = serde_json::to_string(&payload)
@@ -1977,6 +1997,7 @@ fn emit_card_command(
         status: new_card.status,
         current_revision_id: new_card.current_revision_id.clone(),
         actions: new_card.actions,
+        evidence: new_card.evidence,
         read_at_ms: None,
         answered_at_ms: None,
         withdrawn_at_ms: None,
@@ -1995,8 +2016,9 @@ fn emit_card_command(
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO cards (id, project_id, task_id, drone_id, session_id, author, title, status, \
-         current_revision_id, actions_json, read_at, answered_at, withdrawn_at, created_at, \
-         updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, NULL, ?11, ?12)",
+         current_revision_id, actions_json, evidence_json, read_at, answered_at, withdrawn_at, \
+         created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, \
+         NULL, NULL, ?12, ?13)",
         params![
             card.id,
             card.project_id,
@@ -2008,6 +2030,7 @@ fn emit_card_command(
             card_status_str(card.status),
             card.current_revision_id,
             actions_json,
+            evidence_json,
             card.created_at_ms,
             card.updated_at_ms,
         ],
@@ -2078,7 +2101,7 @@ fn answer_card_command(
     let raw = tx
         .query_row(
             "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
-             current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+             current_revision_id, actions_json, evidence_json, read_at, answered_at, withdrawn_at, \
              created_at, updated_at FROM cards WHERE id = ?1",
             params![input.card_id],
             raw_card_from_row,
@@ -2264,7 +2287,7 @@ fn revise_card_command(
     let raw = tx
         .query_row(
             "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
-             current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+             current_revision_id, actions_json, evidence_json, read_at, answered_at, withdrawn_at, \
              created_at, updated_at FROM cards WHERE id = ?1",
             params![card_id],
             raw_card_from_row,
@@ -2293,6 +2316,7 @@ fn revise_card_command(
             title: &card.title,
             actions: &card.actions,
             body: &current_body,
+            evidence: card.evidence.as_ref(),
         },
         author,
         change,
@@ -2313,6 +2337,12 @@ fn revise_card_command(
 
     let actions_json = serde_json::to_string(&plan.actions)
         .map_err(|_| StoreError::InvalidInput("card actions are not serializable".to_string()))?;
+    let evidence_json = match &plan.evidence {
+        Some(evidence) => Some(serde_json::to_string(evidence).map_err(|_| {
+            StoreError::InvalidInput("card evidence is not serializable".to_string())
+        })?),
+        None => None,
+    };
     tx.execute(
         "INSERT INTO card_revisions (revision_id, card_id, body, sha256, revision_number, \
          created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2329,11 +2359,12 @@ fn revise_card_command(
 
     let updated = tx
         .execute(
-            "UPDATE cards SET title = ?1, actions_json = ?2, current_revision_id = ?3, \
-             updated_at = ?4 WHERE id = ?5 AND status = 'open'",
+            "UPDATE cards SET title = ?1, actions_json = ?2, evidence_json = ?3, \
+             current_revision_id = ?4, updated_at = ?5 WHERE id = ?6 AND status = 'open'",
             params![
                 plan.title,
                 actions_json,
+                evidence_json,
                 revision_id,
                 created_at_ms,
                 card.id,
@@ -2380,6 +2411,7 @@ fn revise_card_command(
 
     card.title = plan.title;
     card.actions = plan.actions;
+    card.evidence = plan.evidence;
     card.status = CardStatus::Open;
     card.current_revision_id = revision_id.to_string();
     card.updated_at_ms = created_at_ms;
@@ -2415,7 +2447,7 @@ fn withdraw_card_in_tx(
     let raw = tx
         .query_row(
             "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
-             current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
+             current_revision_id, actions_json, evidence_json, read_at, answered_at, withdrawn_at, \
              created_at, updated_at FROM cards WHERE id = ?1",
             params![card_id],
             raw_card_from_row,

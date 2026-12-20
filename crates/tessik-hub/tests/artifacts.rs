@@ -354,6 +354,118 @@ fn read_by_id_rejects_missing_or_mismatched_blob() {
 }
 
 #[test]
+fn metadata_and_verified_reads_expose_metadata_and_byte_ranges() {
+    use tessik_hub::error::HubError;
+
+    let test = TestHome::new();
+    let artifact = test
+        .artifacts
+        .put(PAYLOAD, "text/plain", "report.txt", 10)
+        .expect("put artifact");
+
+    assert_eq!(
+        test.artifacts
+            .metadata_by_id(&artifact.id)
+            .expect("metadata by id"),
+        artifact
+    );
+
+    let verified = test
+        .artifacts
+        .read_verified_by_id(&artifact.id)
+        .expect("verified read");
+    assert_eq!(verified.metadata, artifact);
+    assert_eq!(verified.bytes.as_slice(), PAYLOAD);
+
+    let range = test
+        .artifacts
+        .read_verified_range_by_id(&artifact.id, 0, 5)
+        .expect("verified range");
+    assert_eq!(range.metadata, artifact);
+    assert_eq!(range.start, 0);
+    assert_eq!(range.end_inclusive, 5);
+    assert_eq!(range.total_bytes, PAYLOAD.len() as u64);
+    assert_eq!(range.bytes.as_slice(), &PAYLOAD[..=5]);
+
+    let last = PAYLOAD.len() as u64 - 1;
+    let tail = test
+        .artifacts
+        .read_verified_range_by_id(&artifact.id, last, last)
+        .expect("tail byte");
+    assert_eq!(tail.bytes.as_slice(), &PAYLOAD[PAYLOAD.len() - 1..]);
+
+    for (start, end) in [(6, 5), (PAYLOAD.len() as u64, last)] {
+        let invalid = test
+            .artifacts
+            .read_verified_range_by_id(&artifact.id, start, end)
+            .expect_err("unsatisfiable range must fail");
+        assert!(
+            matches!(invalid, HubError::ArtifactInvalid(_)),
+            "unexpected error: {invalid:?}"
+        );
+    }
+
+    let missing = test
+        .artifacts
+        .metadata_by_id("missing-artifact")
+        .expect_err("missing metadata must fail");
+    assert!(matches!(missing, HubError::ArtifactNotFound(_)));
+    assert!(
+        !missing
+            .to_string()
+            .contains(&test.home.to_string_lossy().to_string())
+    );
+
+    let blob_path = test.expected_blob_path(PAYLOAD_SHA);
+    fs::write(&blob_path, DIFFERENT_PAYLOAD).expect("tamper blob");
+    let corrupt = test
+        .artifacts
+        .read_verified_range_by_id(&artifact.id, 0, 0)
+        .expect_err("corrupt range must fail");
+    assert!(
+        matches!(corrupt, HubError::ArtifactCorrupt(_)),
+        "unexpected error: {corrupt:?}"
+    );
+    assert!(
+        !corrupt
+            .to_string()
+            .contains(&test.home.to_string_lossy().to_string())
+    );
+
+    fs::remove_file(&blob_path).expect("remove blob");
+    let missing_blob = test
+        .artifacts
+        .read_verified_range_by_id(&artifact.id, 0, 0)
+        .expect_err("missing blob must fail");
+    assert!(matches!(missing_blob, HubError::ArtifactNotFound(_)));
+}
+
+#[test]
+fn empty_artifact_verifies_and_rejects_any_range() {
+    use tessik_hub::error::HubError;
+
+    let test = TestHome::new();
+    let artifact = test
+        .artifacts
+        .put(b"", "application/octet-stream", "empty.bin", 10)
+        .expect("put empty artifact");
+    assert_eq!(artifact.byte_size, 0);
+
+    let verified = test
+        .artifacts
+        .read_verified_by_id(&artifact.id)
+        .expect("verified empty read");
+    assert_eq!(verified.metadata, artifact);
+    assert!(verified.bytes.is_empty());
+
+    let invalid = test
+        .artifacts
+        .read_verified_range_by_id(&artifact.id, 0, 0)
+        .expect_err("empty artifact has no byte range");
+    assert!(matches!(invalid, HubError::ArtifactInvalid(_)));
+}
+
+#[test]
 fn existing_final_blob_with_different_bytes_is_not_overwritten() {
     use tessik_hub::error::HubError;
 

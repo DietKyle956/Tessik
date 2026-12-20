@@ -854,6 +854,7 @@ fn error_code_str(code: &ErrorCode) -> &'static str {
         ErrorCode::RateLimited => "rate_limited",
         ErrorCode::UnsupportedTopic => "unsupported_topic",
         ErrorCode::SubscriptionLimit => "subscription_limit",
+        ErrorCode::RangeNotSatisfiable => "range_not_satisfiable",
         ErrorCode::Internal => "internal",
     }
 }

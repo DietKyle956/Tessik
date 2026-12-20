@@ -3,10 +3,10 @@ use std::path::Path;
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
 use tessik_contract::{
-    ActorKind, CardAction, CardActionAuthoring, CardAuthoring, CardResolutionResult,
-    CardRevisedPayload, CardStatus, CardWithdrawn, CardWithdrawnPayload, CommandResult,
-    EVENT_CARD_CREATED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EventActor, EventPayload,
-    EventRefs,
+    ActorKind, CardAction, CardActionAuthoring, CardAuthoring, CardEvidence, CardEvidenceAuthoring,
+    CardPictures, CardPicturesAuthoring, CardResolutionResult, CardRevisedPayload, CardStatus,
+    CardWithdrawn, CardWithdrawnPayload, CommandResult, EVENT_CARD_CREATED, EVENT_CARD_REVISED,
+    EVENT_CARD_WITHDRAWN, EventActor, EventPayload, EventRefs,
 };
 use tessik_core::{
     CardActionSource, CardAuthorScope, CardIds, CardRevisionChange, CardValidationError,
@@ -50,6 +50,7 @@ fn decision_authoring(title: &str, body: &str) -> CardAuthoring {
             action("approve", "Approve", true),
             action("decline", "Decline", false),
         ],
+        evidence: None,
     }
 }
 
@@ -65,6 +66,32 @@ fn drone_decision_authoring(title: &str, task_id: &str, drone_id: &str) -> CardA
             action("approve", "Approve", true),
             action("decline", "Decline", false),
         ],
+        evidence: None,
+    }
+}
+
+fn evidence_authoring(what_changed: &str) -> CardEvidenceAuthoring {
+    CardEvidenceAuthoring {
+        what_changed: what_changed.to_string(),
+        verified: "store lifecycle test".to_string(),
+        risk: "Low risk".to_string(),
+        not_done: "Nothing pending".to_string(),
+        pictures: CardPicturesAuthoring::default(),
+        checks: Vec::new(),
+    }
+}
+
+fn expected_evidence(what_changed: &str) -> CardEvidence {
+    CardEvidence {
+        what_changed: what_changed.to_string(),
+        verified: "store lifecycle test".to_string(),
+        risk: "Low risk".to_string(),
+        not_done: "Nothing pending".to_string(),
+        pictures: CardPictures {
+            before: Vec::new(),
+            after: Vec::new(),
+        },
+        checks: Vec::new(),
     }
 }
 
@@ -115,6 +142,557 @@ fn answer_input(
 }
 
 #[test]
+fn answer_and_withdraw_preserve_evidence_and_freeze_rejects_evidence_mutation() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let answered_ids = ids(140, 141);
+    let mut answered_authoring = decision_authoring("Answered evidence", "answered body");
+    answered_authoring.evidence = Some(evidence_authoring("Answered evidence text"));
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &answered_authoring,
+            answered_ids.clone(),
+            1_000,
+        )
+        .expect("emit answered card");
+    let answer_outcome = store
+        .answer_card(answer_input(
+            "answer-evidence",
+            &answered_ids.card_id,
+            "approve",
+            2_000,
+        ))
+        .expect("answer card");
+    let answer_payload_json = serde_json::to_string(&answer_outcome.committed_events[0].payload)
+        .expect("serialize answer payload");
+    assert!(
+        !answer_outcome.committed_events[0]
+            .payload
+            .fields
+            .contains_key("evidence")
+    );
+    assert!(!answer_payload_json.contains("Answered evidence text"));
+    assert!(!answer_payload_json.contains("Low risk"));
+    assert!(!answer_payload_json.contains("Nothing pending"));
+    let answered = store
+        .card_by_id(&answered_ids.card_id)
+        .expect("read answered card")
+        .expect("answered card exists");
+    assert_eq!(
+        answered.evidence,
+        Some(expected_evidence("Answered evidence text"))
+    );
+
+    let withdrawn_ids = ids(150, 151);
+    let mut withdrawn_authoring = decision_authoring("Withdrawn evidence", "withdrawn body");
+    withdrawn_authoring.evidence = Some(evidence_authoring("Withdrawn evidence text"));
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &withdrawn_authoring,
+            withdrawn_ids.clone(),
+            1_000,
+        )
+        .expect("emit withdrawn card");
+    let withdraw_outcome = store
+        .withdraw_card(&CardAuthorScope::Host, &withdrawn_ids.card_id, 2_000)
+        .expect("withdraw card");
+    let withdraw_payload_json =
+        serde_json::to_string(&withdraw_outcome.committed_events[0].payload)
+            .expect("serialize withdraw payload");
+    assert!(
+        !withdraw_outcome.committed_events[0]
+            .payload
+            .fields
+            .contains_key("evidence")
+    );
+    assert!(!withdraw_payload_json.contains("Withdrawn evidence text"));
+    let withdrawn = store
+        .card_by_id(&withdrawn_ids.card_id)
+        .expect("read withdrawn card")
+        .expect("withdrawn card exists");
+    assert_eq!(
+        withdrawn.evidence,
+        Some(expected_evidence("Withdrawn evidence text"))
+    );
+
+    let view_withdrawn_ids = ids(152, 153);
+    let mut view_authoring = decision_authoring("View withdrawal", "view body");
+    view_authoring.evidence = Some(evidence_authoring("View withdrawn evidence text"));
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &view_authoring,
+            view_withdrawn_ids.clone(),
+            1_000,
+        )
+        .expect("emit view-withdrawn card");
+    let view_outcome = store
+        .withdraw_card_command(WithdrawCardInput {
+            command_id: "withdraw-evidence-view".to_string(),
+            payload_hash: "withdraw-evidence-view-hash".to_string(),
+            card_id: view_withdrawn_ids.card_id.clone(),
+            created_at_ms: 2_000,
+        })
+        .expect("withdraw card via view command");
+    let view_payload_json = serde_json::to_string(&view_outcome.committed_events[0].payload)
+        .expect("serialize view withdraw payload");
+    assert!(
+        !view_outcome.committed_events[0]
+            .payload
+            .fields
+            .contains_key("evidence")
+    );
+    assert!(!view_payload_json.contains("View withdrawn evidence text"));
+    assert_eq!(
+        store
+            .card_by_id(&view_withdrawn_ids.card_id)
+            .expect("read view-withdrawn card")
+            .expect("view-withdrawn card exists")
+            .evidence,
+        Some(expected_evidence("View withdrawn evidence text"))
+    );
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(
+        snapshot
+            .cards
+            .iter()
+            .find(|card| card.id == answered_ids.card_id)
+            .expect("answered card in snapshot")
+            .evidence,
+        Some(expected_evidence("Answered evidence text"))
+    );
+    assert_eq!(
+        snapshot
+            .cards
+            .iter()
+            .find(|card| card.id == withdrawn_ids.card_id)
+            .expect("withdrawn card in snapshot")
+            .evidence,
+        Some(expected_evidence("Withdrawn evidence text"))
+    );
+    assert_eq!(
+        snapshot
+            .cards
+            .iter()
+            .find(|card| card.id == view_withdrawn_ids.card_id)
+            .expect("view-withdrawn card in snapshot")
+            .evidence,
+        Some(expected_evidence("View withdrawn evidence text"))
+    );
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open");
+    let answered_json: Option<String> = conn
+        .query_row(
+            "SELECT evidence_json FROM cards WHERE id = ?1",
+            params![answered_ids.card_id],
+            |row| row.get(0),
+        )
+        .expect("answered evidence json");
+    assert_eq!(
+        answered_json,
+        Some(
+            serde_json::to_string(&expected_evidence("Answered evidence text"))
+                .expect("serialize answered evidence")
+        )
+    );
+    for card_id in [
+        &answered_ids.card_id,
+        &withdrawn_ids.card_id,
+        &view_withdrawn_ids.card_id,
+    ] {
+        let error = conn
+            .execute(
+                "UPDATE cards SET evidence_json = '{\"whatChanged\":\"mutated\"}' WHERE id = ?1",
+                params![card_id],
+            )
+            .expect_err("terminal card evidence mutation must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("answered or withdrawn cards are immutable"),
+            "unexpected freeze error for {card_id}: {error}"
+        );
+    }
+    drop(conn);
+}
+
+#[test]
+fn revise_card_retains_and_replaces_evidence_through_card_by_id_and_snapshot() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let card_ids = ids(160, 161);
+    let mut authoring = decision_authoring("Evidence revision", "first body");
+    authoring.evidence = Some(evidence_authoring("Initial evidence text"));
+    let emitted = store
+        .emit_card(&CardAuthorScope::Host, &authoring, card_ids.clone(), 1_000)
+        .expect("emit card with evidence");
+    assert_eq!(
+        emitted.card.evidence,
+        Some(expected_evidence("Initial evidence text"))
+    );
+
+    let retained_revision_id = entity(162);
+    let retained = store
+        .revise_card(
+            &CardAuthorScope::Host,
+            &card_ids.card_id,
+            &retained_revision_id,
+            &CardRevisionChange {
+                title: Some("Retained title".to_string()),
+                body: Some("retained body".to_string()),
+                actions: None,
+                evidence: None,
+            },
+            2_000,
+        )
+        .expect("revision without evidence retains current evidence");
+    assert_eq!(
+        retained.card.evidence,
+        Some(expected_evidence("Initial evidence text"))
+    );
+    assert_eq!(
+        store
+            .card_by_id(&card_ids.card_id)
+            .expect("read card by id")
+            .expect("card exists")
+            .evidence,
+        Some(expected_evidence("Initial evidence text"))
+    );
+    assert_eq!(
+        store
+            .snapshot()
+            .expect("snapshot")
+            .cards
+            .into_iter()
+            .find(|card| card.id == card_ids.card_id)
+            .expect("card in snapshot")
+            .evidence,
+        Some(expected_evidence("Initial evidence text"))
+    );
+
+    let replaced_revision_id = entity(163);
+    let replaced = store
+        .revise_card(
+            &CardAuthorScope::Host,
+            &card_ids.card_id,
+            &replaced_revision_id,
+            &CardRevisionChange {
+                title: None,
+                body: None,
+                actions: None,
+                evidence: Some(expected_evidence("Replacement evidence text")),
+            },
+            3_000,
+        )
+        .expect("revision with evidence replaces current evidence");
+    assert_eq!(
+        replaced.card.evidence,
+        Some(expected_evidence("Replacement evidence text"))
+    );
+    assert_eq!(replaced.revision.revision_number, 3);
+    assert_eq!(
+        store
+            .card_by_id(&card_ids.card_id)
+            .expect("read replaced card")
+            .expect("card exists"),
+        replaced.card
+    );
+    assert_eq!(
+        store
+            .snapshot()
+            .expect("replaced snapshot")
+            .cards
+            .into_iter()
+            .find(|card| card.id == card_ids.card_id)
+            .expect("replaced card in snapshot")
+            .evidence,
+        Some(expected_evidence("Replacement evidence text"))
+    );
+
+    let revised_event = &replaced.committed_events[0];
+    assert_eq!(revised_event.event_type, EVENT_CARD_REVISED);
+    assert_eq!(
+        revised_event
+            .payload
+            .fields
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["cardId", "revisionId", "status", "title"]
+    );
+    let payload_json =
+        serde_json::to_string(&revised_event.payload).expect("serialize revised payload");
+    assert!(!revised_event.payload.fields.contains_key("evidence"));
+    assert!(!payload_json.contains("Replacement evidence text"));
+    assert!(!payload_json.contains("store lifecycle test"));
+    assert!(!payload_json.contains("Low risk"));
+    assert!(!payload_json.contains("Nothing pending"));
+
+    let added_ids = ids(164, 165);
+    let emitted_without_evidence = store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &decision_authoring("No evidence yet", "body"),
+            added_ids.clone(),
+            4_000,
+        )
+        .expect("emit card without evidence");
+    assert_eq!(emitted_without_evidence.card.evidence, None);
+    let added = store
+        .revise_card(
+            &CardAuthorScope::Host,
+            &added_ids.card_id,
+            &entity(166),
+            &CardRevisionChange {
+                title: None,
+                body: None,
+                actions: None,
+                evidence: Some(expected_evidence("Added later evidence text")),
+            },
+            5_000,
+        )
+        .expect("revision adds evidence");
+    assert_eq!(
+        added.card.evidence,
+        Some(expected_evidence("Added later evidence text"))
+    );
+    assert_eq!(
+        store
+            .card_by_id(&added_ids.card_id)
+            .expect("read added card")
+            .expect("added card exists")
+            .evidence,
+        Some(expected_evidence("Added later evidence text"))
+    );
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open");
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT evidence_json FROM cards WHERE id = ?1",
+            params![card_ids.card_id],
+            |row| row.get(0),
+        )
+        .expect("stored replaced evidence");
+    assert_eq!(
+        stored,
+        Some(
+            serde_json::to_string(&expected_evidence("Replacement evidence text"))
+                .expect("serialize replacement evidence")
+        )
+    );
+    drop(conn);
+}
+
+#[test]
+fn failed_revision_rolls_back_evidence_revision_and_events_atomically() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let card_ids = ids(170, 171);
+    let mut authoring = decision_authoring("Original title", "original body");
+    authoring.evidence = Some(evidence_authoring("Original evidence text"));
+    store
+        .emit_card(&CardAuthorScope::Host, &authoring, card_ids.clone(), 1_000)
+        .expect("emit card");
+
+    let second_revision_id = entity(172);
+    let second = store
+        .revise_card(
+            &CardAuthorScope::Host,
+            &card_ids.card_id,
+            &second_revision_id,
+            &CardRevisionChange {
+                title: Some("Revision two".to_string()),
+                body: Some("body two".to_string()),
+                actions: None,
+                evidence: Some(expected_evidence("Second evidence text")),
+            },
+            2_000,
+        )
+        .expect("second revision");
+    let baseline = store
+        .card_by_id(&card_ids.card_id)
+        .expect("read baseline card")
+        .expect("baseline card exists");
+    assert_eq!(baseline, second.card);
+    assert_eq!(table_count(&db, "card_revisions"), 2);
+    assert_eq!(events_for_card(&store, &card_ids.card_id).len(), 2);
+    assert_eq!(store.snapshot().expect("baseline snapshot").seq, 2);
+
+    let admin = Connection::open(&db).expect("admin connection");
+    admin
+        .execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             CREATE TRIGGER fail_card_revised_event
+             BEFORE INSERT ON events
+             WHEN NEW.type = 'card_revised'
+             BEGIN
+                 SELECT RAISE(ABORT, 'forced revised failure');
+             END;",
+        )
+        .expect("install failure trigger");
+
+    let failed_revision_id = entity(173);
+    let error = store
+        .revise_card(
+            &CardAuthorScope::Host,
+            &card_ids.card_id,
+            &failed_revision_id,
+            &CardRevisionChange {
+                title: Some("Revision three".to_string()),
+                body: Some("body three".to_string()),
+                actions: None,
+                evidence: Some(expected_evidence("Rejected evidence text")),
+            },
+            3_000,
+        )
+        .expect_err("forced revision failure");
+    assert!(matches!(
+        error,
+        StoreError::Conflict | StoreError::Sqlite(_)
+    ));
+
+    assert_eq!(table_count(&db, "card_revisions"), 2);
+    let events = events_for_card(&store, &card_ids.card_id);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event_type, EVENT_CARD_CREATED);
+    assert_eq!(events[1].event_type, EVENT_CARD_REVISED);
+    assert_eq!(store.snapshot().expect("snapshot after failure").seq, 2);
+    assert_eq!(
+        store
+            .card_by_id(&card_ids.card_id)
+            .expect("read card after failure")
+            .expect("card exists"),
+        baseline
+    );
+    assert_eq!(
+        store
+            .card_revision(&card_ids.card_id, &failed_revision_id)
+            .expect("query failed revision"),
+        None
+    );
+    let stored_after_failure: Option<String> = admin
+        .query_row(
+            "SELECT evidence_json FROM cards WHERE id = ?1",
+            params![card_ids.card_id],
+            |row| row.get(0),
+        )
+        .expect("stored evidence after failure");
+    assert_eq!(
+        stored_after_failure,
+        Some(
+            serde_json::to_string(&expected_evidence("Second evidence text"))
+                .expect("serialize second evidence")
+        )
+    );
+
+    admin
+        .execute_batch("DROP TRIGGER fail_card_revised_event;")
+        .expect("drop failure trigger");
+
+    let invalid = store
+        .revise_card(
+            &CardAuthorScope::Host,
+            &card_ids.card_id,
+            &entity(174),
+            &CardRevisionChange {
+                title: Some("Invalid evidence".to_string()),
+                body: Some("invalid body".to_string()),
+                actions: None,
+                evidence: Some(CardEvidence {
+                    what_changed: "Invalid".to_string(),
+                    verified: "Invalid".to_string(),
+                    risk: "   ".to_string(),
+                    not_done: "Invalid".to_string(),
+                    pictures: CardPictures {
+                        before: Vec::new(),
+                        after: Vec::new(),
+                    },
+                    checks: Vec::new(),
+                }),
+            },
+            3_500,
+        )
+        .expect_err("invalid evidence revision refused");
+    match invalid {
+        StoreError::InvalidInput(message) => {
+            assert_eq!(message, CardValidationError::EmptyEvidenceText.message())
+        }
+        other => panic!("unexpected invalid evidence error: {other:?}"),
+    }
+    assert_eq!(table_count(&db, "card_revisions"), 2);
+    assert_eq!(events_for_card(&store, &card_ids.card_id).len(), 2);
+    assert_eq!(
+        store
+            .card_by_id(&card_ids.card_id)
+            .expect("read card after invalid")
+            .expect("card exists"),
+        baseline
+    );
+    drop(admin);
+
+    let retried_revision_id = entity(173);
+    let retried = store
+        .revise_card(
+            &CardAuthorScope::Host,
+            &card_ids.card_id,
+            &retried_revision_id,
+            &CardRevisionChange {
+                title: Some("Revision three".to_string()),
+                body: Some("body three".to_string()),
+                actions: None,
+                evidence: Some(expected_evidence("Third evidence text")),
+            },
+            4_000,
+        )
+        .expect("revision succeeds after rollback");
+    assert_eq!(
+        retried.card.evidence,
+        Some(expected_evidence("Third evidence text"))
+    );
+    assert_eq!(retried.revision.revision_number, 3);
+    assert_eq!(table_count(&db, "card_revisions"), 3);
+    let events = events_for_card(&store, &card_ids.card_id);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2].seq, 3);
+    assert_eq!(store.snapshot().expect("final snapshot").seq, 3);
+    assert_eq!(
+        store
+            .card_by_id(&card_ids.card_id)
+            .expect("read retried card")
+            .expect("card exists"),
+        retried.card
+    );
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open after retry");
+    let stored_retry: Option<String> = conn
+        .query_row(
+            "SELECT evidence_json FROM cards WHERE id = ?1",
+            params![card_ids.card_id],
+            |row| row.get(0),
+        )
+        .expect("stored retried evidence");
+    assert_eq!(
+        stored_retry,
+        Some(
+            serde_json::to_string(&expected_evidence("Third evidence text"))
+                .expect("serialize third evidence")
+        )
+    );
+}
+
+#[test]
 fn revise_card_appends_immutable_revisions_and_updates_current_card_state() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
@@ -142,6 +720,7 @@ fn revise_card_appends_immutable_revisions_and_updates_current_card_state() {
                 title: Some("Revised title".to_string()),
                 body: Some("revised body".to_string()),
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -214,6 +793,7 @@ fn revise_card_appends_immutable_revisions_and_updates_current_card_state() {
                 title: None,
                 body: None,
                 actions: Some(vec![action("next", "Next", true)]),
+                evidence: None,
             },
             3_000,
         )
@@ -315,6 +895,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("Hijacked".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -333,6 +914,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("Hijacked".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -348,6 +930,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: None,
                 body: Some("x".repeat(65_537)),
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -368,6 +951,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("   ".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -388,6 +972,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("Valid".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -403,6 +988,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("Valid".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -418,6 +1004,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("Valid".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             -1,
         )
@@ -455,6 +1042,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("Host edit".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -470,6 +1058,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("Mind edit".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -509,6 +1098,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("Wrong scope".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -524,6 +1114,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("Drone edit".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             2_000,
         )
@@ -548,6 +1139,7 @@ fn revise_card_enforces_authorship_policy_and_rolls_back_failures() {
                 title: Some("No more".to_string()),
                 body: None,
                 actions: None,
+                evidence: None,
             },
             4_000,
         )

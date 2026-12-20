@@ -26,8 +26,9 @@ pub use card::{
     CardResolutionError, CardRevisionChange, CardRevisionPlan, CardRevisionView,
     CardValidationError, CardWithdrawView, EmittedCard, NewCard, NewCardRevision, emit_card,
     emit_card_from_json, new_card_id, new_card_ids, new_card_resolution_id, new_card_revision_id,
-    new_wake_id, parse_card_authoring_json, plan_card_answer, plan_card_withdraw, revise_card,
-    validate_card_answers, validate_resolution_result,
+    new_wake_id, parse_card_authoring_json, plan_card_answer, plan_card_withdraw,
+    project_check_facts, revise_card, validate_card_answers, validate_card_evidence,
+    validate_check_fact, validate_resolution_result,
 };
 pub use card_body::{CardBodyAnalysis, card_body_script_hashes, validate_card_body};
 pub use frame::{

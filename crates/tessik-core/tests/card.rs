@@ -51,6 +51,7 @@ fn minimal_authoring(title: &str, body: &str) -> CardAuthoring {
         title: title.to_string(),
         body: body.to_string(),
         actions: Vec::new(),
+        evidence: None,
     }
 }
 
@@ -92,6 +93,7 @@ fn host_decision_card_emits_stamped_card_revision_and_event_facts() {
                 effect: None,
             },
         ],
+        evidence: None,
     };
 
     let emitted = emit_card(&CardAuthorScope::Host, &authoring, ids(), CREATED_AT_MS)
@@ -224,6 +226,7 @@ fn drone_card_requires_and_stamps_matching_task_and_drone_scope() {
         title: "Drone question".to_string(),
         body: "Body".to_string(),
         actions: vec![action("reply", "Reply", Some(true))],
+        evidence: None,
     };
 
     let emitted = emit_card(&scope, &authoring, ids(), CREATED_AT_MS)
@@ -318,6 +321,34 @@ fn schema_refused_fixtures_return_typed_parse_errors() {
             "card_caller_author.json",
             CardValidationError::UnknownAuthoringField,
         ),
+        (
+            "card_evidence_missing_text.json",
+            CardValidationError::MissingAuthoringField,
+        ),
+        (
+            "card_evidence_picture_missing_alt.json",
+            CardValidationError::MissingAuthoringField,
+        ),
+        (
+            "card_evidence_picture_missing_caption.json",
+            CardValidationError::MissingAuthoringField,
+        ),
+        (
+            "card_evidence_unknown_check_status.json",
+            CardValidationError::UnknownCheckStatus,
+        ),
+        (
+            "card_evidence_unknown_field.json",
+            CardValidationError::UnknownAuthoringField,
+        ),
+        (
+            "card_evidence_picture_unknown_field.json",
+            CardValidationError::UnknownAuthoringField,
+        ),
+        (
+            "card_evidence_check_unknown_field.json",
+            CardValidationError::UnknownAuthoringField,
+        ),
     ];
 
     for (name, expected) in cases {
@@ -341,7 +372,7 @@ fn semantic_refused_fixtures_parse_then_fail_emit_with_typed_errors() {
         task_id: TASK_ID.to_string(),
         drone_id: DRONE_ID.to_string(),
     };
-    let cases: [(&str, &CardAuthorScope, CardValidationError); 19] = [
+    let cases: [(&str, &CardAuthorScope, CardValidationError); 25] = [
         (
             "card_oversized_title.json",
             &CardAuthorScope::Host,
@@ -436,6 +467,36 @@ fn semantic_refused_fixtures_parse_then_fail_emit_with_typed_errors() {
             "card_too_many_scripts.json",
             &CardAuthorScope::Host,
             CardValidationError::TooManyBodyScripts,
+        ),
+        (
+            "card_evidence_empty_text.json",
+            &CardAuthorScope::Host,
+            CardValidationError::EmptyEvidenceText,
+        ),
+        (
+            "card_evidence_oversized_text.json",
+            &CardAuthorScope::Host,
+            CardValidationError::EvidenceTextTooLong,
+        ),
+        (
+            "card_evidence_is_new_on_before.json",
+            &CardAuthorScope::Host,
+            CardValidationError::IsNewOnBeforePicture,
+        ),
+        (
+            "card_evidence_too_many_pictures.json",
+            &CardAuthorScope::Host,
+            CardValidationError::TooManyPictures,
+        ),
+        (
+            "card_evidence_too_many_checks.json",
+            &CardAuthorScope::Host,
+            CardValidationError::TooManyChecks,
+        ),
+        (
+            "card_evidence_agent_checks.json",
+            &CardAuthorScope::Mind,
+            CardValidationError::ChecksNotAllowedForAuthor,
         ),
     ];
 
@@ -875,6 +936,24 @@ fn card_validation_error_messages_are_non_empty_and_displayed() {
         CardValidationError::InvalidDroneScope,
         CardValidationError::InvalidTimestamp,
         CardValidationError::InvalidIds,
+        CardValidationError::EmptyEvidenceText,
+        CardValidationError::EvidenceTextTooLong,
+        CardValidationError::EmptyPictureCaption,
+        CardValidationError::PictureCaptionTooLong,
+        CardValidationError::EmptyPictureAlt,
+        CardValidationError::PictureAltTooLong,
+        CardValidationError::TooManyPictures,
+        CardValidationError::IsNewOnBeforePicture,
+        CardValidationError::TooManyChecks,
+        CardValidationError::EmptyCheckName,
+        CardValidationError::CheckNameTooLong,
+        CardValidationError::CheckSummaryTooLong,
+        CardValidationError::InvalidArtifactId,
+        CardValidationError::InvalidLogArtifactId,
+        CardValidationError::ChecksNotAllowedForAuthor,
+        CardValidationError::UnknownCheckStatus,
+        CardValidationError::InvalidCheckFactId,
+        CardValidationError::EmptyCommitSha,
     ];
     for error in errors {
         assert!(!error.message().is_empty());
