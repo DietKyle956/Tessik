@@ -12,6 +12,7 @@ mod bridge_generated;
 mod card;
 pub mod card_body;
 pub mod egress;
+mod frame;
 pub mod keychain;
 pub mod secret;
 
@@ -29,6 +30,13 @@ pub use card::{
     validate_card_answers, validate_resolution_result,
 };
 pub use card_body::{CardBodyAnalysis, card_body_script_hashes, validate_card_body};
+pub use frame::{
+    AssembledDocument, FRAME_FONT_CONTENT_TYPE, FRAME_FONT_NAME_MAX_BYTES,
+    FRAME_HEADER_CORS_ALLOW_ORIGIN, FRAME_HEADER_NOSNIFF, FRAME_HOST_STYLESHEET,
+    FRAME_RUNTIME_BRIDGE_URL, FRAME_RUNTIME_CONTENT_TYPE, FramePolicyError, FrameSchemeResource,
+    FrameSchemeResponse, assemble_data_document, assemble_scripted_document, csp_sha256_source,
+    frame_csp, parent_app_csp, resolve_tessik_frame_request,
+};
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576;

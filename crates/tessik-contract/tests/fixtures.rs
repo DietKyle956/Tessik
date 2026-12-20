@@ -30,14 +30,16 @@ use tessik_contract::{
     CardWithdrawnPayload, ClientFrame, ClientFrameKind, Command, CommandRequest, CommandResponse,
     CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_REVISED,
     EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame,
-    Event, EventActor, EventFrame, EventPayload, EventRefs, EventsResponse, HelloFrame, HubNameSet,
-    HubNameSetEvent, MetaResponse, PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence,
-    ServerFrame, ServerFrameKind, Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind,
-    SubscribeStreamFrame, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
-    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
-    WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
-    parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
-    validate_bridge_envelope,
+    Event, EventActor, EventFrame, EventPayload, EventRefs, EventsResponse, FRAME_CSP_BASE_URI,
+    FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC, FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC,
+    FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN, FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES,
+    FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX, HelloFrame, HubNameSet, HubNameSetEvent, MetaResponse,
+    PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence, ServerFrame, ServerFrameKind,
+    Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame,
+    UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
+    WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
+    WithdrawCard, bridge_direction, parse_bridge_envelope_strict, parse_protocol_major,
+    protocol_major_matches, validate_bridge_envelope,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -1065,6 +1067,23 @@ fn card_limit_constants_match_documented_values() {
     assert_eq!(CARD_EXPAND_STATE_MAX_BYTES, 4_096);
     assert_eq!(CARD_MOUNTED_FRAMES_MAX, 8);
     assert_eq!(CARD_EFFECT_ERROR_MAX_BYTES, 1024);
+}
+
+#[test]
+fn frame_containment_constants_match_documented_values() {
+    assert_eq!(FRAME_SANDBOX, "allow-scripts");
+    assert_eq!(FRAME_CSP_DEFAULT_SRC, "'none'");
+    assert_eq!(FRAME_CSP_STYLE_SRC, "'unsafe-inline'");
+    assert_eq!(FRAME_CSP_IMG_SRC, "data:");
+    assert_eq!(FRAME_CSP_FONT_SRC, "tessik-frame://fonts");
+    assert_eq!(FRAME_CSP_BASE_URI, "'none'");
+    assert_eq!(FRAME_CSP_FORM_ACTION, "'none'");
+    assert_eq!(FRAME_PARENT_FRAME_SRC, "http://127.0.0.1:*");
+    assert_eq!(FRAME_RUNTIME_ORIGIN, "tessik-frame://runtime");
+    assert_eq!(FRAME_FONTS_ORIGIN, "tessik-frame://fonts");
+    assert_eq!(FRAME_PATH_TOKEN_BYTES, 32);
+    assert_eq!(FRAME_PATH_TOKEN_BYTES * 8, 256);
+    assert!(!FRAME_SANDBOX.contains("allow-same-origin"));
 }
 
 #[test]
