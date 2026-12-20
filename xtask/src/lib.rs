@@ -21,6 +21,7 @@ use typeshare_core::context::{ParseContext, ParseFileContext};
 use typeshare_core::language::{CrateName, CrateTypes, Language, Swift, TypeScript};
 use typeshare_core::parser::{self, ParsedData};
 
+pub mod card_harness;
 mod codegen;
 
 /// Source directory for `tessik-contract`, relative to the repository root.
