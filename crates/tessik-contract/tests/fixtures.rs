@@ -34,13 +34,12 @@ use tessik_contract::{
     FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC, FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC,
     FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN, FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES,
     FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX, HelloFrame, HubNameSet, HubNameSetEvent, MetaResponse,
-    PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence,
-    ServerFrame, ServerFrameKind, Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind,
-    SubscribeStreamFrame, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
-    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
-    WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
-    parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
-    validate_bridge_envelope,
+    PROTOCOL_VERSION, ResyncReason, ResyncRequiredFrame, Sequence, ServerFrame, ServerFrameKind,
+    Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame,
+    UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
+    WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
+    WithdrawCard, bridge_direction, parse_bridge_envelope_strict, parse_protocol_major,
+    protocol_major_matches, validate_bridge_envelope,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
