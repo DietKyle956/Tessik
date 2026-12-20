@@ -173,9 +173,31 @@ fn contains_token(bytes: &[u8], token: &str) -> bool {
     !needle.is_empty() && bytes.windows(needle.len()).any(|window| window == needle)
 }
 
+fn assert_404_policy_headers(response: &RawResponse) {
+    assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+    assert_eq!(response.header("referrer-policy"), Some("no-referrer"));
+    for forbidden in [
+        "set-cookie",
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "www-authenticate",
+        "authorization",
+    ] {
+        assert!(
+            response
+                .headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case(forbidden)),
+            "unexpected header {forbidden}"
+        );
+    }
+}
+
 fn assert_uniform_404_without_token(response: &RawResponse, tokens: &[&str]) {
     assert_eq!(response.status, 404);
     assert_eq!(response.body, b"not found");
+    assert_404_policy_headers(response);
     for token in tokens {
         assert!(!contains_token(&response.body, token), "body leaked token");
         for (name, value) in &response.headers {
@@ -239,6 +261,7 @@ async fn rejects_wrong_host_path_method_and_query_with_uniform_404() {
         format!("HEAD /{token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     let response = send_raw(addr, &head).await;
     assert_eq!(response.status, 404);
+    assert_404_policy_headers(&response);
     assert!(!contains_token(&response.body, &token));
     for (name, value) in &response.headers {
         assert!(!name.contains(&token));
