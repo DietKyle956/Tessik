@@ -22,13 +22,14 @@ pub use artifact::{
 };
 pub use bridge_generated::{FRAME_BRIDGE_SCRIPT, FRAME_BRIDGE_SHA256};
 pub use card::{
-    CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope, CardIds,
+    CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope, CardIds, CardReplyView,
     CardResolutionError, CardRevisionChange, CardRevisionPlan, CardRevisionView,
     CardValidationError, CardWithdrawView, EmittedCard, NewCard, NewCardRevision, emit_card,
-    emit_card_from_json, new_card_id, new_card_ids, new_card_resolution_id, new_card_revision_id,
-    new_wake_id, parse_card_authoring_json, plan_card_answer, plan_card_withdraw,
-    project_check_facts, revise_card, validate_card_answers, validate_card_evidence,
-    validate_check_fact, validate_resolution_result,
+    emit_card_from_json, is_card_unread, new_card_id, new_card_ids, new_card_message_id,
+    new_card_resolution_id, new_card_revision_id, new_wake_id, parse_card_authoring_json,
+    plan_card_answer, plan_card_author_reply, plan_card_withdraw, project_check_facts, revise_card,
+    validate_card_answers, validate_card_evidence, validate_card_message_body, validate_check_fact,
+    validate_resolution_result,
 };
 pub use card_body::{CardBodyAnalysis, card_body_script_hashes, validate_card_body};
 pub use frame::{
@@ -45,6 +46,18 @@ pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
 pub const DEFAULT_EVENTS_LIMIT: u32 = 100;
 /// Maximum number of events returned by `GET /api/events`.
 pub const MAX_EVENTS_LIMIT: u32 = 500;
+/// Default number of Card thread messages returned by `GET /api/cards/:cardId/messages`.
+pub const DEFAULT_CARD_MESSAGES_LIMIT: usize = 50;
+/// Maximum number of Card thread messages returned by `GET /api/cards/:cardId/messages`.
+pub const MAX_CARD_MESSAGES_LIMIT: usize = 200;
+
+/// Returns whether a durable event type is visible in Activity.
+///
+/// Backed by the contract's single Activity-visible event set; unknown and
+/// excluded event types stay durable but out of Activity.
+pub fn is_activity_visible_event(event_type: &str) -> bool {
+    tessik_contract::ACTIVITY_VISIBLE_EVENT_TYPES.contains(&event_type)
+}
 /// Maximum WebSocket inbound or outbound frame size (1 MiB).
 pub const MAX_WS_FRAME_BYTES: usize = 1_048_576;
 /// Maximum number of durable events written in one WebSocket replay batch.

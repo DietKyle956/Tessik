@@ -36,6 +36,9 @@ const WS_EVIDENCE_CARD_ID: &str = "0190d8f0-0000-7000-8000-000000000901";
 const WS_EVIDENCE_REVISION_ID: &str = "0190d8f0-0000-7000-8000-000000000902";
 const WS_EVIDENCE_BEFORE_ARTIFACT: &str = "0190d8f0-0000-7000-8000-000000000903";
 const WS_EVIDENCE_LOG_ARTIFACT: &str = "0190d8f0-0000-7000-8000-000000000904";
+const WS_THREAD_CARD_ID: &str = "0190d8f0-0000-7000-8000-000000000910";
+const WS_THREAD_REVISION_ID: &str = "0190d8f0-0000-7000-8000-000000000911";
+const WS_THREAD_CARD_BODY: &str = "WS-THREAD-CARD-BODY-SECRET";
 const WS_EVIDENCE_BODY: &str = "WS-EVIDENCE-BODY <p>evidence</p>";
 const WS_EVIDENCE_WHAT_CHANGED: &str = "WS-EVIDENCE-WHAT-CHANGED: ws replay";
 const WS_EVIDENCE_VERIFIED: &str = "WS-EVIDENCE-VERIFIED: ws tests";
@@ -182,6 +185,53 @@ fn seed_evidence_card(sandbox: &Sandbox) -> (String, u64) {
             1_797_439_850_617,
         )
         .expect("emit evidence card");
+    let snapshot = store.snapshot().expect("snapshot seeded store");
+    store.close_clean().expect("close seeded store");
+    (snapshot.record_id, snapshot.seq)
+}
+
+fn seed_thread_card(sandbox: &Sandbox) -> (String, u64) {
+    fs::create_dir_all(&sandbox.home).expect("create temp home");
+    let store = Store::open(&sandbox.home.join("hub.db")).expect("open store for seeding");
+    let base_ms = 1_797_439_860_617_i64;
+    let authoring = CardAuthoring {
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        session_id: None,
+        title: "WS thread card".to_string(),
+        body: WS_THREAD_CARD_BODY.to_string(),
+        actions: Vec::new(),
+        evidence: None,
+    };
+    store
+        .emit_card(
+            &CardAuthorScope::Mind,
+            &authoring,
+            CardIds {
+                card_id: WS_THREAD_CARD_ID.to_string(),
+                revision_id: WS_THREAD_REVISION_ID.to_string(),
+            },
+            base_ms,
+        )
+        .expect("emit thread card");
+    let mut fields = BTreeMap::new();
+    fields.insert("marker".to_string(), json!("unknown-event-marker"));
+    let seq = store
+        .append_event(NewEvent {
+            event_type: "future_unknown_event".to_string(),
+            actor: EventActor {
+                kind: ActorKind::Host,
+            },
+            created_at_ms: base_ms + 1,
+            refs: EventRefs {
+                card_id: Some(WS_THREAD_CARD_ID.to_string()),
+                ..EventRefs::default()
+            },
+            payload: EventPayload::from_fields(fields),
+        })
+        .expect("append unknown event");
+    assert_eq!(seq, 2);
     let snapshot = store.snapshot().expect("snapshot seeded store");
     store.close_clean().expect("close seeded store");
     (snapshot.record_id, snapshot.seq)
@@ -1964,6 +2014,149 @@ fn card_evidence_never_rides_ws_event_frames() {
             "WS event frame leaked evidence content {forbidden:?}: {event_text}"
         );
     }
+    ws.expect_no_frame_for(Duration::from_millis(150));
+    ws.send_close(WS_CLOSE_NORMAL, "done").expect("send close");
+
+    drop(guard);
+}
+
+#[test]
+fn card_reply_and_read_events_stream_live_with_compact_payloads() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let (store_record_id, store_seq) = seed_thread_card(&sandbox);
+    assert_eq!(store_seq, 2);
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+    let home = sandbox.home.as_path();
+    let (record_id, seq) = fetch_snapshot_identity(&info);
+    assert_eq!(record_id, store_record_id);
+    assert_eq!(seq, store_seq);
+
+    let mut ws = open_ws(info.port, &base_ws_headers(&info));
+    ws.send_text(&hello_frame(&record_id, 0, PROTOCOL_VERSION));
+    let (text, welcome) = ws.read_json_frame(WS_TIMEOUT);
+    assert_welcome_frame(&text, &welcome, &record_id, seq, &info.token, home);
+
+    let (created_text, created_value) = ws.read_json_frame(WS_TIMEOUT);
+    let created = assert_event_frame(&created_text, &created_value, 1, &info.token, home);
+    assert_eq!(created["type"], json!("card_created"));
+    assert_keys(
+        &created["payload"],
+        &["cardId", "revisionId", "status", "title"],
+    );
+    assert_eq!(created["payload"]["cardId"], json!(WS_THREAD_CARD_ID));
+    assert!(!created_text.contains(WS_THREAD_CARD_BODY));
+
+    let (unknown_text, unknown_value) = ws.read_json_frame(WS_TIMEOUT);
+    let unknown = assert_event_frame(&unknown_text, &unknown_value, 2, &info.token, home);
+    assert_eq!(unknown["type"], json!("future_unknown_event"));
+    assert_eq!(unknown["payload"]["marker"], json!("unknown-event-marker"));
+    assert!(!unknown_text.contains(WS_THREAD_CARD_BODY));
+
+    let reply_body_text = "WS-THREAD-REPLY-BODY-SECRET";
+    let reply_command = json!({
+        "commandId": "0190d8f0-0000-7000-8000-000000000301",
+        "command": {
+            "type": "reply_to_card",
+            "content": {
+                "cardId": WS_THREAD_CARD_ID,
+                "body": reply_body_text,
+            },
+        },
+    })
+    .to_string();
+    let headers = vec![
+        host_header(&info),
+        auth_header(&info),
+        header("Content-Type", "application/json"),
+    ];
+    let reply_response = http_request(
+        info.port,
+        "POST",
+        "/api/commands",
+        &headers,
+        reply_command.as_bytes(),
+    );
+    assert_eq!(
+        reply_response.status,
+        200,
+        "reply command failed: {}",
+        reply_response.body_text()
+    );
+    reply_response.assert_no_cors();
+    reply_response.assert_no_secret(&info.token);
+    let reply_json = reply_response.json();
+    assert_eq!(reply_json["result"]["type"], json!("card_replied"));
+    let message_id = reply_json["result"]["content"]["messageId"]
+        .as_str()
+        .expect("messageId present")
+        .to_string();
+
+    let (reply_text, reply_value) = ws.read_json_frame(WS_TIMEOUT);
+    let replied = assert_event_frame(&reply_text, &reply_value, 3, &info.token, home);
+    assert_eq!(replied["type"], json!("card_replied"));
+    assert_keys(&replied["payload"], &["cardId", "messageId", "status"]);
+    assert_eq!(replied["payload"]["cardId"], json!(WS_THREAD_CARD_ID));
+    assert_eq!(replied["payload"]["messageId"], json!(message_id));
+    assert_eq!(replied["payload"]["status"], json!("open"));
+    for forbidden in [
+        reply_body_text,
+        WS_THREAD_CARD_BODY,
+        "\"body\"",
+        "\"evidence\"",
+        "\"thread\"",
+    ] {
+        assert!(
+            !reply_text.contains(forbidden),
+            "WS card_replied frame leaked {forbidden:?}: {reply_text}"
+        );
+    }
+
+    let read_command = json!({
+        "commandId": "0190d8f0-0000-7000-8000-000000000302",
+        "command": {
+            "type": "mark_card_read",
+            "content": {
+                "cardId": WS_THREAD_CARD_ID,
+            },
+        },
+    })
+    .to_string();
+    let read_response = http_request(
+        info.port,
+        "POST",
+        "/api/commands",
+        &headers,
+        read_command.as_bytes(),
+    );
+    assert_eq!(
+        read_response.status,
+        200,
+        "mark read failed: {}",
+        read_response.body_text()
+    );
+    read_response.assert_no_cors();
+    read_response.assert_no_secret(&info.token);
+    let read_json = read_response.json();
+    assert_eq!(read_json["result"]["type"], json!("card_read"));
+    assert_eq!(
+        read_json["result"]["content"]["cardId"],
+        json!(WS_THREAD_CARD_ID)
+    );
+
+    let (read_text, read_value) = ws.read_json_frame(WS_TIMEOUT);
+    let read_event = assert_event_frame(&read_text, &read_value, 4, &info.token, home);
+    assert_eq!(read_event["type"], json!("card_read"));
+    assert_keys(&read_event["payload"], &["cardId", "status"]);
+    assert_eq!(read_event["payload"]["cardId"], json!(WS_THREAD_CARD_ID));
+    assert_eq!(read_event["payload"]["status"], json!("open"));
+    for forbidden in [reply_body_text, WS_THREAD_CARD_BODY, "\"body\""] {
+        assert!(
+            !read_text.contains(forbidden),
+            "WS card_read frame leaked {forbidden:?}: {read_text}"
+        );
+    }
+
     ws.expect_no_frame_for(Duration::from_millis(150));
     ws.send_close(WS_CLOSE_NORMAL, "done").expect("send close");
 

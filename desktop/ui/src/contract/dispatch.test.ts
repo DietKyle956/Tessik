@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   decodeCardAnsweredEvent,
   decodeCardCreatedEvent,
+  decodeCardReadEvent,
+  decodeCardRepliedEvent,
   decodeCardRevisedEvent,
   decodeCardWithdrawnEvent,
   decodeCommand,
@@ -164,6 +166,40 @@ describe("server frame dispatch", () => {
     expect(eventOutcome.eventType).toBe("card_revised");
     expect(eventOutcome.event).toEqual(decodeCardRevisedEvent(event));
     expect(eventOutcome.event.type).toBe("card_revised");
+    expect(eventOutcome.event.payload.status).toBe("open");
+  });
+
+  test("event frame wrapping card_replied fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("card_replied_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("card_replied");
+    expect(eventOutcome.event).toEqual(decodeCardRepliedEvent(event));
+    expect(eventOutcome.event.type).toBe("card_replied");
+    expect(eventOutcome.event.payload.messageId).toBe(
+      "0190d8f0-0000-7000-8000-000000000104",
+    );
+    expect(eventOutcome.event.payload.status).toBe("open");
+  });
+
+  test("event frame wrapping card_read fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("card_read_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("card_read");
+    expect(eventOutcome.event).toEqual(decodeCardReadEvent(event));
+    expect(eventOutcome.event.type).toBe("card_read");
+    expect(eventOutcome.event.payload.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
     expect(eventOutcome.event.payload.status).toBe("open");
   });
 
@@ -411,6 +447,59 @@ describe("event dispatch", () => {
     );
     expect(outcome.event.payload.title).toBe("Could not reach DeepSeek");
     expect(outcome.event.payload.status).toBe("withdrawn");
+  });
+
+  test("card_replied_event fixture dispatches as typed card_replied event", async () => {
+    const raw = await readFixture("card_replied_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("card_replied");
+    expect(outcome.event).toEqual(decodeCardRepliedEvent(raw));
+    expect(outcome.event.seq).toBe(4);
+    expect(outcome.event.type).toBe("card_replied");
+    expect(outcome.event.actor.kind).toBe("host");
+    expect(outcome.event.createdAt).toBe("2026-12-16T16:51:00.000Z");
+    expect(outcome.event.refs.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.messageId).toBe(
+      "0190d8f0-0000-7000-8000-000000000104",
+    );
+    expect(outcome.event.payload.status).toBe("open");
+  });
+
+  test("card_read_event fixture dispatches as typed card_read event", async () => {
+    const raw = await readFixture("card_read_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("card_read");
+    expect(outcome.event).toEqual(decodeCardReadEvent(raw));
+    expect(outcome.event.seq).toBe(5);
+    expect(outcome.event.type).toBe("card_read");
+    expect(outcome.event.actor.kind).toBe("host");
+    expect(outcome.event.createdAt).toBe("2026-12-16T16:52:00.000Z");
+    expect(outcome.event.refs.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.event.payload.status).toBe("open");
+  });
+
+  test("card_replied event missing payload field requests snapshot resync", async () => {
+    const event = await readFixtureObject("card_replied_event.json");
+    delete objectAt(event, "payload").messageId;
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("card_read event with unknown payload status requests snapshot resync", async () => {
+    const event = await readFixtureObject("card_read_event.json");
+    objectAt(event, "payload").status = "future_status";
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
   });
 
   test("card_revised event missing payload field requests snapshot resync", async () => {
@@ -682,6 +771,37 @@ describe("command and result dispatch", () => {
     );
   });
 
+  test("reply_to_card command fixture dispatches as typed reply_to_card command", async () => {
+    const request = await readFixtureObject("reply_to_card_command.json");
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("reply_to_card");
+    if (outcome.command.type !== "reply_to_card") {
+      throw new Error("expected reply_to_card command");
+    }
+    expect(outcome.command.content.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.command.content.body).toBe(
+      "Retrying with the other provider.",
+    );
+  });
+
+  test("mark_card_read command fixture dispatches as typed mark_card_read command", async () => {
+    const request = await readFixtureObject("mark_card_read_command.json");
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("mark_card_read");
+    if (outcome.command.type !== "mark_card_read") {
+      throw new Error("expected mark_card_read command");
+    }
+    expect(outcome.command.content.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+  });
+
   test("card_withdrawn_response fixture result dispatches as typed card_withdrawn result", async () => {
     const response = await readFixtureObject("card_withdrawn_response.json");
     const result = objectAt(response, "result");
@@ -690,6 +810,37 @@ describe("command and result dispatch", () => {
     expect(outcome.result.type).toBe("card_withdrawn");
     if (outcome.result.type !== "card_withdrawn") {
       throw new Error("expected card_withdrawn result");
+    }
+    expect(outcome.result.content.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+  });
+
+  test("card_replied_response fixture result dispatches as typed card_replied result", async () => {
+    const response = await readFixtureObject("card_replied_response.json");
+    const result = objectAt(response, "result");
+    const outcome = expectKind(dispatchCommandResult(result), "result");
+    expect(outcome.result).toEqual(decodeCommandResult(result));
+    expect(outcome.result.type).toBe("card_replied");
+    if (outcome.result.type !== "card_replied") {
+      throw new Error("expected card_replied result");
+    }
+    expect(outcome.result.content.cardId).toBe(
+      "0190d8f0-0000-7000-8000-000000000101",
+    );
+    expect(outcome.result.content.messageId).toBe(
+      "0190d8f0-0000-7000-8000-000000000104",
+    );
+  });
+
+  test("card_read_response fixture result dispatches as typed card_read result", async () => {
+    const response = await readFixtureObject("card_read_response.json");
+    const result = objectAt(response, "result");
+    const outcome = expectKind(dispatchCommandResult(result), "result");
+    expect(outcome.result).toEqual(decodeCommandResult(result));
+    expect(outcome.result.type).toBe("card_read");
+    if (outcome.result.type !== "card_read") {
+      throw new Error("expected card_read result");
     }
     expect(outcome.result.content.cardId).toBe(
       "0190d8f0-0000-7000-8000-000000000101",
@@ -742,6 +893,19 @@ describe("command and result dispatch", () => {
     {
       label: "withdraw_card command with wrong cardId type",
       input: { type: "withdraw_card", content: { cardId: 42 } },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "reply_to_card command missing body",
+      input: {
+        type: "reply_to_card",
+        content: { cardId: "0190d8f0-0000-7000-8000-000000000101" },
+      },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "mark_card_read command missing content",
+      input: { type: "mark_card_read" },
       reason: "command_decode_failed",
     },
     {
@@ -806,6 +970,19 @@ describe("command and result dispatch", () => {
     {
       label: "card_withdrawn result missing cardId",
       input: { type: "card_withdrawn", content: {} },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "card_replied result missing messageId",
+      input: {
+        type: "card_replied",
+        content: { cardId: "0190d8f0-0000-7000-8000-000000000101" },
+      },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "card_read result missing cardId",
+      input: { type: "card_read", content: {} },
       reason: "commandResult_decode_failed",
     },
     {

@@ -683,6 +683,34 @@ public struct CardRevision: Codable {
 	}
 }
 
+/// Immutable reply in a Card's thread, ordered by creation.
+public struct CardMessage: Codable {
+	public let id: EntityId
+	public let cardId: EntityId
+	public let author: CardAuthor
+	public let body: String
+	public let createdAt: Timestamp
+
+	public init(id: EntityId, cardId: EntityId, author: CardAuthor, body: String, createdAt: Timestamp) {
+		self.id = id
+		self.cardId = cardId
+		self.author = author
+		self.body = body
+		self.createdAt = createdAt
+	}
+}
+
+/// One page of a Card's ordered thread messages.
+public struct CardMessagesResponse: Codable {
+	public let messages: [CardMessage]
+	public let hasMore: Bool
+
+	public init(messages: [CardMessage], hasMore: Bool) {
+		self.messages = messages
+		self.hasMore = hasMore
+	}
+}
+
 /// Card current-state snapshot entry.
 /// 
 /// Mirrors [`Card`] without bodies or evidence narrative text. Evidence,
@@ -973,6 +1001,46 @@ public struct CardWithdrawn: Codable {
 	}
 }
 
+/// Command payload for appending a reply to a Card's thread.
+public struct ReplyToCard: Codable {
+	public let cardId: EntityId
+	public let body: String
+
+	public init(cardId: EntityId, body: String) {
+		self.cardId = cardId
+		self.body = body
+	}
+}
+
+/// Command result payload for a Card reply.
+public struct CardReplied: Codable {
+	public let cardId: EntityId
+	public let messageId: EntityId
+
+	public init(cardId: EntityId, messageId: EntityId) {
+		self.cardId = cardId
+		self.messageId = messageId
+	}
+}
+
+/// Command payload for marking a Card read.
+public struct MarkCardRead: Codable {
+	public let cardId: EntityId
+
+	public init(cardId: EntityId) {
+		self.cardId = cardId
+	}
+}
+
+/// Command result payload for a marked-read Card.
+public struct CardRead: Codable {
+	public let cardId: EntityId
+
+	public init(cardId: EntityId) {
+		self.cardId = cardId
+	}
+}
+
 /// Successful typed effect outcome recorded on a Card resolution.
 public struct CardEffectSucceeded: Codable {
 	public let effect: CardEffect
@@ -1149,6 +1217,81 @@ public struct CardWithdrawnEvent: Codable {
 	}
 }
 
+/// Compact payload carried by the durable `card_replied` event.
+/// 
+/// Carries only ids and status; never a body or author.
+public struct CardRepliedPayload: Codable {
+	public let cardId: EntityId
+	public let messageId: EntityId
+	public let status: CardStatus
+
+	public init(cardId: EntityId, messageId: EntityId, status: CardStatus) {
+		self.cardId = cardId
+		self.messageId = messageId
+		self.status = status
+	}
+}
+
+/// Wire shape of the durable `card_replied` event.
+/// 
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields through [`crate::EventPayload::from_card_replied`]; this
+/// specialized type makes the event schema explicit for clients and
+/// fixtures.
+public struct CardRepliedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: CardRepliedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: CardRepliedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Compact payload carried by the durable `card_read` event.
+/// 
+/// Carries only the Card id and status.
+public struct CardReadPayload: Codable {
+	public let cardId: EntityId
+	public let status: CardStatus
+
+	public init(cardId: EntityId, status: CardStatus) {
+		self.cardId = cardId
+		self.status = status
+	}
+}
+
+/// Wire shape of the durable `card_read` event.
+/// 
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields through [`crate::EventPayload::from_card_read`]; this specialized
+/// type makes the event schema explicit for clients and fixtures.
+public struct CardReadEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: CardReadPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: CardReadPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
 /// Typed payload of a `card_answered` Wake.
 public struct CardAnsweredWakePayload: Codable {
 	public let cardId: EntityId
@@ -1165,6 +1308,19 @@ public struct CardAnsweredWakePayload: Codable {
 		self.resolutionId = resolutionId
 		self.answers = answers
 		self.result = result
+	}
+}
+
+/// Typed payload of a `card_replied` Wake.
+public struct CardRepliedWakePayload: Codable {
+	public let cardId: EntityId
+	public let messageId: EntityId
+	public let author: CardAuthor
+
+	public init(cardId: EntityId, messageId: EntityId, author: CardAuthor) {
+		self.cardId = cardId
+		self.messageId = messageId
+		self.author = author
 	}
 }
 
@@ -1187,9 +1343,11 @@ public enum WakeKind: String, Codable {
 /// Typed payload of a Wake.
 public enum WakePayload: Codable {
 	case cardAnswered(CardAnsweredWakePayload)
+	case cardReplied(CardRepliedWakePayload)
 
 	enum CodingKeys: String, CodingKey, Codable {
-		case cardAnswered = "card_answered"
+		case cardAnswered = "card_answered",
+			cardReplied = "card_replied"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -1205,6 +1363,11 @@ public enum WakePayload: Codable {
 					self = .cardAnswered(content)
 					return
 				}
+			case .cardReplied:
+				if let content = try? container.decode(CardRepliedWakePayload.self, forKey: .content) {
+					self = .cardReplied(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(WakePayload.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for WakePayload"))
@@ -1215,6 +1378,9 @@ public enum WakePayload: Codable {
 		switch self {
 		case .cardAnswered(let content):
 			try container.encode(CodingKeys.cardAnswered, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .cardReplied(let content):
+			try container.encode(CodingKeys.cardReplied, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -1581,11 +1747,15 @@ public enum Command: Codable {
 	case setHubName(HubNameSet)
 	case answerCard(AnswerCard)
 	case withdrawCard(WithdrawCard)
+	case replyToCard(ReplyToCard)
+	case markCardRead(MarkCardRead)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case setHubName = "set_hub_name",
 			answerCard = "answer_card",
-			withdrawCard = "withdraw_card"
+			withdrawCard = "withdraw_card",
+			replyToCard = "reply_to_card",
+			markCardRead = "mark_card_read"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -1611,6 +1781,16 @@ public enum Command: Codable {
 					self = .withdrawCard(content)
 					return
 				}
+			case .replyToCard:
+				if let content = try? container.decode(ReplyToCard.self, forKey: .content) {
+					self = .replyToCard(content)
+					return
+				}
+			case .markCardRead:
+				if let content = try? container.decode(MarkCardRead.self, forKey: .content) {
+					self = .markCardRead(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(Command.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for Command"))
@@ -1627,6 +1807,12 @@ public enum Command: Codable {
 			try container.encode(content, forKey: .content)
 		case .withdrawCard(let content):
 			try container.encode(CodingKeys.withdrawCard, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .replyToCard(let content):
+			try container.encode(CodingKeys.replyToCard, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .markCardRead(let content):
+			try container.encode(CodingKeys.markCardRead, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -1662,11 +1848,15 @@ public enum CommandResult: Codable {
 	case hubNameSet(HubNameSet)
 	case cardAnswered(CardAnswered)
 	case cardWithdrawn(CardWithdrawn)
+	case cardReplied(CardReplied)
+	case cardRead(CardRead)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case hubNameSet = "hub_name_set",
 			cardAnswered = "card_answered",
-			cardWithdrawn = "card_withdrawn"
+			cardWithdrawn = "card_withdrawn",
+			cardReplied = "card_replied",
+			cardRead = "card_read"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -1692,6 +1882,16 @@ public enum CommandResult: Codable {
 					self = .cardWithdrawn(content)
 					return
 				}
+			case .cardReplied:
+				if let content = try? container.decode(CardReplied.self, forKey: .content) {
+					self = .cardReplied(content)
+					return
+				}
+			case .cardRead:
+				if let content = try? container.decode(CardRead.self, forKey: .content) {
+					self = .cardRead(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(CommandResult.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for CommandResult"))
@@ -1708,6 +1908,12 @@ public enum CommandResult: Codable {
 			try container.encode(content, forKey: .content)
 		case .cardWithdrawn(let content):
 			try container.encode(CodingKeys.cardWithdrawn, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .cardReplied(let content):
+			try container.encode(CodingKeys.cardReplied, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .cardRead(let content):
+			try container.encode(CodingKeys.cardRead, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -2791,6 +2997,38 @@ public func encodeCardEvidenceSnapshotJSON(_ value: CardEvidenceSnapshot) throws
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeCardMessage(_ data: Data) throws -> CardMessage {
+	try ContractWire.decode(CardMessage.self, from: data)
+}
+
+public func decodeCardMessage(_ json: String) throws -> CardMessage {
+	try ContractWire.decode(CardMessage.self, from: json)
+}
+
+public func encodeCardMessage(_ value: CardMessage) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardMessageJSON(_ value: CardMessage) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardMessagesResponse(_ data: Data) throws -> CardMessagesResponse {
+	try ContractWire.decode(CardMessagesResponse.self, from: data)
+}
+
+public func decodeCardMessagesResponse(_ json: String) throws -> CardMessagesResponse {
+	try ContractWire.decode(CardMessagesResponse.self, from: json)
+}
+
+public func encodeCardMessagesResponse(_ value: CardMessagesResponse) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardMessagesResponseJSON(_ value: CardMessagesResponse) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeCardPicture(_ data: Data) throws -> CardPicture {
 	try ContractWire.decode(CardPicture.self, from: data)
 }
@@ -2820,6 +3058,118 @@ public func encodeCardPictures(_ value: CardPictures) throws -> Data {
 }
 
 public func encodeCardPicturesJSON(_ value: CardPictures) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardRead(_ data: Data) throws -> CardRead {
+	try ContractWire.decode(CardRead.self, from: data)
+}
+
+public func decodeCardRead(_ json: String) throws -> CardRead {
+	try ContractWire.decode(CardRead.self, from: json)
+}
+
+public func encodeCardRead(_ value: CardRead) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardReadJSON(_ value: CardRead) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardReadEvent(_ data: Data) throws -> CardReadEvent {
+	try ContractWire.decode(CardReadEvent.self, from: data)
+}
+
+public func decodeCardReadEvent(_ json: String) throws -> CardReadEvent {
+	try ContractWire.decode(CardReadEvent.self, from: json)
+}
+
+public func encodeCardReadEvent(_ value: CardReadEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardReadEventJSON(_ value: CardReadEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardReadPayload(_ data: Data) throws -> CardReadPayload {
+	try ContractWire.decode(CardReadPayload.self, from: data)
+}
+
+public func decodeCardReadPayload(_ json: String) throws -> CardReadPayload {
+	try ContractWire.decode(CardReadPayload.self, from: json)
+}
+
+public func encodeCardReadPayload(_ value: CardReadPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardReadPayloadJSON(_ value: CardReadPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardReplied(_ data: Data) throws -> CardReplied {
+	try ContractWire.decode(CardReplied.self, from: data)
+}
+
+public func decodeCardReplied(_ json: String) throws -> CardReplied {
+	try ContractWire.decode(CardReplied.self, from: json)
+}
+
+public func encodeCardReplied(_ value: CardReplied) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardRepliedJSON(_ value: CardReplied) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardRepliedEvent(_ data: Data) throws -> CardRepliedEvent {
+	try ContractWire.decode(CardRepliedEvent.self, from: data)
+}
+
+public func decodeCardRepliedEvent(_ json: String) throws -> CardRepliedEvent {
+	try ContractWire.decode(CardRepliedEvent.self, from: json)
+}
+
+public func encodeCardRepliedEvent(_ value: CardRepliedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardRepliedEventJSON(_ value: CardRepliedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardRepliedPayload(_ data: Data) throws -> CardRepliedPayload {
+	try ContractWire.decode(CardRepliedPayload.self, from: data)
+}
+
+public func decodeCardRepliedPayload(_ json: String) throws -> CardRepliedPayload {
+	try ContractWire.decode(CardRepliedPayload.self, from: json)
+}
+
+public func encodeCardRepliedPayload(_ value: CardRepliedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardRepliedPayloadJSON(_ value: CardRepliedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardRepliedWakePayload(_ data: Data) throws -> CardRepliedWakePayload {
+	try ContractWire.decode(CardRepliedWakePayload.self, from: data)
+}
+
+public func decodeCardRepliedWakePayload(_ json: String) throws -> CardRepliedWakePayload {
+	try ContractWire.decode(CardRepliedWakePayload.self, from: json)
+}
+
+public func encodeCardRepliedWakePayload(_ value: CardRepliedWakePayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardRepliedWakePayloadJSON(_ value: CardRepliedWakePayload) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -3223,6 +3573,22 @@ public func encodeHubNameSetEventJSON(_ value: HubNameSetEvent) throws -> String
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeMarkCardRead(_ data: Data) throws -> MarkCardRead {
+	try ContractWire.decode(MarkCardRead.self, from: data)
+}
+
+public func decodeMarkCardRead(_ json: String) throws -> MarkCardRead {
+	try ContractWire.decode(MarkCardRead.self, from: json)
+}
+
+public func encodeMarkCardRead(_ value: MarkCardRead) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeMarkCardReadJSON(_ value: MarkCardRead) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeMetaResponse(_ data: Data) throws -> MetaResponse {
 	try ContractWire.decode(MetaResponse.self, from: data)
 }
@@ -3252,6 +3618,22 @@ public func encodeProjectSnapshot(_ value: ProjectSnapshot) throws -> Data {
 }
 
 public func encodeProjectSnapshotJSON(_ value: ProjectSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeReplyToCard(_ data: Data) throws -> ReplyToCard {
+	try ContractWire.decode(ReplyToCard.self, from: data)
+}
+
+public func decodeReplyToCard(_ json: String) throws -> ReplyToCard {
+	try ContractWire.decode(ReplyToCard.self, from: json)
+}
+
+public func encodeReplyToCard(_ value: ReplyToCard) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeReplyToCardJSON(_ value: ReplyToCard) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -3614,6 +3996,8 @@ public func dispatchErrorObject(_ object: [String: Any]) -> ContractErrorOutcome
 public enum ContractEventOutcome {
 	case cardAnswered(CardAnsweredEvent)
 	case cardCreated(CardCreatedEvent)
+	case cardRead(CardReadEvent)
+	case cardReplied(CardRepliedEvent)
 	case cardRevised(CardRevisedEvent)
 	case cardWithdrawn(CardWithdrawnEvent)
 	case hubNameSet(HubNameSetEvent)
@@ -3625,6 +4009,10 @@ public enum ContractEventOutcome {
 			return "card_answered"
 		case .cardCreated:
 			return "card_created"
+		case .cardRead:
+			return "card_read"
+		case .cardReplied:
+			return "card_replied"
 		case .cardRevised:
 			return "card_revised"
 		case .cardWithdrawn:
@@ -3667,6 +4055,20 @@ public func dispatchEventObject(_ object: [String: Any]) -> ContractEventOutcome
 			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
 		}
 		return .cardCreated(event)
+	case "card_read":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(CardReadEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .cardRead(event)
+	case "card_replied":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(CardRepliedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .cardReplied(event)
 	case "card_revised":
 		guard let eventData = ContractWire.data(from: object),
 			let event = try? ContractWire.decode(CardRevisedEvent.self, from: eventData)
@@ -3830,6 +4232,16 @@ public func dispatchCommand(_ data: Data) -> ContractCommandOutcome {
 			return .failure(reason: "command_decode_failed:\(tag)")
 		}
 		return .command(decoded)
+	case "reply_to_card":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "mark_card_read":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
 	default:
 		return .failure(reason: "unknown_command_type:\(tag)")
 	}
@@ -3863,6 +4275,16 @@ public func dispatchCommandResult(_ data: Data) -> ContractCommandResultOutcome 
 		}
 		return .result(decoded)
 	case "card_withdrawn":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "card_replied":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "card_read":
 		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
 			return .failure(reason: "commandResult_decode_failed:\(tag)")
 		}

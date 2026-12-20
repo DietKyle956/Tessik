@@ -13,11 +13,11 @@ use sha2::{Digest, Sha256};
 use tessik_contract::{
     ActorKind, BRIDGE_CONTROL_NAME_MAX_BYTES, CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX,
     CARD_BRIDGE_VALUE_MAX_BYTES, CARD_CHECKS_MAX, CARD_EFFECT_ERROR_MAX_BYTES,
-    CARD_EVIDENCE_TEXT_MAX_BYTES, CARD_PICTURES_MAX, CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS,
-    CardAction, CardActionAuthoring, CardAnswer, CardAuthor, CardAuthoring, CardCheck,
-    CardCreatedPayload, CardEffect, CardEvidence, CardEvidenceAuthoring, CardPicture,
-    CardPictureAuthoring, CardPictures, CardResolutionResult, CardStatus, CheckFact, EntityId,
-    EventActor, EventRefs, Sequence as U53,
+    CARD_EVIDENCE_TEXT_MAX_BYTES, CARD_MESSAGE_BODY_MAX_BYTES, CARD_PICTURES_MAX,
+    CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS, CardAction, CardActionAuthoring, CardAnswer,
+    CardAuthor, CardAuthoring, CardCheck, CardCreatedPayload, CardEffect, CardEvidence,
+    CardEvidenceAuthoring, CardPicture, CardPictureAuthoring, CardPictures, CardResolutionResult,
+    CardStatus, CheckFact, EntityId, EventActor, EventRefs, Sequence as U53,
 };
 use uuid::Uuid;
 
@@ -88,6 +88,11 @@ pub fn new_card_id() -> EntityId {
 
 /// Generate a new Card revision identifier as a UUIDv7 string.
 pub fn new_card_revision_id() -> EntityId {
+    Uuid::now_v7().to_string()
+}
+
+/// Generate a new Card thread message identifier as a UUIDv7 string.
+pub fn new_card_message_id() -> EntityId {
     Uuid::now_v7().to_string()
 }
 
@@ -162,6 +167,25 @@ impl EmittedCard {
     pub fn event_payload(&self) -> CardCreatedPayload {
         self.created_payload.clone()
     }
+}
+
+/// Validate one Card thread message body.
+///
+/// Emptiness checks trim only for whitespace detection and the size bound
+/// counts UTF-8 bytes; valid bodies are preserved verbatim by the caller.
+pub fn validate_card_message_body(body: &str) -> Result<(), CardValidationError> {
+    if body.trim().is_empty() {
+        return Err(CardValidationError::EmptyCardMessageBody);
+    }
+    if body.len() > CARD_MESSAGE_BODY_MAX_BYTES {
+        return Err(CardValidationError::CardMessageBodyTooLong);
+    }
+    Ok(())
+}
+
+/// Derive unread state from the Card's stored read timestamp.
+pub fn is_card_unread(read_at_ms: Option<i64>) -> bool {
+    read_at_ms.is_none()
 }
 
 /// Validation failure for Card authoring, revision, withdrawal, parsing, or
@@ -252,6 +276,12 @@ pub enum CardValidationError {
     InvalidCheckFactId,
     /// A check fact commit SHA was empty.
     EmptyCommitSha,
+    /// A Card thread message body was empty or whitespace-only.
+    EmptyCardMessageBody,
+    /// A Card thread message body exceeded the byte limit.
+    CardMessageBodyTooLong,
+    /// An agent Card reply was attempted with a non-agent author scope.
+    AgentAuthorRequired,
 }
 
 impl CardValidationError {
@@ -326,6 +356,11 @@ impl CardValidationError {
             CardValidationError::UnknownCheckStatus => "card check status is not supported",
             CardValidationError::InvalidCheckFactId => "check fact id must be a valid UUID",
             CardValidationError::EmptyCommitSha => "check fact commit SHA must not be empty",
+            CardValidationError::EmptyCardMessageBody => "card message body must not be empty",
+            CardValidationError::CardMessageBodyTooLong => "card message body is too long",
+            CardValidationError::AgentAuthorRequired => {
+                "card replies by an agent require a mind or drone author"
+            }
         }
     }
 }
@@ -815,6 +850,18 @@ fn validate_drone_author_scope(
     Ok(())
 }
 
+fn authorize_card_author_identity(
+    card_author: CardAuthor,
+    task_id: Option<&str>,
+    drone_id: Option<&str>,
+    author: &CardAuthorScope,
+) -> Result<(), CardValidationError> {
+    if author.author() != card_author {
+        return Err(CardValidationError::NotCardAuthor);
+    }
+    validate_drone_author_scope(author, task_id, drone_id)
+}
+
 fn authorize_card_author(
     status: CardStatus,
     card_author: CardAuthor,
@@ -825,10 +872,7 @@ fn authorize_card_author(
     if status != CardStatus::Open {
         return Err(CardValidationError::CardNotOpen);
     }
-    if author.author() != card_author {
-        return Err(CardValidationError::NotCardAuthor);
-    }
-    validate_drone_author_scope(author, task_id, drone_id)
+    authorize_card_author_identity(card_author, task_id, drone_id, author)
 }
 
 fn validate_action(
@@ -1011,6 +1055,34 @@ pub fn plan_card_withdraw(
         card.drone_id,
         author,
     )
+}
+
+/// Borrowed view of the Card state needed to plan an agent thread reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CardReplyView<'a> {
+    pub status: CardStatus,
+    pub author: CardAuthor,
+    pub task_id: Option<&'a str>,
+    pub drone_id: Option<&'a str>,
+}
+
+/// Validate that an agent author may reply into a Card's thread.
+///
+/// Replies never resolve or answer a Card, so the Card may be open, answered,
+/// or withdrawn; only author identity, Drone scope, and message body bounds are
+/// enforced. View replies act as [`CardAuthorScope::Host`] and validate only
+/// the body through [`validate_card_message_body`].
+pub fn plan_card_author_reply(
+    card: CardReplyView<'_>,
+    author: &CardAuthorScope,
+    body: &str,
+) -> Result<(), CardValidationError> {
+    if matches!(author, CardAuthorScope::Host) {
+        return Err(CardValidationError::AgentAuthorRequired);
+    }
+    let _ = card.status;
+    authorize_card_author_identity(card.author, card.task_id, card.drone_id, author)?;
+    validate_card_message_body(body)
 }
 
 /// Origin of a Card answer request.

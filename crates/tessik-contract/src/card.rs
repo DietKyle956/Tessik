@@ -281,6 +281,27 @@ pub struct CardRevision {
     pub created_at: Timestamp,
 }
 
+/// Immutable reply in a Card's thread, ordered by creation.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardMessage {
+    pub id: EntityId,
+    pub card_id: EntityId,
+    pub author: CardAuthor,
+    pub body: String,
+    pub created_at: Timestamp,
+}
+
+/// One page of a Card's ordered thread messages.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardMessagesResponse {
+    pub messages: Vec<CardMessage>,
+    pub has_more: bool,
+}
+
 /// Card current-state snapshot entry.
 ///
 /// Mirrors [`Card`] without bodies or evidence narrative text. Evidence,
@@ -424,6 +445,40 @@ pub struct CardWithdrawn {
     pub card_id: EntityId,
 }
 
+/// Command payload for appending a reply to a Card's thread.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyToCard {
+    pub card_id: EntityId,
+    pub body: String,
+}
+
+/// Command result payload for a Card reply.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardReplied {
+    pub card_id: EntityId,
+    pub message_id: EntityId,
+}
+
+/// Command payload for marking a Card read.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkCardRead {
+    pub card_id: EntityId,
+}
+
+/// Command result payload for a marked-read Card.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardRead {
+    pub card_id: EntityId,
+}
+
 /// Outcome recorded for a Card resolution.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,6 +589,72 @@ pub struct CardWithdrawnEvent {
 /// Wire event type string for the durable `card_withdrawn` event.
 pub const EVENT_CARD_WITHDRAWN: &str = "card_withdrawn";
 
+/// Compact payload carried by the durable `card_replied` event.
+///
+/// Carries only ids and status; never a body or author.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardRepliedPayload {
+    pub card_id: EntityId,
+    pub message_id: EntityId,
+    pub status: CardStatus,
+}
+
+/// Wire shape of the durable `card_replied` event.
+///
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields through [`crate::EventPayload::from_card_replied`]; this
+/// specialized type makes the event schema explicit for clients and
+/// fixtures.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardRepliedEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: CardRepliedPayload,
+}
+
+/// Wire event type string for the durable `card_replied` event.
+pub const EVENT_CARD_REPLIED: &str = "card_replied";
+
+/// Compact payload carried by the durable `card_read` event.
+///
+/// Carries only the Card id and status.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardReadPayload {
+    pub card_id: EntityId,
+    pub status: CardStatus,
+}
+
+/// Wire shape of the durable `card_read` event.
+///
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields through [`crate::EventPayload::from_card_read`]; this specialized
+/// type makes the event schema explicit for clients and fixtures.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardReadEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: CardReadPayload,
+}
+
+/// Wire event type string for the durable `card_read` event.
+pub const EVENT_CARD_READ: &str = "card_read";
+
 /// Recipient of a durable Wake.
 #[typeshare]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,12 +700,23 @@ pub struct CardAnsweredWakePayload {
     pub result: CardResolutionResult,
 }
 
+/// Typed payload of a `card_replied` Wake.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardRepliedWakePayload {
+    pub card_id: EntityId,
+    pub message_id: EntityId,
+    pub author: CardAuthor,
+}
+
 /// Typed payload of a Wake.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "content", rename_all = "snake_case")]
 pub enum WakePayload {
     CardAnswered(CardAnsweredWakePayload),
+    CardReplied(CardRepliedWakePayload),
 }
 
 /// Durable typed wake inbox row.
@@ -708,7 +840,230 @@ pub struct CardAuthoring {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActorKind, Command, CommandResult};
+    use crate::{
+        ACTIVITY_VISIBLE_EVENT_TYPES, ActorKind, Command, CommandResult, EVENT_HUB_NAME_SET, Event,
+        EventPayload,
+    };
+
+    #[test]
+    fn card_replied_and_read_payloads_are_compact() {
+        let replied = EventPayload::from_card_replied("card-id", "message-id", CardStatus::Open);
+        assert_eq!(replied.fields.len(), 3);
+        assert_eq!(
+            serde_json::to_value(&replied).expect("replied payload encodes"),
+            serde_json::json!({
+                "cardId": "card-id",
+                "messageId": "message-id",
+                "status": "open",
+            })
+        );
+        let replied_object = serde_json::to_value(&replied)
+            .expect("replied payload encodes")
+            .as_object()
+            .expect("payload is an object")
+            .clone();
+        for forbidden in ["body", "author", "evidence", "title"] {
+            assert!(
+                !replied_object.contains_key(forbidden),
+                "card_replied payload must not carry {forbidden}"
+            );
+        }
+
+        let read = EventPayload::from_card_read("card-id", CardStatus::Answered);
+        assert_eq!(read.fields.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&read).expect("read payload encodes"),
+            serde_json::json!({ "cardId": "card-id", "status": "answered" })
+        );
+        let read_object = serde_json::to_value(&read)
+            .expect("read payload encodes")
+            .as_object()
+            .expect("payload is an object")
+            .clone();
+        for forbidden in ["body", "author", "evidence", "messageId"] {
+            assert!(
+                !read_object.contains_key(forbidden),
+                "card_read payload must not carry {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_and_read_command_and_result_tags_match_contract() {
+        let reply = ReplyToCard {
+            card_id: "card-id".to_string(),
+            body: "hello".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(Command::ReplyToCard(reply)).expect("reply command encodes"),
+            serde_json::json!({
+                "type": "reply_to_card",
+                "content": { "cardId": "card-id", "body": "hello" },
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(CommandResult::CardReplied(CardReplied {
+                card_id: "card-id".to_string(),
+                message_id: "message-id".to_string(),
+            }))
+            .expect("reply result encodes"),
+            serde_json::json!({
+                "type": "card_replied",
+                "content": { "cardId": "card-id", "messageId": "message-id" },
+            })
+        );
+
+        let mark_read = MarkCardRead {
+            card_id: "card-id".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(Command::MarkCardRead(mark_read)).expect("read command encodes"),
+            serde_json::json!({
+                "type": "mark_card_read",
+                "content": { "cardId": "card-id" },
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(CommandResult::CardRead(CardRead {
+                card_id: "card-id".to_string(),
+            }))
+            .expect("read result encodes"),
+            serde_json::json!({
+                "type": "card_read",
+                "content": { "cardId": "card-id" },
+            })
+        );
+    }
+
+    #[test]
+    fn card_replied_and_read_event_wire_shapes_round_trip() {
+        let replied = CardRepliedEvent {
+            seq: Sequence::from(9u32),
+            event_type: EVENT_CARD_REPLIED.to_string(),
+            actor: EventActor {
+                kind: ActorKind::Host,
+            },
+            created_at: "2026-12-16T16:52:20.617Z".to_string(),
+            refs: EventRefs {
+                card_id: Some("card-id".to_string()),
+                ..Default::default()
+            },
+            payload: CardRepliedPayload {
+                card_id: "card-id".to_string(),
+                message_id: "message-id".to_string(),
+                status: CardStatus::Open,
+            },
+        };
+        let value = serde_json::to_value(&replied).expect("replied event encodes");
+        assert_eq!(value["type"], "card_replied");
+        assert_eq!(
+            value["payload"],
+            serde_json::json!({
+                "cardId": "card-id",
+                "messageId": "message-id",
+                "status": "open",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<CardRepliedEvent>(value).expect("replied event decodes"),
+            replied
+        );
+
+        let read = CardReadEvent {
+            seq: Sequence::from(10u32),
+            event_type: EVENT_CARD_READ.to_string(),
+            actor: EventActor {
+                kind: ActorKind::Host,
+            },
+            created_at: "2026-12-16T16:53:20.617Z".to_string(),
+            refs: EventRefs {
+                card_id: Some("card-id".to_string()),
+                ..Default::default()
+            },
+            payload: CardReadPayload {
+                card_id: "card-id".to_string(),
+                status: CardStatus::Open,
+            },
+        };
+        let value = serde_json::to_value(&read).expect("read event encodes");
+        assert_eq!(value["type"], "card_read");
+        assert_eq!(
+            value["payload"],
+            serde_json::json!({ "cardId": "card-id", "status": "open" })
+        );
+        assert_eq!(
+            serde_json::from_value::<CardReadEvent>(value).expect("read event decodes"),
+            read
+        );
+    }
+
+    #[test]
+    fn wake_payload_card_replied_round_trips() {
+        let wake = WakePayload::CardReplied(CardRepliedWakePayload {
+            card_id: "card-id".to_string(),
+            message_id: "message-id".to_string(),
+            author: CardAuthor::Host,
+        });
+        assert_eq!(
+            serde_json::to_value(&wake).expect("wake payload encodes"),
+            serde_json::json!({
+                "type": "card_replied",
+                "content": {
+                    "cardId": "card-id",
+                    "messageId": "message-id",
+                    "author": "host",
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn activity_visible_event_types_match_contract() {
+        assert_eq!(
+            ACTIVITY_VISIBLE_EVENT_TYPES,
+            &[
+                EVENT_CARD_CREATED,
+                EVENT_CARD_ANSWERED,
+                EVENT_CARD_WITHDRAWN,
+            ]
+        );
+        assert_eq!(EVENT_CARD_CREATED, "card_created");
+        assert_eq!(EVENT_CARD_ANSWERED, "card_answered");
+        assert_eq!(EVENT_CARD_WITHDRAWN, "card_withdrawn");
+        for excluded in [
+            EVENT_CARD_REVISED,
+            EVENT_CARD_REPLIED,
+            EVENT_CARD_READ,
+            EVENT_HUB_NAME_SET,
+        ] {
+            assert!(
+                !ACTIVITY_VISIBLE_EVENT_TYPES.contains(&excluded),
+                "{excluded} must stay out of Activity"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_event_types_decode_without_crashing() {
+        let event: Event = serde_json::from_value(serde_json::json!({
+            "seq": 11,
+            "type": "future_event",
+            "actor": { "kind": "host" },
+            "createdAt": "2026-12-16T16:54:20.617Z",
+            "refs": { "cardId": "card-id" },
+            "payload": { "futureField": 1 },
+        }))
+        .expect("unknown event type decodes as a generic event");
+        assert_eq!(event.event_type, "future_event");
+        assert_eq!(
+            event.payload.fields.get("futureField"),
+            Some(&serde_json::json!(1))
+        );
+        assert!(
+            !ACTIVITY_VISIBLE_EVENT_TYPES.contains(&event.event_type.as_str()),
+            "unknown event types are not Activity-visible"
+        );
+    }
 
     #[test]
     fn withdraw_command_and_result_round_trip() {

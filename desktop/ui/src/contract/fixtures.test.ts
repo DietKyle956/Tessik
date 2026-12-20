@@ -19,6 +19,10 @@ import {
   decodeCardEffect,
   decodeCardEvidence,
   decodeCardEvidenceSnapshot,
+  decodeCardMessage,
+  decodeCardMessagesResponse,
+  decodeCardReadEvent,
+  decodeCardRepliedEvent,
   decodeCardResolution,
   decodeCardResolutionResult,
   decodeCardRevision,
@@ -56,6 +60,10 @@ import {
   encodeCardCreatedEvent,
   encodeCardEffect,
   encodeCardEvidence,
+  encodeCardMessage,
+  encodeCardMessagesResponse,
+  encodeCardReadEvent,
+  encodeCardRepliedEvent,
   encodeCardResolution,
   encodeCardResolutionResult,
   encodeCardRevision,
@@ -382,6 +390,73 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "card_message.json",
+    "card-message",
+    decodeCardMessage,
+    encodeCardMessage,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "card_messages_response.json",
+    "card-messages",
+    decodeCardMessagesResponse,
+    encodeCardMessagesResponse,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(firstItemAt(root, "messages"));
+    },
+  ),
+  defineFixture(
+    "card_read_event.json",
+    "event",
+    decodeCardReadEvent,
+    encodeCardReadEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "card_read_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "card_replied_event.json",
+    "event",
+    decodeCardRepliedEvent,
+    encodeCardRepliedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "card_replied_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
     "card_answered_event.json",
     "event",
     decodeCardAnsweredEvent,
@@ -616,6 +691,30 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "reply_to_card_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "mark_card_read_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
     "meta.json",
     "meta",
     decodeMetaResponse,
@@ -721,6 +820,19 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "wake_card_replied.json",
+    "wake",
+    decodeWake,
+    encodeWake,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "refs"));
+      const payload = objectAt(root, "payload");
+      addUnknownField(payload);
+      addUnknownField(objectAt(payload, "content"));
+    },
+  ),
+  defineFixture(
     "ws_hello.json",
     "ws-hello",
     decodeHelloFrame,
@@ -803,7 +915,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 58 fixture files and every contract category", () => {
+  test("cover all 67 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -832,7 +944,13 @@ describe("canonical fixtures", () => {
       "card_created_event.json",
       "card_effect.json",
       "card_evidence.json",
+      "card_message.json",
+      "card_messages_response.json",
       "card_note.json",
+      "card_read_event.json",
+      "card_read_response.json",
+      "card_replied_event.json",
+      "card_replied_response.json",
       "card_resolution_effect_failed.json",
       "card_resolution_effect_succeeded.json",
       "card_resolution_reply.json",
@@ -852,9 +970,12 @@ describe("canonical fixtures", () => {
       "error_without_request_id.json",
       "events.json",
       "hub_name_set_event.json",
+      "mark_card_read_command.json",
       "meta.json",
+      "reply_to_card_command.json",
       "snapshot.json",
       "wake_card_answered.json",
+      "wake_card_replied.json",
       "withdraw_card_command.json",
       "ws_error.json",
       "ws_event.json",
@@ -891,6 +1012,8 @@ describe("canonical fixtures", () => {
       "card-action",
       "card-effect",
       "card-evidence",
+      "card-message",
+      "card-messages",
       "card-resolution",
       "card-resolution",
       "card-resolution",
@@ -904,11 +1027,17 @@ describe("canonical fixtures", () => {
       "command",
       "command",
       "command",
+      "command",
+      "command",
+      "command-result",
+      "command-result",
       "command-result",
       "command-result",
       "command-result",
       "error",
       "error",
+      "event",
+      "event",
       "event",
       "event",
       "event",
@@ -917,6 +1046,7 @@ describe("canonical fixtures", () => {
       "events",
       "meta",
       "snapshot",
+      "wake",
       "wake",
       "ws-error",
       "ws-event",
@@ -1447,5 +1577,114 @@ describe("card answer, resolution, and wake contract coverage", () => {
       type: "card_withdrawn",
       content: { cardId: "0190d8f0-0000-7000-8000-000000000101" },
     });
+  });
+});
+
+describe("card reply and read contract coverage", () => {
+  test("card message fixtures decode typed fields and round-trip", async () => {
+    const messageRaw = await readFixture("card_message.json");
+    const message = decodeCardMessage(messageRaw);
+    expect(message).toEqual({
+      id: "0190d8f0-0000-7000-8000-000000000104",
+      cardId: "0190d8f0-0000-7000-8000-000000000101",
+      author: "host",
+      body: "Retrying with the other provider.",
+      createdAt: "2026-12-16T16:51:00.000Z",
+    });
+    expect(encodeCardMessage(message)).toBe(messageRaw);
+
+    const responseRaw = await readFixture("card_messages_response.json");
+    const response = decodeCardMessagesResponse(responseRaw);
+    expect(response.hasMore).toBe(false);
+    expect(response.messages).toEqual([message]);
+    expect(encodeCardMessagesResponse(response)).toBe(responseRaw);
+  });
+
+  test("reply_to_card and mark_card_read commands and results decode typed fields", async () => {
+    const replyCommand = decodeCommandRequest(
+      await readFixture("reply_to_card_command.json"),
+    );
+    expect(replyCommand.command).toEqual({
+      type: "reply_to_card",
+      content: {
+        cardId: "0190d8f0-0000-7000-8000-000000000101",
+        body: "Retrying with the other provider.",
+      },
+    });
+    const replyResult = decodeCommandResponse(
+      await readFixture("card_replied_response.json"),
+    );
+    expect(replyResult.result).toEqual({
+      type: "card_replied",
+      content: {
+        cardId: "0190d8f0-0000-7000-8000-000000000101",
+        messageId: "0190d8f0-0000-7000-8000-000000000104",
+      },
+    });
+
+    const readCommand = decodeCommandRequest(
+      await readFixture("mark_card_read_command.json"),
+    );
+    expect(readCommand.command).toEqual({
+      type: "mark_card_read",
+      content: { cardId: "0190d8f0-0000-7000-8000-000000000101" },
+    });
+    const readResult = decodeCommandResponse(
+      await readFixture("card_read_response.json"),
+    );
+    expect(readResult.result).toEqual({
+      type: "card_read",
+      content: { cardId: "0190d8f0-0000-7000-8000-000000000101" },
+    });
+  });
+
+  test("card_replied and card_read event payloads stay compact", async () => {
+    const repliedRaw = await readFixture("card_replied_event.json");
+    const replied = decodeCardRepliedEvent(repliedRaw);
+    expect(replied.type).toBe("card_replied");
+    expect(replied.payload).toEqual({
+      cardId: "0190d8f0-0000-7000-8000-000000000101",
+      messageId: "0190d8f0-0000-7000-8000-000000000104",
+      status: "open",
+    });
+    expect(encodeCardRepliedEvent(replied)).toBe(repliedRaw);
+
+    const readRaw = await readFixture("card_read_event.json");
+    const read = decodeCardReadEvent(readRaw);
+    expect(read.type).toBe("card_read");
+    expect(read.payload).toEqual({
+      cardId: "0190d8f0-0000-7000-8000-000000000101",
+      status: "open",
+    });
+    expect(encodeCardReadEvent(read)).toBe(readRaw);
+
+    for (const raw of [repliedRaw, readRaw]) {
+      const parsed = JSON.parse(raw) as { payload: Record<string, unknown> };
+      for (const forbidden of ["body", "thread", "evidence", "author"]) {
+        expect(parsed.payload).not.toHaveProperty(forbidden);
+      }
+    }
+  });
+
+  test("wake_card_replied decodes typed wake payload variant without thread bodies", async () => {
+    const raw = await readFixture("wake_card_replied.json");
+    const wake = decodeWake(raw);
+    expect(wake.kind).toBe("card_replied");
+    expect(wake.payload).toEqual({
+      type: "card_replied",
+      content: {
+        cardId: "0190d8f0-0000-7000-8000-000000000101",
+        messageId: "0190d8f0-0000-7000-8000-000000000104",
+        author: "host",
+      },
+    });
+    expect(encodeWake(wake)).toBe(raw);
+    const parsed = JSON.parse(raw) as {
+      payload: { content: Record<string, unknown> };
+    };
+    expect(parsed.payload.content.author).toBe("host");
+    for (const forbidden of ["body", "thread", "evidence"]) {
+      expect(parsed.payload.content).not.toHaveProperty(forbidden);
+    }
   });
 });
