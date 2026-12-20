@@ -21,6 +21,7 @@ use typeshare_core::context::{ParseContext, ParseFileContext};
 use typeshare_core::language::{CrateName, CrateTypes, Language, Swift, TypeScript};
 use typeshare_core::parser::{self, ParsedData};
 
+pub mod card_harness;
 mod codegen;
 
 /// Source directory for `tessik-contract`, relative to the repository root.
@@ -404,6 +405,7 @@ impl ContractModule {
 enum ConstKind {
     String,
     Integer,
+    StringList,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,6 +413,7 @@ enum ConstExpr {
     String(String),
     Integer(u64),
     Alias(Vec<String>),
+    List(Vec<ConstExpr>),
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +428,7 @@ struct ParsedConst {
 enum ConstValue {
     String(String),
     Integer(u64),
+    List(Vec<ConstValue>),
 }
 
 impl ConstValue {
@@ -432,6 +436,7 @@ impl ConstValue {
         match self {
             Self::String(_) => ConstKind::String,
             Self::Integer(_) => ConstKind::Integer,
+            Self::List(_) => ConstKind::StringList,
         }
     }
 }
@@ -801,6 +806,9 @@ fn parse_const_declaration(
         "usize" | "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" => {
             ConstKind::Integer
         }
+        "&[&str]" | "&'static [&'static str]" | "&[&'static str]" | "&'static [&str]" => {
+            ConstKind::StringList
+        }
         _ => {
             return Err(bridge_constant_error(
                 relative,
@@ -842,6 +850,7 @@ fn parse_const_declaration(
     match (&expr, kind) {
         (ConstExpr::String(_), ConstKind::String)
         | (ConstExpr::Integer(_), ConstKind::Integer)
+        | (ConstExpr::List(_), ConstKind::StringList)
         | (ConstExpr::Alias(_), _) => {}
         _ => {
             return Err(bridge_constant_error(
@@ -951,6 +960,20 @@ fn parse_const_expr(text: &str, relative: &Path, name: &str) -> Result<ConstExpr
         })?;
         return Ok(ConstExpr::Integer(value));
     }
+    if let Some(inner) = text
+        .strip_prefix("&[")
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        let mut items = Vec::new();
+        for item in inner.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            items.push(parse_const_expr(item, relative, name)?);
+        }
+        return Ok(ConstExpr::List(items));
+    }
     let segments = text
         .split("::")
         .map(str::trim)
@@ -1004,6 +1027,39 @@ fn resolve_constant(
     let value = match &declaration.expr {
         ConstExpr::String(value) => ConstValue::String(value.clone()),
         ConstExpr::Integer(value) => ConstValue::Integer(*value),
+        ConstExpr::List(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let value = match item {
+                    ConstExpr::String(value) => ConstValue::String(value.clone()),
+                    ConstExpr::Alias(segments) => {
+                        let (target_module, target_name) = resolve_alias_target(module, segments)
+                            .ok_or_else(|| {
+                            bridge_constant_error(
+                                &declaration.path,
+                                format!(
+                                    "constant `{}::{name}` references unsupported path `{}`",
+                                    module.name(),
+                                    segments.join("::")
+                                ),
+                            )
+                        })?;
+                        resolve_constant(table, target_module, &target_name, visiting)?
+                    }
+                    _ => {
+                        return Err(bridge_constant_error(
+                            &declaration.path,
+                            format!(
+                                "constant `{}::{name}` has an unsupported list item",
+                                module.name()
+                            ),
+                        ));
+                    }
+                };
+                values.push(value);
+            }
+            ConstValue::List(values)
+        }
         ConstExpr::Alias(segments) => {
             let (target_module, target_name) =
                 resolve_alias_target(module, segments).ok_or_else(|| {
