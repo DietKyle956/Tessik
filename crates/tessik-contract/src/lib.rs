@@ -276,6 +276,40 @@ pub struct EventPayload {
     pub fields: BTreeMap<String, serde_json::Value>,
 }
 
+fn card_status_wire(status: CardStatus) -> &'static str {
+    match status {
+        CardStatus::Open => "open",
+        CardStatus::Answered => "answered",
+        CardStatus::Withdrawn => "withdrawn",
+    }
+}
+
+fn compact_card_fields(
+    card_id: &str,
+    revision_id: &str,
+    title: &str,
+    status: CardStatus,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "cardId".to_string(),
+        serde_json::Value::String(card_id.to_string()),
+    );
+    fields.insert(
+        "revisionId".to_string(),
+        serde_json::Value::String(revision_id.to_string()),
+    );
+    fields.insert(
+        "title".to_string(),
+        serde_json::Value::String(title.to_string()),
+    );
+    fields.insert(
+        "status".to_string(),
+        serde_json::Value::String(card_status_wire(status).to_string()),
+    );
+    fields
+}
+
 impl EventPayload {
     /// Creates an empty event payload.
     pub fn empty() -> Self {
@@ -308,29 +342,14 @@ impl EventPayload {
     /// and `status` fields; bodies, actions, and evidence never travel in
     /// event payloads.
     pub fn from_card_created(payload: &CardCreatedPayload) -> Self {
-        let status = match payload.status {
-            CardStatus::Open => "open",
-            CardStatus::Answered => "answered",
-            CardStatus::Withdrawn => "withdrawn",
-        };
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "cardId".to_string(),
-            serde_json::Value::String(payload.card_id.clone()),
-        );
-        fields.insert(
-            "revisionId".to_string(),
-            serde_json::Value::String(payload.revision_id.clone()),
-        );
-        fields.insert(
-            "title".to_string(),
-            serde_json::Value::String(payload.title.clone()),
-        );
-        fields.insert(
-            "status".to_string(),
-            serde_json::Value::String(status.to_string()),
-        );
-        Self { fields }
+        Self {
+            fields: compact_card_fields(
+                &payload.card_id,
+                &payload.revision_id,
+                &payload.title,
+                payload.status,
+            ),
+        }
     }
 
     /// Creates the payload for a `card_revised` event.
@@ -339,29 +358,14 @@ impl EventPayload {
     /// and `status` fields; bodies, actions, and evidence never travel in
     /// event payloads.
     pub fn from_card_revised(payload: &CardRevisedPayload) -> Self {
-        let status = match payload.status {
-            CardStatus::Open => "open",
-            CardStatus::Answered => "answered",
-            CardStatus::Withdrawn => "withdrawn",
-        };
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "cardId".to_string(),
-            serde_json::Value::String(payload.card_id.clone()),
-        );
-        fields.insert(
-            "revisionId".to_string(),
-            serde_json::Value::String(payload.revision_id.clone()),
-        );
-        fields.insert(
-            "title".to_string(),
-            serde_json::Value::String(payload.title.clone()),
-        );
-        fields.insert(
-            "status".to_string(),
-            serde_json::Value::String(status.to_string()),
-        );
-        Self { fields }
+        Self {
+            fields: compact_card_fields(
+                &payload.card_id,
+                &payload.revision_id,
+                &payload.title,
+                payload.status,
+            ),
+        }
     }
 
     /// Creates the payload for a `card_answered` event.
@@ -370,11 +374,6 @@ impl EventPayload {
     /// `resolutionId`, and `status` fields; question answers and effect
     /// results live in the Card resolution row.
     pub fn from_card_answered(payload: &CardAnsweredPayload) -> Self {
-        let status = match payload.status {
-            CardStatus::Open => "open",
-            CardStatus::Answered => "answered",
-            CardStatus::Withdrawn => "withdrawn",
-        };
         let mut fields = BTreeMap::new();
         fields.insert(
             "cardId".to_string(),
@@ -394,7 +393,7 @@ impl EventPayload {
         );
         fields.insert(
             "status".to_string(),
-            serde_json::Value::String(status.to_string()),
+            serde_json::Value::String(card_status_wire(payload.status).to_string()),
         );
         Self { fields }
     }
@@ -405,29 +404,14 @@ impl EventPayload {
     /// and `status` fields; bodies, actions, and evidence never travel in
     /// event payloads.
     pub fn from_card_withdrawn(payload: &CardWithdrawnPayload) -> Self {
-        let status = match payload.status {
-            CardStatus::Open => "open",
-            CardStatus::Answered => "answered",
-            CardStatus::Withdrawn => "withdrawn",
-        };
-        let mut fields = BTreeMap::new();
-        fields.insert(
-            "cardId".to_string(),
-            serde_json::Value::String(payload.card_id.clone()),
-        );
-        fields.insert(
-            "revisionId".to_string(),
-            serde_json::Value::String(payload.revision_id.clone()),
-        );
-        fields.insert(
-            "title".to_string(),
-            serde_json::Value::String(payload.title.clone()),
-        );
-        fields.insert(
-            "status".to_string(),
-            serde_json::Value::String(status.to_string()),
-        );
-        Self { fields }
+        Self {
+            fields: compact_card_fields(
+                &payload.card_id,
+                &payload.revision_id,
+                &payload.title,
+                payload.status,
+            ),
+        }
     }
 }
 

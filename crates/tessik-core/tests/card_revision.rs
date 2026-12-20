@@ -82,7 +82,6 @@ fn open_card_revision_accepts_valid_changes_and_retains_omitted_fields() {
     assert_eq!(plan.title, "New title");
     assert_eq!(plan.body, "hello");
     assert_eq!(plan.sha256, SHA256_HELLO);
-    assert_eq!(plan.status, CardStatus::Open);
     assert_eq!(
         plan.actions,
         vec![CardAction {
@@ -105,7 +104,6 @@ fn open_card_revision_accepts_valid_changes_and_retains_omitted_fields() {
     assert_eq!(plan.title, "Old title");
     assert_eq!(plan.body, "old body");
     assert_eq!(plan.sha256, SHA256_OLD);
-    assert_eq!(plan.status, CardStatus::Open);
     assert_eq!(plan.actions, current_actions.to_vec());
 }
 

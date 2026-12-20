@@ -355,7 +355,7 @@ pub fn emit_card(
     )?;
 
     validate_card_title(&authoring.title)?;
-    validate_card_body_policy(&authoring.body)?;
+    crate::card_body::validate_card_body(&authoring.body)?;
     let stamped_author = author.author();
     let actions = validate_card_actions(stamped_author, &authoring.actions)?;
 
@@ -405,10 +405,6 @@ fn validate_card_title(title: &str) -> Result<(), CardValidationError> {
         return Err(CardValidationError::TitleTooLong);
     }
     Ok(())
-}
-
-fn validate_card_body_policy(body: &str) -> Result<(), CardValidationError> {
-    crate::card_body::validate_card_body(body).map(|_| ())
 }
 
 fn validate_card_actions(
@@ -574,7 +570,6 @@ pub struct CardRevisionPlan {
     pub actions: Vec<CardAction>,
     pub body: String,
     pub sha256: String,
-    pub status: CardStatus,
 }
 
 /// Validate a revision to an open Card and return the new content plan.
@@ -604,7 +599,7 @@ pub fn revise_card(
         Some(body) => body.clone(),
         None => card.body.to_string(),
     };
-    validate_card_body_policy(&body)?;
+    crate::card_body::validate_card_body(&body)?;
 
     let actions = match &change.actions {
         Some(actions) => validate_card_actions(author.author(), actions)?,
@@ -617,7 +612,6 @@ pub fn revise_card(
         actions,
         body,
         sha256,
-        status: CardStatus::Open,
     })
 }
 

@@ -443,7 +443,7 @@ async fn execute_answer_card(
     .await
     {
         Ok(Ok(preparation)) => preparation,
-        Ok(Err(error)) => return Err(map_answer_store_error(error)),
+        Ok(Err(error)) => return Err(map_card_command_store_error(error)),
         Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
     };
 
@@ -486,7 +486,7 @@ async fn execute_answer_card(
     let store = state.store.clone();
     let outcome = match tokio::task::spawn_blocking(move || store.answer_card(input)).await {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => return Err(map_answer_store_error(error)),
+        Ok(Err(error)) => return Err(map_card_command_store_error(error)),
         Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
     };
 
@@ -498,7 +498,7 @@ async fn execute_answer_card(
     })
 }
 
-fn map_answer_store_error(error: StoreError) -> (ErrorCode, String) {
+fn map_card_command_store_error(error: StoreError) -> (ErrorCode, String) {
     match error {
         StoreError::Conflict => (
             ErrorCode::Conflict,
@@ -529,7 +529,7 @@ async fn execute_withdraw_card(
     let outcome =
         match tokio::task::spawn_blocking(move || store.withdraw_card_command(input)).await {
             Ok(Ok(outcome)) => outcome,
-            Ok(Err(error)) => return Err(map_withdraw_store_error(error)),
+            Ok(Err(error)) => return Err(map_card_command_store_error(error)),
             Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
         };
 
@@ -539,20 +539,6 @@ async fn execute_withdraw_card(
         command_id,
         result: outcome.result,
     })
-}
-
-fn map_withdraw_store_error(error: StoreError) -> (ErrorCode, String) {
-    match error {
-        StoreError::Conflict => (
-            ErrorCode::Conflict,
-            "commandId already used with a different payload".to_string(),
-        ),
-        StoreError::CardNotOpen => (ErrorCode::Conflict, "card is not open".to_string()),
-        StoreError::Forbidden => (ErrorCode::Forbidden, "forbidden".to_string()),
-        StoreError::NotFound => (ErrorCode::NotFound, "not found".to_string()),
-        StoreError::InvalidInput(message) => (ErrorCode::InvalidCommand, message),
-        _ => (ErrorCode::Internal, "internal error".to_string()),
-    }
 }
 
 fn dispatch_host_effect(

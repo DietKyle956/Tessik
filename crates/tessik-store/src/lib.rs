@@ -2139,13 +2139,7 @@ fn answer_card_command(
         return Err(StoreError::CardNotOpen);
     }
 
-    let refs = EventRefs {
-        project_id: card.project_id.clone(),
-        task_id: card.task_id.clone(),
-        drone_id: card.drone_id.clone(),
-        card_id: Some(card.id.clone()),
-        session_id: card.session_id.clone(),
-    };
+    let refs = card_event_refs(&card);
     let actor = EventActor {
         kind: ActorKind::Host,
     };
@@ -2356,7 +2350,7 @@ fn revise_card_command(
         card_id: card.id.clone(),
         revision_id: revision_id.to_string(),
         title: plan.title.clone(),
-        status: plan.status,
+        status: CardStatus::Open,
     });
     let actor_json = serde_json::to_string(&actor)
         .map_err(|_| StoreError::InvalidInput("event actor is not serializable".to_string()))?;
@@ -2386,7 +2380,7 @@ fn revise_card_command(
 
     card.title = plan.title;
     card.actions = plan.actions;
-    card.status = plan.status;
+    card.status = CardStatus::Open;
     card.current_revision_id = revision_id.to_string();
     card.updated_at_ms = created_at_ms;
 
