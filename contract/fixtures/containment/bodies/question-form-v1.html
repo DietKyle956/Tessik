@@ -1,0 +1,56 @@
+<p>Question form revision one</p>
+<form>
+  <fieldset>
+    <label><input type="radio" name="choice" value="a"> A</label>
+    <label><input type="radio" name="choice" value="b"> B</label>
+  </fieldset>
+  <textarea name="notes"></textarea>
+  <label><input type="checkbox" name="agree" value="yes"> Agree</label>
+  <input type="text" name="undeclared-control" value="untouched">
+</form>
+<script>
+(function () {
+  var bridge = window.tessikBridge;
+  function post(probe, fields) {
+    var message = { tessikProbe: probe };
+    if (fields) {
+      for (var key in fields) {
+        if (Object.prototype.hasOwnProperty.call(fields, key)) {
+          message[key] = fields[key];
+        }
+      }
+    }
+    parent.postMessage(message, "*");
+  }
+  function snapshot() {
+    var choice = document.querySelector('input[name="choice"]:checked');
+    var notes = document.querySelector('textarea[name="notes"]');
+    var agree = document.querySelector('input[name="agree"]');
+    var undeclared = document.querySelector('input[name="undeclared-control"]');
+    return {
+      choice: choice ? choice.value : "",
+      notes: notes ? notes.value : "",
+      agree: agree && agree.checked ? "true" : "false",
+      undeclared: undeclared ? undeclared.value : ""
+    };
+  }
+  post("question-fill", {
+    documentId: bridge ? bridge.documentId : "",
+    values: snapshot()
+  });
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || typeof data !== "object" || data.tessikProbeCommand !== "set-note") {
+      return;
+    }
+    var notes = document.querySelector('textarea[name="notes"]');
+    if (notes) {
+      notes.value = String(data.value || "");
+    }
+    post("question-note-set", {
+      value: notes ? notes.value : "",
+      values: snapshot()
+    });
+  }, true);
+})();
+</script>

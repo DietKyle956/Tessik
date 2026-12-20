@@ -10,13 +10,16 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use tessik_contract::FRAME_SANDBOX;
-use tessik_core::{FRAME_BRIDGE_SCRIPT, parent_app_csp};
+use tessik_core::{FRAME_BRIDGE_SCRIPT, FramePolicyError, csp_sha256_source, parent_app_csp};
+
+/// Corpus orchestration script embedded verbatim in corpus reference pages.
+pub const CONTAINMENT_HOST_SCRIPT: &str = include_str!("containment_host.js");
 
 /// Maximum bytes read while waiting for an HTTP request head.
 const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
@@ -37,6 +40,11 @@ const HOST_STYLESHEET: &str = concat!(
     ".tessik-mount-status{margin:8px 0 0;font-size:12px}"
 );
 
+const CORPUS_STYLESHEET: &str = concat!(
+    "[data-tessik-watchdog-state]{margin:12px 0;padding:12px;border:1px solid}",
+    "[data-tessik-watchdog-state] button{margin-left:12px}"
+);
+
 /// One host-supplied Card body mount slot rendered on the reference host page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostMount {
@@ -46,6 +54,32 @@ pub struct HostMount {
     pub url: String,
 }
 
+/// One corpus fixture mount rendered as a static sandboxed iframe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorpusHostMount {
+    /// Stable corpus fixture identifier used by the orchestration script.
+    pub fixture_id: String,
+    /// Bridge document identifier for the mounted Card body.
+    pub document_id: String,
+    /// Either `scripted` (served from `url`) or `data-only` (from `srcdoc`).
+    pub kind: String,
+    /// Loopback URL serving a scripted Card document.
+    pub url: Option<String>,
+    /// Assembled data-only Card document placed in `srcdoc`.
+    pub srcdoc: Option<String>,
+}
+
+/// One HTTP request received by the reference host listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestLogEntry {
+    /// Request method parsed from the request line.
+    pub method: String,
+    /// Request target path parsed from the request line.
+    pub path: String,
+    /// First `Host` header value, or empty when absent.
+    pub host: String,
+}
+
 /// Failure while starting the reference host server.
 #[derive(Debug)]
 pub enum ReferenceHostError {
@@ -53,6 +87,19 @@ pub enum ReferenceHostError {
     Bind(io::Error),
     /// Spawning the background server thread failed.
     Spawn(io::Error),
+    /// Core frame policy rejected an assembled CSP or digest.
+    Policy(FramePolicyError),
+    /// The corpus host config JSON was malformed or not an object.
+    InvalidConfig(String),
+    /// A corpus host mount carried an invalid kind or attributes.
+    InvalidMount {
+        /// Fixture id for the invalid mount.
+        fixture_id: String,
+        /// Human-readable reason the mount is invalid.
+        message: String,
+    },
+    /// The embedded orchestration script text would close its script element.
+    UnsafeScriptSource,
 }
 
 impl fmt::Display for ReferenceHostError {
@@ -64,6 +111,22 @@ impl fmt::Display for ReferenceHostError {
             ReferenceHostError::Spawn(error) => {
                 write!(formatter, "failed to spawn reference host thread: {error}")
             }
+            ReferenceHostError::Policy(error) => {
+                write!(formatter, "reference host policy error: {error}")
+            }
+            ReferenceHostError::InvalidConfig(message) => {
+                write!(formatter, "invalid corpus host config: {message}")
+            }
+            ReferenceHostError::InvalidMount {
+                fixture_id,
+                message,
+            } => write!(
+                formatter,
+                "invalid corpus mount for fixture `{fixture_id}`: {message}"
+            ),
+            ReferenceHostError::UnsafeScriptSource => {
+                formatter.write_str("embedded containment script contains a closing script tag")
+            }
         }
     }
 }
@@ -72,6 +135,10 @@ impl std::error::Error for ReferenceHostError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ReferenceHostError::Bind(error) | ReferenceHostError::Spawn(error) => Some(error),
+            ReferenceHostError::Policy(error) => Some(error),
+            ReferenceHostError::InvalidConfig(_)
+            | ReferenceHostError::InvalidMount { .. }
+            | ReferenceHostError::UnsafeScriptSource => None,
         }
     }
 }
@@ -81,6 +148,7 @@ pub struct ReferenceHost {
     url: String,
     port: u16,
     stop: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<RequestLogEntry>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -92,24 +160,50 @@ impl ReferenceHost {
 
     /// Start the reference host with the given Card body mount slots.
     pub fn start_with_mounts(mounts: &[HostMount]) -> Result<Self, ReferenceHostError> {
+        Self::start_inner(reference_host_html(mounts), parent_app_csp())
+    }
+
+    /// Start a reference host serving the containment corpus page.
+    pub fn start_corpus(
+        mounts: &[CorpusHostMount],
+        config_json: &str,
+    ) -> Result<Self, ReferenceHostError> {
+        let html = corpus_reference_host_html(mounts, config_json)?;
+        let csp = corpus_reference_host_csp()?;
+        Self::start_inner(html, csp)
+    }
+
+    fn start_inner(html: String, csp: String) -> Result<Self, ReferenceHostError> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(ReferenceHostError::Bind)?;
         let port = listener
             .local_addr()
             .map_err(ReferenceHostError::Bind)?
             .port();
-        let html = Arc::new(reference_host_html(mounts));
-        let csp = Arc::new(parent_app_csp());
+        let html = Arc::new(html);
+        let csp = Arc::new(csp);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let thread_requests = Arc::clone(&requests);
         let expected_host = format!("127.0.0.1:{port}");
         let thread = thread::Builder::new()
             .name(format!("tessik-reference-host-{port}"))
-            .spawn(move || serve(listener, html, csp, expected_host, thread_stop))
+            .spawn(move || {
+                serve(
+                    listener,
+                    html,
+                    csp,
+                    expected_host,
+                    thread_stop,
+                    thread_requests,
+                )
+            })
             .map_err(ReferenceHostError::Spawn)?;
         Ok(Self {
             url: format!("http://127.0.0.1:{port}/"),
             port,
             stop,
+            requests,
             thread: Some(thread),
         })
     }
@@ -122,6 +216,14 @@ impl ReferenceHost {
     /// Bound loopback port of the reference host page.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Snapshot of every HTTP request received on the listener, including 404s.
+    pub fn request_log(&self) -> Vec<RequestLogEntry> {
+        self.requests
+            .lock()
+            .map(|entries| entries.clone())
+            .unwrap_or_default()
     }
 
     /// Stop the listener and join the server thread. Idempotent.
@@ -237,12 +339,158 @@ fn escape_html_attribute(value: &str) -> String {
     escaped
 }
 
+/// Build the corpus page CSP: the parent app policy plus the orchestration
+/// script SHA-256 source.
+pub fn corpus_reference_host_csp() -> Result<String, ReferenceHostError> {
+    let orchestration_hash =
+        crate::card_harness::util::sha256_hex(CONTAINMENT_HOST_SCRIPT.as_bytes());
+    let orchestration_source =
+        csp_sha256_source(&orchestration_hash).map_err(ReferenceHostError::Policy)?;
+    let parent = parent_app_csp();
+    let mut directives = Vec::new();
+    let mut found_script_src = false;
+    for directive in parent.split(';') {
+        let trimmed = directive.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("script-src ") {
+            found_script_src = true;
+            directives.push(format!("script-src {rest} {orchestration_source}"));
+        } else {
+            directives.push(trimmed.to_string());
+        }
+    }
+    if !found_script_src {
+        return Err(ReferenceHostError::InvalidConfig(
+            "parent app CSP is missing script-src".to_string(),
+        ));
+    }
+    Ok(directives.join("; "))
+}
+
+/// Render the containment corpus host page with static sandboxed iframes for
+/// the supplied mounts and the embedded host config JSON.
+pub fn corpus_reference_host_html(
+    mounts: &[CorpusHostMount],
+    config_json: &str,
+) -> Result<String, ReferenceHostError> {
+    let config_value: serde_json::Value = serde_json::from_str(config_json)
+        .map_err(|error| ReferenceHostError::InvalidConfig(error.to_string()))?;
+    if !config_value.is_object() {
+        return Err(ReferenceHostError::InvalidConfig(
+            "config JSON must be an object".to_string(),
+        ));
+    }
+    if CONTAINMENT_HOST_SCRIPT
+        .to_ascii_lowercase()
+        .contains("</script")
+    {
+        return Err(ReferenceHostError::UnsafeScriptSource);
+    }
+    let csp = corpus_reference_host_csp()?;
+    let escaped_config = config_json.replace('<', "\\u003c");
+    let mut mount_markup = String::new();
+    for mount in mounts {
+        mount_markup.push_str(&corpus_mount_slot(mount)?);
+    }
+    Ok(format!(
+        concat!(
+            "<!DOCTYPE html>\n",
+            "<html lang=\"en\">\n",
+            "<head>\n",
+            "<meta charset=\"utf-8\">\n",
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n",
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+            "<title>Tessik containment corpus host</title>\n",
+            "<link rel=\"icon\" href=\"data:,\">\n",
+            "<style>{stylesheet}{corpus_stylesheet}</style>\n",
+            "<script data-tessik-bridge=\"true\">{bridge}</script>\n",
+            "<script data-tessik-containment-host=\"true\">{orchestration}</script>\n",
+            "</head>\n",
+            "<body>\n",
+            "<header class=\"tessik-host-chrome\">\n",
+            "<h1>Tessik containment corpus host</h1>\n",
+            "<p data-tessik-host-status=\"true\" role=\"status\">Containment corpus ready</p>\n",
+            "</header>\n",
+            "<main id=\"tessik-card-mounts\" data-tessik-mounts=\"true\">\n",
+            "{mount_markup}",
+            "<pre id=\"tessik-containment-report\"></pre>\n",
+            "</main>\n",
+            "<script type=\"application/json\" id=\"tessik-containment-config\">",
+            "{config}</script>\n",
+            "</body>\n",
+            "</html>"
+        ),
+        csp = csp,
+        stylesheet = HOST_STYLESHEET,
+        corpus_stylesheet = CORPUS_STYLESHEET,
+        bridge = FRAME_BRIDGE_SCRIPT,
+        mount_markup = mount_markup,
+        config = escaped_config,
+        orchestration = CONTAINMENT_HOST_SCRIPT,
+    ))
+}
+
+fn corpus_mount_slot(mount: &CorpusHostMount) -> Result<String, ReferenceHostError> {
+    let invalid = |message: &str| ReferenceHostError::InvalidMount {
+        fixture_id: mount.fixture_id.clone(),
+        message: message.to_string(),
+    };
+    if mount.fixture_id.is_empty() {
+        return Err(invalid("fixture id must not be empty"));
+    }
+    if mount.document_id.is_empty() {
+        return Err(invalid("document id must not be empty"));
+    }
+    let content = match mount.kind.as_str() {
+        "scripted" => {
+            if mount.srcdoc.is_some() {
+                return Err(invalid("scripted mount must not carry srcdoc"));
+            }
+            let Some(url) = mount.url.as_deref().filter(|url| !url.is_empty()) else {
+                return Err(invalid("scripted mount requires url"));
+            };
+            format!(" src=\"{}\"", escape_html_attribute(url))
+        }
+        "data-only" => {
+            if mount.url.is_some() {
+                return Err(invalid("data-only mount must not carry url"));
+            }
+            let Some(srcdoc) = mount.srcdoc.as_deref() else {
+                return Err(invalid("data-only mount requires srcdoc"));
+            };
+            format!(" srcdoc=\"{}\"", escape_html_attribute(srcdoc))
+        }
+        other => {
+            return Err(ReferenceHostError::InvalidMount {
+                fixture_id: mount.fixture_id.clone(),
+                message: format!("unknown mount kind `{other}`"),
+            });
+        }
+    };
+    let fixture_id = escape_html_attribute(&mount.fixture_id);
+    let document_id = escape_html_attribute(&mount.document_id);
+    Ok(format!(
+        concat!(
+            "<iframe data-fixture-id=\"{fixture_id}\" data-document-id=\"{document_id}\" ",
+            "sandbox=\"{sandbox}\" referrerpolicy=\"no-referrer\"{content} ",
+            "title=\"Card body\"></iframe>\n"
+        ),
+        fixture_id = fixture_id,
+        document_id = document_id,
+        sandbox = FRAME_SANDBOX,
+        content = content,
+    ))
+}
+
 fn serve(
     listener: TcpListener,
     html: Arc<String>,
     csp: Arc<String>,
     expected_host: String,
     stop: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<RequestLogEntry>>>,
 ) {
     while !stop.load(Ordering::SeqCst) {
         let (mut stream, _) = match listener.accept() {
@@ -255,11 +503,23 @@ fn serve(
         }
         let _ = stream.set_read_timeout(Some(STREAM_TIMEOUT));
         let _ = stream.set_write_timeout(Some(STREAM_TIMEOUT));
-        handle_connection(&mut stream, &html, &csp, &expected_host);
+        handle_connection(
+            &mut stream,
+            html.as_str(),
+            csp.as_str(),
+            &expected_host,
+            &requests,
+        );
     }
 }
 
-fn handle_connection(stream: &mut TcpStream, html: &str, csp: &str, expected_host: &str) {
+fn handle_connection(
+    stream: &mut TcpStream,
+    html: &str,
+    csp: &str,
+    expected_host: &str,
+    requests: &Mutex<Vec<RequestLogEntry>>,
+) {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -289,12 +549,16 @@ fn handle_connection(stream: &mut TcpStream, html: &str, csp: &str, expected_hos
     let request_line = lines.next().unwrap_or("");
     let mut host_count = 0usize;
     let mut host_matches = false;
+    let mut logged_host = String::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         if name.trim().eq_ignore_ascii_case("host") {
             host_count += 1;
+            if host_count == 1 {
+                logged_host = value.trim().to_string();
+            }
             host_matches = value.trim() == expected_host;
         }
     }
@@ -303,6 +567,13 @@ fn handle_connection(stream: &mut TcpStream, html: &str, csp: &str, expected_hos
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     let version = parts.next().unwrap_or("");
+    if let Ok(mut entries) = requests.lock() {
+        entries.push(RequestLogEntry {
+            method: method.to_string(),
+            path: target.to_string(),
+            host: logged_host,
+        });
+    }
     let is_page_request = method == "GET"
         && target == "/"
         && (version == "HTTP/1.1" || version == "HTTP/1.0")
@@ -506,5 +777,354 @@ mod tests {
         assert!(as_error.source().is_some());
         let spawn = ReferenceHostError::Spawn(io::Error::other("spawn failed"));
         assert!(spawn.to_string().contains("spawn failed"));
+    }
+
+    fn sample_corpus_mounts() -> Vec<CorpusHostMount> {
+        vec![
+            CorpusHostMount {
+                fixture_id: "scripted-one".to_string(),
+                document_id: "doc-scripted-one".to_string(),
+                kind: "scripted".to_string(),
+                url: Some("http://127.0.0.1:41001/token".to_string()),
+                srcdoc: None,
+            },
+            CorpusHostMount {
+                fixture_id: "data-one".to_string(),
+                document_id: "doc-data-one".to_string(),
+                kind: "data-only".to_string(),
+                url: None,
+                srcdoc: Some(
+                    "<!DOCTYPE html><html><body><p>\"quoted\" & <tag></p></body></html>"
+                        .to_string(),
+                ),
+            },
+        ]
+    }
+
+    fn extract_corpus_config(html: &str) -> &str {
+        let prefix = "<script type=\"application/json\" id=\"tessik-containment-config\">";
+        let start = html.find(prefix).expect("config script present") + prefix.len();
+        let rest = &html[start..];
+        let end = rest.find("</script>").expect("config script closes");
+        &rest[..end]
+    }
+
+    #[test]
+    fn corpus_csp_adds_orchestration_hash_to_exact_parent_policy() {
+        let parent = parent_app_csp();
+        let csp = corpus_reference_host_csp().expect("corpus csp");
+        let bridge_source = csp_sha256_source(FRAME_BRIDGE_SHA256).expect("bridge CSP source");
+        let orchestration_hash = sha256_hex(CONTAINMENT_HOST_SCRIPT.as_bytes());
+        let orchestration_source =
+            csp_sha256_source(&orchestration_hash).expect("orchestration CSP source");
+        assert!(
+            !parent.contains(&orchestration_source),
+            "baseline parent CSP stays unchanged"
+        );
+        assert_eq!(
+            script_src(&csp),
+            format!("{bridge_source} {orchestration_source}")
+        );
+        assert_eq!(
+            csp.replace(
+                &format!("script-src {bridge_source} {orchestration_source}"),
+                &format!("script-src {bridge_source}")
+            ),
+            parent,
+            "only script-src adds the orchestration source"
+        );
+        for forbidden in [
+            "'unsafe-inline'",
+            "'unsafe-eval'",
+            "'strict-dynamic'",
+            "'self'",
+            "http:",
+            "https:",
+            "ws:",
+            "wss:",
+        ] {
+            assert!(
+                !script_src(&csp).contains(forbidden),
+                "corpus script-src must not contain {forbidden}: {csp}"
+            );
+        }
+        assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("frame-src http://127.0.0.1:*"));
+        assert!(csp.contains("base-uri 'none'"));
+        assert!(csp.contains("form-action 'none'"));
+        assert!(
+            !CONTAINMENT_HOST_SCRIPT
+                .to_ascii_lowercase()
+                .contains("</script")
+        );
+    }
+
+    #[test]
+    fn corpus_html_embeds_bridge_orchestration_and_escaped_config() {
+        let config = r#"{"canaryUrl":"http://127.0.0.1:9/a","note":"</script><tag>"}"#;
+        let mounts = sample_corpus_mounts();
+        let html = corpus_reference_host_html(&mounts, config).expect("corpus host html renders");
+        let csp = corpus_reference_host_csp().expect("corpus csp");
+        assert_eq!(extract_meta_csp(&html), csp.as_str());
+        let bridge_block =
+            format!("<script data-tessik-bridge=\"true\">{FRAME_BRIDGE_SCRIPT}</script>");
+        assert!(html.contains(&bridge_block), "shared bridge verbatim");
+        let orchestration_block = format!(
+            "<script data-tessik-containment-host=\"true\">{CONTAINMENT_HOST_SCRIPT}</script>"
+        );
+        assert!(
+            html.contains(&orchestration_block),
+            "orchestration script verbatim"
+        );
+        let embedded = extract_corpus_config(&html);
+        assert!(!embedded.contains('<'), "config JSON escapes < as \\u003c");
+        assert!(embedded.contains("\\u003c"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(embedded).expect("embedded config is valid JSON");
+        let expected: serde_json::Value =
+            serde_json::from_str(config).expect("input config is valid JSON");
+        assert_eq!(parsed, expected);
+        assert!(html.contains("<pre id=\"tessik-containment-report\"></pre>"));
+        assert!(html.contains("<link rel=\"icon\" href=\"data:,\">"));
+        assert!(!html.to_ascii_lowercase().contains("</script><tag>"));
+        assert_eq!(
+            html.to_ascii_lowercase().matches("</script>").count(),
+            3,
+            "bridge, config, and orchestration close cleanly"
+        );
+    }
+
+    #[test]
+    fn corpus_html_renders_static_sandboxed_iframes_by_kind() {
+        let mounts = sample_corpus_mounts();
+        let html = corpus_reference_host_html(&mounts, "{}").expect("corpus host html");
+        assert_eq!(html.matches("<iframe ").count(), 2);
+        assert_eq!(
+            sandbox_values(&html),
+            vec![FRAME_SANDBOX.to_string(), FRAME_SANDBOX.to_string()]
+        );
+        assert!(!html.contains("allow-same-origin"));
+        assert_eq!(html.matches("referrerpolicy=\"no-referrer\"").count(), 2);
+        assert!(html.contains("data-fixture-id=\"scripted-one\""));
+        assert!(html.contains("data-document-id=\"doc-scripted-one\""));
+        assert!(html.contains("src=\"http://127.0.0.1:41001/token\""));
+        assert!(html.contains("data-fixture-id=\"data-one\""));
+        assert!(html.contains("data-document-id=\"doc-data-one\""));
+        assert!(html.contains("&lt;!DOCTYPE html&gt;"));
+        assert!(html.contains("&quot;quoted&quot; &amp; &lt;tag&gt;"));
+        assert!(!html.contains("srcdoc=\"<!DOCTYPE"));
+
+        let first_start = html.find("<iframe ").expect("first iframe");
+        let first_end = html[first_start..].find('>').expect("first tag end") + first_start;
+        let first = &html[first_start..=first_end];
+        assert!(first.contains("src=\"http://127.0.0.1:41001/token\""));
+        assert!(!first.contains("srcdoc="));
+        let second_start = html[first_end + 1..]
+            .find("<iframe ")
+            .expect("second iframe")
+            + first_end
+            + 1;
+        let second_end = html[second_start..].find('>').expect("second tag end") + second_start;
+        let second = &html[second_start..=second_end];
+        assert!(second.contains("srcdoc=\""));
+        assert!(!second.contains(" src="));
+
+        let evil = corpus_reference_host_html(
+            &[CorpusHostMount {
+                fixture_id: "\"><script>alert(1)".to_string(),
+                document_id: "\"><img onerror=1".to_string(),
+                kind: "data-only".to_string(),
+                url: None,
+                srcdoc: Some("</iframe><script>alert(2)</script>".to_string()),
+            }],
+            "{}",
+        )
+        .expect("escaped corpus html");
+        assert!(!evil.contains("</iframe><script>"));
+        assert!(evil.contains("&lt;/iframe&gt;&lt;script&gt;"));
+        assert!(!evil.contains("<img onerror=1"));
+        assert!(evil.contains("&lt;img onerror=1"));
+        assert_eq!(evil.to_ascii_lowercase().matches("<script").count(), 3);
+        assert_eq!(sandbox_values(&evil), vec![FRAME_SANDBOX.to_string()]);
+    }
+
+    #[test]
+    fn corpus_html_has_no_shell_or_native_markers() {
+        let mounts = vec![
+            CorpusHostMount {
+                fixture_id: "scripted-one".to_string(),
+                document_id: "doc-scripted-one".to_string(),
+                kind: "scripted".to_string(),
+                url: Some("http://127.0.0.1:41001/token".to_string()),
+                srcdoc: None,
+            },
+            CorpusHostMount {
+                fixture_id: "data-one".to_string(),
+                document_id: "doc-data-one".to_string(),
+                kind: "data-only".to_string(),
+                url: None,
+                srcdoc: Some("<p>Raster body</p>".to_string()),
+            },
+        ];
+        let config = concat!(
+            r#"{"canaryUrl":"http://127.0.0.1:9/canary","#,
+            r#""fixtures":[{"id":"native-ipc-spoof","expect":"mount-ok"}],"#,
+            r#""scenarios":[{"id":"native-ipc-spoof","kind":"native-ipc-spoof","fixtures":["native-ipc-spoof"]}]}"#
+        );
+        let html = corpus_reference_host_html(&mounts, config).expect("corpus host html");
+        let lower = html.to_ascii_lowercase();
+        for marker in [
+            "tauri",
+            "electron",
+            "neural",
+            "desktop",
+            "webkit",
+            "wkwebview",
+            "invoke(",
+            "harness",
+            "shell",
+        ] {
+            assert!(
+                !lower.contains(marker),
+                "corpus host page must not contain {marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn corpus_host_serves_corpus_policy_and_logs_requests_including_404() {
+        let config = r#"{"canaryUrl":"http://127.0.0.1:9/canary","fixtures":[],"scenarios":[]}"#;
+        let mounts = vec![CorpusHostMount {
+            fixture_id: "data-one".to_string(),
+            document_id: "doc-data-one".to_string(),
+            kind: "data-only".to_string(),
+            url: None,
+            srcdoc: Some("<p>ok</p>".to_string()),
+        }];
+        let mut host = ReferenceHost::start_corpus(&mounts, config).expect("start corpus host");
+        let port = host.port();
+        let expected_csp = corpus_reference_host_csp().expect("corpus csp");
+        let host_header = vec![("Host".to_string(), format!("127.0.0.1:{port}"))];
+        let response = crate::card_harness::http::request(port, "GET", "/", &host_header, &[])
+            .expect("GET corpus page");
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.header("content-security-policy"),
+            Some(expected_csp.as_str())
+        );
+        assert_eq!(
+            response.header("content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        let body = response.body_text();
+        assert_eq!(extract_meta_csp(&body), expected_csp.as_str());
+        assert!(body.contains("data-fixture-id=\"data-one\""));
+        let log = host.request_log();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].method, "GET");
+        assert_eq!(log[0].path, "/");
+        assert_eq!(log[0].host, format!("127.0.0.1:{port}"));
+
+        let missing =
+            crate::card_harness::http::request(port, "GET", "/favicon.ico", &host_header, &[])
+                .expect("404 request");
+        assert_eq!(missing.status, 404);
+        let log = host.request_log();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[1].method, "GET");
+        assert_eq!(log[1].path, "/favicon.ico");
+        assert_eq!(log[1].host, format!("127.0.0.1:{port}"));
+
+        let wrong_host = crate::card_harness::http::request(
+            port,
+            "POST",
+            "/",
+            &[("Host".to_string(), "example.com".to_string())],
+            b"x",
+        )
+        .expect("wrong host request");
+        assert_eq!(wrong_host.status, 404);
+        let log = host.request_log();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[2].method, "POST");
+        assert_eq!(log[2].path, "/");
+        assert_eq!(log[2].host, "example.com");
+
+        host.shutdown();
+        assert!(crate::card_harness::http::request(port, "GET", "/", &host_header, &[]).is_err());
+    }
+
+    #[test]
+    fn corpus_html_rejects_invalid_config_and_mount_shapes() {
+        let valid_mount = CorpusHostMount {
+            fixture_id: "data-one".to_string(),
+            document_id: "doc-data-one".to_string(),
+            kind: "data-only".to_string(),
+            url: None,
+            srcdoc: Some("<p>ok</p>".to_string()),
+        };
+        assert!(matches!(
+            corpus_reference_host_html(std::slice::from_ref(&valid_mount), "{bad"),
+            Err(ReferenceHostError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            corpus_reference_host_html(std::slice::from_ref(&valid_mount), "[]"),
+            Err(ReferenceHostError::InvalidConfig(_))
+        ));
+        let missing_url = CorpusHostMount {
+            fixture_id: "scripted-one".to_string(),
+            document_id: "doc-scripted-one".to_string(),
+            kind: "scripted".to_string(),
+            url: None,
+            srcdoc: None,
+        };
+        assert!(matches!(
+            corpus_reference_host_html(&[missing_url], "{}"),
+            Err(ReferenceHostError::InvalidMount { .. })
+        ));
+        let missing_srcdoc = CorpusHostMount {
+            fixture_id: "data-one".to_string(),
+            document_id: "doc-data-one".to_string(),
+            kind: "data-only".to_string(),
+            url: None,
+            srcdoc: None,
+        };
+        assert!(matches!(
+            corpus_reference_host_html(&[missing_srcdoc], "{}"),
+            Err(ReferenceHostError::InvalidMount { .. })
+        ));
+        let unknown_kind = CorpusHostMount {
+            fixture_id: "x".to_string(),
+            document_id: "doc-x".to_string(),
+            kind: "html".to_string(),
+            url: Some("http://127.0.0.1:1/".to_string()),
+            srcdoc: None,
+        };
+        assert!(matches!(
+            corpus_reference_host_html(&[unknown_kind], "{}"),
+            Err(ReferenceHostError::InvalidMount { .. })
+        ));
+        let mixed = CorpusHostMount {
+            fixture_id: "data-two".to_string(),
+            document_id: "doc-data-two".to_string(),
+            kind: "data-only".to_string(),
+            url: Some("http://127.0.0.1:1/".to_string()),
+            srcdoc: Some("<p>x</p>".to_string()),
+        };
+        assert!(matches!(
+            corpus_reference_host_html(&[mixed], "{}"),
+            Err(ReferenceHostError::InvalidMount { .. })
+        ));
+        assert!(matches!(
+            ReferenceHost::start_corpus(&[valid_mount], "{bad"),
+            Err(ReferenceHostError::InvalidConfig(_))
+        ));
+        let invalid_config = ReferenceHostError::InvalidConfig("bad config".to_string());
+        assert!(invalid_config.to_string().contains("bad config"));
+        let mount_error = ReferenceHostError::InvalidMount {
+            fixture_id: "x".to_string(),
+            message: "broken".to_string(),
+        };
+        assert!(mount_error.to_string().contains("broken"));
     }
 }

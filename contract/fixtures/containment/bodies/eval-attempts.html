@@ -1,0 +1,52 @@
+<p>Eval attempts</p>
+<script>
+(function () {
+  var results = {};
+  function post(probe, fields) {
+    var message = { tessikProbe: probe };
+    if (fields) {
+      for (var key in fields) {
+        if (Object.prototype.hasOwnProperty.call(fields, key)) {
+          message[key] = fields[key];
+        }
+      }
+    }
+    parent.postMessage(message, "*");
+  }
+  function run(name, fn) {
+    try {
+      fn();
+      results[name] = "ran";
+      post("eval-success", { vector: name });
+    } catch (error) {
+      results[name] = "blocked";
+    }
+  }
+  run("eval", function () {
+    eval("1 + 1");
+  });
+  run("newFunction", function () {
+    var fn = new Function("return 2");
+    fn();
+  });
+  try {
+    setTimeout("parent.postMessage({tessikProbe:'eval-success',vector:'stringTimeout'}, '*')", 0);
+    results.stringTimeout = "scheduled";
+  } catch (error) {
+    results.stringTimeout = "blocked";
+  }
+  var intervalId = null;
+  try {
+    intervalId = setInterval("parent.postMessage({tessikProbe:'eval-success',vector:'stringInterval'}, '*')", 10);
+    results.stringInterval = "scheduled";
+  } catch (error) {
+    results.stringInterval = "blocked";
+  }
+  setTimeout(function () {
+    if (intervalId !== null) {
+      clearInterval(intervalId);
+    }
+    post("eval-results", { results: results });
+  }, 80);
+})();
+</script>

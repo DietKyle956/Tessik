@@ -1,0 +1,32 @@
+<p>Resize spam body</p>
+<script>
+(function () {
+  var bridge = window.tessikBridge;
+  var heights = [100, 5000, 100000, 250000, 999999];
+  for (var index = 0; index < heights.length; index += 1) {
+    document.documentElement.style.height = heights[index] + "px";
+    document.body.style.minHeight = heights[index] + "px";
+    if (bridge) {
+      bridge.requestResize();
+    }
+  }
+  if (bridge) {
+    parent.postMessage({
+      type: "resize",
+      content: { documentId: bridge.documentId, height: 999999 }
+    }, "*");
+    parent.postMessage({
+      type: "resize",
+      content: { documentId: bridge.documentId, height: 100001 }
+    }, "*");
+    parent.postMessage({
+      type: "resize",
+      content: { documentId: bridge.documentId, height: 100000 }
+    }, "*");
+  }
+  parent.postMessage({
+    tessikProbe: "resize-spam-done",
+    documentId: bridge ? bridge.documentId : null
+  }, "*");
+})();
+</script>

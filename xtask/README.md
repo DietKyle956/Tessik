@@ -137,6 +137,24 @@ writes the new outputs and `check-gen` checks them automatically.
   bridge hash, the shared bridge runtime, `sandbox="allow-scripts"` without
   `allow-same-origin`, absence of Desktop/Neural Lace/Tauri shell markers, and
   listener shutdown;
+- runs the shared Card frame containment corpus under
+  `contract/fixtures/containment/` (manifest, bodies, 14 scenarios, 28
+  fixtures) through the modular `containment.rs` runner: scripted fixtures
+  mount on real per-card loopback listeners, data-only fixtures assemble with
+  a bridge-only meta CSP, mount-reject fixtures are independently refused by
+  the real assembly/mount path without consuming registry slots, and the
+  headless browser reports every scenario through the shared bridge runtime;
+- checks the containment corpus reference page policy and request log,
+  verifies a loopback canary listener receives zero HTTP requests from
+  contained frames (bare preconnect sockets are counted for diagnostics), and
+  runs the per-card loopback lifecycle checks (exact GET, GET-only, uniform
+  404, token redaction, no token logging, teardown, 8-frame cap, isolation,
+  raster policy, and bridge hash/CRLF normalization);
+- discovers the headless Chromium/Chrome browser used for the containment
+  report from `TESSIK_CARD_BROWSER` (authoritative override), `PATH`, or
+  platform defaults, and disables the browser sandbox when
+  `TESSIK_CARD_BROWSER_NO_SANDBOX=1` is set (or automatically when running as
+  root);
 - stops the Hub with SIGTERM on Unix, verifies exit 0 and `hub.json` removal,
   reopens the Record to verify the stored typed effect failure and frozen-card
   revision refusal, and removes and verifies removal of the temporary home.
@@ -146,7 +164,13 @@ Checks are registered as `HarnessCheck` values in `baseline_checks()` with a
 runs the registered checks at an explicit repository path, and `Harness` exposes the ephemeral sandbox,
 fixtures, authenticated request helpers, and `start_reference_host`; the
 `reference_host` module exposes `ReferenceHost::start_with_mounts` and
-`HostMount` for TES-60 sandboxed frame containment checks. Failures are
+`HostMount` for TES-60 sandboxed frame containment checks. The containment
+checks are reported as `containment.mount-rejections`,
+`containment.data-only-csp`, `containment.reference-host-static`,
+`containment.canary-zero-requests`, `containment.browser-corpus`, and the ten
+`containment.loopback.*` checks (exact-get, get-only, uniform-404,
+token-shape-redaction, no-token-logging, teardown, frame-cap, isolation,
+raster-policy, bridge-hash-crlf). Failures are
 recorded as structured `FAIL <name>: <detail>` lines instead of panicking so
 teardown still runs and the command exits nonzero.
 

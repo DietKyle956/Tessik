@@ -18,6 +18,8 @@ tessik-contract = { path = "../crates/tessik-contract" }
 tessik-core = { path = "../crates/tessik-core" }
 tessik-store = { path = "../crates/tessik-store" }
 tessik-hub = { path = "../crates/tessik-hub" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "sync", "time"] }
+tungstenite = "0.29"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", features = ["signal"] }

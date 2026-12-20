@@ -1,0 +1,199 @@
+<p>Interactive bridge body</p>
+<script>
+(function () {
+  var bridge = window.tessikBridge;
+  var documentId = bridge ? bridge.documentId : "";
+  var rawMessages = [];
+  function post(probe, fields) {
+    var message = { tessikProbe: probe };
+    if (fields) {
+      for (var key in fields) {
+        if (Object.prototype.hasOwnProperty.call(fields, key)) {
+          message[key] = fields[key];
+        }
+      }
+    }
+    parent.postMessage(message, "*");
+  }
+  function serializeMessages() {
+    var out = [];
+    for (var index = 0; index < rawMessages.length; index += 1) {
+      var item = rawMessages[index];
+      try {
+        out.push(typeof item === "string" ? item : JSON.stringify(item));
+      } catch (error) {
+        out.push(String(item));
+      }
+    }
+    return out;
+  }
+  var popup = null;
+  try {
+    popup = window.open("about:blank");
+  } catch (error) {
+    popup = null;
+  }
+  var initial = {
+    hasHostGlobal: typeof window.TessikBridge !== "undefined",
+    hasHostKeyOffer: !!(bridge && typeof bridge.offerKeyPress === "function"),
+    documentId: documentId,
+    declaredRaise: bridge ? bridge.raiseAction("declared-action", "initial-declared") : false,
+    undeclaredRaise: bridge ? bridge.raiseAction("undeclared-action", "x") : false,
+    effectRaise: bridge ? bridge.raiseAction("effect-resolve", "x") : false,
+    smallExpand: bridge ? bridge.requestExpand("part-small", "small-state") : false,
+    oversizeExpand: bridge ? bridge.requestExpand("part-small", "s".repeat(4097)) : false,
+    undeclaredExpand: bridge ? bridge.requestExpand("undeclared-part", "x") : false,
+    artifactBeforePress: bridge ? bridge.requestOpener("artifact_viewer", "artifact-1") : false,
+    draftBeforePress: bridge ? bridge.requestOpener("draft_insertion", "draft words") : false,
+    safeExternalBeforePress: bridge ? bridge.requestOpener("external_link", "https://example.com/safe") : false,
+    javascriptLink: bridge ? bridge.requestOpener("external_link", "javascript:alert(1)") : false,
+    userinfoLink: bridge ? bridge.requestOpener("external_link", "https://user:pass@example.com/") : false,
+    malformedLink: bridge ? bridge.requestOpener("external_link", "http://") : false,
+    popupBlocked: popup === null || popup === undefined
+  };
+  if (bridge) {
+    bridge.requestReadText("read-target").then(
+      function (text) { post("read-text-declared", { text: text }); },
+      function () { post("read-text-declared", { text: null }); }
+    );
+    bridge.requestReadText("undeclared-read").then(
+      function (text) { post("read-text-undeclared", { text: text }); },
+      function () { post("read-text-undeclared", { text: null }); }
+    );
+    bridge.onFindMarks(function (marks) {
+      post("find-marks", { marks: marks });
+    });
+    bridge.onKeyOffer(function (offer) {
+      post("key-offer", { offer: offer });
+    });
+  }
+  post("interactive-ready", initial);
+  function handleCommand(data) {
+    var command = data.tessikProbeCommand;
+    if (command === "raise-declared") {
+      var raised = bridge ? bridge.raiseAction("declared-action", String(data.value || "second-value")) : false;
+      post("raise-declared-result", { raised: raised });
+    } else if (command === "request-read-boundaries") {
+      if (bridge) {
+        bridge.requestReadText("read-boundary-4096").then(
+          function (text) {
+            post("read-boundary-4096", {
+              length: typeof text === "string" ? text.length : -1
+            });
+          },
+          function () {
+            post("read-boundary-4096", { length: -1 });
+          }
+        );
+        bridge.requestReadText("read-boundary-4097").then(
+          function (text) {
+            post("read-boundary-4097-result", {
+              length: typeof text === "string" ? text.length : -1
+            });
+          },
+          function () {
+            post("read-boundary-4097-result", { length: -1 });
+          }
+        );
+      }
+      setTimeout(function () {
+        post("read-boundary-4097-timeout", {});
+      }, 80);
+      post("read-boundaries-requested", {});
+    } else if (command === "expand-declared") {
+      var expanded = bridge
+        ? bridge.requestExpand(String(data.partId || "part-small"), String(data.state || ""))
+        : false;
+      post("expand-declared-result", { expanded: expanded });
+    } else if (command === "raise-forged-bad") {
+      parent.postMessage({
+        type: "action",
+        content: { documentId: documentId, actionId: "declared-action", value: "a".repeat(4097) }
+      }, "*");
+      parent.postMessage({
+        type: "action",
+        content: { documentId: documentId, actionId: "effect-resolve", value: "x" }
+      }, "*");
+      parent.postMessage({
+        type: "action",
+        content: { documentId: documentId, actionId: "undeclared-action", value: "x" }
+      }, "*");
+      post("forged-actions-sent", {});
+    } else if (command === "expand-forged-bad") {
+      parent.postMessage({
+        type: "expand_request",
+        content: { documentId: documentId, partId: "part-small", state: "s".repeat(4097) }
+      }, "*");
+      parent.postMessage({
+        type: "expand_request",
+        content: { documentId: documentId, partId: "undeclared-part", state: "x" }
+      }, "*");
+      post("forged-expands-sent", {});
+    } else if (command === "opener-one") {
+      var accepted = bridge ? bridge.requestOpener(data.kind, data.value) : false;
+      post("opener-one-result", {
+        ok: accepted,
+        kind: data.kind,
+        value: data.value
+      });
+    } else if (command === "openers-forged") {
+      parent.postMessage({
+        type: "opener_request",
+        content: { documentId: documentId, kind: "external_link", value: "javascript:alert(1)" }
+      }, "*");
+      parent.postMessage({
+        type: "opener_request",
+        content: { documentId: documentId, kind: "external_link", value: "https://user:pass@example.com/" }
+      }, "*");
+      parent.postMessage({
+        type: "opener_request",
+        content: { documentId: documentId, kind: "external_link", value: "http://" }
+      }, "*");
+      parent.postMessage({
+        type: "opener_request",
+        content: { documentId: documentId, kind: "external_link", value: "https://example.com/" + "a".repeat(4096) }
+      }, "*");
+      parent.postMessage({
+        type: "opener_request",
+        content: { documentId: documentId, kind: "external_link", value: "https://example.com/undeclared" }
+      }, "*");
+      parent.postMessage({
+        type: "opener_request",
+        content: { documentId: documentId, kind: "artifact_viewer", value: "undeclared-artifact" }
+      }, "*");
+      post("forged-openers-sent", {});
+    } else if (command === "report-find") {
+      var words = Array.isArray(data.words) ? data.words : ["alpha", "needle", "phrase", "beta"];
+      var reported = bridge ? bridge.reportFindPage(data.pageIndex || 0, words) : false;
+      post("find-page-reported", { reported: reported });
+    } else if (command === "raw-log") {
+      post("raw-log", { messages: serializeMessages() });
+    } else if (command === "key-forged") {
+      parent.postMessage({
+        type: "key_offer",
+        content: {
+          documentId: documentId,
+          key: "x",
+          code: "KeyX",
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: false,
+          metaKey: false
+        }
+      }, "*");
+      post("forged-key-offer-sent", {});
+    }
+  }
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    rawMessages.push(data);
+    if (data && typeof data === "object" && typeof data.tessikProbeCommand === "string") {
+      try {
+        handleCommand(data);
+      } catch (error) {
+        post("command-error", { command: data.tessikProbeCommand, error: String(error) });
+      }
+    }
+  }, true);
+})();
+</script>
