@@ -26,18 +26,21 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tessik_contract::{
     AnswerCard, CARD_EFFECT_ERROR_MAX_BYTES, Card, CardAnswer, CardEffect, CardEffectFailure,
-    CardEffectSucceeded, CardResolutionResult, CardRevision, CardSnapshot, Command, CommandRequest,
-    CommandResponse, ErrorBody, ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet,
-    MetaResponse, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Sequence, Settings, Snapshot,
-    WithdrawCard, protocol_major_matches,
+    CardEffectSucceeded, CardMessage, CardMessagesResponse, CardResolutionResult, CardRevision,
+    CardSnapshot, Command, CommandRequest, CommandResponse, ErrorBody, ErrorCode, ErrorEnvelope,
+    Event, EventsResponse, HubNameSet, MarkCardRead, MetaResponse, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_HEADER, ReplyToCard, Sequence, Settings, Snapshot, WithdrawCard,
+    protocol_major_matches,
 };
 use tessik_core::{
-    Artifact, CardActionSource, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES,
-    validate_command_id, validate_hub_name,
+    Artifact, CardActionSource, DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT,
+    MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, validate_command_id,
+    validate_hub_name,
 };
 use tessik_store::{
-    AnswerCardInput, AnswerCardPreparation, EventsQuery, Store, StoreError, StoredCard,
-    StoredCardRevision, StoredEvent, WithdrawCardInput,
+    AnswerCardInput, AnswerCardPreparation, CardMessagesQuery, EventsQuery, MarkCardReadInput,
+    ReplyCardInput, Store, StoreError, StoredCard, StoredCardMessage, StoredCardRevision,
+    StoredEvent, WithdrawCardInput,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -128,6 +131,7 @@ pub async fn serve(
             "/api/cards/{cardId}/revisions/{revisionId}",
             get(card_revision),
         )
+        .route("/api/cards/{cardId}/messages", get(card_messages))
         .route("/api/artifacts/{artifactId}", get(artifact))
         .route("/api/commands", post(commands))
         .route("/ws", get(crate::ws::ws_handler))
@@ -311,6 +315,53 @@ async fn card_revision(
         Ok(revision) => Json(revision).into_response(),
         Err(()) => error_response(ErrorCode::Internal, "internal error", &request_id),
     }
+}
+
+async fn card_messages(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    path: Result<Path<String>, PathRejection>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let Path(card_id) = match path {
+        Ok(path) => path,
+        Err(_) => return error_response(ErrorCode::NotFound, "not found", &request_id),
+    };
+    let query = match parse_card_messages_query(raw_query.as_deref()) {
+        Ok(query) => query,
+        Err(message) => {
+            return error_response(ErrorCode::InvalidCommand, message, &request_id);
+        }
+    };
+
+    let store = state.store.clone();
+    let stored =
+        match tokio::task::spawn_blocking(move || store.card_messages(&card_id, &query)).await {
+            Ok(Ok(page)) => page,
+            Ok(Err(StoreError::NotFound)) => {
+                return error_response(ErrorCode::NotFound, "not found", &request_id);
+            }
+            Ok(Err(StoreError::InvalidInput(message))) => {
+                return error_response(ErrorCode::InvalidCommand, &message, &request_id);
+            }
+            _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
+        };
+
+    let mut messages = Vec::with_capacity(stored.messages.len());
+    for stored_message in stored.messages {
+        match card_message_from_stored(stored_message) {
+            Ok(message) => messages.push(message),
+            Err(()) => {
+                return error_response(ErrorCode::Internal, "internal error", &request_id);
+            }
+        }
+    }
+
+    Json(CardMessagesResponse {
+        messages,
+        has_more: stored.has_more,
+    })
+    .into_response()
 }
 
 /// Longest accepted artifact identifier path segment.
@@ -629,6 +680,8 @@ async fn execute_command(
         }
         Command::AnswerCard(AnswerCard { .. }) => {}
         Command::WithdrawCard(WithdrawCard { .. }) => {}
+        Command::ReplyToCard(ReplyToCard { .. }) => {}
+        Command::MarkCardRead(MarkCardRead { .. }) => {}
     }
 
     // Held across commit and publication so concurrent commands broadcast in
@@ -662,6 +715,20 @@ async fn execute_command(
         }
         Command::WithdrawCard(WithdrawCard { card_id }) => {
             execute_withdraw_card(state, command_id, payload_hash, card_id, created_at_ms).await
+        }
+        Command::ReplyToCard(ReplyToCard { card_id, body }) => {
+            execute_reply_to_card(
+                state,
+                command_id,
+                payload_hash,
+                card_id,
+                body,
+                created_at_ms,
+            )
+            .await
+        }
+        Command::MarkCardRead(MarkCardRead { card_id }) => {
+            execute_mark_card_read(state, command_id, payload_hash, card_id, created_at_ms).await
         }
     }
 }
@@ -813,6 +880,64 @@ async fn execute_withdraw_card(
             Ok(Err(error)) => return Err(map_card_command_store_error(error)),
             Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
         };
+
+    publish_committed_events(state, outcome.committed_events)?;
+
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+async fn execute_reply_to_card(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    card_id: String,
+    body: String,
+    created_at_ms: i64,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    let input = ReplyCardInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        card_id,
+        body,
+        created_at_ms,
+    };
+    let store = state.store.clone();
+    let outcome = match tokio::task::spawn_blocking(move || store.reply_card(input)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => return Err(map_card_command_store_error(error)),
+        Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
+    };
+
+    publish_committed_events(state, outcome.committed_events)?;
+
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+async fn execute_mark_card_read(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    card_id: String,
+    created_at_ms: i64,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    let input = MarkCardReadInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        card_id,
+        created_at_ms,
+    };
+    let store = state.store.clone();
+    let outcome = match tokio::task::spawn_blocking(move || store.mark_card_read(input)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => return Err(map_card_command_store_error(error)),
+        Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
+    };
 
     publish_committed_events(state, outcome.committed_events)?;
 
@@ -987,6 +1112,59 @@ fn parse_events_query(raw_query: Option<&str>) -> Result<EventsQuery, &'static s
     Ok(query)
 }
 
+fn parse_card_messages_query(raw_query: Option<&str>) -> Result<CardMessagesQuery, &'static str> {
+    let mut query = CardMessagesQuery {
+        after: None,
+        before: None,
+        limit: DEFAULT_CARD_MESSAGES_LIMIT,
+    };
+    let Some(raw_query) = raw_query else {
+        return Ok(query);
+    };
+    if raw_query.is_empty() {
+        return Ok(query);
+    }
+
+    let mut limit: Option<usize> = None;
+    for pair in raw_query.split('&') {
+        let (raw_key, raw_value) = pair.split_once('=').ok_or("invalid query")?;
+        let key = decode_query_component(raw_key).ok_or("invalid query")?;
+        let value = decode_query_component(raw_value).ok_or("invalid query")?;
+
+        match key.as_str() {
+            "after" => {
+                if query.after.is_some() || value.is_empty() {
+                    return Err("invalid query");
+                }
+                query.after = Some(value);
+            }
+            "before" => {
+                if query.before.is_some() || value.is_empty() {
+                    return Err("invalid query");
+                }
+                query.before = Some(value);
+            }
+            "limit" => {
+                if limit.is_some() {
+                    return Err("invalid query");
+                }
+                let parsed = parse_unsigned(&value).ok_or("invalid limit")?;
+                let parsed = usize::try_from(parsed).map_err(|_| "invalid limit")?;
+                if parsed == 0 || parsed > MAX_CARD_MESSAGES_LIMIT {
+                    return Err("invalid limit");
+                }
+                limit = Some(parsed);
+            }
+            _ => return Err("invalid query"),
+        }
+    }
+
+    if let Some(limit) = limit {
+        query.limit = limit;
+    }
+    Ok(query)
+}
+
 fn parse_unsigned(value: &str) -> Option<u64> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -1083,6 +1261,16 @@ fn card_snapshot_from_stored(stored: StoredCard) -> Result<CardSnapshot, ()> {
         withdrawn_at: optional_timestamp_ms(stored.withdrawn_at_ms)?,
         created_at: format_timestamp_ms(stored.created_at_ms).ok_or(())?,
         updated_at: format_timestamp_ms(stored.updated_at_ms).ok_or(())?,
+    })
+}
+
+fn card_message_from_stored(stored: StoredCardMessage) -> Result<CardMessage, ()> {
+    Ok(CardMessage {
+        id: stored.id,
+        card_id: stored.card_id,
+        author: stored.author,
+        body: stored.body,
+        created_at: format_timestamp_ms(stored.created_at_ms).ok_or(())?,
     })
 }
 
@@ -1313,9 +1501,10 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::tempdir;
     use tessik_contract::{
-        ActorKind, CardActionAuthoring, CardAnswered, CardAnsweredPayload, CardAuthoring,
-        CommandResult, EVENT_CARD_ANSWERED, EVENT_HUB_NAME_SET, EventActor, EventPayload, WakeKind,
-        WakeRecipient,
+        ActorKind, CardActionAuthoring, CardAnswered, CardAnsweredPayload, CardAuthor,
+        CardAuthoring, CardRead, CardReplied, CardRepliedWakePayload, CardStatus, CommandResult,
+        EVENT_CARD_ANSWERED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_HUB_NAME_SET, EventActor,
+        EventPayload, WakeKind, WakePayload, WakeRecipient,
     };
     use tessik_core::{CardAuthorScope, CardIds};
 
@@ -1420,6 +1609,35 @@ mod tests {
                 answers,
             }),
         }
+    }
+
+    fn reply_command(command_id: &str, card_id: &str, body: &str) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::ReplyToCard(ReplyToCard {
+                card_id: card_id.to_string(),
+                body: body.to_string(),
+            }),
+        }
+    }
+
+    fn mark_read_command(command_id: &str, card_id: &str) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::MarkCardRead(MarkCardRead {
+                card_id: card_id.to_string(),
+            }),
+        }
+    }
+
+    fn drain_published_events(
+        receiver: &mut tokio::sync::broadcast::Receiver<Event>,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            events.push(event);
+        }
+        events
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1952,6 +2170,503 @@ mod tests {
         assert!(!normalized.is_empty());
         assert!(normalized.len() <= CARD_EFFECT_ERROR_MAX_BYTES);
         assert!(normalized.is_char_boundary(normalized.len()));
+    }
+
+    #[test]
+    fn parse_card_messages_query_is_strict() {
+        let defaults = parse_card_messages_query(None).expect("default query");
+        assert_eq!(defaults.after, None);
+        assert_eq!(defaults.before, None);
+        assert_eq!(defaults.limit, DEFAULT_CARD_MESSAGES_LIMIT);
+        let empty = parse_card_messages_query(Some("")).expect("empty query");
+        assert_eq!(empty.limit, DEFAULT_CARD_MESSAGES_LIMIT);
+
+        let parsed = parse_card_messages_query(Some("after=msg-a&before=msg-b&limit=2"))
+            .expect("parsed query");
+        assert_eq!(parsed.after.as_deref(), Some("msg-a"));
+        assert_eq!(parsed.before.as_deref(), Some("msg-b"));
+        assert_eq!(parsed.limit, 2);
+
+        let max = format!("limit={MAX_CARD_MESSAGES_LIMIT}");
+        assert_eq!(
+            parse_card_messages_query(Some(&max))
+                .expect("max limit")
+                .limit,
+            MAX_CARD_MESSAGES_LIMIT
+        );
+        let over = format!("limit={}", MAX_CARD_MESSAGES_LIMIT + 1);
+        let bad_queries = [
+            ("foo=1", "invalid query"),
+            ("after=a&after=b", "invalid query"),
+            ("before=a&before=b", "invalid query"),
+            ("after=", "invalid query"),
+            ("before=", "invalid query"),
+            ("after=%zz", "invalid query"),
+            ("before=%", "invalid query"),
+            ("after", "invalid query"),
+            ("limit=2&limit=3", "invalid query"),
+            ("limit=0", "invalid limit"),
+            (over.as_str(), "invalid limit"),
+            ("limit=abc", "invalid limit"),
+            ("limit=-1", "invalid limit"),
+            ("limit=", "invalid limit"),
+        ];
+        for (query, expected) in bad_queries {
+            match parse_card_messages_query(Some(query)) {
+                Ok(_) => panic!("expected {query:?} to be rejected"),
+                Err(message) => assert_eq!(message, expected, "query {query:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_to_card_commits_compact_event_wakes_author_and_replays_idempotently() {
+        let dir = tempdir().expect("create tempdir");
+        let (state, store) = test_state(&dir);
+        let mut receiver = state.publisher.subscribe();
+
+        let mind_card_id = entity(500);
+        let mind_revision_id = entity(501);
+        seed_card(
+            &store,
+            CardAuthorScope::Mind,
+            &mind_card_id,
+            &mind_revision_id,
+            vec![test_action("approve", "Approve", true, None)],
+            1_700_000_000_000,
+        );
+        let host_card_id = entity(510);
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &host_card_id,
+            &entity(511),
+            Vec::new(),
+            1_700_000_000_000,
+        );
+        let drone_card_id = entity(520);
+        let drone_task_id = entity(530);
+        let drone_id = entity(531);
+        let drone_authoring = CardAuthoring {
+            project_id: None,
+            task_id: Some(drone_task_id.clone()),
+            drone_id: Some(drone_id.clone()),
+            session_id: None,
+            title: "Drone test card".to_string(),
+            body: "Card body".to_string(),
+            actions: Vec::new(),
+            evidence: None,
+        };
+        store
+            .emit_card(
+                &CardAuthorScope::Drone {
+                    task_id: drone_task_id,
+                    drone_id,
+                },
+                &drone_authoring,
+                CardIds {
+                    card_id: drone_card_id.clone(),
+                    revision_id: entity(521),
+                },
+                1_700_000_000_000,
+            )
+            .expect("emit drone card");
+        drain_published_events(&mut receiver);
+
+        let response = execute_command(
+            &state,
+            reply_command("cmd-reply-1", &mind_card_id, "hello mind"),
+        )
+        .await
+        .expect("reply on open mind card");
+        let CommandResult::CardReplied(CardReplied {
+            card_id: replied_card_id,
+            message_id,
+        }) = &response.result
+        else {
+            panic!("expected card_replied result");
+        };
+        assert_eq!(replied_card_id, &mind_card_id);
+        assert!(!message_id.is_empty());
+
+        let events = drain_published_events(&mut receiver);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EVENT_CARD_REPLIED);
+        assert_eq!(
+            events[0].payload,
+            EventPayload::from_card_replied(&mind_card_id, message_id, CardStatus::Open)
+        );
+        assert_eq!(
+            events[0]
+                .payload
+                .fields
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["cardId", "messageId", "status"]
+        );
+        let payload_json =
+            serde_json::to_string(&events[0].payload).expect("serialize reply payload");
+        assert!(!payload_json.contains("hello mind"));
+        assert_eq!(
+            events[0].refs.card_id.as_deref(),
+            Some(mind_card_id.as_str())
+        );
+
+        let card = store
+            .card_by_id(&mind_card_id)
+            .expect("read card")
+            .expect("card exists");
+        assert_eq!(card.status, CardStatus::Open);
+        assert!(card.read_at_ms.is_none());
+
+        let query = CardMessagesQuery {
+            after: None,
+            before: None,
+            limit: DEFAULT_CARD_MESSAGES_LIMIT,
+        };
+        let page = store
+            .card_messages(&mind_card_id, &query)
+            .expect("read messages");
+        assert!(!page.has_more);
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].id, *message_id);
+        assert_eq!(page.messages[0].card_id, mind_card_id);
+        assert_eq!(page.messages[0].author, CardAuthor::Host);
+        assert_eq!(page.messages[0].body, "hello mind");
+        assert!(page.messages[0].created_at_ms >= 1_700_000_000_000);
+
+        let wakes = store.wakes_for_card(&mind_card_id).expect("read wakes");
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].recipient, WakeRecipient::Mind);
+        assert_eq!(wakes[0].kind, WakeKind::CardReplied);
+        assert_eq!(
+            wakes[0].payload,
+            WakePayload::CardReplied(CardRepliedWakePayload {
+                card_id: mind_card_id.clone(),
+                message_id: message_id.clone(),
+                author: CardAuthor::Host,
+            })
+        );
+        assert_eq!(
+            wakes[0].refs.card_id.as_deref(),
+            Some(mind_card_id.as_str())
+        );
+
+        let replay = execute_command(
+            &state,
+            reply_command("cmd-reply-1", &mind_card_id, "hello mind"),
+        )
+        .await
+        .expect("replay reply");
+        assert_eq!(replay, response);
+        assert!(drain_published_events(&mut receiver).is_empty());
+        assert_eq!(store.snapshot().expect("snapshot").seq, 4);
+        assert_eq!(
+            store
+                .card_messages(&mind_card_id, &query)
+                .expect("messages after replay")
+                .messages
+                .len(),
+            1
+        );
+        assert_eq!(store.wakes_for_card(&mind_card_id).expect("wakes").len(), 1);
+
+        let payload_conflict = execute_command(
+            &state,
+            reply_command("cmd-reply-1", &mind_card_id, "different body"),
+        )
+        .await
+        .expect_err("same command id with different body conflicts");
+        assert_eq!(payload_conflict.0, ErrorCode::Conflict);
+        assert_eq!(
+            payload_conflict.1,
+            "commandId already used with a different payload"
+        );
+        assert!(drain_published_events(&mut receiver).is_empty());
+
+        execute_command(
+            &state,
+            answer_command("cmd-answer-closed", &mind_card_id, "approve", None),
+        )
+        .await
+        .expect("answer mind card");
+        drain_published_events(&mut receiver);
+
+        let closed_response = execute_command(
+            &state,
+            reply_command("cmd-reply-closed", &mind_card_id, "reply after close"),
+        )
+        .await
+        .expect("reply on answered card");
+        let CommandResult::CardReplied(CardReplied {
+            message_id: closed_message_id,
+            ..
+        }) = &closed_response.result
+        else {
+            panic!("expected card_replied result");
+        };
+        let closed_events = drain_published_events(&mut receiver);
+        assert_eq!(closed_events.len(), 1);
+        assert_eq!(closed_events[0].event_type, EVENT_CARD_REPLIED);
+        assert_eq!(
+            closed_events[0].payload,
+            EventPayload::from_card_replied(&mind_card_id, closed_message_id, CardStatus::Answered)
+        );
+        assert_eq!(
+            store
+                .card_by_id(&mind_card_id)
+                .expect("read card")
+                .expect("card exists")
+                .status,
+            CardStatus::Answered
+        );
+        assert_eq!(
+            store
+                .card_messages(&mind_card_id, &query)
+                .expect("messages after closed reply")
+                .messages
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .wakes_for_card(&mind_card_id)
+                .expect("wakes")
+                .iter()
+                .filter(|wake| wake.kind == WakeKind::CardReplied)
+                .count(),
+            2
+        );
+
+        let host_response = execute_command(
+            &state,
+            reply_command("cmd-reply-host", &host_card_id, "host reply"),
+        )
+        .await
+        .expect("reply on host card");
+        assert!(matches!(
+            host_response.result,
+            CommandResult::CardReplied(CardReplied { .. })
+        ));
+        let host_events = drain_published_events(&mut receiver);
+        assert_eq!(host_events.len(), 1);
+        assert_eq!(host_events[0].event_type, EVENT_CARD_REPLIED);
+        assert!(
+            store
+                .wakes_for_card(&host_card_id)
+                .expect("host wakes")
+                .is_empty()
+        );
+
+        let drone_response = execute_command(
+            &state,
+            reply_command("cmd-reply-drone", &drone_card_id, "drone reply"),
+        )
+        .await
+        .expect("reply on drone card");
+        let CommandResult::CardReplied(CardReplied {
+            message_id: drone_message_id,
+            ..
+        }) = &drone_response.result
+        else {
+            panic!("expected card_replied result");
+        };
+        drain_published_events(&mut receiver);
+        let drone_wakes = store.wakes_for_card(&drone_card_id).expect("drone wakes");
+        assert_eq!(drone_wakes.len(), 1);
+        assert_eq!(drone_wakes[0].recipient, WakeRecipient::Drone);
+        assert_eq!(drone_wakes[0].kind, WakeKind::CardReplied);
+        assert_eq!(
+            drone_wakes[0].payload,
+            WakePayload::CardReplied(CardRepliedWakePayload {
+                card_id: drone_card_id.clone(),
+                message_id: drone_message_id.clone(),
+                author: CardAuthor::Host,
+            })
+        );
+
+        let missing = execute_command(
+            &state,
+            reply_command("cmd-reply-missing", &entity(999), "nobody"),
+        )
+        .await
+        .expect_err("unknown card is not found");
+        assert_eq!(missing.0, ErrorCode::NotFound);
+        assert_eq!(missing.1, "not found");
+
+        let empty = execute_command(
+            &state,
+            reply_command("cmd-reply-empty", &host_card_id, "   "),
+        )
+        .await
+        .expect_err("blank body is refused");
+        assert_eq!(empty.0, ErrorCode::InvalidCommand);
+
+        let oversized_body = "a".repeat(8193);
+        let oversized = execute_command(
+            &state,
+            reply_command("cmd-reply-oversized", &host_card_id, &oversized_body),
+        )
+        .await
+        .expect_err("oversized body is refused");
+        assert_eq!(oversized.0, ErrorCode::InvalidCommand);
+        assert!(drain_published_events(&mut receiver).is_empty());
+    }
+
+    #[tokio::test]
+    async fn mark_card_read_sets_read_at_once_and_replays_idempotently() {
+        let dir = tempdir().expect("create tempdir");
+        let (state, store) = test_state(&dir);
+        let mut receiver = state.publisher.subscribe();
+
+        let card_id = entity(600);
+        let revision_id = entity(601);
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &card_id,
+            &revision_id,
+            Vec::new(),
+            1_700_000_000_000,
+        );
+        let second_card_id = entity(610);
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &second_card_id,
+            &entity(611),
+            Vec::new(),
+            1_700_000_000_000,
+        );
+        drain_published_events(&mut receiver);
+
+        let card = store
+            .card_by_id(&card_id)
+            .expect("read card")
+            .expect("card exists");
+        assert!(card.read_at_ms.is_none());
+        let snapshot = store.snapshot().expect("snapshot before read");
+        assert!(
+            snapshot
+                .cards
+                .iter()
+                .find(|card| card.id == card_id)
+                .expect("card in snapshot")
+                .read_at_ms
+                .is_none()
+        );
+
+        let response = execute_command(&state, mark_read_command("cmd-read-1", &card_id))
+            .await
+            .expect("mark read");
+        assert_eq!(
+            response.result,
+            CommandResult::CardRead(CardRead {
+                card_id: card_id.clone(),
+            })
+        );
+        let events = drain_published_events(&mut receiver);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, EVENT_CARD_READ);
+        assert_eq!(
+            events[0].payload,
+            EventPayload::from_card_read(&card_id, CardStatus::Open)
+        );
+        assert_eq!(
+            events[0]
+                .payload
+                .fields
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["cardId", "status"]
+        );
+        let payload_json =
+            serde_json::to_string(&events[0].payload).expect("serialize read payload");
+        assert!(!payload_json.contains("body"));
+        assert_eq!(events[0].refs.card_id.as_deref(), Some(card_id.as_str()));
+
+        let read_card = store
+            .card_by_id(&card_id)
+            .expect("read card")
+            .expect("card exists");
+        let read_at = read_card.read_at_ms.expect("readAt is set");
+        assert!(read_at >= 1_700_000_000_000);
+        let snapshot = store.snapshot().expect("snapshot after read");
+        let snapshot_card = snapshot
+            .cards
+            .iter()
+            .find(|card| card.id == card_id)
+            .expect("card in snapshot");
+        assert_eq!(snapshot_card.read_at_ms, Some(read_at));
+        let seq_after_read = snapshot.seq;
+
+        let replay = execute_command(&state, mark_read_command("cmd-read-1", &card_id))
+            .await
+            .expect("replay mark read");
+        assert_eq!(replay, response);
+        assert!(drain_published_events(&mut receiver).is_empty());
+        assert_eq!(
+            store.snapshot().expect("snapshot after replay").seq,
+            seq_after_read
+        );
+        assert_eq!(
+            store
+                .card_by_id(&card_id)
+                .expect("read card")
+                .expect("card exists")
+                .read_at_ms,
+            Some(read_at)
+        );
+
+        let second = execute_command(&state, mark_read_command("cmd-read-2", &card_id))
+            .await
+            .expect("second mark read is idempotent");
+        assert_eq!(
+            second.result,
+            CommandResult::CardRead(CardRead {
+                card_id: card_id.clone(),
+            })
+        );
+        assert!(drain_published_events(&mut receiver).is_empty());
+        assert_eq!(
+            store.snapshot().expect("snapshot after second read").seq,
+            seq_after_read
+        );
+        assert_eq!(
+            store
+                .card_by_id(&card_id)
+                .expect("read card")
+                .expect("card exists")
+                .read_at_ms,
+            Some(read_at)
+        );
+
+        let payload_conflict =
+            execute_command(&state, mark_read_command("cmd-read-1", &second_card_id))
+                .await
+                .expect_err("reused command id with different card conflicts");
+        assert_eq!(payload_conflict.0, ErrorCode::Conflict);
+        assert_eq!(
+            payload_conflict.1,
+            "commandId already used with a different payload"
+        );
+        assert!(
+            store
+                .card_by_id(&second_card_id)
+                .expect("read card")
+                .expect("card exists")
+                .read_at_ms
+                .is_none()
+        );
+        assert!(drain_published_events(&mut receiver).is_empty());
+
+        let missing = execute_command(&state, mark_read_command("cmd-read-missing", "nope"))
+            .await
+            .expect_err("unknown card is not found");
+        assert_eq!(missing.0, ErrorCode::NotFound);
+        assert_eq!(missing.1, "not found");
     }
 
     #[tokio::test]

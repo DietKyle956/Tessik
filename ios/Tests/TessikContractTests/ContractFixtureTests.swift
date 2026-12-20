@@ -221,9 +221,7 @@ final class ContractFixtureTests: XCTestCase {
         switch request.command {
         case .setHubName(let payload):
             XCTAssertEqual(payload.hubName, "Studio")
-        case .answerCard:
-            XCTFail("expected set_hub_name command fixture")
-        case .withdrawCard:
+        case .answerCard, .withdrawCard, .replyToCard, .markCardRead:
             XCTFail("expected set_hub_name command fixture")
         }
 
@@ -285,9 +283,7 @@ final class ContractFixtureTests: XCTestCase {
         switch response.result {
         case .hubNameSet(let payload):
             XCTAssertEqual(payload.hubName, "Studio")
-        case .cardAnswered:
-            XCTFail("expected hub_name_set result fixture")
-        case .cardWithdrawn:
+        case .cardAnswered, .cardWithdrawn, .cardReplied, .cardRead:
             XCTFail("expected hub_name_set result fixture")
         }
 
@@ -319,6 +315,64 @@ final class ContractFixtureTests: XCTestCase {
         }
         XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
         XCTAssertEqual(payload.resolutionId, "0190d8f0-0000-7000-8000-000000000103")
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testReplyToCardCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("reply_to_card_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .replyToCard(let payload) = request.command else {
+            XCTFail("expected reply_to_card command")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(payload.body, "Retrying with the other provider.")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testMarkCardReadCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("mark_card_read_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .markCardRead(let payload) = request.command else {
+            XCTFail("expected mark_card_read command")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testCardRepliedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_replied_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .cardReplied(let payload) = response.result else {
+            XCTFail("expected card_replied result")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000104")
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testCardReadResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_read_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .cardRead(let payload) = response.result else {
+            XCTFail("expected card_read result")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
 
         assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
     }
@@ -462,6 +516,45 @@ final class ContractFixtureTests: XCTestCase {
         assertFixtureBytes(try encodeCardWithdrawnEventJSON(event), equalsFixture: fixtureText)
     }
 
+    func testCardRepliedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_replied_event.json")
+        let event = try decodeCardRepliedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 4)
+        XCTAssertEqual(event.type, "card_replied")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:51:00.000Z")
+        XCTAssertEqual(event.refs.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.messageId, "0190d8f0-0000-7000-8000-000000000104")
+        XCTAssertEqual(event.payload.status.rawValue, "open")
+
+        let encoded = try encodeCardRepliedEventJSON(event)
+        XCTAssertFalse(encoded.contains("\"body\""))
+        XCTAssertFalse(encoded.contains("\"evidence\""))
+        XCTAssertFalse(encoded.contains("\"thread\""))
+        assertFixtureBytes(encoded, equalsFixture: fixtureText)
+    }
+
+    func testCardReadEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_read_event.json")
+        let event = try decodeCardReadEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 5)
+        XCTAssertEqual(event.type, "card_read")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:52:00.000Z")
+        XCTAssertEqual(event.refs.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(event.payload.status.rawValue, "open")
+
+        let encoded = try encodeCardReadEventJSON(event)
+        XCTAssertFalse(encoded.contains("\"body\""))
+        XCTAssertFalse(encoded.contains("\"evidence\""))
+        XCTAssertFalse(encoded.contains("\"thread\""))
+        assertFixtureBytes(encoded, equalsFixture: fixtureText)
+    }
+
     func testWakeCardAnsweredFixtureRoundTrip() throws {
         let fixtureText = try loadFixture("wake_card_answered.json")
         let wake = try decodeWake(fixtureText)
@@ -492,6 +585,34 @@ final class ContractFixtureTests: XCTestCase {
         }
 
         assertFixtureBytes(try encodeWakeJSON(wake), equalsFixture: fixtureText)
+    }
+
+    func testWakeCardRepliedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("wake_card_replied.json")
+        let wake = try decodeWake(fixtureText)
+
+        XCTAssertEqual(wake.id, "0190d8f0-0000-7000-8000-000000000202")
+        XCTAssertEqual(wake.recipient.rawValue, "mind")
+        XCTAssertEqual(wake.kind.rawValue, "card_replied")
+        XCTAssertEqual(wake.status.rawValue, "pending")
+        XCTAssertNil(wake.batchId)
+        XCTAssertEqual(wake.createdAt, "2026-12-16T16:51:00.000Z")
+        XCTAssertNil(wake.deliveredAt)
+        XCTAssertNil(wake.acknowledgedAt)
+        XCTAssertEqual(wake.refs.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        guard case .cardReplied(let payload) = wake.payload else {
+            XCTFail("expected card_replied wake payload")
+            return
+        }
+        XCTAssertEqual(payload.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000104")
+        XCTAssertEqual(payload.author.rawValue, "host")
+
+        let encoded = try encodeWakeJSON(wake)
+        XCTAssertFalse(encoded.contains("\"body\""))
+        XCTAssertFalse(encoded.contains("\"evidence\""))
+        XCTAssertFalse(encoded.contains("\"thread\""))
+        assertFixtureBytes(encoded, equalsFixture: fixtureText)
     }
 
     func testWsHelloFixtureRoundTrip() throws {
@@ -1252,6 +1373,33 @@ final class ContractFixtureTests: XCTestCase {
         let encodedCard = try encodeCardJSON(card)
         XCTAssertFalse(encodedCard.contains("\"evidence\""))
         assertFixtureBytes(encodedCard, equalsFixture: fixtureText)
+    }
+
+    func testCardMessageFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_message.json")
+        let message = try decodeCardMessage(fixtureText)
+
+        XCTAssertEqual(message.id, "0190d8f0-0000-7000-8000-000000000104")
+        XCTAssertEqual(message.cardId, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(message.author.rawValue, "host")
+        XCTAssertEqual(message.body, "Retrying with the other provider.")
+        XCTAssertEqual(message.createdAt, "2026-12-16T16:51:00.000Z")
+
+        assertFixtureBytes(try encodeCardMessageJSON(message), equalsFixture: fixtureText)
+    }
+
+    func testCardMessagesResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_messages_response.json")
+        let response = try decodeCardMessagesResponse(fixtureText)
+
+        XCTAssertFalse(response.hasMore)
+        XCTAssertEqual(response.messages.count, 1)
+        XCTAssertEqual(response.messages[0].id, "0190d8f0-0000-7000-8000-000000000104")
+
+        assertFixtureBytes(
+            try encodeCardMessagesResponseJSON(response),
+            equalsFixture: fixtureText
+        )
     }
 
     func testCardRevisionFixtureRoundTrip() throws {
@@ -2121,6 +2269,128 @@ final class ContractFixtureTests: XCTestCase {
             values[0] = value
             content["values"] = values
             root["content"] = content
+        }
+    }
+
+    func testCardReplyAndReadUnknownFieldsIgnored() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "card_message.json",
+            decode: { try decodeCardMessage($0) },
+            encode: { try encodeCardMessageJSON($0) }
+        ) { root in
+            root["futureMessageField"] = true
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_messages_response.json",
+            decode: { try decodeCardMessagesResponse($0) },
+            encode: { try encodeCardMessagesResponseJSON($0) }
+        ) { root in
+            root["futureResponseField"] = true
+            var messages = try XCTUnwrap(root["messages"] as? [[String: Any]])
+            var message = try XCTUnwrap(messages.first)
+            message["futureMessageField"] = "ignored"
+            messages[0] = message
+            root["messages"] = messages
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "reply_to_card_command.json",
+            decode: { try decodeCommandRequest($0) },
+            encode: { try encodeCommandRequestJSON($0) }
+        ) { root in
+            root["futureRequestField"] = true
+            var command = try XCTUnwrap(root["command"] as? [String: Any])
+            command["futureCommandField"] = "ignored"
+            var content = try XCTUnwrap(command["content"] as? [String: Any])
+            content["futureContentField"] = 42
+            command["content"] = content
+            root["command"] = command
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "mark_card_read_command.json",
+            decode: { try decodeCommandRequest($0) },
+            encode: { try encodeCommandRequestJSON($0) }
+        ) { root in
+            root["futureRequestField"] = true
+            var command = try XCTUnwrap(root["command"] as? [String: Any])
+            var content = try XCTUnwrap(command["content"] as? [String: Any])
+            content["futureContentField"] = 42
+            command["content"] = content
+            root["command"] = command
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_replied_response.json",
+            decode: { try decodeCommandResponse($0) },
+            encode: { try encodeCommandResponseJSON($0) }
+        ) { root in
+            root["futureResponseField"] = true
+            var result = try XCTUnwrap(root["result"] as? [String: Any])
+            result["futureResultField"] = "ignored"
+            var content = try XCTUnwrap(result["content"] as? [String: Any])
+            content["futureContentField"] = 42
+            result["content"] = content
+            root["result"] = result
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_read_response.json",
+            decode: { try decodeCommandResponse($0) },
+            encode: { try encodeCommandResponseJSON($0) }
+        ) { root in
+            root["futureResponseField"] = true
+            var result = try XCTUnwrap(root["result"] as? [String: Any])
+            var content = try XCTUnwrap(result["content"] as? [String: Any])
+            content["futureContentField"] = 42
+            result["content"] = content
+            root["result"] = result
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_replied_event.json",
+            decode: { try decodeCardRepliedEvent($0) },
+            encode: { try encodeCardRepliedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var actor = try XCTUnwrap(root["actor"] as? [String: Any])
+            actor["futureActorField"] = "ignored"
+            root["actor"] = actor
+            var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+            refs["futureRefId"] = "ignored"
+            root["refs"] = refs
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_read_event.json",
+            decode: { try decodeCardReadEvent($0) },
+            encode: { try encodeCardReadEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "wake_card_replied.json",
+            decode: { try decodeWake($0) },
+            encode: { try encodeWakeJSON($0) }
+        ) { root in
+            root["futureWakeField"] = true
+            var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+            refs["futureRefId"] = "ignored"
+            root["refs"] = refs
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = "ignored"
+            var content = try XCTUnwrap(payload["content"] as? [String: Any])
+            content["futureContentField"] = 42
+            payload["content"] = content
+            root["payload"] = payload
         }
     }
 }

@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tessik_contract::{
-    ActorKind, AnswerCard, BRIDGE_ACTION_ID_MAX_BYTES, BRIDGE_COLLECT_TIMEOUT_MS,
-    BRIDGE_CONTROL_NAME_MAX_BYTES, BRIDGE_DOCUMENT_ID_MAX_BYTES, BRIDGE_DRAFT_MAX_CHARS,
-    BRIDGE_FIND_COUNT_MAX, BRIDGE_FIND_MARKS_MAX, BRIDGE_FIND_OFFSET_MAX,
+    ACTIVITY_VISIBLE_EVENT_TYPES, ActorKind, AnswerCard, BRIDGE_ACTION_ID_MAX_BYTES,
+    BRIDGE_COLLECT_TIMEOUT_MS, BRIDGE_CONTROL_NAME_MAX_BYTES, BRIDGE_DOCUMENT_ID_MAX_BYTES,
+    BRIDGE_DRAFT_MAX_CHARS, BRIDGE_FIND_COUNT_MAX, BRIDGE_FIND_MARKS_MAX, BRIDGE_FIND_OFFSET_MAX,
     BRIDGE_FIND_PAGE_INDEX_MAX, BRIDGE_FIND_WORD_MAX_BYTES, BRIDGE_FIND_WORDS_MAX,
     BRIDGE_KEY_MAX_BYTES, BRIDGE_MAX_ACTION_IDS, BRIDGE_MAX_ANSWERS, BRIDGE_MAX_DECLARED_READS,
     BRIDGE_MAX_DRAFT_ENTRIES, BRIDGE_MAX_EXPAND_PARTS, BRIDGE_MAX_OPENER_ARTIFACTS,
@@ -26,18 +26,21 @@ use tessik_contract::{
     CardActionAuthoring, CardAnswer, CardAnswered, CardAnsweredEvent, CardAnsweredPayload,
     CardAnsweredWakePayload, CardAuthor, CardAuthoring, CardCheck, CardCreatedEvent, CardEffect,
     CardEffectFailure, CardEffectSucceeded, CardEvidence, CardEvidenceAuthoring,
-    CardEvidenceSnapshot, CardPicture, CardPictures, CardResolution, CardResolutionResult,
-    CardRevisedEvent, CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn,
-    CardWithdrawnEvent, CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus, ClientFrame,
-    ClientFrameKind, Command, CommandRequest, CommandResponse, CommandResult, EVENT_CARD_ANSWERED,
-    EVENT_CARD_CREATED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, ErrorBody,
-    ErrorCode, ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs,
-    EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC,
-    FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN,
-    FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX,
-    HelloFrame, HubNameSet, HubNameSetEvent, MetaResponse, PROTOCOL_VERSION, ResyncReason,
-    ResyncRequiredFrame, Sequence, ServerFrame, ServerFrameKind, Settings, Snapshot, StreamFrame,
-    StreamTopic, StreamTopicKind, SubscribeStreamFrame, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
+    CardEvidenceSnapshot, CardMessage, CardMessagesResponse, CardPicture, CardPictures, CardRead,
+    CardReadEvent, CardReadPayload, CardReplied, CardRepliedEvent, CardRepliedPayload,
+    CardRepliedWakePayload, CardResolution, CardResolutionResult, CardRevisedEvent,
+    CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn, CardWithdrawnEvent,
+    CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus, ClientFrame, ClientFrameKind,
+    Command, CommandRequest, CommandResponse, CommandResult, EVENT_CARD_ANSWERED,
+    EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED,
+    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame,
+    Event, EventActor, EventFrame, EventPayload, EventRefs, EventsResponse, FRAME_CSP_BASE_URI,
+    FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC, FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC,
+    FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN, FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES,
+    FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX, HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead,
+    MetaResponse, PROTOCOL_VERSION, ReplyToCard, ResyncReason, ResyncRequiredFrame, Sequence,
+    ServerFrame, ServerFrameKind, Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind,
+    SubscribeStreamFrame, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
     WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
     WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
     parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
@@ -1060,17 +1063,18 @@ fn events_and_revisions_carry_no_evidence() {
         "card_revised_event.json",
         "card_answered_event.json",
         "card_withdrawn_event.json",
+        "card_replied_event.json",
+        "card_read_event.json",
     ] {
         let value = fixture_value(name);
         let payload = value["payload"].as_object().expect("event payload object");
         assert!(!payload.contains_key("evidence"), "{name}");
         assert!(!payload.contains_key("body"), "{name}");
-        assert!(
-            !serde_json::to_string(&value)
-                .expect("event encodes")
-                .contains("evidence"),
-            "{name}"
-        );
+        assert!(!payload.contains_key("thread"), "{name}");
+        let serialized = serde_json::to_string(&value).expect("event encodes");
+        assert!(!serialized.contains("evidence"), "{name}");
+        assert!(!serialized.contains("\"body\""), "{name}");
+        assert!(!serialized.contains("thread"), "{name}");
     }
 
     let revision: CardRevision = decode_fixture("card_revision.json");
@@ -4382,4 +4386,416 @@ fn generic_event_decodes_card_withdrawn_fixture_preserving_payload() {
         serde_json::to_string(&fixture_value("card_withdrawn_event.json")["payload"])
             .expect("fixture payload must encode")
     );
+}
+
+#[test]
+fn card_message_fixture_round_trips_and_matches_literals() {
+    let message: CardMessage = assert_canonical_round_trip("card_message.json");
+    assert_eq!(message.id, "0190d8f0-0000-7000-8000-000000000104");
+    assert_eq!(message.card_id, "0190d8f0-0000-7000-8000-000000000101");
+    assert_eq!(message.author, CardAuthor::Host);
+    assert_eq!(message.body, "Retrying with the other provider.");
+    assert_eq!(message.created_at, "2026-12-16T16:51:00.000Z");
+}
+
+#[test]
+fn card_messages_response_fixture_round_trips_and_matches_literals() {
+    let response: CardMessagesResponse = assert_canonical_round_trip("card_messages_response.json");
+    assert!(!response.has_more);
+    assert_eq!(response.messages.len(), 1);
+    let expected: CardMessage = decode_fixture("card_message.json");
+    assert_eq!(response.messages[0], expected);
+}
+
+#[test]
+fn reply_to_card_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("reply_to_card_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::ReplyToCard(ReplyToCard {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+            body: "Retrying with the other provider.".to_string(),
+        })
+    );
+    let encoded = serde_json::to_string(&request.command).expect("command must encode");
+    assert_eq!(
+        encoded,
+        r#"{"type":"reply_to_card","content":{"cardId":"0190d8f0-0000-7000-8000-000000000101","body":"Retrying with the other provider."}}"#
+    );
+}
+
+#[test]
+fn card_replied_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("card_replied_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::CardReplied(CardReplied {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+            message_id: "0190d8f0-0000-7000-8000-000000000104".to_string(),
+        })
+    );
+    let encoded = serde_json::to_string(&response.result).expect("result must encode");
+    assert_eq!(
+        encoded,
+        r#"{"type":"card_replied","content":{"cardId":"0190d8f0-0000-7000-8000-000000000101","messageId":"0190d8f0-0000-7000-8000-000000000104"}}"#
+    );
+}
+
+#[test]
+fn mark_card_read_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("mark_card_read_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::MarkCardRead(MarkCardRead {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+        })
+    );
+    let encoded = serde_json::to_string(&request.command).expect("command must encode");
+    assert_eq!(
+        encoded,
+        r#"{"type":"mark_card_read","content":{"cardId":"0190d8f0-0000-7000-8000-000000000101"}}"#
+    );
+}
+
+#[test]
+fn card_read_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("card_read_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::CardRead(CardRead {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+        })
+    );
+    let encoded = serde_json::to_string(&response.result).expect("result must encode");
+    assert_eq!(
+        encoded,
+        r#"{"type":"card_read","content":{"cardId":"0190d8f0-0000-7000-8000-000000000101"}}"#
+    );
+}
+
+#[test]
+fn card_replied_event_fixture_round_trips_and_matches_literals() {
+    let event: CardRepliedEvent = assert_canonical_round_trip("card_replied_event.json");
+    assert_eq!(event.seq, sequence(4));
+    assert_eq!(event.event_type, EVENT_CARD_REPLIED);
+    assert_eq!(event.event_type, "card_replied");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:51:00.000Z");
+    assert_eq!(
+        event.refs.card_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000101")
+    );
+    assert_eq!(
+        event.refs.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        event.refs.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(
+        event.refs.session_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000002")
+    );
+    assert_eq!(event.refs.drone_id, None);
+    assert_eq!(
+        event.payload,
+        CardRepliedPayload {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+            message_id: "0190d8f0-0000-7000-8000-000000000104".to_string(),
+            status: CardStatus::Open,
+        }
+    );
+}
+
+#[test]
+fn card_read_event_fixture_round_trips_and_matches_literals() {
+    let event: CardReadEvent = assert_canonical_round_trip("card_read_event.json");
+    assert_eq!(event.seq, sequence(5));
+    assert_eq!(event.event_type, EVENT_CARD_READ);
+    assert_eq!(event.event_type, "card_read");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:52:00.000Z");
+    assert_eq!(
+        event.refs.card_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000101")
+    );
+    assert_eq!(
+        event.refs.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        event.refs.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(
+        event.refs.session_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000002")
+    );
+    assert_eq!(event.refs.drone_id, None);
+    assert_eq!(
+        event.payload,
+        CardReadPayload {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+            status: CardStatus::Open,
+        }
+    );
+}
+
+#[test]
+fn wake_card_replied_fixture_round_trips_and_matches_literals() {
+    let wake: Wake = assert_canonical_round_trip("wake_card_replied.json");
+    assert_eq!(wake.id, "0190d8f0-0000-7000-8000-000000000202");
+    assert_eq!(wake.recipient, WakeRecipient::Mind);
+    assert_eq!(wake.kind, WakeKind::CardReplied);
+    assert_eq!(wake.status, WakeStatus::Pending);
+    assert_eq!(wake.batch_id, None);
+    assert_eq!(wake.created_at, "2026-12-16T16:51:00.000Z");
+    assert_eq!(wake.delivered_at, None);
+    assert_eq!(wake.acknowledged_at, None);
+    assert_eq!(
+        wake.refs.card_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000101")
+    );
+    assert_eq!(
+        wake.payload,
+        WakePayload::CardReplied(CardRepliedWakePayload {
+            card_id: "0190d8f0-0000-7000-8000-000000000101".to_string(),
+            message_id: "0190d8f0-0000-7000-8000-000000000104".to_string(),
+            author: CardAuthor::Host,
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&wake.payload).expect("wake payload must encode"),
+        r#"{"type":"card_replied","content":{"cardId":"0190d8f0-0000-7000-8000-000000000101","messageId":"0190d8f0-0000-7000-8000-000000000104","author":"host"}}"#
+    );
+    let value = fixture_value("wake_card_replied.json");
+    let content = value["payload"]["content"]
+        .as_object()
+        .expect("wake payload content is an object");
+    for forbidden in ["body", "thread", "evidence"] {
+        assert!(
+            !content.contains_key(forbidden),
+            "wake card_replied {}",
+            forbidden
+        );
+    }
+}
+
+#[test]
+fn generic_event_decodes_card_replied_fixture_preserving_payload() {
+    let event: CardRepliedEvent = decode_fixture("card_replied_event.json");
+    let generic: Event = decode_fixture("card_replied_event.json");
+    assert_eq!(generic.seq, sequence(4));
+    assert_eq!(generic.event_type, EVENT_CARD_REPLIED);
+    assert_eq!(generic.event_type, "card_replied");
+    assert_eq!(
+        generic.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(generic.created_at, "2026-12-16T16:51:00.000Z");
+    assert_eq!(generic.refs, event.refs);
+
+    let payload = EventPayload::from_card_replied(
+        &event.payload.card_id,
+        &event.payload.message_id,
+        event.payload.status,
+    );
+    assert_eq!(payload.fields.len(), 3);
+    assert_eq!(
+        payload.fields.get("cardId"),
+        Some(&serde_json::Value::String(event.payload.card_id.clone()))
+    );
+    assert_eq!(
+        payload.fields.get("messageId"),
+        Some(&serde_json::Value::String(event.payload.message_id.clone()))
+    );
+    assert_eq!(
+        payload.fields.get("status"),
+        Some(&serde_json::Value::String("open".to_string()))
+    );
+    assert_eq!(generic.payload, payload);
+    assert_eq!(
+        serde_json::to_string(&generic.payload).expect("payload must encode"),
+        serde_json::to_string(&fixture_value("card_replied_event.json")["payload"])
+            .expect("fixture payload must encode")
+    );
+}
+
+#[test]
+fn generic_event_decodes_card_read_fixture_preserving_payload() {
+    let event: CardReadEvent = decode_fixture("card_read_event.json");
+    let generic: Event = decode_fixture("card_read_event.json");
+    assert_eq!(generic.seq, sequence(5));
+    assert_eq!(generic.event_type, EVENT_CARD_READ);
+    assert_eq!(generic.event_type, "card_read");
+    assert_eq!(
+        generic.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(generic.created_at, "2026-12-16T16:52:00.000Z");
+    assert_eq!(generic.refs, event.refs);
+
+    let payload = EventPayload::from_card_read(&event.payload.card_id, event.payload.status);
+    assert_eq!(payload.fields.len(), 2);
+    assert_eq!(
+        payload.fields.get("cardId"),
+        Some(&serde_json::Value::String(event.payload.card_id.clone()))
+    );
+    assert_eq!(
+        payload.fields.get("status"),
+        Some(&serde_json::Value::String("open".to_string()))
+    );
+    assert_eq!(generic.payload, payload);
+    assert_eq!(
+        serde_json::to_string(&generic.payload).expect("payload must encode"),
+        serde_json::to_string(&fixture_value("card_read_event.json")["payload"])
+            .expect("fixture payload must encode")
+    );
+}
+
+#[test]
+fn activity_visible_event_types_match_visible_card_event_fixtures() {
+    assert_eq!(
+        ACTIVITY_VISIBLE_EVENT_TYPES,
+        &[
+            EVENT_CARD_CREATED,
+            EVENT_CARD_ANSWERED,
+            EVENT_CARD_WITHDRAWN
+        ]
+    );
+
+    let visible_types: BTreeSet<String> = [
+        "card_created_event.json",
+        "card_answered_event.json",
+        "card_withdrawn_event.json",
+    ]
+    .into_iter()
+    .map(|name| decode_fixture::<Event>(name).event_type)
+    .collect();
+    let declared_types: BTreeSet<&str> = ACTIVITY_VISIBLE_EVENT_TYPES.iter().copied().collect();
+    let fixture_types: BTreeSet<&str> = visible_types.iter().map(String::as_str).collect();
+    assert_eq!(declared_types, fixture_types);
+
+    for name in [
+        "card_revised_event.json",
+        "card_replied_event.json",
+        "card_read_event.json",
+        "hub_name_set_event.json",
+    ] {
+        let event_type = decode_fixture::<Event>(name).event_type;
+        assert!(
+            !ACTIVITY_VISIBLE_EVENT_TYPES.contains(&event_type.as_str()),
+            "{name} must stay out of Activity"
+        );
+    }
+}
+
+#[test]
+fn card_reply_and_read_wire_types_tolerate_unknown_fields_on_decode() {
+    let mut message_value = fixture_value("card_message.json");
+    message_value["futureMessageField"] = serde_json::json!(true);
+    let message: CardMessage =
+        serde_json::from_value(message_value).expect("unknown card message fields must be ignored");
+    assert_eq!(message, decode_fixture::<CardMessage>("card_message.json"));
+
+    let mut response_value = fixture_value("card_messages_response.json");
+    response_value["futureResponseField"] = serde_json::json!(true);
+    response_value["messages"][0]["futureMessageField"] = serde_json::json!("ignored");
+    let response: CardMessagesResponse = serde_json::from_value(response_value)
+        .expect("unknown card messages response fields must be ignored");
+    assert_eq!(
+        response,
+        decode_fixture::<CardMessagesResponse>("card_messages_response.json")
+    );
+
+    let mut reply_command_value = fixture_value("reply_to_card_command.json");
+    reply_command_value["futureRequestField"] = serde_json::json!(true);
+    reply_command_value["command"]["futureCommandField"] = serde_json::json!("ignored");
+    reply_command_value["command"]["content"]["futureContentField"] = serde_json::json!(1);
+    let reply_command: CommandRequest = serde_json::from_value(reply_command_value)
+        .expect("unknown reply_to_card command fields must be ignored");
+    assert_eq!(
+        reply_command,
+        decode_fixture::<CommandRequest>("reply_to_card_command.json")
+    );
+
+    let mut read_command_value = fixture_value("mark_card_read_command.json");
+    read_command_value["futureRequestField"] = serde_json::json!(true);
+    read_command_value["command"]["content"]["futureContentField"] = serde_json::json!(1);
+    let read_command: CommandRequest = serde_json::from_value(read_command_value)
+        .expect("unknown mark_card_read command fields must be ignored");
+    assert_eq!(
+        read_command,
+        decode_fixture::<CommandRequest>("mark_card_read_command.json")
+    );
+
+    let mut reply_response_value = fixture_value("card_replied_response.json");
+    reply_response_value["futureResponseField"] = serde_json::json!(true);
+    reply_response_value["result"]["futureResultField"] = serde_json::json!("ignored");
+    reply_response_value["result"]["content"]["futureContentField"] = serde_json::json!(1);
+    let reply_response: CommandResponse = serde_json::from_value(reply_response_value)
+        .expect("unknown card_replied response fields must be ignored");
+    assert_eq!(
+        reply_response,
+        decode_fixture::<CommandResponse>("card_replied_response.json")
+    );
+
+    let mut read_response_value = fixture_value("card_read_response.json");
+    read_response_value["futureResponseField"] = serde_json::json!(true);
+    read_response_value["result"]["content"]["futureContentField"] = serde_json::json!(1);
+    let read_response: CommandResponse = serde_json::from_value(read_response_value)
+        .expect("unknown card_read response fields must be ignored");
+    assert_eq!(
+        read_response,
+        decode_fixture::<CommandResponse>("card_read_response.json")
+    );
+
+    let mut replied_event_value = fixture_value("card_replied_event.json");
+    replied_event_value["futureEventField"] = serde_json::json!(true);
+    replied_event_value["actor"]["futureActorField"] = serde_json::json!("ignored");
+    replied_event_value["refs"]["futureRefId"] = serde_json::json!("ignored");
+    replied_event_value["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let replied_event: CardRepliedEvent = serde_json::from_value(replied_event_value)
+        .expect("unknown card_replied event fields must be ignored");
+    assert_eq!(
+        replied_event,
+        decode_fixture::<CardRepliedEvent>("card_replied_event.json")
+    );
+
+    let mut read_event_value = fixture_value("card_read_event.json");
+    read_event_value["futureEventField"] = serde_json::json!(true);
+    read_event_value["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let read_event: CardReadEvent = serde_json::from_value(read_event_value)
+        .expect("unknown card_read event fields must be ignored");
+    assert_eq!(
+        read_event,
+        decode_fixture::<CardReadEvent>("card_read_event.json")
+    );
+
+    let mut wake_value = fixture_value("wake_card_replied.json");
+    wake_value["futureWakeField"] = serde_json::json!(true);
+    wake_value["payload"]["futurePayloadField"] = serde_json::json!("ignored");
+    wake_value["payload"]["content"]["futureContentField"] = serde_json::json!(42);
+    let wake: Wake =
+        serde_json::from_value(wake_value).expect("unknown wake fields must be ignored");
+    assert_eq!(wake, decode_fixture::<Wake>("wake_card_replied.json"));
 }

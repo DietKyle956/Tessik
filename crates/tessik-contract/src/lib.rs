@@ -46,6 +46,16 @@ where
 /// Current protocol version as `major.minor.patch`.
 pub const PROTOCOL_VERSION: &str = "1.0.0";
 
+/// Durable event types shown in Activity.
+///
+/// Declared once in the contract; every other event type stays durable but
+/// out of Activity. Later specs extend this list with their own event types.
+pub const ACTIVITY_VISIBLE_EVENT_TYPES: &[&str] = &[
+    EVENT_CARD_CREATED,
+    EVENT_CARD_ANSWERED,
+    EVENT_CARD_WITHDRAWN,
+];
+
 /// HTTP request header carrying the client's `major.minor.patch` protocol version.
 pub const PROTOCOL_VERSION_HEADER: &str = "X-Tessik-Protocol-Version";
 
@@ -416,6 +426,44 @@ impl EventPayload {
             ),
         }
     }
+
+    /// Creates the payload for a `card_replied` event.
+    ///
+    /// The payload carries only the compact `cardId`, `messageId`, and
+    /// `status` fields; message bodies and authors never travel in event
+    /// payloads.
+    pub fn from_card_replied(card_id: &str, message_id: &str, status: CardStatus) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "cardId".to_string(),
+            serde_json::Value::String(card_id.to_string()),
+        );
+        fields.insert(
+            "messageId".to_string(),
+            serde_json::Value::String(message_id.to_string()),
+        );
+        fields.insert(
+            "status".to_string(),
+            serde_json::Value::String(card_status_wire(status).to_string()),
+        );
+        Self { fields }
+    }
+
+    /// Creates the payload for a `card_read` event.
+    ///
+    /// The payload carries only the compact `cardId` and `status` fields.
+    pub fn from_card_read(card_id: &str, status: CardStatus) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "cardId".to_string(),
+            serde_json::Value::String(card_id.to_string()),
+        );
+        fields.insert(
+            "status".to_string(),
+            serde_json::Value::String(card_status_wire(status).to_string()),
+        );
+        Self { fields }
+    }
 }
 
 /// Single authenticated record-stored event.
@@ -711,6 +759,8 @@ pub enum Command {
     SetHubName(HubNameSet),
     AnswerCard(AnswerCard),
     WithdrawCard(WithdrawCard),
+    ReplyToCard(ReplyToCard),
+    MarkCardRead(MarkCardRead),
 }
 
 /// Payload for changing the Hub's displayed name.
@@ -740,6 +790,8 @@ pub enum CommandResult {
     HubNameSet(HubNameSet),
     CardAnswered(CardAnswered),
     CardWithdrawn(CardWithdrawn),
+    CardReplied(CardReplied),
+    CardRead(CardRead),
 }
 
 /// Wire shape of the durable `hub_name_set` event.
