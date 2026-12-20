@@ -145,8 +145,10 @@ writes the new outputs and `check-gen` checks them automatically.
   the real assembly/mount path without consuming registry slots, and the
   headless browser reports every scenario through the shared bridge runtime;
 - checks the containment corpus reference page policy and request log,
-  verifies a loopback canary listener receives zero HTTP requests from
-  contained frames (bare preconnect sockets are counted for diagnostics), and
+  including `frame-src` narrowed to the exact origins of the scripted mounts
+  (`'none'` when only data-only mounts exist) while data-only `srcdoc` frames
+  still load, verifies a loopback canary listener receives zero HTTP requests
+  from contained frames (bare preconnect sockets are counted for diagnostics), and
   runs the per-card loopback lifecycle checks (exact GET, GET-only, uniform
   404, token redaction, no token logging, teardown, 8-frame cap, isolation,
   raster policy, and bridge hash/CRLF normalization);

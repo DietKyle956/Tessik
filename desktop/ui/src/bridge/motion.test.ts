@@ -172,6 +172,99 @@ describe("holdMotion", () => {
     motion.dispose();
   });
 
+  test("pre-marked scripts with every executable JavaScript alias restore on activate", () => {
+    const aliases = [
+      "",
+      "text/javascript",
+      "TEXT/JAVASCRIPT",
+      "text/javascript; charset=utf-8",
+      "text/javascript;version=1.8",
+      "application/javascript",
+      "application/ecmascript",
+      "application/x-ecmascript",
+      "application/x-javascript",
+      "text/ecmascript",
+      "text/javascript1.0",
+      "text/javascript1.1",
+      "text/javascript1.2",
+      "text/javascript1.3",
+      "text/javascript1.4",
+      "text/javascript1.5",
+      "text/jscript",
+      "text/livescript",
+      "text/x-ecmascript",
+      "text/x-javascript",
+      " module ",
+      "MODULE",
+    ];
+    const doc = new FakeDocument();
+    const motion = holdMotion(doc);
+    const preMarked = aliases.map((originalType, index) =>
+      addScript(doc, {
+        id: `alias-${index}`,
+        type: "text/x-tessik-held",
+        held: true,
+        originalType,
+        text: `run(${index})`,
+      }),
+    );
+    const nonJsTypes = [
+      "application/json",
+      "application/ld+json",
+      "text/plain",
+      "text/template",
+      "text/html",
+      "importmap",
+      "speculationrules",
+      "data-block",
+      "application/octet-stream",
+    ];
+    const nonJs = nonJsTypes.map((originalType, index) =>
+      addScript(doc, {
+        id: `non-js-${index}`,
+        type: "text/x-tessik-held",
+        held: true,
+        originalType,
+        text: `data(${index})`,
+      }),
+    );
+    const unmarkedData = addScript(doc, {
+      id: "plain-data",
+      type: "application/json",
+      text: '{"unmarked":true}',
+    });
+
+    motion.activate();
+
+    aliases.forEach((originalType, index) => {
+      const restored = doc.body.children[index];
+      expect(restored).not.toBe(preMarked[index]);
+      expect(restored.getAttribute("id")).toBe(`alias-${index}`);
+      expect(restored.getAttribute("type")).toBe(
+        originalType.length > 0 ? originalType : null,
+      );
+      expect(restored.hasAttribute("data-tessik-held")).toBe(false);
+      expect(restored.hasAttribute("data-tessik-original-type")).toBe(false);
+      expect(restored.textContent).toBe(`run(${index})`);
+    });
+
+    const nonJsStart = aliases.length;
+    nonJsTypes.forEach((originalType, index) => {
+      const untouched = doc.body.children[nonJsStart + index];
+      expect(untouched).toBe(nonJs[index]);
+      expect(untouched.getAttribute("type")).toBe("text/x-tessik-held");
+      expect(untouched.getAttribute("data-tessik-original-type")).toBe(
+        originalType,
+      );
+      expect(untouched.textContent).toBe(`data(${index})`);
+    });
+    expect(doc.body.children[nonJsStart + nonJsTypes.length]).toBe(
+      unmarkedData,
+    );
+    expect(unmarkedData.getAttribute("type")).toBe("application/json");
+    motion.dispose();
+  });
+
   test("injects a held stylesheet and removes it on activate", () => {
     const doc = new FakeDocument();
     const motion = holdMotion(doc);

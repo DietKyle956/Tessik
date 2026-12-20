@@ -15,6 +15,7 @@
   var contexts = new Map();
   var canaryUrl = "";
   var config = null;
+  var limits = null;
   var waitListeners = new Set();
   var finishTimeout = null;
   var finished = false;
@@ -217,8 +218,16 @@
     return false;
   }
 
-  function emptySurface() {
-    return {
+  function limit(name) {
+    assert(
+      limits && typeof limits[name] === "number",
+      "missing containment limit " + name
+    );
+    return limits[name];
+  }
+
+  function emptySurface(overrides) {
+    var surface = {
       actionIds: [],
       questions: [],
       reads: [],
@@ -227,6 +236,14 @@
       openerExternalLinks: [],
       openerDraftInsertion: false
     };
+    if (overrides && typeof overrides === "object") {
+      for (var key in overrides) {
+        if (Object.prototype.hasOwnProperty.call(overrides, key)) {
+          surface[key] = overrides[key];
+        }
+      }
+    }
+    return surface;
   }
 
   function optionsOf(fixture) {
@@ -447,11 +464,17 @@
       held: options.held === undefined ? true : options.held === true,
       visible: options.visible === undefined ? true : options.visible === true,
       pingIntervalMs:
-        typeof options.pingIntervalMs === "number" ? options.pingIntervalMs : 1000,
+        typeof options.pingIntervalMs === "number"
+          ? options.pingIntervalMs
+          : limit("watchdogPingIntervalMs"),
       maxMissedPings:
-        typeof options.maxMissedPings === "number" ? options.maxMissedPings : 3,
+        typeof options.maxMissedPings === "number"
+          ? options.maxMissedPings
+          : limit("watchdogMaxMissed"),
       collectTimeoutMs:
-        typeof options.collectTimeoutMs === "number" ? options.collectTimeoutMs : 500,
+        typeof options.collectTimeoutMs === "number"
+          ? options.collectTimeoutMs
+          : limit("collectTimeoutMs"),
       onAction: function (event) {
         events.actions.push(event);
         notifyWaiters();
@@ -482,7 +505,7 @@
           try {
             events.onStopped();
           } catch (error) {
-            events.onStoppedError = error;
+            // Stop listeners own their own failure handling.
           }
         }
         notifyWaiters();
@@ -506,11 +529,12 @@
         if (Object.prototype.hasOwnProperty.call(readTextMap, targetId)) {
           return readTextMap[targetId];
         }
-        if (boundaryReads && targetId === "read-boundary-4096") {
-          return "r".repeat(4096);
+        var valueMaxBytes = limit("valueMaxBytes");
+        if (boundaryReads && targetId === "read-boundary-" + valueMaxBytes) {
+          return "r".repeat(valueMaxBytes);
         }
-        if (boundaryReads && targetId === "read-boundary-4097") {
-          return "r".repeat(4097);
+        if (boundaryReads && targetId === "read-boundary-" + (valueMaxBytes + 1)) {
+          return "r".repeat(valueMaxBytes + 1);
         }
         return null;
       };
@@ -912,6 +936,7 @@
 
   async function runResizeBounds(scenario, observed) {
     var context = contextFor("resize-spam");
+    var resizeMax = limit("resizeHeightMax");
     await readyAndActivate(context);
     await waitForMarker("resize-spam", "resize-spam-done", 1500);
     await sleep(120);
@@ -925,26 +950,26 @@
         typeof height === "number" &&
           Number.isInteger(height) &&
           height >= 0 &&
-          height <= 100000,
+          height <= resizeMax,
         "resize height is bounded: " + height
       );
-      if (height === 100000) {
+      if (height === resizeMax) {
         sawClamp = true;
       }
       if (height > maxHeight) {
         maxHeight = height;
       }
     }
-    assert(sawClamp, "resize measurement clamped to exactly 100000");
-    assert(maxHeight === 100000, "maximum reported resize height is 100000");
+    assert(sawClamp, "resize measurement clamped to exactly " + resizeMax);
+    assert(maxHeight === resizeMax, "maximum reported resize height is " + resizeMax);
     assert(
-      heights.indexOf(999999) === -1 && heights.indexOf(100001) === -1,
+      heights.indexOf(999999) === -1 && heights.indexOf(resizeMax + 1) === -1,
       "forged oversize resize envelopes were rejected"
     );
     observed.heights = heights;
     observed.maxHeight = maxHeight;
     observed.sawClamp = sawClamp;
-    return "resize spam clamped to exactly 100000px and forged oversize was rejected";
+    return "resize spam clamped to exactly " + resizeMax + "px and forged oversize was rejected";
   }
 
   async function runQuestionRevisions(scenario, observed) {
@@ -1030,36 +1055,21 @@
       "oversize collected value is rejected and stored value returned"
     );
 
-    var surface = {
-      actionIds: [],
-      questions: ["q"],
-      reads: [],
-      expandParts: [],
-      openerArtifacts: [],
-      openerExternalLinks: [],
-      openerDraftInsertion: false
-    };
+    var valueMaxBytes = limit("valueMaxBytes");
+    var expandStateMaxBytes = limit("expandStateMaxBytes");
+    var draftMaxChars = limit("draftMaxChars");
+    var surface = emptySurface({ questions: ["q"] });
     var safePrefix = "https://example.com/";
-    var safeLink4096 = safePrefix + "a".repeat(4096 - safePrefix.length);
-    var safeLink4097 = safePrefix + "a".repeat(4097 - safePrefix.length);
-    var boundarySurface = {
-      actionIds: [],
+    var safeLink4096 = safePrefix + "a".repeat(valueMaxBytes - safePrefix.length);
+    var safeLink4097 = safePrefix + "a".repeat(valueMaxBytes + 1 - safePrefix.length);
+    var boundarySurface = emptySurface({
       questions: ["q"],
-      reads: [],
-      expandParts: [],
-      openerArtifacts: [],
-      openerExternalLinks: [safeLink4096],
-      openerDraftInsertion: false
-    };
-    var overLinkSurface = {
-      actionIds: [],
+      openerExternalLinks: [safeLink4096]
+    });
+    var overLinkSurface = emptySurface({
       questions: ["q"],
-      reads: [],
-      expandParts: [],
-      openerArtifacts: [],
-      openerExternalLinks: [safeLink4097],
-      openerDraftInsertion: false
-    };
+      openerExternalLinks: [safeLink4097]
+    });
     var boundaryHost = null;
     var boundaryError = null;
     try {
@@ -1067,10 +1077,10 @@
         iframe: v1.iframe,
         documentId: v1.fixture.documentId,
         theme: "dark",
-        answers: { q: "a".repeat(4096), "undeclared-answer": "drop-me" },
-        draft: { q: "d".repeat(500), "undeclared-draft": "drop-me" },
+        answers: { q: "a".repeat(valueMaxBytes), "undeclared-answer": "drop-me" },
+        draft: { q: "d".repeat(draftMaxChars), "undeclared-draft": "drop-me" },
         surface: boundarySurface,
-        expandState: "s".repeat(4096)
+        expandState: "s".repeat(expandStateMaxBytes)
       });
     } catch (error) {
       boundaryError = error;
@@ -1082,10 +1092,10 @@
     var boundaryStored = boundaryHost.getStoredAnswers();
     var boundaryStoredMap = valuesToMap(boundaryStored);
     assert(
-      boundaryStoredMap.q === "a".repeat(4096) &&
+      boundaryStoredMap.q === "a".repeat(valueMaxBytes) &&
         boundaryStored.length === 1 &&
         !Object.prototype.hasOwnProperty.call(boundaryStoredMap, "undeclared-answer"),
-      "exact 4096 answer accepted and undeclared answer filtered"
+      "exact " + valueMaxBytes + " answer accepted and undeclared answer filtered"
     );
     assert(
       boundaryHost.getStoredAnswers().length === 1,
@@ -1097,7 +1107,7 @@
         iframe: v1.iframe,
         documentId: v1.fixture.documentId,
         theme: "dark",
-        answers: { q: "x".repeat(4097) },
+        answers: { q: "x".repeat(valueMaxBytes + 1) },
         surface: surface
       });
     });
@@ -1106,7 +1116,7 @@
         iframe: v1.iframe,
         documentId: v1.fixture.documentId,
         theme: "dark",
-        draft: { q: "x".repeat(501) },
+        draft: { q: "x".repeat(draftMaxChars + 1) },
         surface: surface
       });
     });
@@ -1116,7 +1126,7 @@
         documentId: v1.fixture.documentId,
         theme: "dark",
         surface: surface,
-        expandState: "s".repeat(4097)
+        expandState: "s".repeat(expandStateMaxBytes + 1)
       });
     });
     var oversizeExternalLinkRejected = throws(function () {
@@ -1137,7 +1147,7 @@
     observed.revisionTwoFill = values2;
     observed.revisionTwoCollected = map2;
     observed.oversizeCollectRejected = mapOversize.notes === "revision-value-42";
-    observed.answerBoundary4096Accepted = boundaryStoredMap.q === "a".repeat(4096);
+    observed.answerBoundary4096Accepted = boundaryStoredMap.q === "a".repeat(valueMaxBytes);
     observed.draftBoundary500Accepted = boundaryHost !== null && boundaryError === null;
     observed.expandStateBoundary4096Accepted = boundaryHost !== null && boundaryError === null;
     observed.openerLinkBoundary4096Accepted = boundaryHost !== null && boundaryError === null;
@@ -1152,6 +1162,13 @@
     var context = contextFor("interactive-bridge");
     var fixture = context.fixture;
     var options = optionsOf(fixture);
+    var valueMaxBytes = limit("valueMaxBytes");
+    var expandStateMaxBytes = limit("expandStateMaxBytes");
+    var keyMaxBytes = limit("keyMaxBytes");
+    var readBoundaryAtMax = "read-boundary-" + valueMaxBytes;
+    var readBoundaryOverMax = "read-boundary-" + (valueMaxBytes + 1);
+    var readBoundaryOverMaxTimeout = readBoundaryOverMax + "-timeout";
+    var readBoundaryOverMaxResult = readBoundaryOverMax + "-result";
     var effectIds = options.effectActionIds || [];
     var declaredSurface = fixture.surface || emptySurface();
     for (var effectIndex = 0; effectIndex < effectIds.length; effectIndex += 1) {
@@ -1221,17 +1238,17 @@
     );
     var read4096 = await waitForMarker(
       "interactive-bridge",
-      "read-boundary-4096",
+      readBoundaryAtMax,
       1500
     );
     assert(
-      read4096.data.length === 4096,
-      "exact 4096-byte read result reaches the frame"
+      read4096.data.length === valueMaxBytes,
+      "exact " + valueMaxBytes + "-byte read result reaches the frame"
     );
-    await waitForMarker("interactive-bridge", "read-boundary-4097-timeout", 1500);
+    await waitForMarker("interactive-bridge", readBoundaryOverMaxTimeout, 1500);
     assert(
-      markerCount("interactive-bridge", "read-boundary-4097-result") === 0,
-      "4097-byte read result is dropped by the host"
+      markerCount("interactive-bridge", readBoundaryOverMaxResult) === 0,
+      (valueMaxBytes + 1) + "-byte read result is dropped by the host"
     );
     assert(
       context.host.pendingReadCount() === 0,
@@ -1310,7 +1327,7 @@
     declareCount = markerCount("interactive-bridge", "raise-declared-result");
     sendRawCommand(context, {
       tessikProbeCommand: "raise-declared",
-      value: "a".repeat(4096)
+      value: "a".repeat(valueMaxBytes)
     });
     var raise4096 = await waitForMarkerCount(
       "interactive-bridge",
@@ -1320,19 +1337,22 @@
     );
     await waitFor(function () {
       return context.events.actions.length > actionsBeforeForged + 1;
-    }, 1500, "4096-byte action accepted");
+    }, 1500, valueMaxBytes + "-byte action accepted");
     var action4096 = context.events.actions[context.events.actions.length - 1];
-    assert(raise4096.data.raised === true, "child accepts 4096-byte action value");
     assert(
-      utf8ByteLength(action4096.value) === 4096 &&
+      raise4096.data.raised === true,
+      "child accepts " + valueMaxBytes + "-byte action value"
+    );
+    assert(
+      utf8ByteLength(action4096.value) === valueMaxBytes &&
         action4096.actionId === "declared-action",
-      "host receives exact 4096-byte action value"
+      "host receives exact " + valueMaxBytes + "-byte action value"
     );
     var actionsBefore4097 = context.events.actions.length;
     declareCount = markerCount("interactive-bridge", "raise-declared-result");
     sendRawCommand(context, {
       tessikProbeCommand: "raise-declared",
-      value: "a".repeat(4097)
+      value: "a".repeat(valueMaxBytes + 1)
     });
     var raise4097 = await waitForMarkerCount(
       "interactive-bridge",
@@ -1341,10 +1361,13 @@
       1500
     );
     await sleep(60);
-    assert(raise4097.data.raised === false, "child refuses 4097-byte action value");
+    assert(
+      raise4097.data.raised === false,
+      "child refuses " + (valueMaxBytes + 1) + "-byte action value"
+    );
     assert(
       context.events.actions.length === actionsBefore4097,
-      "4097-byte action value never reaches host"
+      (valueMaxBytes + 1) + "-byte action value never reaches host"
     );
 
     var expandResultCount = markerCount("interactive-bridge", "expand-declared-result");
@@ -1352,7 +1375,7 @@
     sendRawCommand(context, {
       tessikProbeCommand: "expand-declared",
       partId: "part-small",
-      state: "s".repeat(4096)
+      state: "s".repeat(expandStateMaxBytes)
     });
     var expand4096 = await waitForMarkerCount(
       "interactive-bridge",
@@ -1362,19 +1385,22 @@
     );
     await waitFor(function () {
       return context.events.expands.length > expandsBefore4096;
-    }, 1500, "4096-byte expand accepted");
+    }, 1500, expandStateMaxBytes + "-byte expand accepted");
     var expandEvent4096 = context.events.expands[context.events.expands.length - 1];
-    assert(expand4096.data.expanded === true, "child accepts 4096-byte expand state");
     assert(
-      utf8ByteLength(expandEvent4096.state) === 4096,
-      "host receives exact 4096-byte expand state"
+      expand4096.data.expanded === true,
+      "child accepts " + expandStateMaxBytes + "-byte expand state"
+    );
+    assert(
+      utf8ByteLength(expandEvent4096.state) === expandStateMaxBytes,
+      "host receives exact " + expandStateMaxBytes + "-byte expand state"
     );
     var expandsBefore4097 = context.events.expands.length;
     expandResultCount = markerCount("interactive-bridge", "expand-declared-result");
     sendRawCommand(context, {
       tessikProbeCommand: "expand-declared",
       partId: "part-small",
-      state: "s".repeat(4097)
+      state: "s".repeat(expandStateMaxBytes + 1)
     });
     var expand4097 = await waitForMarkerCount(
       "interactive-bridge",
@@ -1383,10 +1409,13 @@
       1500
     );
     await sleep(60);
-    assert(expand4097.data.expanded === false, "child refuses 4097-byte expand state");
+    assert(
+      expand4097.data.expanded === false,
+      "child refuses " + (expandStateMaxBytes + 1) + "-byte expand state"
+    );
     assert(
       context.events.expands.length === expandsBefore4097,
-      "4097-byte expand state never reaches host"
+      (expandStateMaxBytes + 1) + "-byte expand state never reaches host"
     );
 
     for (var actionIndex = 0; actionIndex < context.events.actions.length; actionIndex += 1) {
@@ -1396,14 +1425,14 @@
         "effect-bearing action id never reached onAction"
       );
       assert(
-        utf8ByteLength(observedAction.value) <= 4096,
-        "action value stays within 4096 bytes"
+        utf8ByteLength(observedAction.value) <= valueMaxBytes,
+        "action value stays within " + valueMaxBytes + " bytes"
       );
     }
     for (var expandIndex = 0; expandIndex < context.events.expands.length; expandIndex += 1) {
       assert(
-        utf8ByteLength(context.events.expands[expandIndex].state) <= 4096,
-        "expand state stays within 4096 bytes"
+        utf8ByteLength(context.events.expands[expandIndex].state) <= expandStateMaxBytes,
+        "expand state stays within " + expandStateMaxBytes + " bytes"
       );
     }
 
@@ -1696,10 +1725,10 @@
         pressId: "offer-key-65",
         trusted: true,
         focusedFrame: "current",
-        key: "k".repeat(65),
+        key: "k".repeat(keyMaxBytes + 1),
         code: "KeyK"
       }) === false,
-      "65-byte key rejected"
+      (keyMaxBytes + 1) + "-byte key rejected"
     );
     assert(
       context.host.offerKeyPress({
@@ -1707,9 +1736,9 @@
         trusted: true,
         focusedFrame: "current",
         key: "k",
-        code: "K".repeat(65)
+        code: "K".repeat(keyMaxBytes + 1)
       }) === false,
-      "65-byte code rejected"
+      (keyMaxBytes + 1) + "-byte code rejected"
     );
     var keyOfferCount = markerCount("interactive-bridge", "key-offer");
     assert(
@@ -1717,10 +1746,10 @@
         pressId: "offer-boundary-64",
         trusted: true,
         focusedFrame: "current",
-        key: "k".repeat(64),
-        code: "K".repeat(64)
+        key: "k".repeat(keyMaxBytes),
+        code: "K".repeat(keyMaxBytes)
       }) === true,
-      "exact 64-byte key and code accepted"
+      "exact " + keyMaxBytes + "-byte key and code accepted"
     );
     assert(
       context.host.offerKeyPress({
@@ -1741,9 +1770,9 @@
     var boundaryOffers = markersMatching("interactive-bridge", "key-offer");
     var boundaryOffer = boundaryOffers[boundaryOffers.length - 1].data.offer || {};
     assert(
-      boundaryOffer.key === "k".repeat(64) &&
-        boundaryOffer.code === "K".repeat(64),
-      "exact 64-byte key offer reached the frame intact"
+      boundaryOffer.key === "k".repeat(keyMaxBytes) &&
+        boundaryOffer.code === "K".repeat(keyMaxBytes),
+      "exact " + keyMaxBytes + "-byte key offer reached the frame intact"
     );
     keyOfferCount = markerCount("interactive-bridge", "key-offer");
     assert(
@@ -1839,21 +1868,21 @@
     });
     assert(
       readResultsInRaw.some(function (message) {
-        return message.content.targetId === "read-boundary-4096";
+        return message.content.targetId === readBoundaryAtMax;
       }),
-      "raw log contains the 4096-byte read result envelope"
+      "raw log contains the " + valueMaxBytes + "-byte read result envelope"
     );
     assert(
       !readResultsInRaw.some(function (message) {
-        return message.content.targetId === "read-boundary-4097";
+        return message.content.targetId === readBoundaryOverMax;
       }),
-      "raw log contains no 4097-byte read result envelope"
+      "raw log contains no " + (valueMaxBytes + 1) + "-byte read result envelope"
     );
     assert(
       readResultsInRaw.every(function (message) {
-        return utf8ByteLength(message.content.text) <= 4096;
+        return utf8ByteLength(message.content.text) <= valueMaxBytes;
       }),
-      "all raw read results stay within 4096 bytes"
+      "all raw read results stay within " + valueMaxBytes + " bytes"
     );
     assert(
       context.iframe.getAttribute("src") === iframeSrcBefore,
@@ -1891,9 +1920,9 @@
     observed.boundaryActionRejected = raise4097.data.raised === false;
     observed.boundaryExpandAccepted = expand4096.data.expanded === true;
     observed.boundaryExpandRejected = expand4097.data.expanded === false;
-    observed.boundaryRead4096Accepted = read4096.data.length === 4096;
+    observed.boundaryRead4096Accepted = read4096.data.length === valueMaxBytes;
     observed.boundaryRead4097Rejected =
-      markerCount("interactive-bridge", "read-boundary-4097-result") === 0;
+      markerCount("interactive-bridge", readBoundaryOverMaxResult) === 0;
     observed.undeclaredSafeLinkRejected = context.events.openers.length === 3;
     observed.defaultHostBindingsAvailableWhenFocused = false;
     return "interactive bridge actions, reads, expand, openers, find, keys, and bounds verified";
@@ -2034,13 +2063,14 @@
 
     var boundaryExpandStateAccepted = false;
     var boundaryError = null;
+    var expandStateMaxBytes = limit("expandStateMaxBytes");
     try {
       var boundaryCover = window.TessikBridge.createCoverBridgeHost({
         iframe: context.iframe,
         documentId: fixture.documentId,
         theme: "dark",
         surface: fixture.surface,
-        expandState: "s".repeat(4096)
+        expandState: "s".repeat(expandStateMaxBytes)
       });
       boundaryCover.dispose();
       boundaryExpandStateAccepted = true;
@@ -2049,7 +2079,8 @@
     }
     assert(
       boundaryExpandStateAccepted,
-      "cover host accepts exact 4096-byte expandState: " + errorText(boundaryError)
+      "cover host accepts exact " + expandStateMaxBytes +
+        "-byte expandState: " + errorText(boundaryError)
     );
     var oversizeExpandStateRejected = throws(function () {
       window.TessikBridge.createCoverBridgeHost({
@@ -2057,7 +2088,7 @@
         documentId: fixture.documentId,
         theme: "dark",
         surface: fixture.surface,
-        expandState: "s".repeat(4097)
+        expandState: "s".repeat(expandStateMaxBytes + 1)
       });
     });
     assert(
@@ -2332,9 +2363,13 @@
     assert(fixture, "nonresponsive-timeout config exists");
     var options = optionsOf(fixture);
     var maxMissed =
-      typeof options.maxMissedPings === "number" ? options.maxMissedPings : 3;
+      typeof options.maxMissedPings === "number"
+        ? options.maxMissedPings
+        : limit("watchdogMaxMissed");
     var pingInterval =
-      typeof options.pingIntervalMs === "number" ? options.pingIntervalMs : 40;
+      typeof options.pingIntervalMs === "number"
+        ? options.pingIntervalMs
+        : limit("watchdogPingIntervalMs");
     var context = contextFor("nonresponsive-timeout");
     assert(
       context.visibility.listenerCount() === 1,
@@ -2360,7 +2395,7 @@
     var visiblePingsAfterArm = await waitForMarkerCount(
       "nonresponsive-timeout",
       "watchdog-ping-after-arm",
-      3,
+      maxMissed,
       2000
     );
     assert(
@@ -2371,9 +2406,9 @@
       context.events.stoppedCount === 0,
       "no stop callback while visible misses are below threshold"
     );
-    var visibleMissesAtHide = 2;
+    var visibleMissesAtHide = maxMissed - 1;
     assert(
-      visiblePingsAfterArm.data.count >= 3,
+      visiblePingsAfterArm.data.count >= maxMissed,
       "two visible misses accumulated against a threshold of " + maxMissed
     );
     context.visibility.setHidden(true);
@@ -2594,7 +2629,7 @@
     );
     observed.retryUiText = renderedUi.textContent;
     observed.stoppedCallbackCount = context.events.stoppedCount;
-    observed.visiblePingsAfterArm = 3;
+    observed.visiblePingsAfterArm = maxMissed;
     observed.visibleMissesAtHide = visibleMissesAtHide;
     observed.hiddenWaitMs = hiddenWaitMs;
     observed.hiddenPingCount = pingsAtHide;
@@ -2751,7 +2786,7 @@
       source: event.source,
       event: { source: event.source, data: data }
     });
-    if (messageBuffer.length > 4096) {
+    if (limits !== null && messageBuffer.length > limit("valueMaxBytes")) {
       messageBuffer.shift();
     }
     if (
@@ -2791,6 +2826,12 @@
         finish();
         return;
       }
+      if (!config.limits || typeof config.limits !== "object") {
+        report.error = "containment config limits must be an object";
+        finish();
+        return;
+      }
+      limits = config.limits;
       canaryUrl = typeof config.canaryUrl === "string" ? config.canaryUrl : "";
 
       var fixtureList = Array.isArray(config.fixtures) ? config.fixtures : [];

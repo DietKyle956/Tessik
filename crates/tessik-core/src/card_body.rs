@@ -86,23 +86,22 @@ struct HeldScriptTag {
 
 fn normalize_newlines(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(ch);
-        }
-    }
+    normalize_newlines_into(input, &mut out, None);
     out
 }
 
 fn normalize_newlines_with_offsets(input: &str) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(input.len());
     let mut offsets = Vec::with_capacity(input.len() + 1);
+    normalize_newlines_into(input, &mut out, Some(&mut offsets));
+    offsets.push(input.len());
+    (out, offsets)
+}
+
+/// Normalize CRLF and lone CR to LF (HTML input preprocessing). When
+/// `offsets` is provided, record for every output byte the byte offset in
+/// `input` it originated from.
+fn normalize_newlines_into(input: &str, out: &mut String, mut offsets: Option<&mut Vec<usize>>) {
     let mut chars = input.char_indices().peekable();
     while let Some((index, ch)) = chars.next() {
         if ch == '\r' {
@@ -110,18 +109,20 @@ fn normalize_newlines_with_offsets(input: &str) -> (String, Vec<usize>) {
                 chars.next();
             }
             out.push('\n');
-            offsets.push(index);
+            if let Some(offsets) = offsets.as_deref_mut() {
+                offsets.push(index);
+            }
         } else {
             let mut buffer = [0u8; 4];
             let encoded = ch.encode_utf8(&mut buffer);
             out.push_str(encoded);
-            for byte_offset in 0..encoded.len() {
-                offsets.push(index + byte_offset);
+            if let Some(offsets) = offsets.as_deref_mut() {
+                for byte_offset in 0..encoded.len() {
+                    offsets.push(index + byte_offset);
+                }
             }
         }
     }
-    offsets.push(input.len());
-    (out, offsets)
 }
 
 fn apply_held_scripts(original: &str, offsets: &[usize], held: &[HeldScriptTag]) -> String {

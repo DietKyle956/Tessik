@@ -188,7 +188,9 @@ pub fn request(
         })
         .transpose()?;
 
-    let response_body = if chunked {
+    let response_body = if method.eq_ignore_ascii_case("HEAD") {
+        Vec::new()
+    } else if chunked {
         read_chunked(&mut reader)?
     } else if let Some(length) = content_length {
         let mut body = vec![0u8; length];
@@ -270,6 +272,34 @@ mod tests {
             vec!["bytes=0-1", "bytes=2-3"]
         );
         assert_eq!(response.header("missing"), None);
+    }
+
+    #[test]
+    fn head_response_does_not_read_declared_body_length() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = [0u8; 512];
+            let _ = stream.read(&mut request).expect("read request");
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\
+                      Content-Type: text/plain\r\nConnection: close\r\n\r\n",
+                )
+                .expect("write response");
+            stream.flush().expect("flush response");
+        });
+
+        let response = request(port, "HEAD", "/token", &[], &[]).expect("HEAD request");
+        server.join().expect("server thread");
+
+        assert_eq!(response.status, 404);
+        assert_eq!(response.header("content-length"), Some("9"));
+        assert!(response.body.is_empty());
     }
 
     #[test]

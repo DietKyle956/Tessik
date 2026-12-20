@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 
 const DOCUMENT_ID: &str = "0190d8f0-0000-7000-8000-000000000101";
 // Independently computed base64 SHA-256 CSP sources for known inputs.
-const BRIDGE_CSP_SOURCE: &str = "'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE='";
+const BRIDGE_CSP_SOURCE: &str = "'sha256-5hdMDk8NQjJIwHIFtmYOfeCnvX4/G+6fhR2Rb/TrZsg='";
 const ALERT_CSP_SOURCE: &str = "'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='";
 
 struct RawResponse {

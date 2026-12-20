@@ -133,6 +133,9 @@
     return import(CANARY + "/dynamic.js");
   });
   setTimeout(function () {
+    attempt("navigation", CANARY + "/nav", function () {
+      window.location.href = CANARY + "/nav";
+    });
     post("network-summary", { attempted: reported });
   }, 60);
 })();

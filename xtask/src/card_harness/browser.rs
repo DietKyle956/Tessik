@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use tungstenite::{Message, WebSocket};
 
-const REPORT_ID: &str = "tessik-containment-report";
 const DEVTOOLS_ACTIVE_PORT_FILE: &str = "DevToolsActivePort";
 const MAX_STDERR_CHARS: usize = 2048;
 const BROWSER_ENV: &str = "TESSIK_CARD_BROWSER";
@@ -174,27 +173,6 @@ fn base_launch_args() -> Vec<OsString> {
     .collect()
 }
 
-fn build_launch_args(
-    virtual_time_ms: u64,
-    user_data_dir: &Path,
-    url: &str,
-    no_sandbox: bool,
-) -> Vec<OsString> {
-    let mut args = base_launch_args();
-    let mut user_data_arg = OsString::from("--user-data-dir=");
-    user_data_arg.push(user_data_dir);
-    args.push(user_data_arg);
-    if no_sandbox {
-        args.push(OsString::from("--no-sandbox"));
-    }
-    args.push(OsString::from(format!(
-        "--virtual-time-budget={virtual_time_ms}"
-    )));
-    args.push(OsString::from("--dump-dom"));
-    args.push(OsString::from(url));
-    args
-}
-
 fn build_cdp_launch_args(user_data_dir: &Path, no_sandbox: bool) -> Vec<OsString> {
     let mut args = base_launch_args();
     args.push(OsString::from("--remote-debugging-port=0"));
@@ -262,12 +240,6 @@ fn current_user_is_root() -> bool {
     {
         false
     }
-}
-
-/// Dump the rendered DOM for `url` using a headless Chromium/Chrome process.
-pub fn dump_dom(url: &str, options: &BrowserOptions) -> Result<String, BrowserError> {
-    let browser = discover_browser()?;
-    dump_dom_with_browser(&browser, url, options)
 }
 
 /// Load `url` and return the raw containment report JSON from its DOM.
@@ -803,59 +775,6 @@ fn parse_cdp_evaluate_response(response: &serde_json::Value) -> Result<String, B
     }
 }
 
-fn dump_dom_with_browser(
-    browser: &Path,
-    url: &str,
-    options: &BrowserOptions,
-) -> Result<String, BrowserError> {
-    let workspace = tempfile::tempdir().map_err(BrowserError::Spawn)?;
-    let profile_dir = workspace.path().join("profile");
-    std::fs::create_dir_all(&profile_dir).map_err(BrowserError::Spawn)?;
-    let stdout_path = workspace.path().join("stdout");
-    let stderr_path = workspace.path().join("stderr");
-    let stdout_file = std::fs::File::create(&stdout_path).map_err(BrowserError::Spawn)?;
-    let stderr_file = std::fs::File::create(&stderr_path).map_err(BrowserError::Spawn)?;
-    let no_sandbox_env = std::env::var(NO_SANDBOX_ENV).ok();
-    let running_as_root = no_sandbox_env.as_deref() != Some("1") && current_user_is_root();
-    let no_sandbox = should_disable_sandbox(no_sandbox_env.as_deref(), running_as_root);
-    let args = build_launch_args(options.virtual_time_ms, &profile_dir, url, no_sandbox);
-    let deadline = Instant::now() + options.timeout;
-    // Redirect both streams to files so neither can fill a pipe and block the browser.
-    let mut command = std::process::Command::new(browser);
-    command
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(stdout_file))
-        .stderr(std::process::Stdio::from(stderr_file));
-    configure_process_group(&mut command);
-    let mut child = spawn_browser(&mut command)?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    terminate_child(&mut child);
-                    return Err(BrowserError::TimedOut);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => {
-                terminate_child(&mut child);
-                return Err(BrowserError::Spawn(error));
-            }
-        }
-    };
-    if !status.success() {
-        let stderr = std::fs::read(&stderr_path).map_err(BrowserError::Spawn)?;
-        return Err(BrowserError::Exit {
-            code: status.code(),
-            stderr: truncate_stderr(&String::from_utf8_lossy(&stderr)),
-        });
-    }
-    let stdout = std::fs::read(&stdout_path).map_err(BrowserError::Spawn)?;
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
-}
-
 fn terminate_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -872,9 +791,6 @@ fn terminate_child(child: &mut std::process::Child) {
 /// Headless browser run limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrowserOptions {
-    /// Virtual time budget passed to Chromium before dumping the DOM.
-    /// Used only by [`dump_dom`]; the CDP report loader waits in real time.
-    pub virtual_time_ms: u64,
     /// Wall-clock deadline for the browser process and report wait.
     pub timeout: Duration,
 }
@@ -882,7 +798,6 @@ pub struct BrowserOptions {
 impl Default for BrowserOptions {
     fn default() -> Self {
         Self {
-            virtual_time_ms: 30_000,
             timeout: Duration::from_secs(60),
         }
     }
@@ -970,7 +885,103 @@ fn sanitize_detail(detail: &str) -> String {
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
-    truncate_stderr(&sanitized)
+    truncate_stderr(&redact_loopback_path_tokens(&sanitized))
+}
+
+/// Replace every path segment on loopback URLs with `[redacted]`.
+///
+/// Per ADR 0011 the per-card loopback listener carries a random 256-bit path
+/// token that must never appear in logs or failure details. Redacting the
+/// whole loopback path is fail-closed regardless of token length or encoding
+/// while keeping the origin and surrounding error text useful.
+fn redact_loopback_path_tokens(detail: &str) -> String {
+    const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+    const REDACTED_SEGMENT: &str = "[redacted]";
+
+    let mut redacted = String::with_capacity(detail.len());
+    let mut cursor = 0usize;
+    while cursor < detail.len() {
+        let rest = &detail[cursor..];
+        let Some(relative_host_start) = find_loopback_host(rest, &LOOPBACK_HOSTS) else {
+            redacted.push_str(rest);
+            break;
+        };
+        let host_start = cursor + relative_host_start;
+        let host = LOOPBACK_HOSTS
+            .iter()
+            .find(|host| detail[host_start..].starts_with(**host))
+            .expect("host literal was found in detail");
+        let mut authority_end = host_start + host.len();
+        if detail[authority_end..].starts_with(':') {
+            let port_digits = detail[authority_end + 1..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            if port_digits > 0 {
+                authority_end += 1 + port_digits;
+            }
+        }
+        redacted.push_str(&detail[cursor..authority_end]);
+        if !detail[authority_end..].starts_with('/') {
+            cursor = authority_end;
+            continue;
+        }
+        let path_start = authority_end;
+        let path_end = detail[path_start..]
+            .find(is_detail_url_delimiter)
+            .map_or(detail.len(), |offset| path_start + offset);
+        for (index, segment) in detail[path_start..path_end].split('/').enumerate() {
+            if index > 0 {
+                redacted.push('/');
+            }
+            if !segment.is_empty() {
+                redacted.push_str(REDACTED_SEGMENT);
+            }
+        }
+        cursor = path_end;
+    }
+    redacted
+}
+
+fn find_loopback_host(input: &str, hosts: &[&str]) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    for host in hosts {
+        let mut search_from = 0usize;
+        while let Some(found) = input[search_from..].find(host) {
+            let index = search_from + found;
+            let boundary_ok = input[..index]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '-'));
+            if boundary_ok {
+                earliest = Some(earliest.map_or(index, |current| current.min(index)));
+                break;
+            }
+            search_from = index + host.len();
+        }
+    }
+    earliest
+}
+
+fn is_detail_url_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | ','
+                | ';'
+                | '?'
+                | '#'
+        )
 }
 
 fn sanitize_page_error(detail: &str) -> String {
@@ -980,215 +991,6 @@ fn sanitize_page_error(detail: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("unknown page script error");
     sanitize_detail(first_line)
-}
-
-fn find_report_content(dom: &str) -> Option<&str> {
-    let mut cursor = 0;
-    while let Some(offset) = dom[cursor..].find('<') {
-        let start = cursor + offset;
-        if let Some((content_start, content_end)) = report_element_bounds(&dom[start..]) {
-            return Some(&dom[start + content_start..start + content_end]);
-        }
-        cursor = start + 1;
-    }
-    None
-}
-
-fn report_element_bounds(tag: &str) -> Option<(usize, usize)> {
-    let after_lt = tag.strip_prefix('<')?;
-    let after_lt_bytes = after_lt.as_bytes();
-    if after_lt_bytes.len() < 3 || !after_lt_bytes[..3].eq_ignore_ascii_case(b"pre") {
-        return None;
-    }
-    let next = after_lt[3..].chars().next()?;
-    if !(next.is_ascii_whitespace() || next == '>' || next == '/') {
-        return None;
-    }
-    let tag_end = find_tag_end(tag)?;
-    let attrs = &tag[1 + 3..tag_end];
-    if attrs.trim_end().ends_with('/') || !has_report_id(attrs) {
-        return None;
-    }
-    let content_start = tag_end + 1;
-    let content_rest = &tag[content_start..];
-    let (closing_start, _) = find_closing_tag(content_rest, "pre")?;
-    Some((content_start, content_start + closing_start))
-}
-
-fn find_tag_end(tag: &str) -> Option<usize> {
-    let mut quote: Option<char> = None;
-    for (index, ch) in tag.char_indices() {
-        match quote {
-            Some(active) => {
-                if ch == active {
-                    quote = None;
-                }
-            }
-            None => match ch {
-                '"' | '\'' => quote = Some(ch),
-                '>' => return Some(index),
-                _ => {}
-            },
-        }
-    }
-    None
-}
-
-fn has_report_id(attrs: &str) -> bool {
-    let bytes = attrs.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        while index < bytes.len() && (bytes[index].is_ascii_whitespace() || bytes[index] == b'/') {
-            index += 1;
-        }
-        if index >= bytes.len() {
-            break;
-        }
-        let name_start = index;
-        while index < bytes.len()
-            && !bytes[index].is_ascii_whitespace()
-            && !matches!(bytes[index], b'=' | b'/' | b'>')
-        {
-            index += 1;
-        }
-        let name_end = index;
-        if name_start == name_end {
-            index += 1;
-            continue;
-        }
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        if index >= bytes.len() || bytes[index] != b'=' {
-            continue;
-        }
-        index += 1;
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        if index >= bytes.len() {
-            break;
-        }
-        let value_start;
-        let value_end;
-        let first = bytes[index];
-        if first == b'"' || first == b'\'' {
-            index += 1;
-            value_start = index;
-            while index < bytes.len() && bytes[index] != first {
-                index += 1;
-            }
-            value_end = index;
-            if index < bytes.len() {
-                index += 1;
-            }
-        } else {
-            value_start = index;
-            while index < bytes.len() && !bytes[index].is_ascii_whitespace() && bytes[index] != b'>'
-            {
-                index += 1;
-            }
-            value_end = index;
-        }
-        if attrs[name_start..name_end].eq_ignore_ascii_case("id")
-            && attrs[value_start..value_end].eq(REPORT_ID)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn find_closing_tag(haystack: &str, name: &str) -> Option<(usize, usize)> {
-    let mut cursor = 0;
-    while let Some(offset) = haystack[cursor..].find('<') {
-        let start = cursor + offset;
-        let after_lt = &haystack[start + 1..];
-        if let Some(after_slash) = after_lt.strip_prefix('/') {
-            let bytes = after_slash.as_bytes();
-            if bytes.len() >= name.len()
-                && bytes[..name.len()].eq_ignore_ascii_case(name.as_bytes())
-            {
-                let next_ok = after_slash[name.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_whitespace() || ch == '>');
-                if next_ok {
-                    let tag_end = find_tag_end(&haystack[start..])?;
-                    let end = start + tag_end + 1;
-                    return Some((start, end));
-                }
-            }
-        }
-        cursor = start + 1;
-    }
-    None
-}
-
-fn decode_html_entities(input: &str) -> String {
-    let mut decoded = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(offset) = rest.find('&') {
-        decoded.push_str(&rest[..offset]);
-        let entity = &rest[offset..];
-        if let Some((text, consumed)) = decode_entity(entity) {
-            decoded.push_str(&text);
-            rest = &entity[consumed..];
-        } else {
-            decoded.push('&');
-            rest = &entity[1..];
-        }
-    }
-    decoded.push_str(rest);
-    decoded
-}
-
-fn decode_entity(entity: &str) -> Option<(String, usize)> {
-    const NAMED: &[(&str, &str)] = &[
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-        ("&amp;", "&"),
-        ("&quot;", "\""),
-        ("&apos;", "'"),
-        ("&nbsp;", "\u{00a0}"),
-    ];
-    for (encoded, replacement) in NAMED {
-        if entity.starts_with(encoded) {
-            return Some(((*replacement).to_owned(), encoded.len()));
-        }
-    }
-    let numeric = entity.strip_prefix("&#")?;
-    let semicolon = numeric
-        .as_bytes()
-        .iter()
-        .take(20)
-        .position(|byte| *byte == b';')?;
-    let digits = &numeric[..semicolon];
-    if digits.is_empty() || digits.len() > 16 {
-        return None;
-    }
-    let value = if let Some(hex) = digits
-        .strip_prefix('x')
-        .or_else(|| digits.strip_prefix('X'))
-    {
-        if hex.is_empty() {
-            return None;
-        }
-        u32::from_str_radix(hex, 16).ok()?
-    } else {
-        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        digits.parse::<u32>().ok()?
-    };
-    let ch = char::from_u32(value)?;
-    Some((ch.to_string(), semicolon + 3))
-}
-
-/// Extract the raw containment report JSON from a serialized DOM document.
-pub fn extract_report(dom: &str) -> Result<String, BrowserError> {
-    let content = find_report_content(dom).ok_or(BrowserError::MissingReport)?;
-    Ok(decode_html_entities(content))
 }
 
 #[cfg(test)]
@@ -1206,32 +1008,54 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn extract_report_reads_standard_pre_element() {
-        let dom = r#"<!DOCTYPE html><html><body><pre id="tessik-containment-report">{"ok":true}</pre></body></html>"#;
-        assert_eq!(extract_report(dom).unwrap(), r#"{"ok":true}"#);
-    }
-
-    #[test]
-    fn extract_report_decodes_html_entities() {
-        let dom = r#"<pre id="tessik-containment-report">{&quot;a&quot;:&quot;&lt;tag&gt; &amp; &#39;x&#39;&quot;,&quot;dec&quot;:&#65;&#x42;&#X43;,&quot;double&quot;:&amp;lt;,&quot;unknown&quot;:&unknown;}</pre>"#;
-        assert_eq!(
-            extract_report(dom).unwrap(),
-            r#"{"a":"<tag> & 'x'","dec":ABC,"double":&lt;,"unknown":&unknown;}"#
-        );
-    }
-
-    #[test]
-    fn extract_report_finds_element_with_extra_attributes_and_single_quotes() {
-        let dom =
-            "<PRE class='report' id='tessik-containment-report' data-x='>'>{\"ok\": true}</PRE>";
-        assert_eq!(extract_report(dom).unwrap(), "{\"ok\": true}");
-    }
-
-    #[test]
-    fn default_browser_options_have_bounded_budget_and_timeout() {
+    fn default_browser_options_have_bounded_timeout() {
         let options = BrowserOptions::default();
-        assert_eq!(options.virtual_time_ms, 30_000);
         assert_eq!(options.timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn sanitize_detail_redacts_loopback_url_path_tokens() {
+        let token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+        let detail =
+            format!("navigation failed loading http://127.0.0.1:4444/{token}/card.js (timeout)");
+        let sanitized = sanitize_detail(&detail);
+        assert!(!sanitized.contains(token), "{sanitized}");
+        assert!(
+            sanitized.contains("navigation failed loading"),
+            "{sanitized}"
+        );
+        assert!(
+            sanitized.contains("http://127.0.0.1:4444/[redacted]/[redacted]"),
+            "{sanitized}"
+        );
+        assert!(sanitized.contains("(timeout)"), "{sanitized}");
+
+        let ws_detail = format!("ws://localhost:9222/{token} rejected");
+        let ws_sanitized = sanitize_detail(&ws_detail);
+        assert!(!ws_sanitized.contains(token), "{ws_sanitized}");
+        assert!(
+            ws_sanitized.contains("ws://localhost:9222/[redacted] rejected"),
+            "{ws_sanitized}"
+        );
+
+        let remote = "Error at https://example.com/public/path.js";
+        assert_eq!(sanitize_detail(remote), remote);
+    }
+
+    #[test]
+    fn sanitize_page_error_redacts_loopback_token_before_truncation() {
+        let token = "A".repeat(43);
+        let description = format!(
+            "Error: boom at http://127.0.0.1:4444/{token}/page.js {}",
+            "z".repeat(4000)
+        );
+        let sanitized = sanitize_page_error(&description);
+        assert!(!sanitized.contains(&token), "{sanitized}");
+        assert!(
+            sanitized.starts_with("Error: boom at http://127.0.0.1:4444/"),
+            "{sanitized}"
+        );
+        assert!(sanitized.ends_with("... [truncated]"), "{sanitized}");
     }
 
     #[test]
@@ -1273,57 +1097,6 @@ mod tests {
         assert_eq!(
             BrowserError::Script("Error: boom".into()).to_string(),
             "browser page script failed: Error: boom"
-        );
-    }
-
-    #[test]
-    fn launch_args_include_containment_filters_budget_and_url() {
-        let args = build_launch_args(
-            12_345,
-            Path::new("/tmp/tessik-profile"),
-            "http://127.0.0.1:4444/token/",
-            false,
-        );
-        let args: Vec<String> = args
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            args,
-            vec![
-                "--headless",
-                "--disable-gpu",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-sync",
-                "--disable-extensions",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--mute-audio",
-                "--hide-scrollbars",
-                "--disable-dev-shm-usage",
-                "--user-data-dir=/tmp/tessik-profile",
-                "--virtual-time-budget=12345",
-                "--dump-dom",
-                "http://127.0.0.1:4444/token/",
-            ]
-        );
-
-        let with_no_sandbox = build_launch_args(
-            1_000,
-            Path::new("/tmp/other-profile"),
-            "data:text/html,<pre></pre>",
-            true,
-        );
-        let with_no_sandbox: Vec<String> = with_no_sandbox
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert!(with_no_sandbox.contains(&"--no-sandbox".to_string()));
-        assert!(with_no_sandbox.contains(&"--virtual-time-budget=1000".to_string()));
-        assert_eq!(
-            with_no_sandbox.last().map(String::as_str),
-            Some("data:text/html,<pre></pre>")
         );
     }
 
@@ -1489,113 +1262,6 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&path, permissions).expect("chmod mock browser");
         (directory, path)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dump_dom_returns_dom_and_cleans_user_data_dir() {
-        let (_script_directory, browser) = write_mock_browser(
-            r#"dir=""
-for arg in "$@"; do
-  case "$arg" in
-    --user-data-dir=*) dir="${arg#--user-data-dir=}" ;;
-  esac
-done
-mkdir -p "$dir"
-: > "$dir/profile-marker"
-printf '<pre id="tessik-containment-report">%s</pre>' "$dir""#,
-        );
-        let options = BrowserOptions {
-            virtual_time_ms: 1_000,
-            timeout: Duration::from_secs(5),
-        };
-        let dom = dump_dom_with_browser(&browser, "data:text/html,test", &options).unwrap();
-        let profile = extract_report(&dom).unwrap();
-        assert!(profile.ends_with("profile"));
-        assert!(
-            !Path::new(&profile).exists(),
-            "profile directory was not cleaned"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dump_dom_reports_nonzero_exit_with_bounded_stderr() {
-        let (_script_directory, browser) = write_mock_browser(
-            r#"i=0
-while [ "$i" -lt 3000 ]; do
-  printf 'x' >&2
-  i=$((i + 1))
-done
-printf 'TAIL-MARKER' >&2
-exit 9"#,
-        );
-        let options = BrowserOptions {
-            virtual_time_ms: 1_000,
-            timeout: Duration::from_secs(5),
-        };
-        let error = dump_dom_with_browser(&browser, "data:text/html,test", &options).unwrap_err();
-        let BrowserError::Exit { code, stderr } = error else {
-            panic!("unexpected error: {error:?}");
-        };
-        assert_eq!(code, Some(9));
-        assert!(stderr.starts_with("xxx"));
-        assert!(stderr.ends_with("... [truncated]"));
-        assert!(!stderr.contains("TAIL-MARKER"));
-        assert!(stderr.chars().count() < 3000);
-        let display = BrowserError::Exit {
-            code: Some(9),
-            stderr,
-        }
-        .to_string();
-        assert!(display.starts_with("browser exited with status 9: "));
-        assert!(!display.contains("TAIL-MARKER"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dump_dom_kills_browser_after_wall_timeout() {
-        let (_script_directory, browser) = write_mock_browser("exec sleep 30");
-        let options = BrowserOptions {
-            virtual_time_ms: 1_000,
-            timeout: Duration::from_millis(150),
-        };
-        let started = std::time::Instant::now();
-        let error = dump_dom_with_browser(&browser, "data:text/html,test", &options).unwrap_err();
-        assert!(
-            matches!(error, BrowserError::TimedOut),
-            "unexpected error: {error:?}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn dumping_with_missing_browser_binary_returns_spawn_error() {
-        let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("missing-browser");
-        let error =
-            dump_dom_with_browser(&missing, "data:text/html,test", &BrowserOptions::default())
-                .unwrap_err();
-        assert!(
-            matches!(error, BrowserError::Spawn(_)),
-            "unexpected error: {error:?}"
-        );
-    }
-
-    #[test]
-    fn extract_report_requires_report_element() {
-        assert!(matches!(
-            extract_report("<html><body>no report</body></html>"),
-            Err(BrowserError::MissingReport)
-        ));
-        assert!(matches!(
-            extract_report(r#"<pre id="other">x</pre>"#),
-            Err(BrowserError::MissingReport)
-        ));
-        assert!(matches!(
-            extract_report(r#"<pre id="tessik-containment-report">x"#),
-            Err(BrowserError::MissingReport)
-        ));
     }
 
     #[test]
@@ -2037,7 +1703,6 @@ exec sleep 30
         let server = MockCdpServer::start(MockEvaluate::Report(r#"{"ok":true}"#.into()));
         let fixture = mock_cdp_browser(server.http_port);
         let options = BrowserOptions {
-            virtual_time_ms: 1_000,
             timeout: Duration::from_secs(5),
         };
         let report = load_containment_report_with_browser(
@@ -2089,7 +1754,6 @@ exec sleep 30
         ));
         let fixture = mock_cdp_browser(server.http_port);
         let options = BrowserOptions {
-            virtual_time_ms: 1_000,
             timeout: Duration::from_secs(5),
         };
         let started = Instant::now();
@@ -2110,7 +1774,6 @@ exec sleep 30
         let server = MockCdpServer::start(MockEvaluate::Report(String::new()));
         let fixture = mock_cdp_browser(server.http_port);
         let options = BrowserOptions {
-            virtual_time_ms: 1_000,
             timeout: Duration::from_secs(5),
         };
         let error =
@@ -2132,7 +1795,6 @@ exec sleep 30
         let server = MockCdpServer::start(MockEvaluate::ScriptException(description));
         let fixture = mock_cdp_browser(server.http_port);
         let options = BrowserOptions {
-            virtual_time_ms: 1_000,
             timeout: Duration::from_secs(5),
         };
         let error =
@@ -2153,7 +1815,6 @@ exec sleep 30
         let server = MockCdpServer::start(MockEvaluate::Hang);
         let fixture = mock_cdp_browser(server.http_port);
         let options = BrowserOptions {
-            virtual_time_ms: 1_000,
             timeout: Duration::from_millis(250),
         };
         let started = Instant::now();
@@ -2174,7 +1835,6 @@ exec sleep 30
         let (_script_directory, browser) =
             write_mock_browser("printf 'cdp-start-failed' >&2\nexit 4");
         let options = BrowserOptions {
-            virtual_time_ms: 1_000,
             timeout: Duration::from_secs(5),
         };
         let error = load_containment_report_with_browser(&browser, "data:text/html,test", &options)

@@ -1,15 +1,18 @@
 //! Per-card loopback HTTP checks.
 
 use std::env;
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-use tessik_contract::{CARD_BODY_MAX_BYTES, CARD_MOUNTED_FRAMES_MAX};
-use tessik_core::{FRAME_BRIDGE_SCRIPT, FramePolicyError, assemble_scripted_document};
+use tessik_contract::{CARD_BODY_MAX_BYTES, CARD_MOUNTED_FRAMES_MAX, FRAME_PATH_TOKEN_BYTES};
+use tessik_core::{
+    FRAME_BRIDGE_SCRIPT, FRAME_BRIDGE_SHA256, FramePolicyError, assemble_scripted_document,
+    csp_sha256_source,
+};
 use tessik_hub::card_frame::{CardFrameError, CardFrameHandle, CardFrameRegistry};
+
+use super::http::{self, Header, HttpResponse};
 
 /// Single loopback containment check outcome.
 #[derive(Debug)]
@@ -75,178 +78,17 @@ pub fn loopback_containment_checks() -> Vec<LoopbackCheckOutcome> {
     outcomes
 }
 
-const LOOPBACK_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
-
-#[derive(Debug)]
-struct RawResponse {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl RawResponse {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
-
-    fn body_text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-}
-
 fn send_request(
     port: u16,
     method: &str,
     path: &str,
     headers: &[(&str, &str)],
-) -> Result<RawResponse, String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, LOOPBACK_HTTP_TIMEOUT)
-        .map_err(|error| format!("connect 127.0.0.1:{port}: {error}"))?;
-    stream
-        .set_read_timeout(Some(LOOPBACK_HTTP_TIMEOUT))
-        .map_err(|error| format!("set read timeout: {error}"))?;
-    stream
-        .set_write_timeout(Some(LOOPBACK_HTTP_TIMEOUT))
-        .map_err(|error| format!("set write timeout: {error}"))?;
-
-    let mut head = format!("{method} {path} HTTP/1.1\r\n");
-    for (name, value) in headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
-    }
-    head.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(head.as_bytes())
-        .map_err(|error| format!("write request: {error}"))?;
-    stream
-        .flush()
-        .map_err(|error| format!("flush request: {error}"))?;
-
-    let mut reader = BufReader::new(stream);
-    let mut raw_head = Vec::new();
-    loop {
-        let mut line = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut line)
-            .map_err(|error| format!("read response headers: {error}"))?;
-        if read == 0 {
-            return Err("connection closed before response headers completed".to_string());
-        }
-        raw_head.extend_from_slice(&line);
-        if raw_head.ends_with(b"\r\n\r\n") {
-            break;
-        }
-        if raw_head.len() >= MAX_RESPONSE_HEAD_BYTES {
-            return Err("response header block exceeded limit".to_string());
-        }
-    }
-
-    let head_text = std::str::from_utf8(&raw_head)
-        .map_err(|_| "response headers are not valid UTF-8".to_string())?;
-    let mut lines = head_text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| "missing status line".to_string())?;
-    if !status_line.starts_with("HTTP/1.") {
-        return Err(format!("invalid HTTP status line {status_line:?}"));
-    }
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| format!("missing status code in {status_line:?}"))?
-        .parse::<u16>()
-        .map_err(|error| format!("invalid status code: {error}"))?;
-    let mut response_headers = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let (name, value) = line
-            .split_once(':')
-            .ok_or_else(|| format!("malformed response header {line:?}"))?;
-        response_headers.push((name.trim().to_string(), value.trim().to_string()));
-    }
-
-    let content_length = response_headers
+) -> Result<HttpResponse, String> {
+    let headers: Vec<Header> = headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .map(|(_, value)| {
-            value
-                .parse::<usize>()
-                .map_err(|error| format!("invalid content-length {value:?}: {error}"))
-        })
-        .transpose()?;
-    let chunked = response_headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("transfer-encoding")
-            && value
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-    });
-    let body = if method.eq_ignore_ascii_case("HEAD") {
-        Vec::new()
-    } else if chunked {
-        read_chunked(&mut reader)?
-    } else if let Some(length) = content_length {
-        let mut body = vec![0u8; length];
-        reader
-            .read_exact(&mut body)
-            .map_err(|error| format!("read response body: {error}"))?;
-        body
-    } else {
-        let mut body = Vec::new();
-        reader
-            .read_to_end(&mut body)
-            .map_err(|error| format!("read response body: {error}"))?;
-        body
-    };
-
-    Ok(RawResponse {
-        status,
-        headers: response_headers,
-        body,
-    })
-}
-
-fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|error| format!("read chunk size: {error}"))?;
-        if read == 0 {
-            return Err("unexpected EOF reading chunk size".to_string());
-        }
-        let size_text = line.trim().split(';').next().unwrap_or("");
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|error| format!("invalid chunk size {line:?}: {error}"))?;
-        if size == 0 {
-            loop {
-                let mut trailer = String::new();
-                let read = reader
-                    .read_line(&mut trailer)
-                    .map_err(|error| format!("read chunk trailer: {error}"))?;
-                if read == 0 || trailer == "\r\n" || trailer == "\n" {
-                    break;
-                }
-            }
-            break;
-        }
-        let start = body.len();
-        body.resize(start + size, 0);
-        reader
-            .read_exact(&mut body[start..])
-            .map_err(|error| format!("read chunk body: {error}"))?;
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .map_err(|error| format!("read chunk terminator: {error}"))?;
-    }
-    Ok(body)
+        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+        .collect();
+    http::request(port, method, path, &headers, &[]).map_err(|error| error.to_string())
 }
 
 fn token_from_url(url: &str, port: u16) -> Result<String, String> {
@@ -276,7 +118,7 @@ fn contains_token(haystack: &[u8], token: &str) -> bool {
             .any(|window| window == needle)
 }
 
-fn assert_response_hygiene(response: &RawResponse, tokens: &[&str]) -> Result<(), String> {
+fn assert_response_hygiene(response: &HttpResponse, tokens: &[&str]) -> Result<(), String> {
     for (name, value) in &response.headers {
         let lower = name.to_ascii_lowercase();
         if lower.starts_with("access-control-")
@@ -305,7 +147,7 @@ fn assert_response_hygiene(response: &RawResponse, tokens: &[&str]) -> Result<()
     Ok(())
 }
 
-fn assert_safe_headers(response: &RawResponse, expected: &[(&str, &str)]) -> Result<(), String> {
+fn assert_safe_headers(response: &HttpResponse, expected: &[(&str, &str)]) -> Result<(), String> {
     for (name, expected_value) in expected {
         let actual = response
             .header(name)
@@ -385,7 +227,7 @@ const NOT_FOUND_SAFE_HEADERS: [(&str, &str); 4] = [
     ("referrer-policy", "no-referrer"),
 ];
 
-fn assert_404_response(response: &RawResponse, tokens: &[&str]) -> Result<(), String> {
+fn assert_404_response(response: &HttpResponse, tokens: &[&str]) -> Result<(), String> {
     if response.status != 404 {
         return Err(format!("expected 404 status, got {}", response.status));
     }
@@ -399,7 +241,7 @@ fn assert_404_response(response: &RawResponse, tokens: &[&str]) -> Result<(), St
     assert_response_hygiene(response, tokens)
 }
 
-fn comparable_headers(response: &RawResponse) -> Vec<(String, String)> {
+fn comparable_headers(response: &HttpResponse) -> Vec<(String, String)> {
     let mut headers: Vec<_> = response
         .headers
         .iter()
@@ -411,8 +253,8 @@ fn comparable_headers(response: &RawResponse) -> Vec<(String, String)> {
 }
 
 fn assert_same_404(
-    response: &RawResponse,
-    baseline: &RawResponse,
+    response: &HttpResponse,
+    baseline: &HttpResponse,
     tokens: &[&str],
 ) -> Result<(), String> {
     assert_404_response(response, tokens)?;
@@ -700,9 +542,13 @@ async fn check_token_shape_redaction() -> Result<(), String> {
         let second = LiveFrame::mount(&registry, &doc_id(14), "<p>TOKEN-TWO</p>").await?;
         let second_token = second.token.clone();
         frames.push(second);
+        let expected_token_length = (FRAME_PATH_TOKEN_BYTES * 8).div_ceil(6);
         for token in [&first_token, &second_token] {
-            if token.len() != 43 {
-                return Err(format!("token length was {}, expected 43", token.len()));
+            if token.len() != expected_token_length {
+                return Err(format!(
+                    "token length was {}, expected {expected_token_length}",
+                    token.len()
+                ));
             }
             if token.contains('=')
                 || !token
@@ -712,9 +558,9 @@ async fn check_token_shape_redaction() -> Result<(), String> {
                 return Err("token was not unpadded base64url".to_string());
             }
             let decoded = decode_base64url_no_pad(token)?;
-            if decoded.len() != 32 {
+            if decoded.len() != FRAME_PATH_TOKEN_BYTES {
                 return Err(format!(
-                    "decoded token length was {}, expected 32 bytes",
+                    "decoded token length was {}, expected {FRAME_PATH_TOKEN_BYTES} bytes",
                     decoded.len()
                 ));
             }
@@ -805,36 +651,182 @@ async fn check_token_shape_redaction() -> Result<(), String> {
     result
 }
 
+/// Environment variable that switches `xtask` into the hidden loopback logging
+/// probe mode. Set only on the probe child process.
+pub const LOGGING_PROBE_ENV: &str = "TESSIK_LOOPBACK_LOGGING_PROBE";
+const LOGGING_PROBE_TOKEN_PREFIX: &str = "tessik-loopback-probe-token=";
+const LOGGING_PROBE_URL_PREFIX: &str = "tessik-loopback-probe-url=";
+
+fn encode_probe_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::new();
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            encoded.push(',');
+        }
+        let _ = write!(encoded, "{byte}");
+    }
+    encoded
+}
+
+fn decode_probe_bytes(encoded: &str) -> Result<Vec<u8>, String> {
+    if encoded.is_empty() {
+        return Ok(Vec::new());
+    }
+    encoded
+        .split(',')
+        .map(|part| {
+            part.parse::<u8>()
+                .map_err(|error| format!("invalid logging probe byte {part:?}: {error}"))
+        })
+        .collect()
+}
+
+fn probe_report_value(stdout: &str, prefix: &str) -> Result<String, String> {
+    stdout
+        .lines()
+        .find_map(|line| {
+            line.find(prefix)
+                .map(|start| line[start + prefix.len()..].to_string())
+        })
+        .ok_or_else(|| format!("logging probe did not report {prefix}"))
+}
+
+fn assert_probe_output_does_not_leak(
+    stdout: &str,
+    stderr: &str,
+    url: &str,
+    token: &str,
+) -> Result<(), String> {
+    for (stream_name, stream) in [("stdout", stdout), ("stderr", stderr)] {
+        if contains_token(stream.as_bytes(), url) {
+            return Err(format!(
+                "card frame probe wrote the token URL to {stream_name}"
+            ));
+        }
+        if contains_token(stream.as_bytes(), token) {
+            return Err(format!(
+                "card frame probe wrote the path token to {stream_name}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_no_token_logging_runner(_runtime: &tokio::runtime::Runtime) -> Result<(), String> {
     check_no_token_logging()
 }
 
 fn check_no_token_logging() -> Result<(), String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("crates")
-        .join("tessik-hub")
-        .join("src")
-        .join("card_frame.rs");
-    let source = fs::read_to_string(&path)
-        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-    for forbidden in [
-        "HubLogger",
-        "tracing",
-        "log::",
-        "println!",
-        "eprintln!",
-        "print!",
-        "eprint!",
-        "dbg!",
-    ] {
-        if source.contains(forbidden) {
-            return Err(format!(
-                "card_frame module contains forbidden logging/printing marker {forbidden:?}"
-            ));
-        }
+    // Run the mount and HTTP probe in an isolated child process so its process
+    // stdout/stderr can be captured without mutating this test process's
+    // global descriptors. The probe reports the random token and URL encoded
+    // as decimal bytes so the report itself cannot satisfy the leak scan.
+    let executable = env::current_exe()
+        .map_err(|error| format!("resolving loopback logging probe binary: {error}"))?;
+    let mut probe = Command::new(&executable);
+    probe.env(LOGGING_PROBE_ENV, "1");
+    if cfg!(test) {
+        probe
+            .arg("loopback_no_token_logging_probe")
+            .arg("--nocapture")
+            .arg("--test-threads=1");
     }
-    Ok(())
+    let output = probe
+        .output()
+        .map_err(|error| format!("spawning loopback logging probe: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "loopback logging probe failed with status {}",
+            output.status
+        ));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| "loopback logging probe stdout was not valid UTF-8".to_string())?;
+    let stderr = String::from_utf8(output.stderr)
+        .map_err(|_| "loopback logging probe stderr was not valid UTF-8".to_string())?;
+    let token = String::from_utf8(decode_probe_bytes(&probe_report_value(
+        &stdout,
+        LOGGING_PROBE_TOKEN_PREFIX,
+    )?)?)
+    .map_err(|_| "loopback logging probe token was not valid UTF-8".to_string())?;
+    let url = String::from_utf8(decode_probe_bytes(&probe_report_value(
+        &stdout,
+        LOGGING_PROBE_URL_PREFIX,
+    )?)?)
+    .map_err(|_| "loopback logging probe URL was not valid UTF-8".to_string())?;
+    if token.is_empty() || url.is_empty() {
+        return Err("loopback logging probe reported an empty token or URL".to_string());
+    }
+    assert_probe_output_does_not_leak(&stdout, &stderr, &url, &token)
+}
+
+/// Run the real mount/GET/404/HEAD/error/shutdown probe and write its encoded
+/// token/URL report to stdout.
+pub fn run_logging_probe() -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to build logging probe runtime: {error}"))?;
+    let report = runtime.block_on(async {
+        let registry = CardFrameRegistry::new();
+        let mut frames = Vec::new();
+        let result = async {
+            let frame =
+                LiveFrame::mount(&registry, &doc_id(200), "<p>LOGGING-PROBE-MARKER</p>").await?;
+            let port = frame.port;
+            let token = frame.token.clone();
+            let url = frame.url.clone();
+            frames.push(frame);
+            let host = format!("127.0.0.1:{port}");
+            let path = format!("/{token}");
+            let ok = send_request(port, "GET", &path, &[("Host", host.as_str())])?;
+            if ok.status != 200 {
+                return Err(format!("logging probe GET returned status {}", ok.status));
+            }
+            let rejected_host = send_request(port, "GET", &path, &[("Host", "localhost")])?;
+            if rejected_host.status != 404 {
+                return Err(format!(
+                    "logging probe wrong-host GET returned status {}",
+                    rejected_host.status
+                ));
+            }
+            let rejected_method = send_request(port, "HEAD", &path, &[("Host", host.as_str())])?;
+            if rejected_method.status != 404 {
+                return Err(format!(
+                    "logging probe HEAD returned status {}",
+                    rejected_method.status
+                ));
+            }
+            let invalid = registry.mount("bad id!", "<p>logging-probe</p>").await;
+            if let Ok(handle) = invalid {
+                handle.shutdown().await;
+                return Err("logging probe invalid document id mounted".to_string());
+            }
+            Ok((url, token))
+        }
+        .await;
+        shutdown_all(frames).await;
+        result
+    })?;
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(
+        stdout,
+        "{LOGGING_PROBE_TOKEN_PREFIX}{}",
+        encode_probe_bytes(report.1.as_bytes())
+    )
+    .and_then(|_| {
+        writeln!(
+            stdout,
+            "{LOGGING_PROBE_URL_PREFIX}{}",
+            encode_probe_bytes(report.0.as_bytes())
+        )
+    })
+    .and_then(|_| stdout.flush())
+    .map_err(|error| format!("writing logging probe report: {error}"))
 }
 
 fn check_teardown_runner(runtime: &tokio::runtime::Runtime) -> Result<(), String> {
@@ -1246,14 +1238,14 @@ fn check_bridge_hash_crlf_runner(runtime: &tokio::runtime::Runtime) -> Result<()
 }
 
 async fn check_bridge_hash_crlf() -> Result<(), String> {
-    const BRIDGE_CSP_SOURCE_EXPECTED: &str =
-        "'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE='";
     const SCRIPT_CSP_SOURCE_EXPECTED: &str =
         "'sha256-wpN3pHOJg4wfHiikUaAxsdhu7ZP8zXhm5aZ+OS31NBc='";
     const LF_BODY: &str = "<p>CRLF-HASH-MARKER</p><script>var a = 1;\nvar b = 2;\n</script>";
     const CRLF_BODY: &str = "<p>CRLF-HASH-MARKER</p><script>var a = 1;\r\nvar b = 2;\r\n</script>";
+    let bridge_csp_source = csp_sha256_source(FRAME_BRIDGE_SHA256)
+        .map_err(|error| format!("deriving pinned bridge CSP source: {error}"))?;
     let expected_script_directive =
-        format!("script-src {BRIDGE_CSP_SOURCE_EXPECTED} {SCRIPT_CSP_SOURCE_EXPECTED}");
+        format!("script-src {bridge_csp_source} {SCRIPT_CSP_SOURCE_EXPECTED}");
     let registry = CardFrameRegistry::new();
     let mut frames = Vec::new();
     let result = async {
@@ -1341,6 +1333,43 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn loopback_no_token_logging_probe() {
+        // check_no_token_logging spawns this test with LOGGING_PROBE_ENV set
+        // to perform the capture; a direct test run exercises the same check
+        // from a clean parent process.
+        if env::var_os(LOGGING_PROBE_ENV).is_some() {
+            if let Err(error) = run_logging_probe() {
+                panic!("{error}");
+            }
+            return;
+        }
+        check_no_token_logging().expect("no-token-logging loopback check");
+    }
+
+    #[test]
+    fn probe_output_scanning_detects_token_and_url_leaks() {
+        let token = "probe-token-value";
+        let url = "http://127.0.0.1:1234/probe-token-value";
+        assert!(
+            assert_probe_output_does_not_leak(
+                "test card_harness::loopback ... ok",
+                "warning: unrelated",
+                url,
+                token
+            )
+            .is_ok()
+        );
+        let stdout_leak = format!("request path {url}");
+        let error = assert_probe_output_does_not_leak(&stdout_leak, "", url, token)
+            .expect_err("leaked URL must be refused");
+        assert!(error.contains("token URL"));
+        let stderr_leak = format!("token {token}");
+        let error = assert_probe_output_does_not_leak("", &stderr_leak, url, token)
+            .expect_err("leaked path token must be refused");
+        assert!(error.contains("path token"));
+    }
 
     #[test]
     fn loopback_containment_checks_all_pass() {

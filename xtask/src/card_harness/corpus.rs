@@ -12,6 +12,11 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tessik_contract::{
+    BRIDGE_COLLECT_TIMEOUT_MS, BRIDGE_DOCUMENT_ID_MAX_BYTES, BRIDGE_DRAFT_MAX_CHARS,
+    BRIDGE_KEY_MAX_BYTES, BRIDGE_RESIZE_HEIGHT_MAX, BRIDGE_WATCHDOG_MAX_MISSED,
+    BRIDGE_WATCHDOG_PING_INTERVAL_MS, CARD_BRIDGE_VALUE_MAX_BYTES, CARD_EXPAND_STATE_MAX_BYTES,
+};
 
 const MANIFEST_FILE: &str = "manifest.json";
 const SUPPORTED_VERSION: u32 = 1;
@@ -22,7 +27,6 @@ const KNOWN_REJECT_REASONS: &[&str] = &[
     "body_media_not_allowed",
     "body_has_scripts",
 ];
-const DOCUMENT_ID_MAX_BYTES: usize = 128;
 
 /// Loaded containment corpus manifest and its fixture bodies.
 #[derive(Debug, Clone, PartialEq)]
@@ -396,6 +400,17 @@ impl CorpusManifest {
         let config = json!({
             "version": self.version,
             "canaryUrl": canary_url,
+            "limits": {
+                "documentIdMaxBytes": BRIDGE_DOCUMENT_ID_MAX_BYTES,
+                "valueMaxBytes": CARD_BRIDGE_VALUE_MAX_BYTES,
+                "expandStateMaxBytes": CARD_EXPAND_STATE_MAX_BYTES,
+                "draftMaxChars": BRIDGE_DRAFT_MAX_CHARS,
+                "keyMaxBytes": BRIDGE_KEY_MAX_BYTES,
+                "resizeHeightMax": BRIDGE_RESIZE_HEIGHT_MAX,
+                "watchdogPingIntervalMs": BRIDGE_WATCHDOG_PING_INTERVAL_MS,
+                "watchdogMaxMissed": BRIDGE_WATCHDOG_MAX_MISSED,
+                "collectTimeoutMs": BRIDGE_COLLECT_TIMEOUT_MS,
+            },
             "fixtures": fixtures,
             "scenarios": scenarios,
         });
@@ -464,7 +479,7 @@ fn parse_scenarios(values: Vec<Value>) -> Result<Vec<CorpusScenario>, CorpusErro
 
 fn validate_document_id(fixture_id: &str, document_id: &str) -> Result<(), CorpusError> {
     let valid = !document_id.is_empty()
-        && document_id.len() <= DOCUMENT_ID_MAX_BYTES
+        && document_id.len() <= BRIDGE_DOCUMENT_ID_MAX_BYTES
         && document_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'));
@@ -758,6 +773,58 @@ mod tests {
         assert!(
             !fixture.body.replace("\r\n", "").contains('\r'),
             "crlf fixture uses only CRLF line endings"
+        );
+    }
+
+    #[test]
+    fn host_config_json_embeds_shared_contract_limits() {
+        let manifest = CorpusManifest::load().expect("manifest loads");
+        let json = manifest
+            .host_config_json(CANARY_URL)
+            .expect("host config serializes");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let limits = value["limits"].as_object().expect("limits object");
+        let expected = [
+            ("documentIdMaxBytes", 128),
+            ("valueMaxBytes", 4096),
+            ("expandStateMaxBytes", 4096),
+            ("draftMaxChars", 500),
+            ("keyMaxBytes", 64),
+            ("resizeHeightMax", 100_000),
+            ("watchdogPingIntervalMs", 2000),
+            ("watchdogMaxMissed", 3),
+            ("collectTimeoutMs", 2000),
+        ];
+        for (name, expected_value) in expected {
+            assert_eq!(
+                limits.get(name).and_then(serde_json::Value::as_u64),
+                Some(expected_value),
+                "limits.{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_corpus_declares_navigation_attempt_vector() {
+        let manifest = CorpusManifest::load().expect("manifest loads");
+        let fixture = manifest
+            .fixtures
+            .iter()
+            .find(|fixture| fixture.id == "hostile-network-runtime")
+            .expect("hostile-network-runtime fixture");
+        let vectors = fixture
+            .options
+            .as_ref()
+            .and_then(|options| options.get("expectedNetworkVectors"))
+            .and_then(serde_json::Value::as_array)
+            .expect("expectedNetworkVectors array");
+        assert!(
+            vectors.iter().any(|vector| vector == "navigation"),
+            "network containment must declare a navigation vector"
+        );
+        assert!(
+            fixture.body.contains("window.location.href") && fixture.body.contains("/nav"),
+            "hostile network runtime must attempt self-navigation to the canary"
         );
     }
 

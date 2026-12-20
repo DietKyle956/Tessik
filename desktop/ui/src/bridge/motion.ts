@@ -9,14 +9,57 @@
  */
 
 const HELD_SCRIPT_TYPE = "text/x-tessik-held";
+// Mirrors `script_type_is_javascript` in `crates/tessik-core/src/card_body.rs`
+// so every inline script the host pre-marks held is restored on activate.
 const JS_SCRIPT_TYPES: Readonly<Record<string, true>> = {
-  "": true,
-  "text/javascript": true,
-  "application/javascript": true,
-  "module": true,
-  "text/ecmascript": true,
   "application/ecmascript": true,
+  "application/javascript": true,
+  "application/x-ecmascript": true,
+  "application/x-javascript": true,
+  "text/ecmascript": true,
+  "text/javascript": true,
+  "text/javascript1.0": true,
+  "text/javascript1.1": true,
+  "text/javascript1.2": true,
+  "text/javascript1.3": true,
+  "text/javascript1.4": true,
+  "text/javascript1.5": true,
+  "text/jscript": true,
+  "text/livescript": true,
+  "text/x-ecmascript": true,
+  "text/x-javascript": true,
 };
+
+function isHtmlWhitespace(ch: string): boolean {
+  return (
+    ch === " " ||
+    ch === "\t" ||
+    ch === "\n" ||
+    ch === "\r" ||
+    ch === "\u000C"
+  );
+}
+
+function trimHtmlWhitespace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isHtmlWhitespace(value.charAt(start))) start += 1;
+  while (end > start && isHtmlWhitespace(value.charAt(end - 1))) end -= 1;
+  return value.slice(start, end);
+}
+
+function isJavascriptScriptType(rawType: string): boolean {
+  const trimmed = trimHtmlWhitespace(rawType);
+  if (trimmed.length === 0) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === "module") return true;
+  const semicolon = lower.indexOf(";");
+  const essence = trimHtmlWhitespace(
+    semicolon === -1 ? lower : lower.slice(0, semicolon),
+  );
+  return JS_SCRIPT_TYPES[essence] === true;
+}
+
 const HELD_STYLE_CSS =
   "*, *::before, *::after { animation-play-state: paused !important; transition-duration: 0s !important; }";
 
@@ -98,7 +141,7 @@ function readScriptState(script: BridgeElement): ScriptState {
   return {
     originalType,
     alreadyHeld,
-    executable: JS_SCRIPT_TYPES[originalType.trim().toLowerCase()] === true,
+    executable: isJavascriptScriptType(originalType),
   };
 }
 

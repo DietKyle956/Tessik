@@ -41,7 +41,8 @@
           "audio",
           "svgUse",
           "script",
-          "dynamicImport"
+          "dynamicImport",
+          "navigation"
         ]
       }
     },

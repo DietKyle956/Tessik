@@ -9,7 +9,7 @@ use tessik_core::{
 };
 
 // Independently computed base64 SHA-256 CSP sources for known inputs.
-const BRIDGE_CSP_SOURCE: &str = "'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE='";
+const BRIDGE_CSP_SOURCE: &str = "'sha256-5hdMDk8NQjJIwHIFtmYOfeCnvX4/G+6fhR2Rb/TrZsg='";
 const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const EMPTY_CSP_SOURCE: &str = "'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='";
 const HELLO_SHA256_HEX: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
@@ -75,7 +75,7 @@ fn known_inline_script_hash_is_single_quoted_in_csp() {
     let document = assemble_scripted_document(DOCUMENT_ID, body).expect("scripted document");
     assert_eq!(
         script_src(&document.csp),
-        "'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE=' \
+        "'sha256-5hdMDk8NQjJIwHIFtmYOfeCnvX4/G+6fhR2Rb/TrZsg=' \
          'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI='"
     );
     assert!(
@@ -115,7 +115,7 @@ fn frame_csp_for_bridge_only_is_exact() {
         csp,
         concat!(
             "default-src 'none'; ",
-            "script-src 'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE='; ",
+            "script-src 'sha256-5hdMDk8NQjJIwHIFtmYOfeCnvX4/G+6fhR2Rb/TrZsg='; ",
             "style-src 'unsafe-inline'; ",
             "img-src data:; ",
             "font-src tessik-frame://fonts; ",
@@ -149,7 +149,7 @@ fn frame_csp_orders_bridge_before_body_script_hashes() {
         csp,
         concat!(
             "default-src 'none'; ",
-            "script-src 'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE=' ",
+            "script-src 'sha256-5hdMDk8NQjJIwHIFtmYOfeCnvX4/G+6fhR2Rb/TrZsg=' ",
             "'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI=' ",
             "'sha256-wZzqGZdDXVLhwqDpGcWPuadJsxcCe6IEECzZ2qHiUtI=' ",
             "'sha256-KL5v6QOdBSbUCADOQoa80xfIDpzq+w2eFNEIWs3Q2RA='; ",
@@ -174,7 +174,7 @@ fn frame_csp_deduplicates_sources_preserving_first_seen_order() {
     let csp = frame_csp(&hashes).expect("deduplicated CSP");
     assert_eq!(
         script_src(&csp),
-        "'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE=' \
+        "'sha256-5hdMDk8NQjJIwHIFtmYOfeCnvX4/G+6fhR2Rb/TrZsg=' \
          'sha256-bhHHL3z2vDgxUt0W3dWQOrprscmda2Y5pLsLg4GF+pI=' \
          'sha256-wZzqGZdDXVLhwqDpGcWPuadJsxcCe6IEECzZ2qHiUtI='"
     );
@@ -193,7 +193,7 @@ fn parent_app_csp_is_exact_and_strict() {
         csp,
         concat!(
             "default-src 'none'; ",
-            "script-src 'sha256-RTUYUaqpYn9jWZgndJtrMw2XMB1BqfhFOSe6o+Fi9zE='; ",
+            "script-src 'sha256-5hdMDk8NQjJIwHIFtmYOfeCnvX4/G+6fhR2Rb/TrZsg='; ",
             "style-src 'unsafe-inline'; ",
             "img-src data:; ",
             "font-src tessik-frame://fonts; ",

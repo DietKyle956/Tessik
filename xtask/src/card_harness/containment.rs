@@ -34,7 +34,6 @@ use super::util::sandbox_values;
 
 const CANARY_PLACEHOLDER: &str = "__TESSIK_CANARY_URL__";
 const CANARY_READ_TIMEOUT: Duration = Duration::from_millis(100);
-const CANARY_REQUEST_SAMPLE_LIMIT: usize = 1024;
 const EXPECTED_SYSTEM_BROWSER_OPENS: &[&str] = &["https://example.com/safe"];
 const CONFIG_SCRIPT_PREFIX: &str =
     "<script type=\"application/json\" id=\"tessik-containment-config\">";
@@ -147,13 +146,13 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 struct CanaryState {
     connections: AtomicUsize,
     http_requests: AtomicUsize,
-    request_samples: Mutex<Vec<String>>,
 }
 
 struct CanaryListener {
     port: u16,
     stop: Arc<AtomicBool>,
     state: Arc<CanaryState>,
+    readers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -170,29 +169,31 @@ impl CanaryListener {
             .map_err(|error| format!("configure canary listener: {error}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(CanaryState::default());
+        let readers = Arc::new(Mutex::new(Vec::new()));
         let thread_stop = Arc::clone(&stop);
         let thread_state = Arc::clone(&state);
+        let thread_readers = Arc::clone(&readers);
         let thread = thread::Builder::new()
             .name("tessik-containment-canary".to_string())
             .spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            thread_state.connections.fetch_add(1, Ordering::SeqCst);
-                            // A bare preconnected socket sends no bytes; only a
-                            // connection carrying request data counts as an
-                            // HTTP request leaving a contained frame. Read it
-                            // on a short-lived thread so the accept loop keeps
-                            // draining the backlog.
-                            let reader_state = Arc::clone(&thread_state);
-                            let _ = thread::Builder::new()
-                                .name("tessik-canary-connection".to_string())
-                                .spawn(move || {
-                                    read_canary_connection(stream, &reader_state);
-                                });
+                            spawn_canary_reader(stream, &thread_state, &thread_readers);
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => return,
+                    }
+                }
+                // Drain connections already queued before shutdown so final
+                // accounting cannot miss an accepted socket.
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            spawn_canary_reader(stream, &thread_state, &thread_readers);
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(_) => break,
@@ -204,6 +205,7 @@ impl CanaryListener {
             port,
             stop,
             state,
+            readers,
             thread: Some(thread),
         })
     }
@@ -220,18 +222,18 @@ impl CanaryListener {
         self.state.http_requests.load(Ordering::SeqCst)
     }
 
-    fn request_samples(&self) -> Vec<String> {
-        self.state
-            .request_samples
-            .lock()
-            .map(|samples| samples.clone())
-            .unwrap_or_default()
-    }
-
     fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        let readers = self
+            .readers
+            .lock()
+            .map(|mut handles| std::mem::take(&mut *handles))
+            .unwrap_or_default();
+        for reader in readers {
+            let _ = reader.join();
         }
     }
 }
@@ -242,18 +244,36 @@ impl Drop for CanaryListener {
     }
 }
 
+fn spawn_canary_reader(
+    stream: std::net::TcpStream,
+    state: &Arc<CanaryState>,
+    readers: &Arc<Mutex<Vec<JoinHandle<()>>>>,
+) {
+    state.connections.fetch_add(1, Ordering::SeqCst);
+    let reader_state = Arc::clone(state);
+    // A bare preconnected socket sends no bytes; only a connection carrying
+    // request data counts as an HTTP request leaving a contained frame. Read
+    // it on a short-lived thread so the accept loop keeps draining the backlog.
+    let spawned = thread::Builder::new()
+        .name("tessik-canary-connection".to_string())
+        .spawn(move || read_canary_connection(stream, &reader_state));
+    if let Ok(handle) = spawned {
+        if let Ok(mut handles) = readers.lock() {
+            handles.push(handle);
+        } else {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn read_canary_connection(mut stream: std::net::TcpStream, state: &CanaryState) {
+    // Explicit protocol wait: wait up to the bounded request-read window for
+    // a request line to arrive. A bare connection that closes immediately
+    // returns with zero bytes and is not counted as a request.
     let _ = stream.set_read_timeout(Some(CANARY_READ_TIMEOUT));
-    let mut buffer = [0u8; CANARY_REQUEST_SAMPLE_LIMIT];
-    let read = match stream.read(&mut buffer) {
-        Ok(read) if read > 0 => read,
-        _ => return,
-    };
-    state.http_requests.fetch_add(1, Ordering::SeqCst);
-    let sample = String::from_utf8_lossy(&buffer[..read]).replace(['\r', '\n'], " | ");
-    let sample: String = sample.chars().take(200).collect();
-    if let Ok(mut samples) = state.request_samples.lock() {
-        samples.push(sample);
+    let mut buffer = [0u8; 1];
+    if matches!(stream.read(&mut buffer), Ok(read) if read > 0) {
+        state.http_requests.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -288,6 +308,16 @@ impl ContainmentRun {
         self.results.insert(name, result);
     }
 
+    fn fail_browser_checks(&mut self, static_preflight: Result<(), String>, detail: String) {
+        let canary_detail = format!("browser corpus did not run: {detail}");
+        self.set(
+            CHECK_REFERENCE_HOST_STATIC,
+            combine_results(static_preflight, Err(detail.clone())),
+        );
+        self.set(CHECK_BROWSER_CORPUS, Err(detail));
+        self.set(CHECK_CANARY_ZERO_REQUESTS, Err(canary_detail));
+    }
+
     fn execute(&mut self) {
         let canary_url = match self.canary.as_ref() {
             Some(canary) => canary.base_url(),
@@ -311,24 +341,16 @@ impl ContainmentRun {
         let mounts = match self.build_mounts(&canary_url) {
             Ok(mounts) => mounts,
             Err(error) => {
-                self.set(CHECK_REFERENCE_HOST_STATIC, Err(error.clone()));
-                self.set(CHECK_BROWSER_CORPUS, Err(error.clone()));
-                self.set(
-                    CHECK_CANARY_ZERO_REQUESTS,
-                    Err(format!("browser corpus did not run: {error}")),
-                );
+                self.fail_browser_checks(Ok(()), error);
                 return;
             }
         };
         let config_json = match self.manifest.host_config_json(&canary_url) {
             Ok(config_json) => config_json,
             Err(error) => {
-                let detail = format!("serialize containment host config: {error}");
-                self.set(CHECK_REFERENCE_HOST_STATIC, Err(detail.clone()));
-                self.set(CHECK_BROWSER_CORPUS, Err(detail.clone()));
-                self.set(
-                    CHECK_CANARY_ZERO_REQUESTS,
-                    Err(format!("browser corpus did not run: {detail}")),
+                self.fail_browser_checks(
+                    Ok(()),
+                    format!("serialize containment host config: {error}"),
                 );
                 return;
             }
@@ -342,15 +364,9 @@ impl ContainmentRun {
         let host = match ReferenceHost::start_corpus(&mounts, &config_json) {
             Ok(host) => host,
             Err(error) => {
-                let detail = format!("start corpus reference host: {error}");
-                self.set(
-                    CHECK_REFERENCE_HOST_STATIC,
-                    combine_results(static_preflight, Err(detail.clone())),
-                );
-                self.set(CHECK_BROWSER_CORPUS, Err(detail.clone()));
-                self.set(
-                    CHECK_CANARY_ZERO_REQUESTS,
-                    Err(format!("browser corpus did not run: {detail}")),
+                self.fail_browser_checks(
+                    static_preflight,
+                    format!("start corpus reference host: {error}"),
                 );
                 return;
             }
@@ -400,23 +416,16 @@ impl ContainmentRun {
         );
 
         let canary_result = if browser_ran {
-            // Let the accept loop drain any connection that raced the dump.
-            thread::sleep(Duration::from_millis(150));
-            match self.canary.as_ref() {
+            match self.canary.as_mut() {
                 Some(canary) => {
+                    canary.stop();
                     let requests = canary.http_request_count();
                     let connections = canary.connection_count();
                     if requests == 0 {
                         Ok(())
                     } else {
-                        let samples = canary.request_samples();
-                        let detail = if samples.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {}", samples.join(" | "))
-                        };
                         Err(format!(
-                            "canary listener observed {requests} HTTP request(s) from contained frames ({connections} bare connection(s) total){detail}"
+                            "canary listener observed {requests} HTTP request(s) from contained frames ({connections} bare connection(s) total)"
                         ))
                     }
                 }
@@ -551,17 +560,57 @@ fn replace_canary_placeholder(body: &str, canary_url: &str) -> String {
     body.replace(CANARY_PLACEHOLDER, canary_url)
 }
 
+fn bridge_script_element() -> String {
+    format!("<script data-tessik-bridge=\"true\">{FRAME_BRIDGE_SCRIPT}</script>")
+}
+
 fn csp_directive<'a>(csp: &'a str, prefix: &str) -> Option<&'a str> {
     csp.split(';')
         .map(str::trim)
         .find_map(|directive| directive.strip_prefix(prefix))
 }
 
+fn expected_corpus_frame_src(mounts: &[CorpusHostMount]) -> Result<String, String> {
+    let mut origins: Vec<String> = Vec::new();
+    for mount in mounts {
+        if mount.kind != "scripted" {
+            continue;
+        }
+        let url = mount.url.as_deref().ok_or_else(|| {
+            format!(
+                "scripted corpus mount `{}` is missing a loopback URL",
+                mount.fixture_id
+            )
+        })?;
+        let rest = url.strip_prefix("http://").ok_or_else(|| {
+            format!(
+                "scripted corpus mount `{}` URL is not an http loopback URL: {url:?}",
+                mount.fixture_id
+            )
+        })?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        if !authority.starts_with("127.0.0.1:") {
+            return Err(format!(
+                "scripted corpus mount `{}` URL authority is not loopback: {authority:?}",
+                mount.fixture_id
+            ));
+        }
+        let origin = format!("http://{authority}");
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+    Ok(if origins.is_empty() {
+        "'none'".to_string()
+    } else {
+        origins.join(" ")
+    })
+}
+
 fn check_data_only_corpus(manifest: &CorpusManifest, canary_url: &str) -> Result<(), String> {
     let bridge_source = csp_sha256_source(FRAME_BRIDGE_SHA256)
         .map_err(|error| format!("compute pinned bridge CSP source: {error}"))?;
-    let bridge_element =
-        format!("<script data-tessik-bridge=\"true\">{FRAME_BRIDGE_SCRIPT}</script>");
+    let bridge_element = bridge_script_element();
     let mut checked = 0usize;
     for fixture in &manifest.fixtures {
         if !fixture.is_mount_ok() || !fixture.is_data_only() {
@@ -936,8 +985,8 @@ fn check_reference_host_static(
     mounts: &[CorpusHostMount],
     config_json: &str,
 ) -> Result<(), String> {
-    let expected_csp =
-        corpus_reference_host_csp().map_err(|error| format!("build corpus host CSP: {error}"))?;
+    let expected_csp = corpus_reference_host_csp(mounts)
+        .map_err(|error| format!("build corpus host CSP: {error}"))?;
     let mut host = ReferenceHost::start_corpus(mounts, config_json)
         .map_err(|error| format!("start static corpus reference host: {error}"))?;
     let result = (|| -> Result<(), String> {
@@ -962,7 +1011,24 @@ fn check_reference_host_static(
             .ok_or_else(|| "corpus host response is missing the CSP header".to_string())?;
         if header_csp != expected_csp {
             return Err(format!(
-                "corpus host header CSP {header_csp:?} does not equal corpus_reference_host_csp() {expected_csp:?}"
+                "corpus host header CSP {header_csp:?} does not equal corpus_reference_host_csp(mounts) {expected_csp:?}"
+            ));
+        }
+        let header_frame_src = csp_directive(header_csp, "frame-src ").ok_or_else(|| {
+            "corpus host header CSP is missing the frame-src directive".to_string()
+        })?;
+        let expected_frame_src = expected_corpus_frame_src(mounts)?;
+        if header_frame_src != expected_frame_src {
+            return Err(format!(
+                "corpus host frame-src {header_frame_src:?} does not equal exact scripted mount origins {expected_frame_src:?}"
+            ));
+        }
+        if header_frame_src
+            .split_whitespace()
+            .any(|source| source.contains('*'))
+        {
+            return Err(format!(
+                "corpus host frame-src must not contain wildcard sources: {header_frame_src:?}"
             ));
         }
         let body = response.body_text();
@@ -1026,8 +1092,7 @@ fn check_reference_host_static(
                 ));
             }
         }
-        let bridge_block =
-            format!("<script data-tessik-bridge=\"true\">{FRAME_BRIDGE_SCRIPT}</script>");
+        let bridge_block = bridge_script_element();
         if !body.contains(&bridge_block) {
             return Err(
                 "corpus host page does not embed the shared bridge runtime verbatim".to_string(),
@@ -1396,7 +1461,7 @@ mod tests {
 
     #[test]
     fn canary_listener_counts_http_requests_separately_from_bare_connections() {
-        let canary = CanaryListener::start().expect("start canary listener");
+        let mut canary = CanaryListener::start().expect("start canary listener");
         let address = format!("127.0.0.1:{}", canary.port);
         let mut request_stream =
             std::net::TcpStream::connect(&address).expect("connect canary with request");
@@ -1409,20 +1474,55 @@ mod tests {
         let bare_stream =
             std::net::TcpStream::connect(&address).expect("connect bare canary socket");
         drop(bare_stream);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while (canary.http_request_count() < 1 || canary.connection_count() < 2)
-            && std::time::Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
+        // Stopping joins the accept loop and every connection reader, so the
+        // counts are final without any grace sleep.
+        canary.stop();
         assert_eq!(canary.http_request_count(), 1);
         assert_eq!(canary.connection_count(), 2);
-        let samples = canary.request_samples();
-        assert_eq!(samples.len(), 1);
-        assert!(
-            samples[0].starts_with("GET /canary HTTP/1.1"),
-            "{samples:?}"
+    }
+
+    #[test]
+    fn expected_corpus_frame_src_matches_exact_scripted_origins() {
+        let data_only = CorpusHostMount {
+            fixture_id: "data-one".to_string(),
+            document_id: "doc-data-one".to_string(),
+            kind: "data-only".to_string(),
+            url: None,
+            srcdoc: Some("<p>ok</p>".to_string()),
+        };
+        let mounts = vec![
+            CorpusHostMount {
+                fixture_id: "scripted-b".to_string(),
+                document_id: "doc-scripted-b".to_string(),
+                kind: "scripted".to_string(),
+                url: Some("http://127.0.0.1:41002/token-b".to_string()),
+                srcdoc: None,
+            },
+            CorpusHostMount {
+                fixture_id: "scripted-a".to_string(),
+                document_id: "doc-scripted-a".to_string(),
+                kind: "scripted".to_string(),
+                url: Some("http://127.0.0.1:41001/token-a".to_string()),
+                srcdoc: None,
+            },
+            CorpusHostMount {
+                fixture_id: "scripted-duplicate".to_string(),
+                document_id: "doc-scripted-duplicate".to_string(),
+                kind: "scripted".to_string(),
+                url: Some("http://127.0.0.1:41002/other-token".to_string()),
+                srcdoc: None,
+            },
+            data_only.clone(),
+        ];
+        assert_eq!(
+            expected_corpus_frame_src(&mounts),
+            Ok("http://127.0.0.1:41002 http://127.0.0.1:41001".to_string())
         );
+        assert_eq!(
+            expected_corpus_frame_src(&[data_only]),
+            Ok("'none'".to_string())
+        );
+        assert_eq!(expected_corpus_frame_src(&[]), Ok("'none'".to_string()));
     }
 
     #[test]
