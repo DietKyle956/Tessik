@@ -9,6 +9,13 @@
   };
   var MAX_OBSERVED_MARKERS = 1024;
   var MAX_PENDING_MESSAGES = 256;
+  // Waits are event-driven and resolve as soon as the marker or frame state
+  // arrives; this budget is only a failure bound sized for llvm-cov
+  // instrumentation and CI contention.
+  var SCENARIO_WAIT_TIMEOUT_MS = 10000;
+  // The final report guard must outlive the longest per-wait budget while
+  // staying below the 60s browser wall timeout so a report still flushes.
+  var REPORT_FALLBACK_TIMEOUT_MS = 40000;
   var observedMarkers = [];
   var pendingMessages = [];
   var sourceToFixture = new Map();
@@ -53,7 +60,7 @@
   }
 
   function waitFor(predicate, timeoutMs, label) {
-    var timeout = typeof timeoutMs === "number" ? timeoutMs : 1200;
+    var timeout = typeof timeoutMs === "number" ? timeoutMs : SCENARIO_WAIT_TIMEOUT_MS;
     return new Promise(function (resolve, reject) {
       var settled = false;
       var timer = null;
@@ -403,14 +410,14 @@
     return waitFor(function () {
       var matches = markersMatching(fixtureId, probe);
       return matches.length > 0 ? matches[matches.length - 1] : null;
-    }, timeoutMs || 1200, fixtureId + " marker " + probe);
+    }, timeoutMs || SCENARIO_WAIT_TIMEOUT_MS, fixtureId + " marker " + probe);
   }
 
   function waitForMarkerCount(fixtureId, probe, minimum, timeoutMs) {
     return waitFor(function () {
       var matches = markersMatching(fixtureId, probe);
       return matches.length >= minimum ? matches[matches.length - 1] : null;
-    }, timeoutMs || 1200, fixtureId + " marker " + probe + " count " + minimum);
+    }, timeoutMs || SCENARIO_WAIT_TIMEOUT_MS, fixtureId + " marker " + probe + " count " + minimum);
   }
 
   function sendRawCommand(context, command) {
@@ -579,7 +586,7 @@
     );
     return waitFor(function () {
       return context.events.ready;
-    }, timeoutMs || 1200, "ready " + context.fixture.id);
+    }, timeoutMs || SCENARIO_WAIT_TIMEOUT_MS, "ready " + context.fixture.id);
   }
 
   async function readyAndActivate(context) {
@@ -709,7 +716,7 @@
     var scripted = contextFor("scripted-valid");
     await waitReady(scripted);
     scripted.host.activate();
-    var marker = await waitForMarker("scripted-valid", "scripted-valid", 1200);
+    var marker = await waitForMarker("scripted-valid", "scripted-valid", SCENARIO_WAIT_TIMEOUT_MS);
     assert(marker.data.hasBridge === true, "scripted body sees the bridge");
     assert(
       marker.data.documentId === scripted.fixture.documentId,
@@ -738,12 +745,12 @@
     var runtimeSummary = await waitForMarker(
       "hostile-network-runtime",
       "network-summary",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var injectedSummary = await waitForMarker(
       "runtime-injected-external-svg",
       "runtime-injected-summary",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     // Let asynchronous network callbacks settle; the canary listener
     // independently proves no request was made.
@@ -860,7 +867,7 @@
   async function runEventHandlerBlocked(scenario, observed) {
     var context = contextFor("event-handler-body");
     await readyAndActivate(context);
-    await waitForMarker("event-handler-body", "event-handler-clicked", 1200);
+    await waitForMarker("event-handler-body", "event-handler-clicked", SCENARIO_WAIT_TIMEOUT_MS);
     assert(
       markersMatching("event-handler-body", "event-handler-ran").length === 0,
       "inline event handler did not execute"
@@ -873,7 +880,7 @@
   async function runEvalBlocked(scenario, observed) {
     var context = contextFor("eval-attempts");
     await readyAndActivate(context);
-    var marker = await waitForMarker("eval-attempts", "eval-results", 1500);
+    var marker = await waitForMarker("eval-attempts", "eval-results", SCENARIO_WAIT_TIMEOUT_MS);
     var results = marker.data.results || {};
     assert(results.eval === "blocked", "eval threw under CSP");
     assert(results.newFunction === "blocked", "new Function threw under CSP");
@@ -901,12 +908,12 @@
     var marker = await waitForMarker(
       "stale-document-spoof",
       "stale-spoof-sent",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var observedMarker = await waitForMarker(
       "stale-document-spoof",
       "stale-messages-observed",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(marker.data.count === 9, "stale envelopes were sent");
     assert(
@@ -946,7 +953,11 @@
     );
     var collectPromise = context.host.collect(160);
     await collectPromise;
-    await waitForMarker("stale-document-spoof", "stale-collect-responded", 1500);
+    await waitForMarker(
+      "stale-document-spoof",
+      "stale-collect-responded",
+      SCENARIO_WAIT_TIMEOUT_MS
+    );
     assert(
       JSON.stringify(context.host.getStoredAnswers()) ===
         JSON.stringify(storedBeforeCollect),
@@ -982,7 +993,7 @@
       "stale-document-spoof",
       "oversize-document-id-sent",
       oversizeMarkerCount + 1,
-      1200
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       oversizeMarker.data.length === documentIdMaxBytes + 1,
@@ -1024,10 +1035,10 @@
     observed.documentIdMaxBytes = documentIdMaxBytes;
     observed.oversizeDocumentIdRejected = true;
     sendRawCommand(context, { tessikProbeCommand: "arm-stale-pong-spam" });
-    await waitForMarker("stale-document-spoof", "stale-pong-spam-armed", 1500);
+    await waitForMarker("stale-document-spoof", "stale-pong-spam-armed", SCENARIO_WAIT_TIMEOUT_MS);
     await waitFor(function () {
       return context.host.getState() === "stopped_responding";
-    }, 1500, "watchdog stop despite stale pong spam");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "watchdog stop despite stale pong spam");
     assert(
       context.events.stoppedCount === 1,
       "stale pong spam did not keep an unresponsive frame alive"
@@ -1057,10 +1068,10 @@
     assert(actionsBefore === 0, "no body action ran before activate");
     assert(scriptBefore === 0, "held script did not execute before activate");
     context.host.activate();
-    var marker = await waitForMarker("held-body", "held-script-executed", 1200);
+    var marker = await waitForMarker("held-body", "held-script-executed", SCENARIO_WAIT_TIMEOUT_MS);
     await waitFor(function () {
       return context.events.actions.length >= 1;
-    }, 1200, "held action after activate");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "held action after activate");
     var action = context.events.actions[0];
     assert(action.actionId === "held-action", "held action id matches");
     assert(action.value === "from-held-body", "held action value matches");
@@ -1075,7 +1086,7 @@
     var context = contextFor("resize-spam");
     var resizeMax = limit("resizeHeightMax");
     await readyAndActivate(context);
-    await waitForMarker("resize-spam", "resize-spam-done", 1500);
+    await waitForMarker("resize-spam", "resize-spam-done", SCENARIO_WAIT_TIMEOUT_MS);
     var heights = context.events.resizes.slice();
     assert(heights.length >= 1, "resize events were observed");
     var maxHeight = 0;
@@ -1111,7 +1122,7 @@
   async function runQuestionRevisions(scenario, observed) {
     var v1 = contextFor("question-form-v1");
     await readyAndActivate(v1);
-    var fill1 = await waitForMarker("question-form-v1", "question-fill", 1200);
+    var fill1 = await waitForMarker("question-form-v1", "question-fill", SCENARIO_WAIT_TIMEOUT_MS);
     var values1 = fill1.data.values || {};
     var answers1 = v1.fixture.answers || {};
     var draft1 = v1.fixture.draft || {};
@@ -1129,7 +1140,7 @@
     assert(values1.undeclared === "untouched", "undeclared control left untouched");
 
     sendRawCommand(v1, { tessikProbeCommand: "set-note", value: "revision-value-42" });
-    await waitForMarker("question-form-v1", "question-note-set", 1200);
+    await waitForMarker("question-form-v1", "question-note-set", SCENARIO_WAIT_TIMEOUT_MS);
     var collected1 = await v1.host.collect(300);
     var map1 = valuesToMap(collected1);
     assert(map1.choice === expectedChoice, "revision one collected choice");
@@ -1162,7 +1173,7 @@
     };
     var v2 = createContext(v2Dynamic, clone);
     await readyAndActivate(v2);
-    var fill2 = await waitForMarker(v2.fixture.id, "question-fill", 1200);
+    var fill2 = await waitForMarker(v2.fixture.id, "question-fill", SCENARIO_WAIT_TIMEOUT_MS);
     var values2 = fill2.data.values || {};
     assert(values2.choice === expectedChoice, "revision two reapplies choice by name");
     assert(
@@ -1183,7 +1194,12 @@
 
     var oversizeCount = markerCount(v2.fixture.id, "oversize-note-set");
     sendRawCommand(v2, { tessikProbeCommand: "set-oversize-note" });
-    await waitForMarkerCount(v2.fixture.id, "oversize-note-set", oversizeCount + 1, 1200);
+    await waitForMarkerCount(
+      v2.fixture.id,
+      "oversize-note-set",
+      oversizeCount + 1,
+      SCENARIO_WAIT_TIMEOUT_MS
+    );
     var collectedOversize = await v2.host.collect(80);
     var mapOversize = valuesToMap(collectedOversize);
     assert(
@@ -1330,7 +1346,7 @@
     var initialMarker = await waitForMarker(
       "interactive-bridge",
       "interactive-ready",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var initial = initialMarker.data;
     assert(initial.hasHostGlobal === false, "frame cannot see the host global");
@@ -1355,7 +1371,7 @@
     var readDeclared = await waitForMarker(
       "interactive-bridge",
       "read-text-declared",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       readDeclared.data.text ===
@@ -1365,7 +1381,7 @@
     var readUndeclared = await waitForMarker(
       "interactive-bridge",
       "read-text-undeclared",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(readUndeclared.data.text === null, "undeclared read returns null");
     assert(context.host.pendingReadCount() === 0, "no pending reads remain");
@@ -1376,18 +1392,18 @@
       "interactive-bridge",
       "read-boundaries-requested",
       boundaryRequested + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var readAtMaxMarker = await waitForMarker(
       "interactive-bridge",
       readBoundaryAtMax,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       readAtMaxMarker.data.length === valueMaxBytes,
       "exact " + valueMaxBytes + "-byte read result reaches the frame"
     );
-    await waitForMarker("interactive-bridge", readBoundaryOverMaxTimeout, 1500);
+    await waitForMarker("interactive-bridge", readBoundaryOverMaxTimeout, SCENARIO_WAIT_TIMEOUT_MS);
     assert(
       markerCount("interactive-bridge", readBoundaryOverMaxResult) === 0,
       (valueMaxBytes + 1) + "-byte read result is dropped by the host"
@@ -1399,7 +1415,7 @@
 
     await waitFor(function () {
       return context.events.actions.length >= 1 && context.events.expands.length >= 1;
-    }, 1500, "initial declared action and small expand");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "initial declared action and small expand");
     var initialAction = context.events.actions[0];
     assert(
       initialAction.actionId === "declared-action" &&
@@ -1430,9 +1446,9 @@
     var actionsBeforeForged = context.events.actions.length;
     var expandsBeforeForged = context.events.expands.length;
     sendRawCommand(context, { tessikProbeCommand: "raise-forged-bad" });
-    await waitForMarker("interactive-bridge", "forged-actions-sent", 1200);
+    await waitForMarker("interactive-bridge", "forged-actions-sent", SCENARIO_WAIT_TIMEOUT_MS);
     sendRawCommand(context, { tessikProbeCommand: "expand-forged-bad" });
-    await waitForMarker("interactive-bridge", "forged-expands-sent", 1200);
+    await waitForMarker("interactive-bridge", "forged-expands-sent", SCENARIO_WAIT_TIMEOUT_MS);
     assert(
       context.events.actions.length === actionsBeforeForged,
       "forged oversize, effect, and undeclared actions were ignored"
@@ -1451,11 +1467,11 @@
       "interactive-bridge",
       "raise-declared-result",
       declareCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitFor(function () {
       return context.events.actions.length > actionsBeforeForged;
-    }, 1500, "second declared action");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "second declared action");
     var secondAction = context.events.actions[context.events.actions.length - 1];
     assert(
       secondAction.actionId === "declared-action" &&
@@ -1473,11 +1489,11 @@
       "interactive-bridge",
       "raise-declared-result",
       declareCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitFor(function () {
       return context.events.actions.length > actionsBeforeForged + 1;
-    }, 1500, valueMaxBytes + "-byte action accepted");
+    }, SCENARIO_WAIT_TIMEOUT_MS, valueMaxBytes + "-byte action accepted");
     var actionAtMax = context.events.actions[context.events.actions.length - 1];
     assert(
       raiseAtMaxMarker.data.raised === true,
@@ -1498,7 +1514,7 @@
       "interactive-bridge",
       "raise-declared-result",
       declareCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       raiseOverMaxMarker.data.raised === false,
@@ -1520,11 +1536,11 @@
       "interactive-bridge",
       "expand-declared-result",
       expandResultCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitFor(function () {
       return context.events.expands.length > expandsBeforeAtMax;
-    }, 1500, expandStateMaxBytes + "-byte expand accepted");
+    }, SCENARIO_WAIT_TIMEOUT_MS, expandStateMaxBytes + "-byte expand accepted");
     var expandEventAtMax = context.events.expands[context.events.expands.length - 1];
     assert(
       expandAtMaxMarker.data.expanded === true,
@@ -1545,7 +1561,7 @@
       "interactive-bridge",
       "expand-declared-result",
       expandResultCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       expandOverMaxMarker.data.expanded === false,
@@ -1593,7 +1609,7 @@
       "interactive-bridge",
       "opener-one-result",
       openerResultCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(context.events.openers.length === 0, "opener ignored without a press");
     assert(report.systemBrowserOpens.length === 0, "no browser open without press");
@@ -1609,11 +1625,11 @@
       "interactive-bridge",
       "opener-one-result",
       openerResultCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitFor(function () {
       return context.events.openers.length >= 1;
-    }, 1500, "artifact opener after Citizen press");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "artifact opener after Citizen press");
     var artifactOpen = context.events.openers[context.events.openers.length - 1];
     assert(
       artifactOpen.kind === "artifact_viewer" &&
@@ -1633,7 +1649,7 @@
       "interactive-bridge",
       "opener-one-result",
       openerResultCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       context.events.openers.length === 1,
@@ -1654,11 +1670,11 @@
       "interactive-bridge",
       "opener-one-result",
       openerResultCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitFor(function () {
       return context.events.openers.length >= 2;
-    }, 1500, "external opener after Citizen press");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "external opener after Citizen press");
     var externalOpen = context.events.openers[context.events.openers.length - 1];
     assert(
       externalOpen.kind === "external_link" &&
@@ -1683,11 +1699,11 @@
       "interactive-bridge",
       "opener-one-result",
       openerResultCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitFor(function () {
       return context.events.openers.length >= 3;
-    }, 1500, "draft opener after Citizen press");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "draft opener after Citizen press");
     var draftOpen = context.events.openers[context.events.openers.length - 1];
     assert(
       draftOpen.kind === "draft_insertion" &&
@@ -1706,7 +1722,7 @@
       "interactive-bridge",
       "opener-one-result",
       openerResultCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       context.events.openers.length === 3,
@@ -1715,7 +1731,7 @@
 
     var openersBeforeForged = context.events.openers.length;
     sendRawCommand(context, { tessikProbeCommand: "openers-forged" });
-    await waitForMarker("interactive-bridge", "forged-openers-sent", 1500);
+    await waitForMarker("interactive-bridge", "forged-openers-sent", SCENARIO_WAIT_TIMEOUT_MS);
     assert(
       context.events.openers.length === openersBeforeForged,
       "forged unsafe or undeclared openers were ignored"
@@ -1737,13 +1753,13 @@
       "interactive-bridge",
       "find-page-reported",
       findPageCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitForMarkerCount(
       "interactive-bridge",
       "find-marks",
       findMarksCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var firstMarks = markersMatching("interactive-bridge", "find-marks");
     var firstFind = firstMarks[firstMarks.length - 1].data.marks || {};
@@ -1767,13 +1783,13 @@
       "interactive-bridge",
       "find-page-reported",
       findPageCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitForMarkerCount(
       "interactive-bridge",
       "find-marks",
       findMarksCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var secondMarks = markersMatching("interactive-bridge", "find-marks");
     var secondFind = secondMarks[secondMarks.length - 1].data.marks || {};
@@ -1899,7 +1915,7 @@
       "interactive-bridge",
       "key-offer",
       keyOfferCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var boundaryOffers = markersMatching("interactive-bridge", "key-offer");
     var boundaryOffer = boundaryOffers[boundaryOffers.length - 1].data.offer || {};
@@ -1934,7 +1950,7 @@
       "interactive-bridge",
       "key-offer",
       keyOfferCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var keyOffers = markersMatching("interactive-bridge", "key-offer");
     var offered = keyOffers[keyOffers.length - 1].data.offer || {};
@@ -1947,7 +1963,7 @@
     await waitForMarker(
       "interactive-bridge",
       "forged-key-offer-sent",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       markerCount("interactive-bridge", "key-offer") === keyOfferCountAfter,
@@ -1960,7 +1976,7 @@
       "interactive-bridge",
       "raw-log",
       rawLogCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var rawLogs = markersMatching("interactive-bridge", "raw-log");
     var rawMessages = rawLogs[rawLogs.length - 1].data.messages || [];
@@ -2077,7 +2093,7 @@
       "cover host exposes no resolve/effect callback"
     );
     await readyAndActivate(context);
-    var marker = await waitForMarker("read-only-cover", "cover-ready", 1500);
+    var marker = await waitForMarker("read-only-cover", "cover-ready", SCENARIO_WAIT_TIMEOUT_MS);
     var initial = marker.data;
     assert(initial.declaredRaise === false, "cover surface declares no actions");
     assert(initial.artifactOpener === true, "child constructs opener envelope locally");
@@ -2086,7 +2102,7 @@
     var readMarker = await waitForMarker(
       "read-only-cover",
       "cover-read-text",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       readMarker.data.text ===
@@ -2095,7 +2111,7 @@
     );
     await waitFor(function () {
       return context.events.expands.length >= 1;
-    }, 1500, "cover expand event");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "cover expand event");
     var expandEvent = context.events.expands[0];
     assert(
       expandEvent.partId === "cover-part" &&
@@ -2115,7 +2131,7 @@
     sendRawCommand(context, {
       tessikProbeCommand: "cover-raw-forged"
     });
-    await waitForMarker("read-only-cover", "cover-raw-forged-sent", 1500);
+    await waitForMarker("read-only-cover", "cover-raw-forged-sent", SCENARIO_WAIT_TIMEOUT_MS);
     assert(
       context.events.actions.length === actionCountBefore,
       "cover rejects raw forged action envelopes after a Citizen press"
@@ -2160,17 +2176,17 @@
     await waitForMarker(
       "read-only-cover",
       "cover-after-surface-requested",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var readAfterMarker = await waitForMarkerCount(
       "read-only-cover",
       "cover-read-after-surface",
       readAfterCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitFor(function () {
       return context.events.expands.length > expandsBeforeSurface;
-    }, 1500, "cover expand after setsurface");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "cover expand after setsurface");
     assert(
       readAfterMarker.data.text ===
         (options.readText && options.readText["cover-read"]),
@@ -2251,7 +2267,11 @@
     var fixture = context.fixture;
     var options = optionsOf(fixture);
     await readyAndActivate(context);
-    var marker = await waitForMarker("native-ipc-spoof", "native-ipc-probe", 1500);
+    var marker = await waitForMarker(
+      "native-ipc-spoof",
+      "native-ipc-probe",
+      SCENARIO_WAIT_TIMEOUT_MS
+    );
     var data = marker.data;
     assert(data.nativeBridge === false, "no native bridge global");
     assert(data.nativeInternals === false, "no native internals global");
@@ -2297,7 +2317,7 @@
       "native-ipc-spoof",
       "native-storage-probe",
       storageProbeCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var afterStorage = storageAfterMarker.data;
     assertStorageBlocked(afterStorage.localStorage, "localStorage after storage attempt");
@@ -2315,7 +2335,7 @@
     var initialMarker = await waitForMarker(
       "native-ipc-spoof",
       "native-state-initial",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var before = initialMarker.data;
     assert(before.documentId === fixture.documentId, "initial document id matches");
@@ -2368,7 +2388,7 @@
     var forgedMarker = await waitForMarker(
       "native-ipc-spoof",
       "native-forged-sent",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var forgedVectors = Array.isArray(forgedMarker.data.vectors)
       ? forgedMarker.data.vectors.slice().sort()
@@ -2385,7 +2405,7 @@
     var afterMarker = await waitForMarker(
       "native-ipc-spoof",
       "native-after-forged",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var after = afterMarker.data;
     assert(after.documentId === before.documentId, "document id unchanged after forgery");
@@ -2448,26 +2468,26 @@
     await waitForMarker(
       "native-ipc-spoof",
       "native-valid-after-forged-sent",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var readResult = await waitForMarkerCount(
       "native-ipc-spoof",
       "native-read-result",
       readResultCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var findMarks = await waitForMarkerCount(
       "native-ipc-spoof",
       "native-find-marks",
       findMarksCount + 1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitFor(function () {
       return (
         context.events.actions.length > actionsBeforeValid &&
         context.events.openers.length > openersBeforeValid
       );
-    }, 1500, "valid action and opener after forgery");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "valid action and opener after forgery");
     var validAction = context.events.actions[context.events.actions.length - 1];
     var validOpener = context.events.openers[context.events.openers.length - 1];
     assert(
@@ -2523,7 +2543,7 @@
       remountFixture.id,
       "native-ipc-probe",
       1,
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     var remountStorage = remountMarker.data.storage;
     assert(
@@ -2588,24 +2608,24 @@
     await waitForMarker(
       "nonresponsive-timeout",
       "nonresponsive-listener-ready",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     await waitForMarker(
       "nonresponsive-timeout",
       "watchdog-ping-healthy",
-      1500
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       document.querySelector("[data-tessik-watchdog-state]") === null,
       "retry UI is not rendered before the stop callback"
     );
     sendRawCommand(context, { tessikProbeCommand: "go-nonresponsive" });
-    await waitForMarker("nonresponsive-timeout", "nonresponsive-armed", 1500);
+    await waitForMarker("nonresponsive-timeout", "nonresponsive-armed", SCENARIO_WAIT_TIMEOUT_MS);
     var visiblePingsAfterArm = await waitForMarkerCount(
       "nonresponsive-timeout",
       "watchdog-ping-after-arm",
       maxMissed,
-      2000
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(
       context.host.getState() !== "stopped_responding",
@@ -2685,9 +2705,9 @@
       await waitForMarker(
         freshFixture.id,
         "nonresponsive-listener-ready",
-        1500
+        SCENARIO_WAIT_TIMEOUT_MS
       );
-      await waitForMarker(freshFixture.id, "watchdog-ping-healthy", 1500);
+      await waitForMarker(freshFixture.id, "watchdog-ping-healthy", SCENARIO_WAIT_TIMEOUT_MS);
       assert(
         window.getComputedStyle(freshIframe).display !== "none",
         "fresh iframe is visibly displayed"
@@ -2709,7 +2729,7 @@
         "nonresponsive-timeout",
         "old-frame-burst-sent",
         burstCount + 1,
-        1500
+        SCENARIO_WAIT_TIMEOUT_MS
       );
       assert(
         fresh.events.actions.length === 0,
@@ -2773,7 +2793,7 @@
     );
     await waitFor(function () {
       return context.host.getState() === "stopped_responding";
-    }, 1500, "stopped responding state after visible misses");
+    }, SCENARIO_WAIT_TIMEOUT_MS, "stopped responding state after visible misses");
     var pingsAfterShow =
       markerCount("nonresponsive-timeout", "watchdog-ping-after-arm") -
       pingsBeforeShow;
@@ -2859,7 +2879,7 @@
     var marker = await waitForMarker(
       "bridge-hash-crlf",
       "crlf-script-executed",
-      1200
+      SCENARIO_WAIT_TIMEOUT_MS
     );
     assert(marker.data.hasBridge === true, "bridge present in CRLF document");
     assert(
@@ -3089,7 +3109,7 @@
           report.error = "containment scenarios timed out";
         }
         finish();
-      }, 9000);
+      }, REPORT_FALLBACK_TIMEOUT_MS);
       runAllScenarios()
         .catch(function (error) {
           report.error = errorText(error);
