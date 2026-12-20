@@ -9,6 +9,7 @@
 //! lock handling, configuration, bootstrap token, and the loopback server.
 
 pub mod artifacts;
+pub mod card_frame;
 pub mod config;
 pub mod effects;
 pub mod error;
