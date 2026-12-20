@@ -1,0 +1,1 @@
+{"commitSha":"0123456789abcdef0123456789abcdef01234567","droneId":null,"id":"0190d8f0-0000-7000-8000-000000000301","logArtifactId":"0190d8f0-0000-7000-8000-000000000203","name":"cargo test -p tessik-core","observedAt":"2026-12-20T10:15:30.000Z","repoId":"0190d8f0-0000-7000-8000-000000000310","source":"local","status":"passed","summary":"All core tests passed","taskId":null}

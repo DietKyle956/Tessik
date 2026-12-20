@@ -12,10 +12,12 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tessik_contract::{
     ActorKind, BRIDGE_CONTROL_NAME_MAX_BYTES, CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX,
-    CARD_BRIDGE_VALUE_MAX_BYTES, CARD_EFFECT_ERROR_MAX_BYTES, CARD_QUESTIONS_MAX,
-    CARD_TITLE_MAX_CHARS, CardAction, CardActionAuthoring, CardAnswer, CardAuthor, CardAuthoring,
-    CardCreatedPayload, CardEffect, CardResolutionResult, CardStatus, EntityId, EventActor,
-    EventRefs, Sequence as U53,
+    CARD_BRIDGE_VALUE_MAX_BYTES, CARD_CHECKS_MAX, CARD_EFFECT_ERROR_MAX_BYTES,
+    CARD_EVIDENCE_TEXT_MAX_BYTES, CARD_PICTURES_MAX, CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS,
+    CardAction, CardActionAuthoring, CardAnswer, CardAuthor, CardAuthoring, CardCheck,
+    CardCreatedPayload, CardEffect, CardEvidence, CardEvidenceAuthoring, CardPicture,
+    CardPictureAuthoring, CardPictures, CardResolutionResult, CardStatus, CheckFact, EntityId,
+    EventActor, EventRefs, Sequence as U53,
 };
 use uuid::Uuid;
 
@@ -27,12 +29,28 @@ const AUTHORING_TOP_LEVEL_FIELDS: &[&str] = &[
     "title",
     "body",
     "actions",
+    "evidence",
 ];
 
 const AUTHORING_ACTION_FIELDS: &[&str] =
     &["id", "label", "default", "danger", "declines", "effect"];
 
 const AUTHORING_EFFECT_FIELDS: &[&str] = &["type"];
+
+const AUTHORING_EVIDENCE_FIELDS: &[&str] = &[
+    "whatChanged",
+    "verified",
+    "risk",
+    "notDone",
+    "pictures",
+    "checks",
+];
+
+const AUTHORING_PICTURES_FIELDS: &[&str] = &["before", "after"];
+
+const AUTHORING_PICTURE_FIELDS: &[&str] = &["artifactId", "caption", "alt", "isNew"];
+
+const AUTHORING_CHECK_FIELDS: &[&str] = &["name", "status", "summary", "logArtifactId"];
 
 /// Host-stamped author scope for a Card authoring operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +112,7 @@ pub struct NewCard {
     pub status: CardStatus,
     pub current_revision_id: EntityId,
     pub actions: Vec<CardAction>,
+    pub evidence: Option<CardEvidence>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -197,6 +216,42 @@ pub enum CardValidationError {
     CardNotOpen,
     /// The actor is not the author of the Card.
     NotCardAuthor,
+    /// A required evidence text field was empty or whitespace-only.
+    EmptyEvidenceText,
+    /// An evidence text field exceeded the byte limit.
+    EvidenceTextTooLong,
+    /// A picture caption was empty or whitespace-only.
+    EmptyPictureCaption,
+    /// A picture caption exceeded the byte limit.
+    PictureCaptionTooLong,
+    /// A picture alt text was empty or whitespace-only.
+    EmptyPictureAlt,
+    /// A picture alt text exceeded the byte limit.
+    PictureAltTooLong,
+    /// The Card carried more evidence pictures than allowed.
+    TooManyPictures,
+    /// A before picture declared `isNew`.
+    IsNewOnBeforePicture,
+    /// The Card carried more evidence check rows than allowed.
+    TooManyChecks,
+    /// A check row name was empty or whitespace-only.
+    EmptyCheckName,
+    /// A check row name exceeded the byte limit.
+    CheckNameTooLong,
+    /// A check row summary exceeded the byte limit.
+    CheckSummaryTooLong,
+    /// A picture artifact id was not a structurally valid entity id.
+    InvalidArtifactId,
+    /// A check log artifact id was not a structurally valid entity id.
+    InvalidLogArtifactId,
+    /// A non-host author supplied evidence check rows.
+    ChecksNotAllowedForAuthor,
+    /// A check status string was not one of the defined statuses.
+    UnknownCheckStatus,
+    /// A check fact id or reference was not a structurally valid entity id.
+    InvalidCheckFactId,
+    /// A check fact commit SHA was empty.
+    EmptyCommitSha,
 }
 
 impl CardValidationError {
@@ -241,6 +296,36 @@ impl CardValidationError {
             CardValidationError::InvalidIds => "card ids must be valid UUIDs",
             CardValidationError::CardNotOpen => "card is not open",
             CardValidationError::NotCardAuthor => "actor is not the card author",
+            CardValidationError::EmptyEvidenceText => "card evidence text must not be empty",
+            CardValidationError::EvidenceTextTooLong => "card evidence text is too long",
+            CardValidationError::EmptyPictureCaption => {
+                "card evidence picture caption must not be empty"
+            }
+            CardValidationError::PictureCaptionTooLong => {
+                "card evidence picture caption is too long"
+            }
+            CardValidationError::EmptyPictureAlt => {
+                "card evidence picture alt text must not be empty"
+            }
+            CardValidationError::PictureAltTooLong => "card evidence picture alt text is too long",
+            CardValidationError::TooManyPictures => "card has too many evidence pictures",
+            CardValidationError::IsNewOnBeforePicture => {
+                "card evidence isNew is allowed only on after pictures"
+            }
+            CardValidationError::TooManyChecks => "card has too many evidence checks",
+            CardValidationError::EmptyCheckName => "card evidence check name must not be empty",
+            CardValidationError::CheckNameTooLong => "card evidence check name is too long",
+            CardValidationError::CheckSummaryTooLong => "card evidence check summary is too long",
+            CardValidationError::InvalidArtifactId => "card evidence artifact id is invalid",
+            CardValidationError::InvalidLogArtifactId => {
+                "card evidence check log artifact id is invalid"
+            }
+            CardValidationError::ChecksNotAllowedForAuthor => {
+                "only host-authored cards may declare evidence checks"
+            }
+            CardValidationError::UnknownCheckStatus => "card check status is not supported",
+            CardValidationError::InvalidCheckFactId => "check fact id must be a valid UUID",
+            CardValidationError::EmptyCommitSha => "check fact commit SHA must not be empty",
         }
     }
 }
@@ -278,7 +363,84 @@ pub fn parse_card_authoring_json(json: &str) -> Result<CardAuthoring, CardValida
         }
     }
 
+    if let Some(evidence) = object.get("evidence")
+        && !evidence.is_null()
+    {
+        validate_evidence_authoring_value(evidence)?;
+    }
+
     deserialize_strict(value)
+}
+
+fn validate_evidence_authoring_value(evidence: &Value) -> Result<(), CardValidationError> {
+    let object = evidence
+        .as_object()
+        .ok_or(CardValidationError::MalformedAuthoring)?;
+    reject_unknown_fields(object, AUTHORING_EVIDENCE_FIELDS)?;
+    for required in ["whatChanged", "verified", "risk", "notDone"] {
+        if !object.contains_key(required) {
+            return Err(CardValidationError::MissingAuthoringField);
+        }
+    }
+
+    if let Some(pictures) = object.get("pictures") {
+        validate_pictures_authoring_value(pictures)?;
+    }
+
+    if let Some(checks) = object.get("checks") {
+        let checks = checks
+            .as_array()
+            .ok_or(CardValidationError::MalformedAuthoring)?;
+        for check in checks {
+            let check_object = check
+                .as_object()
+                .ok_or(CardValidationError::MalformedAuthoring)?;
+            reject_unknown_fields(check_object, AUTHORING_CHECK_FIELDS)?;
+            if !check_object.contains_key("name") || !check_object.contains_key("status") {
+                return Err(CardValidationError::MissingAuthoringField);
+            }
+            let status = check_object
+                .get("status")
+                .ok_or(CardValidationError::MissingAuthoringField)?
+                .as_str()
+                .ok_or(CardValidationError::MalformedAuthoring)?;
+            if !matches!(
+                status,
+                "passed" | "failed" | "skipped" | "running" | "unknown"
+            ) {
+                return Err(CardValidationError::UnknownCheckStatus);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_pictures_authoring_value(pictures: &Value) -> Result<(), CardValidationError> {
+    let object = pictures
+        .as_object()
+        .ok_or(CardValidationError::MalformedAuthoring)?;
+    reject_unknown_fields(object, AUTHORING_PICTURES_FIELDS)?;
+    for list_key in ["before", "after"] {
+        if let Some(list) = object.get(list_key) {
+            let pictures = list
+                .as_array()
+                .ok_or(CardValidationError::MalformedAuthoring)?;
+            for picture in pictures {
+                let picture_object = picture
+                    .as_object()
+                    .ok_or(CardValidationError::MalformedAuthoring)?;
+                reject_unknown_fields(picture_object, AUTHORING_PICTURE_FIELDS)?;
+                if !picture_object.contains_key("artifactId")
+                    || !picture_object.contains_key("caption")
+                    || !picture_object.contains_key("alt")
+                {
+                    return Err(CardValidationError::MissingAuthoringField);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_action_authoring_value(action: &Value) -> Result<(), CardValidationError> {
@@ -358,6 +520,14 @@ pub fn emit_card(
     crate::card_body::validate_card_body(&authoring.body)?;
     let stamped_author = author.author();
     let actions = validate_card_actions(stamped_author, &authoring.actions)?;
+    let evidence = match &authoring.evidence {
+        Some(evidence_authoring) => {
+            let evidence = card_evidence_from_authoring(evidence_authoring);
+            validate_card_evidence(&evidence, stamped_author)?;
+            Some(evidence)
+        }
+        None => None,
+    };
 
     let sha256 = sha256_hex(&authoring.body);
     let revision_number = U53::from(1u32);
@@ -379,6 +549,7 @@ pub fn emit_card(
         status: CardStatus::Open,
         current_revision_id: ids.revision_id.clone(),
         actions,
+        evidence,
         created_at_ms,
         updated_at_ms: created_at_ms,
     };
@@ -395,6 +566,194 @@ pub fn emit_card(
         revision,
         created_payload,
     })
+}
+
+fn card_evidence_from_authoring(authoring: &CardEvidenceAuthoring) -> CardEvidence {
+    CardEvidence {
+        what_changed: authoring.what_changed.clone(),
+        verified: authoring.verified.clone(),
+        risk: authoring.risk.clone(),
+        not_done: authoring.not_done.clone(),
+        pictures: CardPictures {
+            before: authoring
+                .pictures
+                .before
+                .iter()
+                .map(card_picture_from_authoring)
+                .collect(),
+            after: authoring
+                .pictures
+                .after
+                .iter()
+                .map(card_picture_from_authoring)
+                .collect(),
+        },
+        checks: authoring
+            .checks
+            .iter()
+            .map(|check| CardCheck {
+                name: check.name.clone(),
+                status: check.status,
+                summary: check.summary.clone(),
+                log_artifact_id: check.log_artifact_id.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn card_picture_from_authoring(picture: &CardPictureAuthoring) -> CardPicture {
+    CardPicture {
+        artifact_id: picture.artifact_id.clone(),
+        caption: picture.caption.clone(),
+        alt: picture.alt.clone(),
+        is_new: picture.is_new,
+    }
+}
+
+/// Validate Card evidence bounds and the checks author gate.
+///
+/// Evidence text is preserved verbatim; emptiness checks trim only for
+/// whitespace detection and size checks count UTF-8 bytes.
+pub fn validate_card_evidence(
+    evidence: &CardEvidence,
+    author: CardAuthor,
+) -> Result<(), CardValidationError> {
+    if author != CardAuthor::Host && !evidence.checks.is_empty() {
+        return Err(CardValidationError::ChecksNotAllowedForAuthor);
+    }
+    for text in [
+        &evidence.what_changed,
+        &evidence.verified,
+        &evidence.risk,
+        &evidence.not_done,
+    ] {
+        if text.trim().is_empty() {
+            return Err(CardValidationError::EmptyEvidenceText);
+        }
+        if text.len() > CARD_EVIDENCE_TEXT_MAX_BYTES {
+            return Err(CardValidationError::EvidenceTextTooLong);
+        }
+    }
+    validate_card_pictures(&evidence.pictures)?;
+    validate_card_checks(&evidence.checks)?;
+    Ok(())
+}
+
+fn validate_card_pictures(pictures: &CardPictures) -> Result<(), CardValidationError> {
+    if pictures.before.len().saturating_add(pictures.after.len()) > CARD_PICTURES_MAX {
+        return Err(CardValidationError::TooManyPictures);
+    }
+    for picture in &pictures.before {
+        validate_card_picture(picture, true)?;
+    }
+    for picture in &pictures.after {
+        validate_card_picture(picture, false)?;
+    }
+    Ok(())
+}
+
+fn validate_card_picture(
+    picture: &CardPicture,
+    is_before: bool,
+) -> Result<(), CardValidationError> {
+    if !is_valid_entity_id(&picture.artifact_id) {
+        return Err(CardValidationError::InvalidArtifactId);
+    }
+    if picture.caption.trim().is_empty() {
+        return Err(CardValidationError::EmptyPictureCaption);
+    }
+    if picture.caption.len() > CARD_EVIDENCE_TEXT_MAX_BYTES {
+        return Err(CardValidationError::PictureCaptionTooLong);
+    }
+    if picture.alt.trim().is_empty() {
+        return Err(CardValidationError::EmptyPictureAlt);
+    }
+    if picture.alt.len() > CARD_EVIDENCE_TEXT_MAX_BYTES {
+        return Err(CardValidationError::PictureAltTooLong);
+    }
+    if is_before && picture.is_new.is_some() {
+        return Err(CardValidationError::IsNewOnBeforePicture);
+    }
+    Ok(())
+}
+
+fn validate_card_checks(checks: &[CardCheck]) -> Result<(), CardValidationError> {
+    if checks.len() > CARD_CHECKS_MAX {
+        return Err(CardValidationError::TooManyChecks);
+    }
+    for check in checks {
+        validate_check_fields(
+            &check.name,
+            check.summary.as_deref(),
+            check.log_artifact_id.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_check_fields(
+    name: &str,
+    summary: Option<&str>,
+    log_artifact_id: Option<&str>,
+) -> Result<(), CardValidationError> {
+    if name.trim().is_empty() {
+        return Err(CardValidationError::EmptyCheckName);
+    }
+    if name.len() > CARD_EVIDENCE_TEXT_MAX_BYTES {
+        return Err(CardValidationError::CheckNameTooLong);
+    }
+    if let Some(summary) = summary
+        && summary.len() > CARD_EVIDENCE_TEXT_MAX_BYTES
+    {
+        return Err(CardValidationError::CheckSummaryTooLong);
+    }
+    if let Some(log_artifact_id) = log_artifact_id
+        && !is_valid_entity_id(log_artifact_id)
+    {
+        return Err(CardValidationError::InvalidLogArtifactId);
+    }
+    Ok(())
+}
+
+/// Validate one recorded CheckFact's ids, commit SHA, and bounded check fields.
+pub fn validate_check_fact(fact: &CheckFact) -> Result<(), CardValidationError> {
+    let valid_id = |id: &str| is_valid_entity_id(id);
+    if !valid_id(&fact.id)
+        || !valid_id(&fact.repo_id)
+        || fact.task_id.as_deref().is_some_and(|id| !valid_id(id))
+        || fact.drone_id.as_deref().is_some_and(|id| !valid_id(id))
+    {
+        return Err(CardValidationError::InvalidCheckFactId);
+    }
+    if fact.commit_sha.trim().is_empty() {
+        return Err(CardValidationError::EmptyCommitSha);
+    }
+    validate_check_fields(
+        &fact.name,
+        Some(fact.summary.as_str()),
+        fact.log_artifact_id.as_deref(),
+    )
+}
+
+/// Project recorded CheckFacts into bounded Card evidence check rows.
+///
+/// Input order is preserved deterministically. Empty fact summaries map to
+/// an absent Card check summary; log artifact ids carry through unchanged.
+pub fn project_check_facts(facts: &[CheckFact]) -> Result<Vec<CardCheck>, CardValidationError> {
+    if facts.len() > CARD_CHECKS_MAX {
+        return Err(CardValidationError::TooManyChecks);
+    }
+    let mut checks = Vec::with_capacity(facts.len());
+    for fact in facts {
+        validate_check_fact(fact)?;
+        checks.push(CardCheck {
+            name: fact.name.clone(),
+            status: fact.status,
+            summary: (!fact.summary.is_empty()).then(|| fact.summary.clone()),
+            log_artifact_id: fact.log_artifact_id.clone(),
+        });
+    }
+    Ok(checks)
 }
 
 fn validate_card_title(title: &str) -> Result<(), CardValidationError> {
@@ -547,20 +906,22 @@ pub struct CardRevisionView<'a> {
     pub title: &'a str,
     pub actions: &'a [CardAction],
     pub body: &'a str,
+    pub evidence: Option<&'a CardEvidence>,
 }
 
 /// Requested changes to an open Card's current content.
 ///
-/// Omitted fields retain the Card's current title, actions, and body. Body
-/// changes apply the same media and script policy as [`emit_card`], and an
-/// omitted body validates and stores the current revision body verbatim.
-/// Evidence belongs to TES-57 and will extend this struct as an optional
-/// field applied atomically with the new revision.
+/// Omitted fields retain the Card's current title, actions, body, and
+/// evidence. Body changes apply the same media and script policy as
+/// [`emit_card`], and an omitted body validates and stores the current
+/// revision body verbatim. `evidence: Some` replaces the current evidence and
+/// `None` retains it; evidence applies atomically with the new revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardRevisionChange {
     pub title: Option<String>,
     pub body: Option<String>,
     pub actions: Option<Vec<CardActionAuthoring>>,
+    pub evidence: Option<CardEvidence>,
 }
 
 /// Validated content plan for the next immutable Card revision.
@@ -570,6 +931,7 @@ pub struct CardRevisionPlan {
     pub actions: Vec<CardAction>,
     pub body: String,
     pub sha256: String,
+    pub evidence: Option<CardEvidence>,
 }
 
 /// Validate a revision to an open Card and return the new content plan.
@@ -606,12 +968,21 @@ pub fn revise_card(
         None => card.actions.to_vec(),
     };
 
+    let evidence = match &change.evidence {
+        Some(evidence) => {
+            validate_card_evidence(evidence, author.author())?;
+            Some(evidence.clone())
+        }
+        None => card.evidence.cloned(),
+    };
+
     let sha256 = sha256_hex(&body);
     Ok(CardRevisionPlan {
         title,
         actions,
         body,
         sha256,
+        evidence,
     })
 }
 

@@ -11,10 +11,13 @@ use std::io;
 use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Extension, Path, RawQuery, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::header::{
+    ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE, ETAG, HOST, ORIGIN, RANGE,
+};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -29,7 +32,7 @@ use tessik_contract::{
     WithdrawCard, protocol_major_matches,
 };
 use tessik_core::{
-    CardActionSource, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES,
+    Artifact, CardActionSource, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES,
     validate_command_id, validate_hub_name,
 };
 use tessik_store::{
@@ -39,7 +42,9 @@ use tessik_store::{
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
 
+use crate::artifacts::ArtifactStore;
 use crate::effects::{HostEffectContext, HostEffectError, HostEffectHandler};
+use crate::error::HubError;
 use crate::logging::{HubLogger, RequestId};
 use crate::publisher::EventPublisher;
 
@@ -63,6 +68,7 @@ pub(crate) struct AppState {
     pub(crate) dev_origin: Option<String>,
     pub(crate) expected_host: String,
     pub(crate) store: Store,
+    pub(crate) artifacts: ArtifactStore,
     pub(crate) publisher: EventPublisher,
     pub(crate) logger: Arc<HubLogger>,
     pub(crate) effect_handler: Arc<dyn HostEffectHandler>,
@@ -88,6 +94,7 @@ pub struct ServeParams {
     pub token: String,
     pub dev_origin: Option<String>,
     pub store: Store,
+    pub artifacts: ArtifactStore,
     pub logger: Arc<HubLogger>,
     pub effect_handler: Arc<dyn HostEffectHandler>,
 }
@@ -104,6 +111,7 @@ pub async fn serve(
         dev_origin: params.dev_origin,
         expected_host: format!("127.0.0.1:{}", params.port),
         store: params.store,
+        artifacts: params.artifacts,
         publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
         logger: params.logger,
         effect_handler: params.effect_handler,
@@ -120,6 +128,7 @@ pub async fn serve(
             "/api/cards/{cardId}/revisions/{revisionId}",
             get(card_revision),
         )
+        .route("/api/artifacts/{artifactId}", get(artifact))
         .route("/api/commands", post(commands))
         .route("/ws", get(crate::ws::ws_handler))
         .fallback(not_found)
@@ -302,6 +311,278 @@ async fn card_revision(
         Ok(revision) => Json(revision).into_response(),
         Err(()) => error_response(ErrorCode::Internal, "internal error", &request_id),
     }
+}
+
+/// Longest accepted artifact identifier path segment.
+const ARTIFACT_ID_MAX_LEN: usize = 128;
+
+enum ArtifactRangeOutcome {
+    Full,
+    Partial { start: u64, end_inclusive: u64 },
+    Unsatisfiable,
+}
+
+async fn artifact(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    path: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let Path(artifact_id) = match path {
+        Ok(path) => path,
+        Err(_) => return error_response(ErrorCode::NotFound, "not found", &request_id),
+    };
+    if !valid_artifact_id(&artifact_id) {
+        return error_response(ErrorCode::NotFound, "not found", &request_id);
+    }
+
+    let metadata = {
+        let store = state.artifacts.clone();
+        let lookup_id = artifact_id.clone();
+        match tokio::task::spawn_blocking(move || store.metadata_by_id(&lookup_id)).await {
+            Ok(Ok(metadata)) => metadata,
+            Ok(Err(error)) => return artifact_error_response(error, &request_id),
+            Err(_) => return error_response(ErrorCode::Internal, "internal error", &request_id),
+        }
+    };
+
+    let Ok(total_len) = u64::try_from(metadata.byte_size) else {
+        return error_response(ErrorCode::Internal, "internal error", &request_id);
+    };
+    let Some(content_type) = artifact_content_type(&metadata) else {
+        return error_response(ErrorCode::Internal, "internal error", &request_id);
+    };
+    let filename = artifact_disposition(&metadata.original_filename);
+    let disposition = match HeaderValue::from_str(&filename) {
+        Ok(value) => value,
+        Err(_) => return error_response(ErrorCode::Internal, "internal error", &request_id),
+    };
+    let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", metadata.sha256)) else {
+        return error_response(ErrorCode::Internal, "internal error", &request_id);
+    };
+
+    match requested_artifact_range(&headers, total_len) {
+        ArtifactRangeOutcome::Unsatisfiable => unsatisfiable_range_response(total_len, &request_id),
+        ArtifactRangeOutcome::Full => {
+            let store = state.artifacts.clone();
+            let verified =
+                match tokio::task::spawn_blocking(move || store.read_verified_by_id(&artifact_id))
+                    .await
+                {
+                    Ok(Ok(verified)) => verified,
+                    Ok(Err(error)) => return artifact_error_response(error, &request_id),
+                    Err(_) => {
+                        return error_response(ErrorCode::Internal, "internal error", &request_id);
+                    }
+                };
+            build_artifact_response(
+                StatusCode::OK,
+                verified.bytes,
+                content_type,
+                disposition,
+                etag,
+                None,
+                &request_id,
+            )
+        }
+        ArtifactRangeOutcome::Partial {
+            start,
+            end_inclusive,
+        } => {
+            let store = state.artifacts.clone();
+            let verified = match tokio::task::spawn_blocking(move || {
+                store.read_verified_range_by_id(&artifact_id, start, end_inclusive)
+            })
+            .await
+            {
+                Ok(Ok(verified)) => verified,
+                Ok(Err(error)) => return artifact_error_response(error, &request_id),
+                Err(_) => {
+                    return error_response(ErrorCode::Internal, "internal error", &request_id);
+                }
+            };
+            let content_range = format!(
+                "bytes {}-{}/{}",
+                verified.start, verified.end_inclusive, verified.total_bytes
+            );
+            build_artifact_response(
+                StatusCode::PARTIAL_CONTENT,
+                verified.bytes,
+                content_type,
+                disposition,
+                etag,
+                Some(content_range),
+                &request_id,
+            )
+        }
+    }
+}
+
+fn valid_artifact_id(artifact_id: &str) -> bool {
+    !artifact_id.is_empty()
+        && artifact_id.len() <= ARTIFACT_ID_MAX_LEN
+        && artifact_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn artifact_error_response(error: HubError, request_id: &RequestId) -> Response {
+    match error {
+        HubError::ArtifactNotFound(_) => {
+            error_response(ErrorCode::NotFound, "not found", request_id)
+        }
+        _ => error_response(ErrorCode::Internal, "internal error", request_id),
+    }
+}
+
+fn artifact_content_type(metadata: &Artifact) -> Option<HeaderValue> {
+    let media_type = metadata.media_type.as_str();
+    if media_type.trim().is_empty()
+        || media_type
+            .bytes()
+            .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+    {
+        return None;
+    }
+    HeaderValue::from_str(media_type).ok()
+}
+
+fn artifact_disposition(original_filename: &str) -> String {
+    let mut sanitized = String::with_capacity(original_filename.len());
+    for ch in original_filename.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ' | '(' | ')' | '+') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+    let trimmed = sanitized.trim();
+    let name = if trimmed.is_empty() {
+        "artifact"
+    } else {
+        trimmed
+    };
+    format!("attachment; filename=\"{name}\"")
+}
+
+fn requested_artifact_range(headers: &HeaderMap, total_len: u64) -> ArtifactRangeOutcome {
+    let mut values = headers.get_all(RANGE).iter();
+    match (values.next(), values.next()) {
+        (None, _) => ArtifactRangeOutcome::Full,
+        (Some(value), None) => match value.to_str() {
+            Ok(raw) => parse_byte_range(raw, total_len),
+            Err(_) => ArtifactRangeOutcome::Unsatisfiable,
+        },
+        (Some(_), Some(_)) => ArtifactRangeOutcome::Unsatisfiable,
+    }
+}
+
+fn parse_byte_range(raw: &str, total_len: u64) -> ArtifactRangeOutcome {
+    let raw = raw.trim();
+    if raw.len() < 6 || !raw.as_bytes()[..6].eq_ignore_ascii_case(b"bytes=") {
+        return ArtifactRangeOutcome::Unsatisfiable;
+    }
+    let remainder = &raw[6..];
+    if remainder.contains(',') {
+        return ArtifactRangeOutcome::Unsatisfiable;
+    }
+    let Some((start_text, end_text)) = remainder.split_once('-') else {
+        return ArtifactRangeOutcome::Unsatisfiable;
+    };
+    let start_text = start_text.trim();
+    let end_text = end_text.trim();
+    if start_text.is_empty() {
+        let Some(suffix_len) = parse_range_digits(end_text) else {
+            return ArtifactRangeOutcome::Unsatisfiable;
+        };
+        if suffix_len == 0 || total_len == 0 {
+            return ArtifactRangeOutcome::Unsatisfiable;
+        }
+        let start = total_len.saturating_sub(suffix_len);
+        return ArtifactRangeOutcome::Partial {
+            start,
+            end_inclusive: total_len - 1,
+        };
+    }
+    let Some(start) = parse_range_digits(start_text) else {
+        return ArtifactRangeOutcome::Unsatisfiable;
+    };
+    if start >= total_len {
+        return ArtifactRangeOutcome::Unsatisfiable;
+    }
+    let end_inclusive = if end_text.is_empty() {
+        total_len - 1
+    } else {
+        let Some(end) = parse_range_digits(end_text) else {
+            return ArtifactRangeOutcome::Unsatisfiable;
+        };
+        if end < start {
+            return ArtifactRangeOutcome::Unsatisfiable;
+        }
+        end.min(total_len - 1)
+    };
+    ArtifactRangeOutcome::Partial {
+        start,
+        end_inclusive,
+    }
+}
+
+fn parse_range_digits(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok()
+}
+
+fn unsatisfiable_range_response(total_len: u64, request_id: &RequestId) -> Response {
+    let mut response = error_response(
+        ErrorCode::RangeNotSatisfiable,
+        "range not satisfiable",
+        request_id,
+    );
+    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+        response.headers_mut().insert(CONTENT_RANGE, value);
+    }
+    response
+}
+
+fn build_artifact_response(
+    status: StatusCode,
+    body: Vec<u8>,
+    content_type: HeaderValue,
+    disposition: HeaderValue,
+    etag: HeaderValue,
+    content_range: Option<String>,
+    request_id: &RequestId,
+) -> Response {
+    let Ok(content_length) = HeaderValue::from_str(&body.len().to_string()) else {
+        return error_response(ErrorCode::Internal, "internal error", request_id);
+    };
+    let content_range = match content_range {
+        Some(range) => match HeaderValue::from_str(&range) {
+            Ok(value) => Some(value),
+            Err(_) => return error_response(ErrorCode::Internal, "internal error", request_id),
+        },
+        None => None,
+    };
+
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, content_type);
+    headers.insert(CONTENT_DISPOSITION, disposition);
+    headers.insert(ETAG, etag);
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(CONTENT_LENGTH, content_length);
+    if let Some(content_range) = content_range {
+        headers.insert(CONTENT_RANGE, content_range);
+    }
+    response
 }
 
 fn effective_hub_name(boot_hub_name: &str, settings: &Settings) -> String {
@@ -775,6 +1056,7 @@ fn card_from_stored(stored: StoredCard) -> Result<Card, ()> {
         status: stored.status,
         current_revision_id: stored.current_revision_id,
         actions: stored.actions,
+        evidence: stored.evidence,
         read_at: optional_timestamp_ms(stored.read_at_ms)?,
         answered_at: optional_timestamp_ms(stored.answered_at_ms)?,
         withdrawn_at: optional_timestamp_ms(stored.withdrawn_at_ms)?,
@@ -795,6 +1077,7 @@ fn card_snapshot_from_stored(stored: StoredCard) -> Result<CardSnapshot, ()> {
         status: stored.status,
         current_revision_id: stored.current_revision_id,
         actions: stored.actions,
+        evidence: stored.evidence.as_ref().map(|evidence| evidence.snapshot()),
         read_at: optional_timestamp_ms(stored.read_at_ms)?,
         answered_at: optional_timestamp_ms(stored.answered_at_ms)?,
         withdrawn_at: optional_timestamp_ms(stored.withdrawn_at_ms)?,
@@ -1019,6 +1302,7 @@ fn status_for_code(code: &ErrorCode) -> StatusCode {
         ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
         ErrorCode::UnsupportedTopic => StatusCode::BAD_REQUEST,
         ErrorCode::SubscriptionLimit => StatusCode::BAD_REQUEST,
+        ErrorCode::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -1062,6 +1346,7 @@ mod tests {
             dev_origin: None,
             expected_host: "127.0.0.1:0".to_string(),
             store: store.clone(),
+            artifacts: ArtifactStore::new(dir.path(), store.clone()),
             publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
             logger,
             effect_handler,
@@ -1106,6 +1391,7 @@ mod tests {
             title: "Test card".to_string(),
             body: "Card body".to_string(),
             actions,
+            evidence: None,
         };
         store
             .emit_card(

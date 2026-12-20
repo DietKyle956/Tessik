@@ -17,10 +17,12 @@ use nix::sys::signal::Signal;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
-    ActorKind, Card, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring,
-    CardCreatedPayload, CardEffect, CardRevision, CardSnapshot, CardStatus, EVENT_CARD_CREATED,
-    ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs, EventsResponse,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Sequence, Settings, Snapshot,
+    ActorKind, Card, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring, CardCheck,
+    CardCheckAuthoring, CardCreatedPayload, CardEffect, CardEvidence, CardEvidenceAuthoring,
+    CardEvidenceSnapshot, CardPicture, CardPictureAuthoring, CardPictures, CardPicturesAuthoring,
+    CardRevision, CardSnapshot, CardStatus, CheckStatus, EVENT_CARD_CREATED, ErrorCode,
+    ErrorEnvelope, Event, EventActor, EventPayload, EventRefs, EventsResponse, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_HEADER, Sequence, Settings, Snapshot,
 };
 use tessik_core::{
     CardAuthorScope, CardIds, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES,
@@ -542,6 +544,7 @@ fn error_code_str(code: &ErrorCode) -> &'static str {
         ErrorCode::RateLimited => "rate_limited",
         ErrorCode::UnsupportedTopic => "unsupported_topic",
         ErrorCode::SubscriptionLimit => "subscription_limit",
+        ErrorCode::RangeNotSatisfiable => "range_not_satisfiable",
         ErrorCode::Internal => "internal",
     }
 }
@@ -652,6 +655,15 @@ const HOST_CREATED_MS: i64 = 1_797_439_820_617;
 const HOST_CREATED_AT: &str = "2026-12-16T16:50:20.617Z";
 const MIND_CREATED_MS: i64 = 1_797_439_821_617;
 const MIND_CREATED_AT: &str = "2026-12-16T16:50:21.617Z";
+const EVIDENCE_CARD_BODY: &str = "EVIDENCE-CARD-BODY <p>evidence detail</p>";
+const PLAIN_CARD_BODY: &str = "PLAIN-CARD-BODY <p>no evidence</p>";
+const EVIDENCE_WHAT_CHANGED: &str = "EVIDENCE-WHAT-CHANGED: introduced typed evidence";
+const EVIDENCE_VERIFIED: &str = "EVIDENCE-VERIFIED: cargo test -p tessik-hub";
+const EVIDENCE_RISK: &str = "EVIDENCE-RISK: additive encoding";
+const EVIDENCE_NOT_DONE: &str = "EVIDENCE-NOT-DONE: desktop rendering";
+const EVIDENCE_PICTURE_BYTES: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+const EVIDENCE_CREATED_MS: i64 = 1_797_439_840_617;
+const EVIDENCE_CREATED_AT: &str = "2026-12-16T16:50:40.617Z";
 
 struct SeededCards {
     host_card_id: String,
@@ -709,6 +721,168 @@ fn decision_action_authoring(
     }
 }
 
+fn evidence_picture_authoring(
+    artifact_id: &str,
+    caption: &str,
+    alt: &str,
+    is_new: Option<bool>,
+) -> CardPictureAuthoring {
+    CardPictureAuthoring {
+        artifact_id: artifact_id.to_string(),
+        caption: caption.to_string(),
+        alt: alt.to_string(),
+        is_new,
+    }
+}
+
+fn evidence_authoring() -> CardEvidenceAuthoring {
+    CardEvidenceAuthoring {
+        what_changed: EVIDENCE_WHAT_CHANGED.to_string(),
+        verified: EVIDENCE_VERIFIED.to_string(),
+        risk: EVIDENCE_RISK.to_string(),
+        not_done: EVIDENCE_NOT_DONE.to_string(),
+        pictures: CardPicturesAuthoring {
+            before: vec![
+                evidence_picture_authoring(&entity(701), "Before one", "Before one alt", None),
+                evidence_picture_authoring(&entity(702), "Before two", "Before two alt", None),
+            ],
+            after: vec![
+                evidence_picture_authoring(&entity(703), "After one", "After one alt", Some(true)),
+                evidence_picture_authoring(&entity(704), "After two", "After two alt", None),
+            ],
+        },
+        checks: vec![
+            CardCheckAuthoring {
+                name: "cargo test -p tessik-hub".to_string(),
+                status: CheckStatus::Passed,
+                summary: Some("hub tests passed".to_string()),
+                log_artifact_id: Some(entity(705)),
+            },
+            CardCheckAuthoring {
+                name: "swift test".to_string(),
+                status: CheckStatus::Skipped,
+                summary: None,
+                log_artifact_id: None,
+            },
+        ],
+    }
+}
+
+fn expected_evidence() -> CardEvidence {
+    CardEvidence {
+        what_changed: EVIDENCE_WHAT_CHANGED.to_string(),
+        verified: EVIDENCE_VERIFIED.to_string(),
+        risk: EVIDENCE_RISK.to_string(),
+        not_done: EVIDENCE_NOT_DONE.to_string(),
+        pictures: CardPictures {
+            before: vec![
+                CardPicture {
+                    artifact_id: entity(701),
+                    caption: "Before one".to_string(),
+                    alt: "Before one alt".to_string(),
+                    is_new: None,
+                },
+                CardPicture {
+                    artifact_id: entity(702),
+                    caption: "Before two".to_string(),
+                    alt: "Before two alt".to_string(),
+                    is_new: None,
+                },
+            ],
+            after: vec![
+                CardPicture {
+                    artifact_id: entity(703),
+                    caption: "After one".to_string(),
+                    alt: "After one alt".to_string(),
+                    is_new: Some(true),
+                },
+                CardPicture {
+                    artifact_id: entity(704),
+                    caption: "After two".to_string(),
+                    alt: "After two alt".to_string(),
+                    is_new: None,
+                },
+            ],
+        },
+        checks: vec![
+            CardCheck {
+                name: "cargo test -p tessik-hub".to_string(),
+                status: CheckStatus::Passed,
+                summary: Some("hub tests passed".to_string()),
+                log_artifact_id: Some(entity(705)),
+            },
+            CardCheck {
+                name: "swift test".to_string(),
+                status: CheckStatus::Skipped,
+                summary: None,
+                log_artifact_id: None,
+            },
+        ],
+    }
+}
+
+struct SeededEvidence {
+    card_id: String,
+    revision_id: String,
+    plain_card_id: String,
+}
+
+fn seed_evidence_cards(sandbox: &Sandbox) -> SeededEvidence {
+    let store = sandbox.seed_store();
+    let card_id = entity(401);
+    let revision_id = entity(402);
+    let plain_card_id = entity(403);
+    let plain_revision_id = entity(404);
+    let evidence_authoring = CardAuthoring {
+        project_id: Some(entity(501)),
+        task_id: None,
+        drone_id: None,
+        session_id: None,
+        title: "Evidence card".to_string(),
+        body: EVIDENCE_CARD_BODY.to_string(),
+        actions: Vec::new(),
+        evidence: Some(evidence_authoring()),
+    };
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &evidence_authoring,
+            CardIds {
+                card_id: card_id.clone(),
+                revision_id: revision_id.clone(),
+            },
+            EVIDENCE_CREATED_MS,
+        )
+        .expect("emit evidence card");
+    let plain_authoring = CardAuthoring {
+        project_id: Some(entity(501)),
+        task_id: None,
+        drone_id: None,
+        session_id: None,
+        title: "Plain card".to_string(),
+        body: PLAIN_CARD_BODY.to_string(),
+        actions: Vec::new(),
+        evidence: None,
+    };
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &plain_authoring,
+            CardIds {
+                card_id: plain_card_id.clone(),
+                revision_id: plain_revision_id,
+            },
+            EVIDENCE_CREATED_MS + 1_000,
+        )
+        .expect("emit plain card");
+    store.close_clean().expect("close seeded store");
+    SeededEvidence {
+        card_id,
+        revision_id,
+        plain_card_id,
+    }
+}
+
 fn seed_cards(sandbox: &Sandbox) -> SeededCards {
     let store = sandbox.seed_store();
 
@@ -737,6 +911,7 @@ fn seed_cards(sandbox: &Sandbox) -> SeededCards {
                 None,
             ),
         ],
+        evidence: None,
     };
     let mind_authoring = CardAuthoring {
         project_id: Some(entity(201)),
@@ -746,6 +921,7 @@ fn seed_cards(sandbox: &Sandbox) -> SeededCards {
         title: "Mind note".to_string(),
         body: MIND_CARD_BODY.to_string(),
         actions: Vec::new(),
+        evidence: None,
     };
 
     store
@@ -800,6 +976,7 @@ fn seed_cards(sandbox: &Sandbox) -> SeededCards {
         status: CardStatus::Open,
         current_revision_id: host_revision_id.clone(),
         actions: host_actions.clone(),
+        evidence: None,
         read_at: None,
         answered_at: None,
         withdrawn_at: None,
@@ -817,6 +994,7 @@ fn seed_cards(sandbox: &Sandbox) -> SeededCards {
         status: CardStatus::Open,
         current_revision_id: mind_revision_id.clone(),
         actions: Vec::new(),
+        evidence: None,
         read_at: None,
         answered_at: None,
         withdrawn_at: None,
@@ -834,6 +1012,7 @@ fn seed_cards(sandbox: &Sandbox) -> SeededCards {
         status: host_card.status,
         current_revision_id: host_card.current_revision_id.clone(),
         actions: host_card.actions.clone(),
+        evidence: None,
         read_at: host_card.read_at.clone(),
         answered_at: host_card.answered_at.clone(),
         withdrawn_at: host_card.withdrawn_at.clone(),
@@ -851,6 +1030,7 @@ fn seed_cards(sandbox: &Sandbox) -> SeededCards {
         status: mind_card.status,
         current_revision_id: mind_card.current_revision_id.clone(),
         actions: mind_card.actions.clone(),
+        evidence: None,
         read_at: mind_card.read_at.clone(),
         answered_at: mind_card.answered_at.clone(),
         withdrawn_at: mind_card.withdrawn_at.clone(),
@@ -2093,6 +2273,352 @@ fn card_detail_and_revision_reads_return_contract_shapes_and_uniform_404s() {
 }
 
 #[test]
+fn card_detail_returns_full_evidence_with_ordered_pictures_and_checks() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let seeded = seed_evidence_cards(&sandbox);
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+    let artifact_before_one = entity(701);
+    let artifact_log = entity(705);
+
+    let path = format!("/api/cards/{}", seeded.card_id);
+    let response = http_request(info.port, "GET", &path, &base_headers(&info), &[]);
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from {path}, body: {}",
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(&info.token);
+
+    let card: Card = serde_json::from_slice(&response.body).expect("Card decode");
+    assert_eq!(card.author, CardAuthor::Host);
+    assert_eq!(card.title, "Evidence card");
+    assert_eq!(card.created_at, EVIDENCE_CREATED_AT);
+    assert_eq!(card.updated_at, EVIDENCE_CREATED_AT);
+    assert_eq!(card.evidence, Some(expected_evidence()));
+
+    let value = response.json();
+    assert!(value.get("body").is_none());
+    assert!(value.get("html").is_none());
+    let evidence = &value["evidence"];
+    assert_eq!(evidence["whatChanged"], json!(EVIDENCE_WHAT_CHANGED));
+    assert_eq!(evidence["verified"], json!(EVIDENCE_VERIFIED));
+    assert_eq!(evidence["risk"], json!(EVIDENCE_RISK));
+    assert_eq!(evidence["notDone"], json!(EVIDENCE_NOT_DONE));
+    let pictures = &evidence["pictures"];
+    let before = pictures["before"].as_array().expect("before array");
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0]["artifactId"], json!(entity(701)));
+    assert_eq!(before[1]["artifactId"], json!(entity(702)));
+    assert!(before.iter().all(|picture| picture.get("isNew").is_none()));
+    let after = pictures["after"].as_array().expect("after array");
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0]["artifactId"], json!(entity(703)));
+    assert_eq!(after[0]["isNew"], json!(true));
+    assert_eq!(after[1]["artifactId"], json!(entity(704)));
+    assert!(after[1].get("isNew").is_none());
+    assert_eq!(
+        evidence["checks"],
+        json!([
+            {
+                "name": "cargo test -p tessik-hub",
+                "status": "passed",
+                "summary": "hub tests passed",
+                "logArtifactId": entity(705),
+            },
+            {
+                "name": "swift test",
+                "status": "skipped",
+            }
+        ])
+    );
+    let detail_raw = response.body_text();
+    assert!(
+        !detail_raw.contains(EVIDENCE_PICTURE_BYTES),
+        "detail must reference artifact ids, not bytes: {detail_raw}"
+    );
+    assert!(
+        !detail_raw.contains(EVIDENCE_CARD_BODY),
+        "detail must not carry the card body: {detail_raw}"
+    );
+
+    let revision_path = format!(
+        "/api/cards/{}/revisions/{}",
+        seeded.card_id, seeded.revision_id
+    );
+    let revision_response =
+        http_request(info.port, "GET", &revision_path, &base_headers(&info), &[]);
+    assert_eq!(
+        revision_response.status,
+        200,
+        "expected 200 from {revision_path}, body: {}",
+        revision_response.body_text()
+    );
+    revision_response.assert_safe_headers();
+    revision_response.assert_no_secret(&info.token);
+    let revision: CardRevision =
+        serde_json::from_slice(&revision_response.body).expect("CardRevision decode");
+    assert_eq!(revision.body, EVIDENCE_CARD_BODY);
+    let revision_raw = revision_response.body_text();
+    for forbidden in [
+        EVIDENCE_WHAT_CHANGED,
+        EVIDENCE_VERIFIED,
+        EVIDENCE_RISK,
+        EVIDENCE_NOT_DONE,
+        "\"evidence\"",
+        "\"whatChanged\"",
+        "\"pictures\"",
+        "\"checks\"",
+        artifact_before_one.as_str(),
+        artifact_log.as_str(),
+    ] {
+        assert!(
+            !revision_raw.contains(forbidden),
+            "revision leaked evidence content {forbidden:?}: {revision_raw}"
+        );
+    }
+
+    let events = fetch_events(&info, &format!("cardId={}", seeded.card_id));
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event.event_type, EVENT_CARD_CREATED);
+    let keys: Vec<&str> = event.payload.fields.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["cardId", "revisionId", "status", "title"]);
+    let events_raw = serde_json::to_string(&events).expect("serialize events");
+    for forbidden in [
+        EVIDENCE_WHAT_CHANGED,
+        EVIDENCE_VERIFIED,
+        EVIDENCE_RISK,
+        EVIDENCE_NOT_DONE,
+        EVIDENCE_CARD_BODY,
+        "\"evidence\"",
+        "\"whatChanged\"",
+        "\"pictures\"",
+        "\"checks\"",
+        artifact_before_one.as_str(),
+        artifact_log.as_str(),
+    ] {
+        assert!(
+            !events_raw.contains(forbidden),
+            "events leaked evidence content {forbidden:?}: {events_raw}"
+        );
+    }
+    assert!(!event.payload.fields.contains_key("evidence"));
+
+    drop(guard);
+}
+
+#[test]
+fn snapshot_projects_evidence_metadata_without_narrative_text() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let seeded = seed_evidence_cards(&sandbox);
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+    let artifact_before_one = entity(701);
+    let artifact_log = entity(705);
+
+    let response = http_request(info.port, "GET", "/api/snapshot", &base_headers(&info), &[]);
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from /api/snapshot, body: {}",
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(&info.token);
+
+    let snapshot: Snapshot = serde_json::from_slice(&response.body).expect("Snapshot decode");
+    assert_eq!(snapshot.cards.len(), 2);
+    let expected = expected_evidence();
+    assert_eq!(snapshot.cards[0].id, seeded.card_id);
+    assert_eq!(
+        snapshot.cards[0].evidence,
+        Some(CardEvidenceSnapshot {
+            pictures: expected.pictures,
+            checks: expected.checks,
+        })
+    );
+    assert_eq!(snapshot.cards[1].id, seeded.plain_card_id);
+    assert_eq!(snapshot.cards[1].evidence, None);
+
+    let value = response.json();
+    let cards = value["cards"].as_array().expect("snapshot cards array");
+    assert_eq!(cards.len(), 2);
+    let evidence = &cards[0]["evidence"];
+    let mut keys: Vec<&str> = evidence
+        .as_object()
+        .expect("evidence object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["checks", "pictures"]);
+    for key in ["whatChanged", "verified", "risk", "notDone"] {
+        assert!(
+            evidence.get(key).is_none(),
+            "snapshot evidence must omit narrative field {key}: {evidence}"
+        );
+    }
+    assert_eq!(
+        evidence["pictures"]["before"][0]["artifactId"],
+        json!(entity(701))
+    );
+    assert_eq!(
+        evidence["pictures"]["before"][1]["artifactId"],
+        json!(entity(702))
+    );
+    assert!(evidence["pictures"]["before"][0].get("isNew").is_none());
+    assert_eq!(
+        evidence["pictures"]["after"][0]["artifactId"],
+        json!(entity(703))
+    );
+    assert_eq!(evidence["pictures"]["after"][0]["isNew"], json!(true));
+    assert_eq!(
+        evidence["pictures"]["after"][1]["artifactId"],
+        json!(entity(704))
+    );
+    assert!(evidence["pictures"]["after"][1].get("isNew").is_none());
+    assert_eq!(evidence["checks"][0]["status"], json!("passed"));
+    assert_eq!(evidence["checks"][0]["logArtifactId"], json!(entity(705)));
+    assert_eq!(evidence["checks"][1]["name"], json!("swift test"));
+    assert!(
+        cards[1].get("evidence").is_none(),
+        "cards without evidence must omit the evidence field: {}",
+        cards[1]
+    );
+
+    let raw = response.body_text();
+    assert!(raw.contains(artifact_before_one.as_str()));
+    assert!(raw.contains(artifact_log.as_str()));
+    for forbidden in [
+        EVIDENCE_WHAT_CHANGED,
+        EVIDENCE_VERIFIED,
+        EVIDENCE_RISK,
+        EVIDENCE_NOT_DONE,
+        "\"whatChanged\"",
+        "\"verified\"",
+        "\"risk\"",
+        "\"notDone\"",
+        EVIDENCE_CARD_BODY,
+        PLAIN_CARD_BODY,
+        EVIDENCE_PICTURE_BYTES,
+        "\"body\"",
+        "\"html\"",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "snapshot leaked forbidden content {forbidden:?}: {raw}"
+        );
+    }
+
+    drop(guard);
+}
+
+#[test]
+fn evidence_checks_are_host_only_at_hub_authoring_boundary() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let store = sandbox.seed_store();
+    let expected_refusal =
+        "invalid store input: only host-authored cards may declare evidence checks";
+
+    let mind_authoring = CardAuthoring {
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        session_id: None,
+        title: "Mind evidence".to_string(),
+        body: "MIND-EVIDENCE-BODY".to_string(),
+        actions: Vec::new(),
+        evidence: Some(evidence_authoring()),
+    };
+    let mind_err = store
+        .emit_card(
+            &CardAuthorScope::Mind,
+            &mind_authoring,
+            CardIds {
+                card_id: entity(601),
+                revision_id: entity(602),
+            },
+            EVIDENCE_CREATED_MS,
+        )
+        .expect_err("mind-supplied checks must be refused");
+    assert_eq!(mind_err.to_string(), expected_refusal);
+    assert!(
+        store
+            .card_by_id(&entity(601))
+            .expect("query refused mind card")
+            .is_none(),
+        "refused mind card must not be persisted"
+    );
+
+    let drone_task = entity(611);
+    let drone_id = entity(612);
+    let drone_authoring = CardAuthoring {
+        project_id: Some(entity(610)),
+        task_id: Some(drone_task.clone()),
+        drone_id: Some(drone_id.clone()),
+        session_id: None,
+        title: "Drone evidence".to_string(),
+        body: "DRONE-EVIDENCE-BODY".to_string(),
+        actions: Vec::new(),
+        evidence: Some(evidence_authoring()),
+    };
+    let drone_err = store
+        .emit_card(
+            &CardAuthorScope::Drone {
+                task_id: drone_task,
+                drone_id,
+            },
+            &drone_authoring,
+            CardIds {
+                card_id: entity(613),
+                revision_id: entity(614),
+            },
+            EVIDENCE_CREATED_MS,
+        )
+        .expect_err("drone-supplied checks must be refused");
+    assert_eq!(drone_err.to_string(), expected_refusal);
+    assert!(
+        store
+            .card_by_id(&entity(613))
+            .expect("query refused drone card")
+            .is_none(),
+        "refused drone card must not be persisted"
+    );
+
+    let host_authoring = CardAuthoring {
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        session_id: None,
+        title: "Host evidence".to_string(),
+        body: "HOST-EVIDENCE-BODY".to_string(),
+        actions: Vec::new(),
+        evidence: Some(evidence_authoring()),
+    };
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &host_authoring,
+            CardIds {
+                card_id: entity(621),
+                revision_id: entity(622),
+            },
+            EVIDENCE_CREATED_MS,
+        )
+        .expect("host-supplied checks must be accepted");
+    let stored = store
+        .card_by_id(&entity(621))
+        .expect("query host card")
+        .expect("host card exists");
+    assert_eq!(stored.evidence, Some(expected_evidence()));
+    store.close_clean().expect("close seeded store");
+}
+
+#[test]
 fn card_revision_preserves_media_and_crlf_script_body_verbatim() {
     let _serial = serial();
     let sandbox = Sandbox::new();
@@ -2108,6 +2634,7 @@ fn card_revision_preserves_media_and_crlf_script_body_verbatim() {
         title: "Scripted image".to_string(),
         body: MEDIA_SCRIPT_BODY.to_string(),
         actions: Vec::new(),
+        evidence: None,
     };
     store
         .emit_card(

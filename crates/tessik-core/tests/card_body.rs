@@ -609,6 +609,7 @@ fn emit_card_stores_verbatim_body_and_hashes_raw_authored_bytes() {
         title: "Verbatim body".to_string(),
         body: body.to_string(),
         actions: Vec::new(),
+        evidence: None,
     };
     let emitted = emit_card(
         &CardAuthorScope::Host,

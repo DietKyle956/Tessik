@@ -320,6 +320,167 @@ public struct BridgeOpenerRequest: Codable {
 	}
 }
 
+/// One ordered evidence picture reference.
+/// 
+/// Artifacts are referenced by id only, never embedded bytes. `isNew` is
+/// allowed only on an after picture (ADR 0006).
+public struct CardPicture: Codable {
+	public let artifactId: EntityId
+	public let caption: String
+	public let alt: String
+	public let isNew: Bool?
+
+	public init(artifactId: EntityId, caption: String, alt: String, isNew: Bool?) {
+		self.artifactId = artifactId
+		self.caption = caption
+		self.alt = alt
+		self.isNew = isNew
+	}
+}
+
+/// Ordered before and after evidence picture lists.
+public struct CardPictures: Codable {
+	public let before: [CardPicture]
+	public let after: [CardPicture]
+
+	public init(before: [CardPicture], after: [CardPicture]) {
+		self.before = before
+		self.after = after
+	}
+}
+
+/// Status of one evidence check row or check fact.
+/// 
+/// Unknown statuses are refused on decode (ADR 0006, ADR 0012).
+public enum CheckStatus: String, Codable {
+	case running
+	case passed
+	case failed
+	case skipped
+	case unknown
+}
+
+/// One bounded check row carried by Card evidence.
+public struct CardCheck: Codable {
+	public let name: String
+	public let status: CheckStatus
+	public let summary: String?
+	public let logArtifactId: EntityId?
+
+	public init(name: String, status: CheckStatus, summary: String?, logArtifactId: EntityId?) {
+		self.name = name
+		self.status = status
+		self.summary = summary
+		self.logArtifactId = logArtifactId
+	}
+}
+
+/// Typed evidence bundle carried by a Card (ADR 0006).
+/// 
+/// The four narrative text fields are required when evidence is present;
+/// pictures and checks reference artifacts by id only.
+public struct CardEvidence: Codable {
+	public let whatChanged: String
+	public let verified: String
+	public let risk: String
+	public let notDone: String
+	public let pictures: CardPictures
+	public let checks: [CardCheck]
+
+	public init(whatChanged: String, verified: String, risk: String, notDone: String, pictures: CardPictures, checks: [CardCheck]) {
+		self.whatChanged = whatChanged
+		self.verified = verified
+		self.risk = risk
+		self.notDone = notDone
+		self.pictures = pictures
+		self.checks = checks
+	}
+}
+
+/// Structured evidence metadata carried by a Card snapshot.
+/// 
+/// Exposes picture references and check rows without the narrative
+/// `whatChanged`, `verified`, `risk`, or `notDone` text (ADR 0006).
+public struct CardEvidenceSnapshot: Codable {
+	public let pictures: CardPictures
+	public let checks: [CardCheck]
+
+	public init(pictures: CardPictures, checks: [CardCheck]) {
+		self.pictures = pictures
+		self.checks = checks
+	}
+}
+
+/// Origin of a recorded check fact.
+/// 
+/// Unknown sources are refused on decode (ADR 0012).
+public enum CheckSource: String, Codable {
+	case local
+	case github
+}
+
+/// One host-recorded check fact keyed to one commit SHA (ADR 0012).
+/// 
+/// Nullable `taskId` and `droneId` encode as explicit `null`; optional
+/// `externalId`, `logArtifactId`, and `changeRef` are omitted when absent.
+public struct CheckFact: Codable {
+	public let id: EntityId
+	public let repoId: EntityId
+	public let taskId: EntityId?
+	public let droneId: EntityId?
+	public let commitSha: String
+	public let source: CheckSource
+	public let name: String
+	public let status: CheckStatus
+	public let summary: String
+	public let externalId: String?
+	public let logArtifactId: EntityId?
+	public let changeRef: String?
+	public let observedAt: Timestamp
+
+	public init(id: EntityId, repoId: EntityId, taskId: EntityId?, droneId: EntityId?, commitSha: String, source: CheckSource, name: String, status: CheckStatus, summary: String, externalId: String?, logArtifactId: EntityId?, changeRef: String?, observedAt: Timestamp) {
+		self.id = id
+		self.repoId = repoId
+		self.taskId = taskId
+		self.droneId = droneId
+		self.commitSha = commitSha
+		self.source = source
+		self.name = name
+		self.status = status
+		self.summary = summary
+		self.externalId = externalId
+		self.logArtifactId = logArtifactId
+		self.changeRef = changeRef
+		self.observedAt = observedAt
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.id, forKey: ContractWireCodingKey("id"))
+		try container.encode(self.repoId, forKey: ContractWireCodingKey("repoId"))
+		if let value = self.taskId {
+			try container.encode(value, forKey: ContractWireCodingKey("taskId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("taskId"))
+		}
+		if let value = self.droneId {
+			try container.encode(value, forKey: ContractWireCodingKey("droneId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("droneId"))
+		}
+		try container.encode(self.commitSha, forKey: ContractWireCodingKey("commitSha"))
+		try container.encode(self.source, forKey: ContractWireCodingKey("source"))
+		try container.encode(self.name, forKey: ContractWireCodingKey("name"))
+		try container.encode(self.status, forKey: ContractWireCodingKey("status"))
+		try container.encode(self.summary, forKey: ContractWireCodingKey("summary"))
+		try container.encodeIfPresent(self.externalId, forKey: ContractWireCodingKey("externalId"))
+		try container.encodeIfPresent(self.logArtifactId, forKey: ContractWireCodingKey("logArtifactId"))
+		try container.encodeIfPresent(self.changeRef, forKey: ContractWireCodingKey("changeRef"))
+		try container.encode(self.observedAt, forKey: ContractWireCodingKey("observedAt"))
+	}
+
+}
+
 /// Typed effect dispatched by host chrome when the Citizen chooses an
 /// effect-bearing action.
 /// 
@@ -414,8 +575,8 @@ public enum CardStatus: String, Codable {
 /// Current state of a Card on the wire.
 /// 
 /// Nullable scope references and lifecycle timestamps encode as explicit
-/// `null`, matching [`EventRefs`]. There is no body, evidence, or `kind`
-/// field.
+/// `null`, matching [`EventRefs`]. There is no body or `kind` field;
+/// evidence is present only when the Card carries it.
 public struct Card: Codable {
 	public let id: EntityId
 	public let projectId: EntityId?
@@ -427,13 +588,14 @@ public struct Card: Codable {
 	public let status: CardStatus
 	public let currentRevisionId: EntityId
 	public let actions: [CardAction]
+	public let evidence: CardEvidence?
 	public let readAt: Timestamp?
 	public let answeredAt: Timestamp?
 	public let withdrawnAt: Timestamp?
 	public let createdAt: Timestamp
 	public let updatedAt: Timestamp
 
-	public init(id: EntityId, projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, sessionId: EntityId?, author: CardAuthor, title: String, status: CardStatus, currentRevisionId: EntityId, actions: [CardAction], readAt: Timestamp?, answeredAt: Timestamp?, withdrawnAt: Timestamp?, createdAt: Timestamp, updatedAt: Timestamp) {
+	public init(id: EntityId, projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, sessionId: EntityId?, author: CardAuthor, title: String, status: CardStatus, currentRevisionId: EntityId, actions: [CardAction], evidence: CardEvidence?, readAt: Timestamp?, answeredAt: Timestamp?, withdrawnAt: Timestamp?, createdAt: Timestamp, updatedAt: Timestamp) {
 		self.id = id
 		self.projectId = projectId
 		self.taskId = taskId
@@ -444,6 +606,7 @@ public struct Card: Codable {
 		self.status = status
 		self.currentRevisionId = currentRevisionId
 		self.actions = actions
+		self.evidence = evidence
 		self.readAt = readAt
 		self.answeredAt = answeredAt
 		self.withdrawnAt = withdrawnAt
@@ -479,6 +642,7 @@ public struct Card: Codable {
 		try container.encode(self.status, forKey: ContractWireCodingKey("status"))
 		try container.encode(self.currentRevisionId, forKey: ContractWireCodingKey("currentRevisionId"))
 		try container.encode(self.actions, forKey: ContractWireCodingKey("actions"))
+		try container.encodeIfPresent(self.evidence, forKey: ContractWireCodingKey("evidence"))
 		if let value = self.readAt {
 			try container.encode(value, forKey: ContractWireCodingKey("readAt"))
 		} else {
@@ -521,8 +685,9 @@ public struct CardRevision: Codable {
 
 /// Card current-state snapshot entry.
 /// 
-/// Mirrors [`Card`] without bodies or evidence. Nullable scope references
-/// and lifecycle timestamps encode as explicit `null`.
+/// Mirrors [`Card`] without bodies or evidence narrative text. Evidence,
+/// when present, carries only pictures and checks. Nullable scope
+/// references and lifecycle timestamps encode as explicit `null`.
 public struct CardSnapshot: Codable {
 	public let id: EntityId
 	public let projectId: EntityId?
@@ -534,13 +699,14 @@ public struct CardSnapshot: Codable {
 	public let status: CardStatus
 	public let currentRevisionId: EntityId
 	public let actions: [CardAction]
+	public let evidence: CardEvidenceSnapshot?
 	public let readAt: Timestamp?
 	public let answeredAt: Timestamp?
 	public let withdrawnAt: Timestamp?
 	public let createdAt: Timestamp
 	public let updatedAt: Timestamp
 
-	public init(id: EntityId, projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, sessionId: EntityId?, author: CardAuthor, title: String, status: CardStatus, currentRevisionId: EntityId, actions: [CardAction], readAt: Timestamp?, answeredAt: Timestamp?, withdrawnAt: Timestamp?, createdAt: Timestamp, updatedAt: Timestamp) {
+	public init(id: EntityId, projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, sessionId: EntityId?, author: CardAuthor, title: String, status: CardStatus, currentRevisionId: EntityId, actions: [CardAction], evidence: CardEvidenceSnapshot?, readAt: Timestamp?, answeredAt: Timestamp?, withdrawnAt: Timestamp?, createdAt: Timestamp, updatedAt: Timestamp) {
 		self.id = id
 		self.projectId = projectId
 		self.taskId = taskId
@@ -551,6 +717,7 @@ public struct CardSnapshot: Codable {
 		self.status = status
 		self.currentRevisionId = currentRevisionId
 		self.actions = actions
+		self.evidence = evidence
 		self.readAt = readAt
 		self.answeredAt = answeredAt
 		self.withdrawnAt = withdrawnAt
@@ -586,6 +753,7 @@ public struct CardSnapshot: Codable {
 		try container.encode(self.status, forKey: ContractWireCodingKey("status"))
 		try container.encode(self.currentRevisionId, forKey: ContractWireCodingKey("currentRevisionId"))
 		try container.encode(self.actions, forKey: ContractWireCodingKey("actions"))
+		try container.encodeIfPresent(self.evidence, forKey: ContractWireCodingKey("evidence"))
 		if let value = self.readAt {
 			try container.encode(value, forKey: ContractWireCodingKey("readAt"))
 		} else {
@@ -1136,6 +1304,7 @@ public enum ErrorCode: String, Codable {
 	case rateLimited = "rate_limited"
 	case unsupportedTopic = "unsupported_topic"
 	case subscriptionLimit = "subscription_limit"
+	case rangeNotSatisfiable = "range_not_satisfiable"
 	case `internal`
 }
 
@@ -1918,6 +2087,38 @@ public func encodeCardStatusJSON(_ value: CardStatus) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeCheckSource(_ data: Data) throws -> CheckSource {
+	try ContractWire.decode(CheckSource.self, from: data)
+}
+
+public func decodeCheckSource(_ json: String) throws -> CheckSource {
+	try ContractWire.decode(CheckSource.self, from: json)
+}
+
+public func encodeCheckSource(_ value: CheckSource) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCheckSourceJSON(_ value: CheckSource) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCheckStatus(_ data: Data) throws -> CheckStatus {
+	try ContractWire.decode(CheckStatus.self, from: data)
+}
+
+public func decodeCheckStatus(_ json: String) throws -> CheckStatus {
+	try ContractWire.decode(CheckStatus.self, from: json)
+}
+
+public func encodeCheckStatus(_ value: CheckStatus) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCheckStatusJSON(_ value: CheckStatus) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeClientFrameKind(_ data: Data) throws -> ClientFrameKind {
 	try ContractWire.decode(ClientFrameKind.self, from: data)
 }
@@ -2478,6 +2679,22 @@ public func encodeCardAnsweredWakePayloadJSON(_ value: CardAnsweredWakePayload) 
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeCardCheck(_ data: Data) throws -> CardCheck {
+	try ContractWire.decode(CardCheck.self, from: data)
+}
+
+public func decodeCardCheck(_ json: String) throws -> CardCheck {
+	try ContractWire.decode(CardCheck.self, from: json)
+}
+
+public func encodeCardCheck(_ value: CardCheck) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardCheckJSON(_ value: CardCheck) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeCardCreatedEvent(_ data: Data) throws -> CardCreatedEvent {
 	try ContractWire.decode(CardCreatedEvent.self, from: data)
 }
@@ -2539,6 +2756,70 @@ public func encodeCardEffectSucceeded(_ value: CardEffectSucceeded) throws -> Da
 }
 
 public func encodeCardEffectSucceededJSON(_ value: CardEffectSucceeded) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardEvidence(_ data: Data) throws -> CardEvidence {
+	try ContractWire.decode(CardEvidence.self, from: data)
+}
+
+public func decodeCardEvidence(_ json: String) throws -> CardEvidence {
+	try ContractWire.decode(CardEvidence.self, from: json)
+}
+
+public func encodeCardEvidence(_ value: CardEvidence) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardEvidenceJSON(_ value: CardEvidence) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardEvidenceSnapshot(_ data: Data) throws -> CardEvidenceSnapshot {
+	try ContractWire.decode(CardEvidenceSnapshot.self, from: data)
+}
+
+public func decodeCardEvidenceSnapshot(_ json: String) throws -> CardEvidenceSnapshot {
+	try ContractWire.decode(CardEvidenceSnapshot.self, from: json)
+}
+
+public func encodeCardEvidenceSnapshot(_ value: CardEvidenceSnapshot) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardEvidenceSnapshotJSON(_ value: CardEvidenceSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardPicture(_ data: Data) throws -> CardPicture {
+	try ContractWire.decode(CardPicture.self, from: data)
+}
+
+public func decodeCardPicture(_ json: String) throws -> CardPicture {
+	try ContractWire.decode(CardPicture.self, from: json)
+}
+
+public func encodeCardPicture(_ value: CardPicture) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardPictureJSON(_ value: CardPicture) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardPictures(_ data: Data) throws -> CardPictures {
+	try ContractWire.decode(CardPictures.self, from: data)
+}
+
+public func decodeCardPictures(_ json: String) throws -> CardPictures {
+	try ContractWire.decode(CardPictures.self, from: json)
+}
+
+public func encodeCardPictures(_ value: CardPictures) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardPicturesJSON(_ value: CardPictures) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -2667,6 +2948,22 @@ public func encodeCardWithdrawnPayload(_ value: CardWithdrawnPayload) throws -> 
 }
 
 public func encodeCardWithdrawnPayloadJSON(_ value: CardWithdrawnPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCheckFact(_ data: Data) throws -> CheckFact {
+	try ContractWire.decode(CheckFact.self, from: data)
+}
+
+public func decodeCheckFact(_ json: String) throws -> CheckFact {
+	try ContractWire.decode(CheckFact.self, from: json)
+}
+
+public func encodeCheckFact(_ value: CheckFact) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCheckFactJSON(_ value: CheckFact) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 

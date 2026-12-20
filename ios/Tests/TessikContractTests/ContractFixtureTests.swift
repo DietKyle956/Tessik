@@ -21,6 +21,19 @@ final class ContractFixtureTests: XCTestCase {
         return try XCTUnwrap(String(data: data, encoding: .utf8))
     }
 
+    private func mutateFixture(
+        _ name: String,
+        mutate: (inout [String: Any]) throws -> Void
+    ) throws -> String {
+        let fixtureText = try loadFixture(name)
+        var object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(fixtureText.utf8)) as? [String: Any]
+        )
+        try mutate(&object)
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        return try XCTUnwrap(String(data: data, encoding: .utf8))
+    }
+
     private func assertFixtureBytes(
         _ encodedJSON: String,
         equalsFixture fixtureText: String,
@@ -113,6 +126,7 @@ final class ContractFixtureTests: XCTestCase {
             "rate_limited",
             "unsupported_topic",
             "subscription_limit",
+            "range_not_satisfiable",
             "internal",
         ]
 
@@ -1093,6 +1107,36 @@ final class ContractFixtureTests: XCTestCase {
         }
     }
 
+    func testCheckStatusRawValues() throws {
+        let rawValues = ["running", "passed", "failed", "skipped", "unknown"]
+        for rawValue in rawValues {
+            let status = CheckStatus(rawValue: rawValue)
+            XCTAssertNotNil(status, "missing CheckStatus raw value: \(rawValue)")
+            XCTAssertEqual(status?.rawValue, rawValue)
+        }
+        XCTAssertNil(CheckStatus(rawValue: "future_status"))
+        XCTAssertThrowsError(try decodeCheckStatus(#""future_status""#))
+        XCTAssertThrowsError(try decodeCheckStatus(#""Passed""#))
+        XCTAssertThrowsError(try decodeCheckStatus(#""""#))
+        XCTAssertThrowsError(try decodeCheckStatus("1"))
+        XCTAssertThrowsError(try decodeCheckStatus("null"))
+        XCTAssertThrowsError(try decodeCardCheck(#"{"name":"ci","status":"flaky"}"#))
+    }
+
+    func testCheckSourceRawValues() throws {
+        for rawValue in ["local", "github"] {
+            let source = CheckSource(rawValue: rawValue)
+            XCTAssertNotNil(source, "missing CheckSource raw value: \(rawValue)")
+            XCTAssertEqual(source?.rawValue, rawValue)
+        }
+        XCTAssertNil(CheckSource(rawValue: "future_source"))
+        XCTAssertThrowsError(try decodeCheckSource(#""future_source""#))
+        XCTAssertThrowsError(try decodeCheckSource(#""GitHub""#))
+        XCTAssertThrowsError(try decodeCheckSource(#""""#))
+        XCTAssertThrowsError(try decodeCheckSource("1"))
+        XCTAssertThrowsError(try decodeCheckSource("null"))
+    }
+
     func testCardEffectWireValues() throws {
         let cases: [(wire: String, matches: (CardEffect) -> Bool)] = [
             ("open_provider_settings", { if case .openProviderSettings = $0 { return true }; return false }),
@@ -1163,6 +1207,7 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertNil(card.answeredAt)
         XCTAssertNil(card.withdrawnAt)
         XCTAssertEqual(card.actions.count, 2)
+        XCTAssertNil(card.evidence)
 
         let effectAction = card.actions[0]
         XCTAssertEqual(effectAction.id, "action_retry")
@@ -1183,7 +1228,9 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertNil(replyAction.declines)
         XCTAssertNil(replyAction.effect)
 
-        assertFixtureBytes(try encodeCardJSON(card), equalsFixture: fixtureText)
+        let encodedCard = try encodeCardJSON(card)
+        XCTAssertFalse(encodedCard.contains("\"evidence\""))
+        assertFixtureBytes(encodedCard, equalsFixture: fixtureText)
     }
 
     func testCardNoteFixtureRoundTrip() throws {
@@ -1200,8 +1247,11 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertNil(card.droneId)
         XCTAssertNil(card.sessionId)
         XCTAssertTrue(card.actions.isEmpty)
+        XCTAssertNil(card.evidence)
 
-        assertFixtureBytes(try encodeCardJSON(card), equalsFixture: fixtureText)
+        let encodedCard = try encodeCardJSON(card)
+        XCTAssertFalse(encodedCard.contains("\"evidence\""))
+        assertFixtureBytes(encodedCard, equalsFixture: fixtureText)
     }
 
     func testCardRevisionFixtureRoundTrip() throws {
@@ -1296,8 +1346,173 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertNil(snapshot.withdrawnAt)
         XCTAssertEqual(snapshot.createdAt, "2026-12-16T16:50:20.617Z")
         XCTAssertEqual(snapshot.updatedAt, "2026-12-16T16:50:20.617Z")
+        XCTAssertNil(snapshot.evidence)
 
-        assertFixtureBytes(try encodeCardSnapshotJSON(snapshot), equalsFixture: fixtureText)
+        let encodedSnapshot = try encodeCardSnapshotJSON(snapshot)
+        XCTAssertFalse(encodedSnapshot.contains("\"evidence\""))
+        assertFixtureBytes(encodedSnapshot, equalsFixture: fixtureText)
+    }
+
+    func testCardEvidenceFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_evidence.json")
+        let evidence = try decodeCardEvidence(fixtureText)
+
+        XCTAssertEqual(evidence.whatChanged, "Added typed Card evidence and check projection")
+        XCTAssertEqual(evidence.verified, "Rust contract and core tests pass")
+        XCTAssertEqual(evidence.risk, "Low; additive fields with absent-by-default encoding")
+        XCTAssertEqual(evidence.notDone, "Desktop and iOS host chrome rendering")
+
+        XCTAssertEqual(evidence.pictures.before.count, 1)
+        let before = try XCTUnwrap(evidence.pictures.before.first)
+        XCTAssertEqual(before.artifactId, "0190d8f0-0000-7000-8000-000000000201")
+        XCTAssertEqual(before.caption, "Before")
+        XCTAssertEqual(before.alt, "Card without evidence")
+        XCTAssertNil(before.isNew)
+
+        XCTAssertEqual(evidence.pictures.after.count, 1)
+        let after = try XCTUnwrap(evidence.pictures.after.first)
+        XCTAssertEqual(after.artifactId, "0190d8f0-0000-7000-8000-000000000202")
+        XCTAssertEqual(after.caption, "After")
+        XCTAssertEqual(after.alt, "Card showing evidence rows")
+        XCTAssertEqual(after.isNew, true)
+
+        XCTAssertEqual(evidence.checks.count, 2)
+        let firstCheck = evidence.checks[0]
+        XCTAssertEqual(firstCheck.name, "cargo test -p tessik-core")
+        XCTAssertEqual(firstCheck.status.rawValue, "passed")
+        XCTAssertEqual(firstCheck.summary, "All core tests passed")
+        XCTAssertEqual(firstCheck.logArtifactId, "0190d8f0-0000-7000-8000-000000000203")
+        let secondCheck = evidence.checks[1]
+        XCTAssertEqual(secondCheck.name, "swift test")
+        XCTAssertEqual(secondCheck.status.rawValue, "skipped")
+        XCTAssertEqual(secondCheck.summary, "Updated in a later unit")
+        XCTAssertNil(secondCheck.logArtifactId)
+
+        assertFixtureBytes(try encodeCardEvidenceJSON(evidence), equalsFixture: fixtureText)
+    }
+
+    func testCardWithEvidenceFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_with_evidence.json")
+        let card = try decodeCard(fixtureText)
+
+        XCTAssertEqual(card.id, "0190d8f0-0000-7000-8000-000000000101")
+        XCTAssertEqual(card.actions.count, 2)
+        let evidence = try XCTUnwrap(card.evidence)
+        let evidenceFixture = try loadFixture("card_evidence.json")
+        XCTAssertEqual(try encodeCardEvidenceJSON(evidence), evidenceFixture)
+
+        assertFixtureBytes(try encodeCardJSON(card), equalsFixture: fixtureText)
+    }
+
+    func testCardSnapshotWithEvidenceFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_snapshot_with_evidence.json")
+        let snapshot = try decodeCardSnapshot(fixtureText)
+
+        XCTAssertEqual(snapshot.id, "0190d8f0-0000-7000-8000-000000000121")
+        let evidence = try XCTUnwrap(snapshot.evidence)
+        let full = try decodeCardEvidence(try loadFixture("card_evidence.json"))
+
+        XCTAssertEqual(
+            try encodeCardPicturesJSON(evidence.pictures),
+            try encodeCardPicturesJSON(full.pictures)
+        )
+        XCTAssertEqual(evidence.checks.count, full.checks.count)
+        for (actual, expected) in zip(evidence.checks, full.checks) {
+            XCTAssertEqual(actual.name, expected.name)
+            XCTAssertEqual(actual.status.rawValue, expected.status.rawValue)
+            XCTAssertEqual(actual.summary, expected.summary)
+            XCTAssertEqual(actual.logArtifactId, expected.logArtifactId)
+        }
+
+        let fixtureObject = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(fixtureText.utf8)) as? [String: Any]
+        )
+        let rawEvidence = try XCTUnwrap(fixtureObject["evidence"])
+        let rawEvidenceData = try JSONSerialization.data(
+            withJSONObject: rawEvidence,
+            options: [.sortedKeys]
+        )
+        let standalone = try decodeCardEvidenceSnapshot(rawEvidenceData)
+        XCTAssertEqual(
+            try encodeCardPicturesJSON(standalone.pictures),
+            try encodeCardPicturesJSON(full.pictures)
+        )
+        XCTAssertEqual(standalone.checks.count, full.checks.count)
+
+        let encodedSnapshot = try encodeCardSnapshotJSON(snapshot)
+        let encodedObject = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(encodedSnapshot.utf8)) as? [String: Any]
+        )
+        let encodedEvidence = try XCTUnwrap(encodedObject["evidence"] as? [String: Any])
+        XCTAssertEqual(Array(encodedEvidence.keys).sorted(), ["checks", "pictures"])
+        for narrative in ["whatChanged", "verified", "risk", "notDone"] {
+            XCTAssertNil(encodedEvidence[narrative], "snapshot evidence must omit \(narrative)")
+        }
+
+        assertFixtureBytes(encodedSnapshot, equalsFixture: fixtureText)
+    }
+
+    func testCheckFactLocalFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("check_fact_local.json")
+        let fact = try decodeCheckFact(fixtureText)
+
+        XCTAssertEqual(fact.id, "0190d8f0-0000-7000-8000-000000000301")
+        XCTAssertEqual(fact.repoId, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertNil(fact.taskId)
+        XCTAssertNil(fact.droneId)
+        XCTAssertEqual(fact.commitSha, "0123456789abcdef0123456789abcdef01234567")
+        XCTAssertEqual(fact.source.rawValue, "local")
+        XCTAssertEqual(fact.name, "cargo test -p tessik-core")
+        XCTAssertEqual(fact.status.rawValue, "passed")
+        XCTAssertEqual(fact.summary, "All core tests passed")
+        XCTAssertNil(fact.externalId)
+        XCTAssertEqual(fact.logArtifactId, "0190d8f0-0000-7000-8000-000000000203")
+        XCTAssertNil(fact.changeRef)
+        XCTAssertEqual(fact.observedAt, "2026-12-20T10:15:30.000Z")
+
+        XCTAssertTrue(fixtureText.contains("\"taskId\":null"))
+        XCTAssertTrue(fixtureText.contains("\"droneId\":null"))
+        XCTAssertFalse(fixtureText.contains("externalId"))
+        XCTAssertFalse(fixtureText.contains("changeRef"))
+        assertFixtureBytes(try encodeCheckFactJSON(fact), equalsFixture: fixtureText)
+    }
+
+    func testCheckFactGithubFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("check_fact_github.json")
+        let fact = try decodeCheckFact(fixtureText)
+
+        XCTAssertEqual(fact.id, "0190d8f0-0000-7000-8000-000000000302")
+        XCTAssertEqual(fact.repoId, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(fact.taskId, "0190d8f0-0000-7000-8000-000000000004")
+        XCTAssertEqual(fact.droneId, "0190d8f0-0000-7000-8000-000000000005")
+        XCTAssertEqual(fact.commitSha, "fedcba9876543210fedcba9876543210fedcba98")
+        XCTAssertEqual(fact.source.rawValue, "github")
+        XCTAssertEqual(fact.name, "CI / build")
+        XCTAssertEqual(fact.status.rawValue, "failed")
+        XCTAssertEqual(fact.summary, "1 failing job")
+        XCTAssertEqual(fact.externalId, "check-run:98765")
+        XCTAssertEqual(fact.logArtifactId, "0190d8f0-0000-7000-8000-000000000203")
+        XCTAssertEqual(fact.changeRef, "owner/repo#42")
+        XCTAssertEqual(fact.observedAt, "2026-12-20T11:00:00.000Z")
+
+        assertFixtureBytes(try encodeCheckFactJSON(fact), equalsFixture: fixtureText)
+    }
+
+    func testCheckFactRefusesUnknownStatusAndSource() throws {
+        let invalidStatus = try mutateFixture("check_fact_local.json") { root in
+            root["status"] = "flaky"
+        }
+        XCTAssertThrowsError(try decodeCheckFact(invalidStatus))
+
+        let invalidSource = try mutateFixture("check_fact_local.json") { root in
+            root["source"] = "gitlab"
+        }
+        XCTAssertThrowsError(try decodeCheckFact(invalidSource))
+
+        let missingSummary = try mutateFixture("check_fact_local.json") { root in
+            root.removeValue(forKey: "summary")
+        }
+        XCTAssertThrowsError(try decodeCheckFact(missingSummary))
     }
 
     func testCardCreatedEventFixtureRoundTrip() throws {
@@ -1329,7 +1544,6 @@ final class ContractFixtureTests: XCTestCase {
         ) { root in
             root["kind"] = "decision"
             root["body"] = "ignored"
-            root["evidence"] = ["ignored": true]
             root["futureCardField"] = ["nested": true]
             var actions = try XCTUnwrap(root["actions"] as? [[String: Any]])
             var action = try XCTUnwrap(actions.first)
@@ -1415,6 +1629,79 @@ final class ContractFixtureTests: XCTestCase {
             var payload = try XCTUnwrap(root["payload"] as? [String: Any])
             payload["futurePayloadField"] = true
             root["payload"] = payload
+        }
+    }
+
+    func testCardEvidenceUnknownFieldsIgnored() throws {
+        let mutateEvidence: (inout [String: Any]) throws -> Void = { evidence in
+            evidence["futureEvidenceField"] = ["ignored": true]
+            var pictures = try XCTUnwrap(evidence["pictures"] as? [String: Any])
+            pictures["futurePicturesField"] = "ignored"
+            var before = try XCTUnwrap(pictures["before"] as? [[String: Any]])
+            var beforePicture = try XCTUnwrap(before.first)
+            beforePicture["futurePictureField"] = 1
+            before[0] = beforePicture
+            pictures["before"] = before
+            var after = try XCTUnwrap(pictures["after"] as? [[String: Any]])
+            var afterPicture = try XCTUnwrap(after.first)
+            afterPicture["futurePictureField"] = 2
+            after[0] = afterPicture
+            pictures["after"] = after
+            evidence["pictures"] = pictures
+            var checks = try XCTUnwrap(evidence["checks"] as? [[String: Any]])
+            var check = try XCTUnwrap(checks.first)
+            check["futureCheckField"] = 3
+            checks[0] = check
+            evidence["checks"] = checks
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_evidence.json",
+            decode: { try decodeCardEvidence($0) },
+            encode: { try encodeCardEvidenceJSON($0) },
+            mutate: mutateEvidence
+        )
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_with_evidence.json",
+            decode: { try decodeCard($0) },
+            encode: { try encodeCardJSON($0) }
+        ) { root in
+            root["futureCardField"] = true
+            var evidence = try XCTUnwrap(root["evidence"] as? [String: Any])
+            try mutateEvidence(&evidence)
+            root["evidence"] = evidence
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_snapshot_with_evidence.json",
+            decode: { try decodeCardSnapshot($0) },
+            encode: { try encodeCardSnapshotJSON($0) }
+        ) { root in
+            root["futureSnapshotField"] = true
+            var evidence = try XCTUnwrap(root["evidence"] as? [String: Any])
+            evidence["whatChanged"] = "ignored narrative"
+            evidence["verified"] = "ignored narrative"
+            evidence["risk"] = "ignored narrative"
+            evidence["notDone"] = "ignored narrative"
+            try mutateEvidence(&evidence)
+            root["evidence"] = evidence
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "check_fact_local.json",
+            decode: { try decodeCheckFact($0) },
+            encode: { try encodeCheckFactJSON($0) }
+        ) { root in
+            root["futureCheckFactField"] = "ignored"
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "check_fact_github.json",
+            decode: { try decodeCheckFact($0) },
+            encode: { try encodeCheckFactJSON($0) }
+        ) { root in
+            root["futureCheckFactField"] = ["ignored": true]
         }
     }
 

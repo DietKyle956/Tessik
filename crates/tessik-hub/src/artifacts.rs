@@ -20,6 +20,23 @@ use crate::home;
 /// Prefix of in-progress artifact temp files in the artifact tree.
 const TEMP_FILE_PREFIX: &str = ".artifact.tmp-";
 
+/// Artifact metadata together with its digest-verified bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedArtifact {
+    pub metadata: Artifact,
+    pub bytes: Vec<u8>,
+}
+
+/// Artifact metadata together with one digest-verified inclusive byte range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedArtifactRange {
+    pub metadata: Artifact,
+    pub start: u64,
+    pub end_inclusive: u64,
+    pub total_bytes: u64,
+    pub bytes: Vec<u8>,
+}
+
 /// Summary of one artifact garbage-collection pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GcReport {
@@ -100,15 +117,75 @@ impl ArtifactStore {
         }
     }
 
-    /// Read the exact bytes of an artifact by id.
-    pub fn read_by_id(&self, artifact_id: &str) -> Result<Vec<u8>, HubError> {
-        let artifact = self
-            .store
+    /// Read artifact metadata by id without touching the blob.
+    pub fn metadata_by_id(&self, artifact_id: &str) -> Result<Artifact, HubError> {
+        self.store
             .artifact_by_id(artifact_id)
             .map_err(|_| HubError::Store("reading artifact metadata failed".to_string()))?
             .ok_or(HubError::ArtifactNotFound(
                 "artifact metadata was not found",
-            ))?;
+            ))
+    }
+
+    /// Read the exact bytes of an artifact by id after verifying its digest.
+    pub fn read_by_id(&self, artifact_id: &str) -> Result<Vec<u8>, HubError> {
+        self.read_verified_by_id(artifact_id).map(|read| read.bytes)
+    }
+
+    /// Read artifact metadata and its complete digest-verified bytes.
+    pub fn read_verified_by_id(&self, artifact_id: &str) -> Result<VerifiedArtifact, HubError> {
+        let metadata = self.metadata_by_id(artifact_id)?;
+        let bytes = self.read_verified_blob(&metadata)?;
+        Ok(VerifiedArtifact { metadata, bytes })
+    }
+
+    /// Read artifact metadata and a digest-verified inclusive byte range.
+    ///
+    /// The complete blob is verified before any byte range is returned. An
+    /// inverted or out-of-bounds range fails as [`HubError::ArtifactInvalid`].
+    pub fn read_verified_range_by_id(
+        &self,
+        artifact_id: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<VerifiedArtifactRange, HubError> {
+        let VerifiedArtifact {
+            metadata,
+            mut bytes,
+        } = self.read_verified_by_id(artifact_id)?;
+        let total_bytes = u64::try_from(bytes.len())
+            .map_err(|_| HubError::ArtifactCorrupt("artifact blob is too large"))?;
+        if start > end_inclusive || end_inclusive >= total_bytes {
+            return Err(HubError::ArtifactInvalid(
+                "artifact byte range is not satisfiable",
+            ));
+        }
+        let start_usize = usize::try_from(start)
+            .map_err(|_| HubError::ArtifactInvalid("artifact byte range is not satisfiable"))?;
+        let end_usize = usize::try_from(end_inclusive)
+            .map_err(|_| HubError::ArtifactInvalid("artifact byte range is not satisfiable"))?;
+        bytes.truncate(end_usize + 1);
+        bytes.drain(..start_usize);
+        Ok(VerifiedArtifactRange {
+            metadata,
+            start,
+            end_inclusive,
+            total_bytes,
+            bytes,
+        })
+    }
+
+    fn read_verified_blob(&self, artifact: &Artifact) -> Result<Vec<u8>, HubError> {
+        if !is_cas_blob_name(&artifact.sha256) {
+            return Err(HubError::ArtifactCorrupt(
+                "artifact metadata has an invalid digest",
+            ));
+        }
+        if artifact.byte_size < 0 {
+            return Err(HubError::ArtifactCorrupt(
+                "artifact metadata has an invalid size",
+            ));
+        }
         let path = self.blob_path(&artifact.sha256);
         if !home::file_exists_check(&path).map_err(map_home_error)? {
             return Err(HubError::ArtifactNotFound("artifact blob was not found"));
@@ -117,6 +194,13 @@ impl ArtifactStore {
             context: "reading artifact blob",
             source: err,
         })?;
+        let actual_size = i64::try_from(bytes.len())
+            .map_err(|_| HubError::ArtifactCorrupt("artifact blob is too large"))?;
+        if actual_size != artifact.byte_size {
+            return Err(HubError::ArtifactCorrupt(
+                "artifact blob size does not match its recorded metadata",
+            ));
+        }
         if sha256_hex(&bytes) != artifact.sha256 {
             return Err(HubError::ArtifactCorrupt(
                 "artifact blob does not match its recorded digest",

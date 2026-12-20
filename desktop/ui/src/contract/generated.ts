@@ -203,6 +203,104 @@ export interface BridgeOpenerRequest {
 }
 
 /**
+ * One ordered evidence picture reference.
+ * 
+ * Artifacts are referenced by id only, never embedded bytes. `isNew` is
+ * allowed only on an after picture (ADR 0006).
+ */
+export interface CardPicture {
+	artifactId: EntityId;
+	caption: string;
+	alt: string;
+	isNew?: boolean;
+}
+
+/** Ordered before and after evidence picture lists. */
+export interface CardPictures {
+	before: CardPicture[];
+	after: CardPicture[];
+}
+
+/**
+ * Status of one evidence check row or check fact.
+ * 
+ * Unknown statuses are refused on decode (ADR 0006, ADR 0012).
+ */
+export enum CheckStatus {
+	Running = "running",
+	Passed = "passed",
+	Failed = "failed",
+	Skipped = "skipped",
+	Unknown = "unknown",
+}
+
+/** One bounded check row carried by Card evidence. */
+export interface CardCheck {
+	name: string;
+	status: CheckStatus;
+	summary?: string;
+	logArtifactId?: EntityId;
+}
+
+/**
+ * Typed evidence bundle carried by a Card (ADR 0006).
+ * 
+ * The four narrative text fields are required when evidence is present;
+ * pictures and checks reference artifacts by id only.
+ */
+export interface CardEvidence {
+	whatChanged: string;
+	verified: string;
+	risk: string;
+	notDone: string;
+	pictures: CardPictures;
+	checks: CardCheck[];
+}
+
+/**
+ * Structured evidence metadata carried by a Card snapshot.
+ * 
+ * Exposes picture references and check rows without the narrative
+ * `whatChanged`, `verified`, `risk`, or `notDone` text (ADR 0006).
+ */
+export interface CardEvidenceSnapshot {
+	pictures: CardPictures;
+	checks: CardCheck[];
+}
+
+/**
+ * Origin of a recorded check fact.
+ * 
+ * Unknown sources are refused on decode (ADR 0012).
+ */
+export enum CheckSource {
+	Local = "local",
+	Github = "github",
+}
+
+/**
+ * One host-recorded check fact keyed to one commit SHA (ADR 0012).
+ * 
+ * Nullable `taskId` and `droneId` encode as explicit `null`; optional
+ * `externalId`, `logArtifactId`, and `changeRef` are omitted when absent.
+ */
+export interface CheckFact {
+	id: EntityId;
+	repoId: EntityId;
+	taskId?: EntityId;
+	droneId?: EntityId;
+	commitSha: string;
+	source: CheckSource;
+	name: string;
+	status: CheckStatus;
+	summary: string;
+	externalId?: string;
+	logArtifactId?: EntityId;
+	changeRef?: string;
+	observedAt: Timestamp;
+}
+
+/**
  * Typed effect dispatched by host chrome when the Citizen chooses an
  * effect-bearing action.
  * 
@@ -243,8 +341,8 @@ export enum CardStatus {
  * Current state of a Card on the wire.
  * 
  * Nullable scope references and lifecycle timestamps encode as explicit
- * `null`, matching [`EventRefs`]. There is no body, evidence, or `kind`
- * field.
+ * `null`, matching [`EventRefs`]. There is no body or `kind` field;
+ * evidence is present only when the Card carries it.
  */
 export interface Card {
 	id: EntityId;
@@ -257,6 +355,7 @@ export interface Card {
 	status: CardStatus;
 	currentRevisionId: EntityId;
 	actions: CardAction[];
+	evidence?: CardEvidence;
 	readAt?: Timestamp;
 	answeredAt?: Timestamp;
 	withdrawnAt?: Timestamp;
@@ -277,8 +376,9 @@ export interface CardRevision {
 /**
  * Card current-state snapshot entry.
  * 
- * Mirrors [`Card`] without bodies or evidence. Nullable scope references
- * and lifecycle timestamps encode as explicit `null`.
+ * Mirrors [`Card`] without bodies or evidence narrative text. Evidence,
+ * when present, carries only pictures and checks. Nullable scope
+ * references and lifecycle timestamps encode as explicit `null`.
  */
 export interface CardSnapshot {
 	id: EntityId;
@@ -291,6 +391,7 @@ export interface CardSnapshot {
 	status: CardStatus;
 	currentRevisionId: EntityId;
 	actions: CardAction[];
+	evidence?: CardEvidenceSnapshot;
 	readAt?: Timestamp;
 	answeredAt?: Timestamp;
 	withdrawnAt?: Timestamp;
@@ -560,6 +661,7 @@ export enum ErrorCode {
 	RateLimited = "rate_limited",
 	UnsupportedTopic = "unsupported_topic",
 	SubscriptionLimit = "subscription_limit",
+	RangeNotSatisfiable = "range_not_satisfiable",
 	Internal = "internal",
 }
 
@@ -1030,6 +1132,42 @@ export function encodeCardStatus(value: CardStatus): string {
 	return canonicalJson(decodeCardStatusValue(value, "CardStatus")) + "\n";
 }
 
+const CHECK_SOURCE_WIRE_VALUES: ReadonlySet<string> = new Set(["local", "github"]);
+
+function decodeCheckSourceValue(input: unknown, path: string): CheckSource {
+	const value = expectString(input, path);
+	if (!CHECK_SOURCE_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown CheckSource value ${JSON.stringify(value)}`);
+	}
+	return value as CheckSource;
+}
+
+export function decodeCheckSource(input: unknown): CheckSource {
+	return decodeCheckSourceValue(parseJsonInput(input), "CheckSource");
+}
+
+export function encodeCheckSource(value: CheckSource): string {
+	return canonicalJson(decodeCheckSourceValue(value, "CheckSource")) + "\n";
+}
+
+const CHECK_STATUS_WIRE_VALUES: ReadonlySet<string> = new Set(["running", "passed", "failed", "skipped", "unknown"]);
+
+function decodeCheckStatusValue(input: unknown, path: string): CheckStatus {
+	const value = expectString(input, path);
+	if (!CHECK_STATUS_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown CheckStatus value ${JSON.stringify(value)}`);
+	}
+	return value as CheckStatus;
+}
+
+export function decodeCheckStatus(input: unknown): CheckStatus {
+	return decodeCheckStatusValue(parseJsonInput(input), "CheckStatus");
+}
+
+export function encodeCheckStatus(value: CheckStatus): string {
+	return canonicalJson(decodeCheckStatusValue(value, "CheckStatus")) + "\n";
+}
+
 const CLIENT_FRAME_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["hello", "subscribe_stream", "unsubscribe_stream"]);
 
 function decodeClientFrameKindValue(input: unknown, path: string): ClientFrameKind {
@@ -1048,7 +1186,7 @@ export function encodeClientFrameKind(value: ClientFrameKind): string {
 	return canonicalJson(decodeClientFrameKindValue(value, "ClientFrameKind")) + "\n";
 }
 
-const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "internal"]);
+const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal"]);
 
 function decodeErrorCodeValue(input: unknown, path: string): ErrorCode {
 	const value = expectString(input, path);
@@ -1673,16 +1811,20 @@ function decodeCardValue(input: unknown, path: string): Card {
 	result["currentRevisionId"] = expectString(raw8, fieldPath(path, "currentRevisionId"));
 	const raw9 = value["actions"];
 	result["actions"] = expectArray(raw9, fieldPath(path, "actions")).map((item, index) => decodeCardActionValue(item, indexPath(fieldPath(path, "actions"), index)));
-	const raw10 = value["readAt"];
-	result["readAt"] = raw10 === undefined || raw10 === null ? null : expectString(raw10, fieldPath(path, "readAt"));
-	const raw11 = value["answeredAt"];
-	result["answeredAt"] = raw11 === undefined || raw11 === null ? null : expectString(raw11, fieldPath(path, "answeredAt"));
-	const raw12 = value["withdrawnAt"];
-	result["withdrawnAt"] = raw12 === undefined || raw12 === null ? null : expectString(raw12, fieldPath(path, "withdrawnAt"));
-	const raw13 = value["createdAt"];
-	result["createdAt"] = expectString(raw13, fieldPath(path, "createdAt"));
-	const raw14 = value["updatedAt"];
-	result["updatedAt"] = expectString(raw14, fieldPath(path, "updatedAt"));
+	const raw10 = value["evidence"];
+	if (raw10 !== undefined && raw10 !== null) {
+		result["evidence"] = decodeCardEvidenceValue(raw10, fieldPath(path, "evidence"));
+	}
+	const raw11 = value["readAt"];
+	result["readAt"] = raw11 === undefined || raw11 === null ? null : expectString(raw11, fieldPath(path, "readAt"));
+	const raw12 = value["answeredAt"];
+	result["answeredAt"] = raw12 === undefined || raw12 === null ? null : expectString(raw12, fieldPath(path, "answeredAt"));
+	const raw13 = value["withdrawnAt"];
+	result["withdrawnAt"] = raw13 === undefined || raw13 === null ? null : expectString(raw13, fieldPath(path, "withdrawnAt"));
+	const raw14 = value["createdAt"];
+	result["createdAt"] = expectString(raw14, fieldPath(path, "createdAt"));
+	const raw15 = value["updatedAt"];
+	result["updatedAt"] = expectString(raw15, fieldPath(path, "updatedAt"));
 	return result as unknown as Card;
 }
 
@@ -1832,6 +1974,32 @@ function decodeCardAnsweredWakePayloadValue(input: unknown, path: string): CardA
 	return result as unknown as CardAnsweredWakePayload;
 }
 
+export function decodeCardCheck(input: unknown): CardCheck {
+	return decodeCardCheckValue(parseJsonInput(input), "CardCheck");
+}
+
+export function encodeCardCheck(value: CardCheck): string {
+	return canonicalJson(decodeCardCheckValue(value, "CardCheck")) + "\n";
+}
+
+function decodeCardCheckValue(input: unknown, path: string): CardCheck {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["name"];
+	result["name"] = expectString(raw0, fieldPath(path, "name"));
+	const raw1 = value["status"];
+	result["status"] = decodeCheckStatusValue(raw1, fieldPath(path, "status"));
+	const raw2 = value["summary"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["summary"] = expectString(raw2, fieldPath(path, "summary"));
+	}
+	const raw3 = value["logArtifactId"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["logArtifactId"] = expectString(raw3, fieldPath(path, "logArtifactId"));
+	}
+	return result as unknown as CardCheck;
+}
+
 export function decodeCardCreatedEvent(input: unknown): CardCreatedEvent {
 	return decodeCardCreatedEventValue(parseJsonInput(input), "CardCreatedEvent");
 }
@@ -1912,6 +2080,92 @@ function decodeCardEffectSucceededValue(input: unknown, path: string): CardEffec
 	const raw0 = value["effect"];
 	result["effect"] = decodeCardEffectValue(raw0, fieldPath(path, "effect"));
 	return result as unknown as CardEffectSucceeded;
+}
+
+export function decodeCardEvidence(input: unknown): CardEvidence {
+	return decodeCardEvidenceValue(parseJsonInput(input), "CardEvidence");
+}
+
+export function encodeCardEvidence(value: CardEvidence): string {
+	return canonicalJson(decodeCardEvidenceValue(value, "CardEvidence")) + "\n";
+}
+
+function decodeCardEvidenceValue(input: unknown, path: string): CardEvidence {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["whatChanged"];
+	result["whatChanged"] = expectString(raw0, fieldPath(path, "whatChanged"));
+	const raw1 = value["verified"];
+	result["verified"] = expectString(raw1, fieldPath(path, "verified"));
+	const raw2 = value["risk"];
+	result["risk"] = expectString(raw2, fieldPath(path, "risk"));
+	const raw3 = value["notDone"];
+	result["notDone"] = expectString(raw3, fieldPath(path, "notDone"));
+	const raw4 = value["pictures"];
+	result["pictures"] = decodeCardPicturesValue(raw4, fieldPath(path, "pictures"));
+	const raw5 = value["checks"];
+	result["checks"] = expectArray(raw5, fieldPath(path, "checks")).map((item, index) => decodeCardCheckValue(item, indexPath(fieldPath(path, "checks"), index)));
+	return result as unknown as CardEvidence;
+}
+
+export function decodeCardEvidenceSnapshot(input: unknown): CardEvidenceSnapshot {
+	return decodeCardEvidenceSnapshotValue(parseJsonInput(input), "CardEvidenceSnapshot");
+}
+
+export function encodeCardEvidenceSnapshot(value: CardEvidenceSnapshot): string {
+	return canonicalJson(decodeCardEvidenceSnapshotValue(value, "CardEvidenceSnapshot")) + "\n";
+}
+
+function decodeCardEvidenceSnapshotValue(input: unknown, path: string): CardEvidenceSnapshot {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["pictures"];
+	result["pictures"] = decodeCardPicturesValue(raw0, fieldPath(path, "pictures"));
+	const raw1 = value["checks"];
+	result["checks"] = expectArray(raw1, fieldPath(path, "checks")).map((item, index) => decodeCardCheckValue(item, indexPath(fieldPath(path, "checks"), index)));
+	return result as unknown as CardEvidenceSnapshot;
+}
+
+export function decodeCardPicture(input: unknown): CardPicture {
+	return decodeCardPictureValue(parseJsonInput(input), "CardPicture");
+}
+
+export function encodeCardPicture(value: CardPicture): string {
+	return canonicalJson(decodeCardPictureValue(value, "CardPicture")) + "\n";
+}
+
+function decodeCardPictureValue(input: unknown, path: string): CardPicture {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["artifactId"];
+	result["artifactId"] = expectString(raw0, fieldPath(path, "artifactId"));
+	const raw1 = value["caption"];
+	result["caption"] = expectString(raw1, fieldPath(path, "caption"));
+	const raw2 = value["alt"];
+	result["alt"] = expectString(raw2, fieldPath(path, "alt"));
+	const raw3 = value["isNew"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["isNew"] = expectBoolean(raw3, fieldPath(path, "isNew"));
+	}
+	return result as unknown as CardPicture;
+}
+
+export function decodeCardPictures(input: unknown): CardPictures {
+	return decodeCardPicturesValue(parseJsonInput(input), "CardPictures");
+}
+
+export function encodeCardPictures(value: CardPictures): string {
+	return canonicalJson(decodeCardPicturesValue(value, "CardPictures")) + "\n";
+}
+
+function decodeCardPicturesValue(input: unknown, path: string): CardPictures {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["before"];
+	result["before"] = expectArray(raw0, fieldPath(path, "before")).map((item, index) => decodeCardPictureValue(item, indexPath(fieldPath(path, "before"), index)));
+	const raw1 = value["after"];
+	result["after"] = expectArray(raw1, fieldPath(path, "after")).map((item, index) => decodeCardPictureValue(item, indexPath(fieldPath(path, "after"), index)));
+	return result as unknown as CardPictures;
 }
 
 export function decodeCardResolution(input: unknown): CardResolution {
@@ -2047,16 +2301,20 @@ function decodeCardSnapshotValue(input: unknown, path: string): CardSnapshot {
 	result["currentRevisionId"] = expectString(raw8, fieldPath(path, "currentRevisionId"));
 	const raw9 = value["actions"];
 	result["actions"] = expectArray(raw9, fieldPath(path, "actions")).map((item, index) => decodeCardActionValue(item, indexPath(fieldPath(path, "actions"), index)));
-	const raw10 = value["readAt"];
-	result["readAt"] = raw10 === undefined || raw10 === null ? null : expectString(raw10, fieldPath(path, "readAt"));
-	const raw11 = value["answeredAt"];
-	result["answeredAt"] = raw11 === undefined || raw11 === null ? null : expectString(raw11, fieldPath(path, "answeredAt"));
-	const raw12 = value["withdrawnAt"];
-	result["withdrawnAt"] = raw12 === undefined || raw12 === null ? null : expectString(raw12, fieldPath(path, "withdrawnAt"));
-	const raw13 = value["createdAt"];
-	result["createdAt"] = expectString(raw13, fieldPath(path, "createdAt"));
-	const raw14 = value["updatedAt"];
-	result["updatedAt"] = expectString(raw14, fieldPath(path, "updatedAt"));
+	const raw10 = value["evidence"];
+	if (raw10 !== undefined && raw10 !== null) {
+		result["evidence"] = decodeCardEvidenceSnapshotValue(raw10, fieldPath(path, "evidence"));
+	}
+	const raw11 = value["readAt"];
+	result["readAt"] = raw11 === undefined || raw11 === null ? null : expectString(raw11, fieldPath(path, "readAt"));
+	const raw12 = value["answeredAt"];
+	result["answeredAt"] = raw12 === undefined || raw12 === null ? null : expectString(raw12, fieldPath(path, "answeredAt"));
+	const raw13 = value["withdrawnAt"];
+	result["withdrawnAt"] = raw13 === undefined || raw13 === null ? null : expectString(raw13, fieldPath(path, "withdrawnAt"));
+	const raw14 = value["createdAt"];
+	result["createdAt"] = expectString(raw14, fieldPath(path, "createdAt"));
+	const raw15 = value["updatedAt"];
+	result["updatedAt"] = expectString(raw15, fieldPath(path, "updatedAt"));
 	return result as unknown as CardSnapshot;
 }
 
@@ -2122,6 +2380,52 @@ function decodeCardWithdrawnPayloadValue(input: unknown, path: string): CardWith
 	const raw3 = value["status"];
 	result["status"] = decodeCardStatusValue(raw3, fieldPath(path, "status"));
 	return result as unknown as CardWithdrawnPayload;
+}
+
+export function decodeCheckFact(input: unknown): CheckFact {
+	return decodeCheckFactValue(parseJsonInput(input), "CheckFact");
+}
+
+export function encodeCheckFact(value: CheckFact): string {
+	return canonicalJson(decodeCheckFactValue(value, "CheckFact")) + "\n";
+}
+
+function decodeCheckFactValue(input: unknown, path: string): CheckFact {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["repoId"];
+	result["repoId"] = expectString(raw1, fieldPath(path, "repoId"));
+	const raw2 = value["taskId"];
+	result["taskId"] = raw2 === undefined || raw2 === null ? null : expectString(raw2, fieldPath(path, "taskId"));
+	const raw3 = value["droneId"];
+	result["droneId"] = raw3 === undefined || raw3 === null ? null : expectString(raw3, fieldPath(path, "droneId"));
+	const raw4 = value["commitSha"];
+	result["commitSha"] = expectString(raw4, fieldPath(path, "commitSha"));
+	const raw5 = value["source"];
+	result["source"] = decodeCheckSourceValue(raw5, fieldPath(path, "source"));
+	const raw6 = value["name"];
+	result["name"] = expectString(raw6, fieldPath(path, "name"));
+	const raw7 = value["status"];
+	result["status"] = decodeCheckStatusValue(raw7, fieldPath(path, "status"));
+	const raw8 = value["summary"];
+	result["summary"] = expectString(raw8, fieldPath(path, "summary"));
+	const raw9 = value["externalId"];
+	if (raw9 !== undefined && raw9 !== null) {
+		result["externalId"] = expectString(raw9, fieldPath(path, "externalId"));
+	}
+	const raw10 = value["logArtifactId"];
+	if (raw10 !== undefined && raw10 !== null) {
+		result["logArtifactId"] = expectString(raw10, fieldPath(path, "logArtifactId"));
+	}
+	const raw11 = value["changeRef"];
+	if (raw11 !== undefined && raw11 !== null) {
+		result["changeRef"] = expectString(raw11, fieldPath(path, "changeRef"));
+	}
+	const raw12 = value["observedAt"];
+	result["observedAt"] = expectString(raw12, fieldPath(path, "observedAt"));
+	return result as unknown as CheckFact;
 }
 
 export function decodeCommandRequest(input: unknown): CommandRequest {

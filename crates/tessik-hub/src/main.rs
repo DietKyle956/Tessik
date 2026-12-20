@@ -63,7 +63,7 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
     let base_url = format!("http://127.0.0.1:{actual_port}");
     home::write_hub_json(home, &base_url, &bootstrap_token)?;
 
-    let gc_task = spawn_periodic_gc(artifacts);
+    let gc_task = spawn_periodic_gc(artifacts.clone());
     let result = server::serve(
         listener,
         server::ServeParams {
@@ -72,6 +72,7 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
             token: bootstrap_token,
             dev_origin: boot.dev_origin,
             store: store.clone(),
+            artifacts,
             logger,
             effect_handler: Arc::new(UnavailableHostEffectHandler),
         },

@@ -135,7 +135,7 @@ The Hub and its Views share one typed HTTP + WebSocket contract generated from `
 
 - Card bodies are immutable revisions. Events reference `cardId` and `revisionId` only; a View fetches `GET /api/cards/:cardId/revisions/:revisionId` when it renders that revision. No incremental HTML or token deltas travel over the WebSocket or event stream, so reconnects and re-renders are deterministic. Body size caps are owned by TES-13/TES-4.
 - Artifacts are immutable bytes referenced by metadata in the snapshot/details. `GET /api/artifacts/:artifactId` streams raw bytes with:
-  - `ETag: "<sha256>"`, `Content-Length`, verified `Content-Type`, `Content-Disposition`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, immutable`;
+  - `ETag: "<sha256>"`, `Content-Length`, verified `Content-Type`, `Content-Disposition`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` (TES-57 supersedes earlier immutable caching for artifact responses);
   - `Accept-Ranges: bytes` and `Range` support for media and large files;
   - the same View auth as the rest of the API (browser cookie or phone bearer).
 - Artifacts are never inlined in events or card JSON, and card frames never fetch them directly. The host chrome fetches bytes and supplies them to the sandboxed card document through the TES-4 bridge or minted scheme.

@@ -466,6 +466,7 @@ fn seed_card(
         title: "Smoke card".to_string(),
         body: "Smoke card body".to_string(),
         actions,
+        evidence: None,
     };
     store
         .emit_card(
@@ -988,6 +989,7 @@ fn revised_card_revisions_are_readable_and_detail_tracks_latest_revision_over_ht
                     title: Some("Updated title".to_string()),
                     body: Some("Updated body".to_string()),
                     actions: None,
+                    evidence: None,
                 },
                 1_700_000_001_000,
             )
@@ -1001,6 +1003,7 @@ fn revised_card_revisions_are_readable_and_detail_tracks_latest_revision_over_ht
                     title: None,
                     body: Some("Final body".to_string()),
                     actions: None,
+                    evidence: None,
                 },
                 1_700_000_002_000,
             )
