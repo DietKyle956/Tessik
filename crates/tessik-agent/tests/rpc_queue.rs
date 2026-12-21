@@ -11,6 +11,19 @@ fn serialized_len(frame: &Value) -> usize {
     serde_json::to_vec(frame).expect("serialize frame").len()
 }
 
+fn wait_until(deadline: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        if predicate() {
+            return true;
+        }
+        if started.elapsed() >= deadline {
+            return false;
+        }
+        thread::yield_now();
+    }
+}
+
 #[test]
 fn try_push_and_recv_preserve_order_and_track_lengths() {
     let queue = BoundedEventQueue::new(&RpcLimits::default());
@@ -176,7 +189,6 @@ fn blocking_recv_wakes_on_push_and_terminal_states() {
         receiver_queue.recv()
     });
     started_rx.recv().expect("receiver started");
-    thread::sleep(Duration::from_millis(20));
     let frame = json!({"type": "ready"});
     assert_eq!(queue.try_push(frame.clone()), Ok(()));
     assert_eq!(handle.join().expect("join receiver"), Ok(frame));
@@ -189,7 +201,6 @@ fn blocking_recv_wakes_on_push_and_terminal_states() {
         receiver_queue.recv()
     });
     started_rx.recv().expect("receiver started");
-    thread::sleep(Duration::from_millis(20));
     queue.close();
     assert_eq!(
         handle.join().expect("join receiver"),
@@ -204,7 +215,6 @@ fn blocking_recv_wakes_on_push_and_terminal_states() {
         receiver_queue.recv()
     });
     started_rx.recv().expect("receiver started");
-    thread::sleep(Duration::from_millis(20));
     let failure = RpcFailure::CommandTimeout {
         command: tessik_agent::rpc::error::CommandKind::GetState,
         timeout: Duration::from_millis(1),
@@ -223,7 +233,6 @@ fn close_wakes_recv_timeout_waiter() {
         receiver_queue.recv_timeout(Duration::from_secs(30))
     });
     started_rx.recv().expect("receiver started");
-    thread::sleep(Duration::from_millis(20));
     queue.close();
     assert_eq!(
         handle.join().expect("join receiver"),
@@ -258,15 +267,30 @@ fn wait_until_below_high_water_pauses_on_frame_high_water_and_resumes_at_low_wat
     assert_eq!(queue.try_push(second.clone()), Ok(()));
 
     let waiting_queue = Arc::clone(&queue);
-    let handle = thread::spawn(move || waiting_queue.wait_until_below_high_water());
-    thread::sleep(Duration::from_millis(30));
-    assert!(!handle.is_finished());
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let result = waiting_queue.wait_until_below_high_water();
+        let _ = done_tx.send(result);
+        result
+    });
+    assert!(
+        wait_until(Duration::from_secs(2), || queue.is_paused()),
+        "waiter did not park at the frame high-water mark"
+    );
 
     assert_eq!(queue.recv(), Ok(first));
-    thread::sleep(Duration::from_millis(20));
-    assert!(!handle.is_finished());
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "waiter resumed above the frame low-water mark"
+    );
 
     assert_eq!(queue.recv(), Ok(second));
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter resumed below low water")
+    );
     assert!(handle.join().expect("join high-water waiter"));
 }
 
@@ -287,22 +311,41 @@ fn wait_until_below_high_water_blocks_until_frame_low_water() {
     assert_eq!(queue.try_push(first.clone()), Ok(()));
     assert_eq!(queue.try_push(second.clone()), Ok(()));
 
+    let waiting_queue = Arc::clone(&queue);
+    let (done_tx, done_rx) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let result = waiting_queue.wait_until_below_high_water();
+        let _ = done_tx.send(result);
+        result
+    });
+    assert!(
+        wait_until(Duration::from_secs(2), || queue.is_paused()),
+        "waiter did not park at the high-water mark"
+    );
+
+    let (popped_first_tx, popped_first_rx) = mpsc::channel();
+    let (allow_second_tx, allow_second_rx) = mpsc::channel();
     let popper_queue = Arc::clone(&queue);
     let popper = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(30));
         assert_eq!(popper_queue.recv(), Ok(first));
-        thread::sleep(Duration::from_millis(80));
+        popped_first_tx.send(()).expect("signal first pop");
+        allow_second_rx.recv().expect("wait for second pop permit");
         assert_eq!(popper_queue.recv(), Ok(second));
     });
-
-    let started = Instant::now();
-    assert!(queue.wait_until_below_high_water());
-    let elapsed = started.elapsed();
-    popper.join().expect("join popper");
-    assert!(
-        elapsed >= Duration::from_millis(80),
-        "waiter resumed before low water after {elapsed:?}"
+    popped_first_rx.recv().expect("first frame popped");
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "waiter resumed before low water"
     );
+    allow_second_tx.send(()).expect("permit second pop");
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter resumed below low water")
+    );
+    assert!(waiter.join().expect("join high-water waiter"));
+    popper.join().expect("join popper");
 }
 
 #[test]
@@ -329,17 +372,32 @@ fn wait_until_below_high_water_pauses_on_byte_high_water_and_resumes_at_low_wate
     assert_eq!(queue.len_bytes(), frame_len * 2);
 
     let waiting_queue = Arc::clone(&queue);
-    let handle = thread::spawn(move || waiting_queue.wait_until_below_high_water());
-    thread::sleep(Duration::from_millis(30));
-    assert!(!handle.is_finished());
+    let (done_tx, done_rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let result = waiting_queue.wait_until_below_high_water();
+        let _ = done_tx.send(result);
+        result
+    });
+    assert!(
+        wait_until(Duration::from_secs(2), || queue.is_paused()),
+        "waiter did not park at the byte high-water mark"
+    );
     assert_eq!(queue.len_bytes(), frame_len * 2);
 
     assert_eq!(queue.recv(), Ok(first));
     assert_eq!(queue.len_bytes(), frame_len);
-    thread::sleep(Duration::from_millis(20));
-    assert!(!handle.is_finished());
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "waiter resumed above the byte low-water mark"
+    );
 
     assert_eq!(queue.recv(), Ok(second));
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter resumed below low water")
+    );
     assert!(handle.join().expect("join high-water waiter"));
 }
 
@@ -362,22 +420,41 @@ fn wait_until_below_high_water_blocks_until_byte_low_water() {
     assert_eq!(queue.try_push(first.clone()), Ok(()));
     assert_eq!(queue.try_push(second.clone()), Ok(()));
 
+    let waiting_queue = Arc::clone(&queue);
+    let (done_tx, done_rx) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let result = waiting_queue.wait_until_below_high_water();
+        let _ = done_tx.send(result);
+        result
+    });
+    assert!(
+        wait_until(Duration::from_secs(2), || queue.is_paused()),
+        "waiter did not park at the high-water mark"
+    );
+
+    let (popped_first_tx, popped_first_rx) = mpsc::channel();
+    let (allow_second_tx, allow_second_rx) = mpsc::channel();
     let popper_queue = Arc::clone(&queue);
     let popper = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(30));
         assert_eq!(popper_queue.recv(), Ok(first));
-        thread::sleep(Duration::from_millis(80));
+        popped_first_tx.send(()).expect("signal first pop");
+        allow_second_rx.recv().expect("wait for second pop permit");
         assert_eq!(popper_queue.recv(), Ok(second));
     });
-
-    let started = Instant::now();
-    assert!(queue.wait_until_below_high_water());
-    let elapsed = started.elapsed();
-    popper.join().expect("join popper");
-    assert!(
-        elapsed >= Duration::from_millis(80),
-        "waiter resumed before low water after {elapsed:?}"
+    popped_first_rx.recv().expect("first frame popped");
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "waiter resumed before low water"
     );
+    allow_second_tx.send(()).expect("permit second pop");
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter resumed below low water")
+    );
+    assert!(waiter.join().expect("join high-water waiter"));
+    popper.join().expect("join popper");
 }
 
 #[test]
@@ -407,8 +484,10 @@ fn wait_until_below_high_water_unblocks_false_on_close_while_paused() {
 
     let waiting_queue = Arc::clone(&queue);
     let handle = thread::spawn(move || waiting_queue.wait_until_below_high_water());
-    thread::sleep(Duration::from_millis(30));
-    assert!(!handle.is_finished());
+    assert!(
+        wait_until(Duration::from_secs(2), || queue.is_paused()),
+        "waiter did not park at the high-water mark"
+    );
     queue.close();
     assert!(!handle.join().expect("join high-water waiter"));
     assert_eq!(queue.len_frames(), 1);
@@ -430,8 +509,10 @@ fn wait_until_below_high_water_unblocks_false_on_failure_while_paused() {
 
     let waiting_queue = Arc::clone(&queue);
     let handle = thread::spawn(move || waiting_queue.wait_until_below_high_water());
-    thread::sleep(Duration::from_millis(30));
-    assert!(!handle.is_finished());
+    assert!(
+        wait_until(Duration::from_secs(2), || queue.is_paused()),
+        "waiter did not park at the high-water mark"
+    );
     let failure = RpcFailure::Framing(tessik_agent::rpc::error::FramingFailure::MalformedJson);
     queue.close_with_failure(failure);
     assert!(!handle.join().expect("join high-water waiter"));

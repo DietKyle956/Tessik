@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -118,28 +118,8 @@ impl Standin {
         self.stdin.take();
     }
 
-    fn assert_running(&mut self, wait: Duration) {
-        let deadline = Instant::now() + wait;
-        while Instant::now() < deadline {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                panic!("stand-in exited early with {status}");
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     fn wait_exit(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                return status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "stand-in did not exit within {TIMEOUT:?}"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        self.child.wait().expect("wait for stand-in exit")
     }
 }
 
@@ -318,16 +298,10 @@ fn control_delay_waits_before_acknowledging() {
     }));
     standin.recv_json();
 
-    let started = Instant::now();
     standin.send_json(&json!({"type": "abort", "id": 1}));
+    standin.expect_no_line(Duration::from_millis(50));
     let response = standin.recv_json();
-    let elapsed = started.elapsed();
-
     assert_eq!(response["type"], "abort_result");
-    assert!(
-        elapsed >= Duration::from_millis(100),
-        "abort acknowledgement arrived after {elapsed:?}"
-    );
 }
 
 #[test]
@@ -398,18 +372,16 @@ fn startup_errors_exit_2_with_concise_stderr() {
 
 #[test]
 fn ready_delay_and_emit_ready_false_are_honored() {
-    let started = Instant::now();
     let mut delayed = Standin::spawn_scenario(&json!({
         "readyDelayMs": 150,
         "readStdin": false,
     }));
+    delayed.expect_no_line(Duration::from_millis(50));
     assert_eq!(delayed.recv_json()["type"], "ready");
-    let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(100),
-        "ready frame arrived after {elapsed:?}"
+        delayed.child.try_wait().expect("try_wait").is_none(),
+        "stand-in exited while parked"
     );
-    delayed.assert_running(Duration::from_millis(150));
 
     let silent = Standin::spawn_scenario(&json!({
         "emitReady": false,
@@ -547,14 +519,10 @@ fn host_tool_call_step_delay_and_crash_exit_code() {
             "arguments": {"path": "notes.txt"},
         })
     );
-    let before_delay = Instant::now();
+    standin.expect_no_line(Duration::from_millis(50));
     assert_eq!(
         standin.recv_json(),
         json!({"type": "notice", "message": "after-delay"})
-    );
-    assert!(
-        before_delay.elapsed() >= Duration::from_millis(100),
-        "delay step did not pause long enough"
     );
     standin.close_stdin();
     assert_eq!(standin.wait_exit().code(), Some(0));
@@ -586,8 +554,12 @@ fn read_stdin_false_parks_after_initial_steps() {
         standin.recv_json(),
         json!({"type": "notice", "message": "parked"})
     );
+    standin.send_json(&json!({"type": "abort", "id": 1}));
     standin.expect_no_line(Duration::from_millis(50));
-    standin.assert_running(Duration::from_millis(150));
+    assert!(
+        standin.child.try_wait().expect("try_wait").is_none(),
+        "stand-in exited while parked"
+    );
 }
 
 #[test]

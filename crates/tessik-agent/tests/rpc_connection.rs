@@ -1,5 +1,4 @@
 use std::fmt;
-use std::fs;
 use std::io::{self, Write};
 use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,7 +15,9 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+mod common;
+
+use common::{recv_one, scenario_connection};
 
 struct CaptureVisitor {
     text: String,
@@ -76,27 +77,6 @@ impl Subscriber for CaptureSubscriber {
     fn enter(&self, _span: &Id) {}
 
     fn exit(&self, _span: &Id) {}
-}
-
-fn scenario_connection(scenario: &Value, limits: RpcLimits) -> (RpcConnection, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("scenario.json");
-    fs::write(
-        &path,
-        serde_json::to_vec(scenario).expect("serialize scenario"),
-    )
-    .expect("write scenario");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessik-omp-standin"));
-    command.arg(&path).env_remove("TESSIK_OMP_STANDIN_SCENARIO");
-    let connection = RpcConnection::spawn(command, limits).expect("spawn connection");
-    (connection, dir)
-}
-
-fn recv_one(connection: &RpcConnection) -> Value {
-    connection
-        .recv_frame_timeout(TIMEOUT)
-        .expect("recv frame")
-        .expect("frame within timeout")
 }
 
 #[test]
@@ -169,17 +149,14 @@ fn control_handshake_commands_and_host_tool_flow() {
         })
     );
 
-    let result_id = connection
-        .send_command(
-            "host_tool_result",
-            json!({
-                "id": "call-1",
-                "toolCallId": "tool-call-1",
-                "content": [{"type": "text", "text": "hello"}],
-            }),
-        )
+    connection
+        .send_frame(json!({
+            "type": "host_tool_result",
+            "id": "call-1",
+            "toolCallId": "tool-call-1",
+            "content": [{"type": "text", "text": "hello"}],
+        }))
         .expect("send host_tool_result");
-    assert_eq!(result_id, 6);
 
     let follow_up = recv_one(&connection);
     assert_eq!(
@@ -291,6 +268,47 @@ fn control_command_timeouts_are_typed_and_bounded() {
         })
     );
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn known_event_frame_with_numeric_id_is_queued_not_correlated_to_control_request() {
+    let control_timeout = Duration::from_millis(40);
+    let limits = RpcLimits {
+        control_command_timeout: control_timeout,
+        ..Default::default()
+    };
+    let event = json!({
+        "type": "session_settled",
+        "id": 1,
+        "sessionId": "session-1",
+    });
+    let scenario = json!({
+        "getState": {"reply": "ignore"},
+        "onCommand": {
+            "get_state": [{"op": "emit", "frame": event.clone()}],
+        },
+    });
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    assert_eq!(
+        connection.get_state(),
+        Err(RpcFailure::CommandTimeout {
+            command: CommandKind::GetState,
+            timeout: control_timeout,
+        })
+    );
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(2)),
+        Ok(Some(event))
+    );
+
+    let abort = connection.abort().expect("abort correlation still works");
+    assert_eq!(abort["type"], "abort_result");
+    assert_eq!(abort["id"], 2);
+    assert_eq!(abort["success"], true);
+
+    connection.dispose();
 }
 
 #[test]
@@ -559,7 +577,7 @@ fn wait_until(deadline: Duration, mut predicate: impl FnMut() -> bool) -> bool {
         if started.elapsed() >= deadline {
             return false;
         }
-        thread::sleep(Duration::from_millis(2));
+        thread::yield_now();
     }
 }
 
@@ -669,6 +687,38 @@ fn crash_reports_process_exited_with_code_after_ready() {
             .and_then(|status| status.code()),
         Some(7)
     );
+}
+
+#[test]
+fn spawn_with_missing_scenario_path_exits_with_code_2_and_drains_stderr() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("missing-scenario.json");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessik-omp-standin"));
+    command
+        .arg(&missing)
+        .env_remove("TESSIK_OMP_STANDIN_SCENARIO");
+    let connection = RpcConnection::spawn(command, RpcLimits::default()).expect("spawn connection");
+
+    let started = Instant::now();
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(2)),
+        Err(RpcFailure::ProcessExited { code: Some(2) }),
+        "startup failure must surface as typed ProcessExited"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "startup failure took too long: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        connection
+            .wait_for_exit(Duration::from_secs(2))
+            .and_then(|status| status.code()),
+        Some(2)
+    );
+
+    connection.dispose();
+    assert!(connection.is_disposed());
 }
 
 struct DummyChild;

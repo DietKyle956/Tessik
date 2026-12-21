@@ -1,9 +1,13 @@
 //! Adapter RPC v2 connection layer over real child process pipes.
 //!
-//! The connection owns the stdin/stdout transport, bounded outbound command
-//! queue, bounded inbound event queue, pending request correlation, and child
-//! lifecycle. Framing, limits, and error vocabulary come from the sibling RPC
-//! primitives.
+//! The connection owns the piped stdin/stdout/stderr transport, bounded
+//! outbound command queue, bounded inbound event queue, pending request
+//! correlation, and immediate child kill/reap when the connection fails. Child
+//! stderr is drained in bounded chunks into a fixed buffer and discarded; no
+//! raw stderr is logged. Process-tree teardown (Unix process group, Windows
+//! Job Object) and graceful dispose timing belong to TES-64 and enter through
+//! [`RpcChildHandle`]; this layer does not implement them. Framing, limits,
+//! and error vocabulary come from the sibling RPC primitives.
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
@@ -27,6 +31,10 @@ use crate::rpc::protocol::{
 use crate::rpc::queue::BoundedEventQueue;
 
 /// Handle to the child process owned by an [`RpcConnection`].
+///
+/// This trait is the seam for process lifecycle work. TES-64 replaces the
+/// immediate child kill/reap used on connection failure with process-tree
+/// (Unix process group, Windows Job Object) and graceful teardown behavior.
 pub trait RpcChildHandle: Send {
     fn kill(&mut self) -> io::Result<()>;
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
@@ -202,8 +210,10 @@ struct ConnectionState {
 struct Threads {
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
+    stderr: Option<JoinHandle<()>>,
     reader_id: Option<ThreadId>,
     writer_id: Option<ThreadId>,
+    stderr_id: Option<ThreadId>,
 }
 
 struct Shared {
@@ -243,6 +253,11 @@ impl Shared {
             {
                 handles.push(handle);
             }
+            if threads.stderr_id != Some(current)
+                && let Some(handle) = threads.stderr.take()
+            {
+                handles.push(handle);
+            }
         }
         for handle in handles {
             let _ = handle.join();
@@ -251,15 +266,26 @@ impl Shared {
 }
 
 /// Live RPC v2 connection to one adapter child process.
+///
+/// Disposal here is immediate child kill/reap for connection failure. Graceful
+/// process-tree teardown is owned by TES-64 through [`RpcChildHandle`].
 pub struct RpcConnection {
     shared: Arc<Shared>,
 }
 
 impl RpcConnection {
-    /// Spawns `command` with piped stdin and stdout and starts the RPC
+    /// Spawns `command` with piped stdin, stdout, and stderr and starts the RPC
     /// transport threads.
+    ///
+    /// Child stderr is drained in bounded chunks into a fixed buffer and
+    /// discarded so an unread stderr pipe never blocks the child. No raw
+    /// stderr is logged; TES-71 replaces this sink with redacted bounded-line
+    /// logging.
     pub fn spawn(mut command: Command, limits: RpcLimits) -> Result<Self, RpcFailure> {
-        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = command
             .spawn()
             .map_err(|error| RpcFailure::Io { kind: error.kind() })?;
@@ -278,7 +304,16 @@ impl RpcConnection {
                 kind: ErrorKind::Other,
             });
         };
-        Self::from_parts(stdin, stdout, child, limits)
+        let Some(stderr) = child.stderr.take() else {
+            drop(stdin);
+            drop(stdout);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(RpcFailure::Io {
+                kind: ErrorKind::Other,
+            });
+        };
+        Self::from_parts_with_stderr(stdin, stdout, Some(Box::new(stderr)), child, limits)
     }
 
     /// Builds a connection from already-owned transport halves and a child
@@ -286,6 +321,16 @@ impl RpcConnection {
     pub fn from_parts(
         stdin: impl Write + Send + 'static,
         stdout: impl Read + Send + 'static,
+        child: impl RpcChildHandle + 'static,
+        limits: RpcLimits,
+    ) -> Result<Self, RpcFailure> {
+        Self::from_parts_with_stderr(stdin, stdout, None, child, limits)
+    }
+
+    fn from_parts_with_stderr(
+        stdin: impl Write + Send + 'static,
+        stdout: impl Read + Send + 'static,
+        stderr: Option<Box<dyn Read + Send>>,
         child: impl RpcChildHandle + 'static,
         limits: RpcLimits,
     ) -> Result<Self, RpcFailure> {
@@ -304,19 +349,49 @@ impl RpcConnection {
             threads: Mutex::new(Threads {
                 reader: None,
                 writer: None,
+                stderr: None,
                 reader_id: None,
                 writer_id: None,
+                stderr_id: None,
             }),
         });
 
+        let stderr_handle = match stderr {
+            Some(stderr) => match thread::Builder::new()
+                .name("rpc-stderr".to_string())
+                .spawn(move || stderr_loop(stderr))
+            {
+                Ok(handle) => Some(handle),
+                Err(error) => {
+                    shared.child.kill_and_reap();
+                    return Err(RpcFailure::Io { kind: error.kind() });
+                }
+            },
+            None => None,
+        };
+
         let writer_shared = Arc::clone(&shared);
-        let writer_handle = thread::Builder::new()
+        let writer_handle = match thread::Builder::new()
             .name("rpc-writer".to_string())
             .spawn(move || writer_loop(writer_shared, Box::new(stdin), receiver))
-            .map_err(|error| {
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                let failure = RpcFailure::Io { kind: error.kind() };
+                {
+                    let mut state = shared.lock_state();
+                    state.disposed = true;
+                    state.terminal = Some(failure.clone());
+                    state.outbound = None;
+                }
                 shared.child.kill_and_reap();
-                RpcFailure::Io { kind: error.kind() }
-            })?;
+                shared.queue.close_with_failure(failure.clone());
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
+                return Err(failure);
+            }
+        };
 
         let reader_shared = Arc::clone(&shared);
         let reader_handle = match thread::Builder::new()
@@ -335,14 +410,19 @@ impl RpcConnection {
                 shared.child.kill_and_reap();
                 shared.queue.close_with_failure(failure.clone());
                 let _ = writer_handle.join();
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
                 return Err(failure);
             }
         };
 
         {
             let mut threads = shared.lock_threads();
+            threads.stderr_id = stderr_handle.as_ref().map(|handle| handle.thread().id());
             threads.writer_id = Some(writer_handle.thread().id());
             threads.reader_id = Some(reader_handle.thread().id());
+            threads.stderr = stderr_handle;
             threads.writer = Some(writer_handle);
             threads.reader = Some(reader_handle);
         }
@@ -392,6 +472,11 @@ impl RpcConnection {
     }
 
     /// Enqueues a fire-and-forget command and returns its correlation id.
+    ///
+    /// This method owns the correlation id: it injects a monotonic numeric
+    /// `id` and overwrites any `id` field supplied in `params`. Callers that
+    /// must preserve an explicit reply id, such as `host_tool_result`'s string
+    /// call id, use [`Self::send_frame`] instead.
     pub fn send_command(&self, command_type: &str, params: Value) -> Result<u64, RpcFailure> {
         let mut fields = command_fields(params)?;
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
@@ -509,8 +594,13 @@ impl RpcConnection {
         self.shared.queue.recv_timeout(timeout)
     }
 
-    /// Terminates the connection idempotently, kills and reaps the child, and
-    /// wakes all waiters.
+    /// Terminates the connection idempotently, immediately kills and reaps the
+    /// child for connection failure, closes the inbound queue, wakes all
+    /// waiters, and joins the transport threads.
+    ///
+    /// This is immediate child disposal, not TES-64's process-tree graceful
+    /// teardown (abort, stdin close, bounded wait), which extends
+    /// [`RpcChildHandle`].
     pub fn dispose(&self) {
         let (failure, waiters) = {
             let mut state = self.shared.lock_state();
@@ -595,6 +685,20 @@ fn finish_terminal(shared: &Shared, failure: RpcFailure, kill_child: bool) -> bo
     true
 }
 
+fn stderr_loop(mut stderr: Box<dyn Read + Send>) {
+    // Drain in bounded chunks into a fixed buffer and discard. Raw stderr must
+    // never be logged by this layer; TES-71 owns redacted bounded-line logging.
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match stderr.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 fn writer_loop(shared: Arc<Shared>, mut stdin: Box<dyn Write + Send>, receiver: Receiver<Vec<u8>>) {
     while let Ok(line) = receiver.recv() {
         if let Err(error) = stdin.write_all(&line).and_then(|()| stdin.flush()) {
@@ -661,6 +765,17 @@ fn handle_eof(shared: &Shared, decoder: &mut FrameDecoder) {
 }
 
 fn handle_frame(shared: &Shared, frame: Value) -> bool {
+    let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
+    if is_known_inbound_event_frame(frame_type) {
+        if let Err(failure) = shared.queue.try_push(frame) {
+            finish_terminal(shared, failure, true);
+            return false;
+        }
+        return true;
+    }
+
+    // Only non-event frames with a numeric id correlate to pending control
+    // requests. Known event frames may carry a numeric id of their own.
     if let Some(id) = frame.get("id").and_then(Value::as_u64) {
         let sender = shared.lock_state().pending.remove(&id);
         if let Some(sender) = sender {
@@ -669,15 +784,7 @@ fn handle_frame(shared: &Shared, frame: Value) -> bool {
         }
     }
 
-    let frame_type = frame.get("type").and_then(Value::as_str).unwrap_or("");
     if is_control_result_frame_type(frame_type) {
-        return true;
-    }
-    if is_known_inbound_event_frame(frame_type) {
-        if let Err(failure) = shared.queue.try_push(frame) {
-            finish_terminal(shared, failure, true);
-            return false;
-        }
         return true;
     }
     tracing::warn!(

@@ -5,8 +5,6 @@
 //! live-only `SessionEvent` input path, truncation-sizing boundaries,
 //! chunked reassembly, and typed framing/lifecycle failures.
 
-use std::fs;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -15,28 +13,9 @@ use tessik_agent::rpc::error::{ChunkErrorReason, CommandKind, FramingFailure, Rp
 use tessik_agent::rpc::limits::{MAX_FRAME_BYTES, RpcLimits};
 use tessik_agent::rpc::protocol::is_known_inbound_event_frame;
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+mod common;
 
-fn scenario_connection(scenario: &Value, limits: RpcLimits) -> (RpcConnection, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("scenario.json");
-    fs::write(
-        &path,
-        serde_json::to_vec(scenario).expect("serialize scenario"),
-    )
-    .expect("write scenario");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tessik-omp-standin"));
-    command.arg(&path).env_remove("TESSIK_OMP_STANDIN_SCENARIO");
-    let connection = RpcConnection::spawn(command, limits).expect("spawn connection");
-    (connection, dir)
-}
-
-fn recv_one(connection: &RpcConnection) -> Value {
-    connection
-        .recv_frame_timeout(TIMEOUT)
-        .expect("recv frame")
-        .expect("frame within timeout")
-}
+use common::{TIMEOUT, recv_one, scenario_connection};
 
 fn emit_steps(frames: &[Value]) -> Vec<Value> {
     frames
@@ -310,6 +289,17 @@ fn live_only_session_event_raw_inputs_are_emitted_in_exact_order() {
             "liveSteered": 1,
         }),
         json!({
+            "type": "host_tool_update",
+            "id": "call-live-1",
+            "toolCallId": "tool-call-live-1",
+            "content": [{"type": "text", "text": "partial host tool output"}],
+        }),
+        json!({
+            "type": "host_tool_cancel",
+            "id": "call-live-1",
+            "toolCallId": "tool-call-live-1",
+        }),
+        json!({
             "type": "auto_compaction_start",
             "reason": "overflow",
             "action": "context-full",
@@ -337,6 +327,7 @@ fn live_only_session_event_raw_inputs_are_emitted_in_exact_order() {
             "isTerminal": true,
             "yielded": true,
         }),
+        json!({"type": "session_settled"}),
     ];
     assert_known_raw_frames(&frames);
 
