@@ -1953,6 +1953,434 @@ public struct HubNameSetEvent: Codable {
 	}
 }
 
+/// Persisted `user_message` payload.
+public struct SessionUserMessage: Codable {
+	/// Stable normalized transcript message id.
+	public let messageId: EntityId
+	/// Message text.
+	public let text: String
+	/// Whether this message steered an already-busy turn.
+	public let steering: Bool
+
+	public init(messageId: EntityId, text: String, steering: Bool) {
+		self.messageId = messageId
+		self.text = text
+		self.steering = steering
+	}
+}
+
+/// One ordered block inside an assistant message.
+/// 
+/// Adjacently tagged as `{type, content}` with snake_case tags `text` and
+/// `thinking`.
+public enum AssistantBlock: Codable {
+	/// Text content block.
+	case text(SessionTextBlock)
+	/// Thinking content block.
+	case thinking(SessionThinkingBlock)
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case text,
+			thinking
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case type, content
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .type) {
+			switch type {
+			case .text:
+				if let content = try? container.decode(SessionTextBlock.self, forKey: .content) {
+					self = .text(content)
+					return
+				}
+			case .thinking:
+				if let content = try? container.decode(SessionThinkingBlock.self, forKey: .content) {
+					self = .thinking(content)
+					return
+				}
+			}
+		}
+		throw DecodingError.typeMismatch(AssistantBlock.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for AssistantBlock"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .text(let content):
+			try container.encode(CodingKeys.text, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .thinking(let content):
+			try container.encode(CodingKeys.thinking, forKey: .type)
+			try container.encode(content, forKey: .content)
+		}
+	}
+}
+
+/// Usage reported for one assistant message (ADR 0004, 0005).
+/// 
+/// Required token counts are always present. Optional reasoning/context
+/// tokens and cost fields are omitted when absent and never defaulted to
+/// zero; a measured zero stays zero.
+public struct SessionUsage: Codable {
+	/// Input tokens consumed by the request.
+	public let inputTokens: UInt64
+	/// Output tokens produced by the model.
+	public let outputTokens: UInt64
+	/// Tokens read from the provider prompt cache.
+	public let cacheReadTokens: UInt64
+	/// Tokens written to the provider prompt cache.
+	public let cacheWriteTokens: UInt64
+	/// Total tokens reported by the provider.
+	public let totalTokens: UInt64
+	/// Reasoning tokens when reported; omitted when absent.
+	public let reasoningTokens: UInt64?
+	/// Context window tokens when reported; omitted when absent.
+	public let contextTokens: UInt64?
+	/// Input cost in USD when reported; omitted when absent.
+	public let costInputUsd: Double?
+	/// Output cost in USD when reported; omitted when absent.
+	public let costOutputUsd: Double?
+	/// Cache-read cost in USD when reported; omitted when absent.
+	public let costCacheReadUsd: Double?
+	/// Cache-write cost in USD when reported; omitted when absent.
+	public let costCacheWriteUsd: Double?
+	/// Total cost in USD when reported; omitted when absent.
+	public let costTotalUsd: Double?
+
+	public init(inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, totalTokens: UInt64, reasoningTokens: UInt64?, contextTokens: UInt64?, costInputUsd: Double?, costOutputUsd: Double?, costCacheReadUsd: Double?, costCacheWriteUsd: Double?, costTotalUsd: Double?) {
+		self.inputTokens = inputTokens
+		self.outputTokens = outputTokens
+		self.cacheReadTokens = cacheReadTokens
+		self.cacheWriteTokens = cacheWriteTokens
+		self.totalTokens = totalTokens
+		self.reasoningTokens = reasoningTokens
+		self.contextTokens = contextTokens
+		self.costInputUsd = costInputUsd
+		self.costOutputUsd = costOutputUsd
+		self.costCacheReadUsd = costCacheReadUsd
+		self.costCacheWriteUsd = costCacheWriteUsd
+		self.costTotalUsd = costTotalUsd
+	}
+}
+
+/// Persisted `assistant_message` payload.
+/// 
+/// `stopReason` is the raw normalized adapter string; prose is never parsed or
+/// classified from it. Usage is omitted when OMP reported none.
+public struct SessionAssistantMessage: Codable {
+	/// Stable normalized transcript message id.
+	public let messageId: EntityId
+	/// Ordered text and thinking blocks in the message.
+	public let blocks: [AssistantBlock]
+	/// Raw normalized stop reason from the adapter; never classified from prose.
+	public let stopReason: String
+	/// Usage reported for this message, omitted when absent.
+	public let usage: SessionUsage?
+
+	public init(messageId: EntityId, blocks: [AssistantBlock], stopReason: String, usage: SessionUsage?) {
+		self.messageId = messageId
+		self.blocks = blocks
+		self.stopReason = stopReason
+		self.usage = usage
+	}
+}
+
+/// Payload of an assistant `text` block.
+public struct SessionTextBlock: Codable {
+	/// Text content.
+	public let text: String
+
+	public init(text: String) {
+		self.text = text
+	}
+}
+
+/// Payload of an assistant `thinking` block.
+public struct SessionThinkingBlock: Codable {
+	/// Thinking content.
+	public let thinking: String
+
+	public init(thinking: String) {
+		self.thinking = thinking
+	}
+}
+
+/// Origin of a tool call recorded in a normalized Session event.
+public enum ToolOrigin: String, Codable {
+	/// Built-in tool shipped by the pinned OMP runtime.
+	case builtIn = "built_in"
+	/// Host tool dispatched through the Rust `HostToolHandler` gate.
+	case host
+}
+
+/// Persisted `tool_call_started` payload.
+/// 
+/// `argumentsJson` is a JSON string capped at
+/// [`SESSION_ARGUMENTS_JSON_MAX_BYTES`]. Over-cap arguments are replaced with
+/// the typed [`SessionTruncationMarker`] JSON object; this variant has no
+/// separate `truncated` flag because the marker itself signals truncation.
+public struct SessionToolCallStarted: Codable {
+	/// Stable tool call id.
+	public let toolCallId: EntityId
+	/// Tool name.
+	public let toolName: String
+	/// Tool arguments as JSON text, or the typed truncation marker JSON.
+	public let argumentsJson: String
+	/// Whether the tool is built into OMP or dispatched as a host tool.
+	public let origin: ToolOrigin
+
+	public init(toolCallId: EntityId, toolName: String, argumentsJson: String, origin: ToolOrigin) {
+		self.toolCallId = toolCallId
+		self.toolName = toolName
+		self.argumentsJson = argumentsJson
+		self.origin = origin
+	}
+}
+
+/// Persisted `tool_call_finished` payload.
+/// 
+/// `resultJson` is a JSON string capped at [`SESSION_RESULT_JSON_MAX_BYTES`].
+/// Over-cap results are replaced with the typed [`SessionTruncationMarker`]
+/// JSON object and set `truncated: true`.
+public struct SessionToolCallFinished: Codable {
+	/// Stable tool call id.
+	public let toolCallId: EntityId
+	/// Tool name.
+	public let toolName: String
+	/// Whether the tool call failed.
+	public let isError: Bool
+	/// Tool result as JSON text, or the typed truncation marker JSON.
+	public let resultJson: String
+	/// True when `resultJson` was replaced by the truncation marker.
+	public let truncated: Bool
+
+	public init(toolCallId: EntityId, toolName: String, isError: Bool, resultJson: String, truncated: Bool) {
+		self.toolCallId = toolCallId
+		self.toolName = toolName
+		self.isError = isError
+		self.resultJson = resultJson
+		self.truncated = truncated
+	}
+}
+
+/// Typed marker serialized into `argumentsJson` or `resultJson` when tool
+/// payload content exceeds its byte cap (ADR 0004).
+public struct SessionTruncationMarker: Codable {
+	/// Always true when the marker replaced the original payload.
+	public let truncated: Bool
+	/// Maximum byte cap that was exceeded.
+	public let limitBytes: UInt64
+	/// Original payload byte length before replacement.
+	public let originalBytes: UInt64
+
+	public init(truncated: Bool, limitBytes: UInt64, originalBytes: UInt64) {
+		self.truncated = truncated
+		self.limitBytes = limitBytes
+		self.originalBytes = originalBytes
+	}
+}
+
+/// Persisted `turn_failed` payload.
+/// 
+/// Carries only raw typed adapter fields (`stopReason`, `errorStatus`,
+/// `errorId`, `retryable`) plus the optional redacted `errorMessage` capped at
+/// [`SESSION_ERROR_MESSAGE_MAX_BYTES`]. Prose is never parsed or classified;
+/// cut-off classification belongs to `tessik-core` and uses the typed fields.
+public struct SessionTurnFailed: Codable {
+	/// Optional failed user message id in the normalized transcript.
+	public let messageId: EntityId?
+	/// Raw normalized stop reason string.
+	public let stopReason: String
+	/// Raw provider HTTP status when reported.
+	public let errorStatus: UInt16?
+	/// Raw OMP error bitmask when reported.
+	public let errorId: UInt64?
+	/// Whether the adapter marked the failure retryable.
+	public let retryable: Bool?
+	/// Redacted error detail capped at [`SESSION_ERROR_MESSAGE_MAX_BYTES`].
+	public let errorMessage: String?
+
+	public init(messageId: EntityId?, stopReason: String, errorStatus: UInt16?, errorId: UInt64?, retryable: Bool?, errorMessage: String?) {
+		self.messageId = messageId
+		self.stopReason = stopReason
+		self.errorStatus = errorStatus
+		self.errorId = errorId
+		self.retryable = retryable
+		self.errorMessage = errorMessage
+	}
+}
+
+/// Persisted `context_compacted` payload.
+/// 
+/// Every field is optional and omitted when absent; absent token counts stay
+/// absent rather than becoming zero.
+public struct SessionContextCompacted: Codable {
+	/// Compaction reason when reported.
+	public let reason: String?
+	/// Compaction action when reported.
+	public let action: String?
+	/// Token count before compaction when reported.
+	public let tokensBefore: UInt64?
+	/// Token count after compaction when reported.
+	public let tokensAfter: UInt64?
+
+	public init(reason: String?, action: String?, tokensBefore: UInt64?, tokensAfter: UInt64?) {
+		self.reason = reason
+		self.action = action
+		self.tokensBefore = tokensBefore
+		self.tokensAfter = tokensAfter
+	}
+}
+
+/// Provider that can serve a Session model or Sub-Mind request (ADR 0005).
+public enum Provider: String, Codable {
+	/// DeepSeek API provider.
+	case deepseek
+	/// z.AI API provider.
+	case zai
+	/// Optional local System One/JEV provider for Sub-Mind calls.
+	case localJev = "local_jev"
+}
+
+/// Persisted `model_changed` payload.
+public struct SessionModelChanged: Codable {
+	/// Provider selected after the change.
+	public let provider: Provider
+	/// Provider model id selected after the change.
+	public let modelId: String
+
+	public init(provider: Provider, modelId: String) {
+		self.provider = provider
+		self.modelId = modelId
+	}
+}
+
+/// Severity of a user-visible Session notice.
+public enum NoticeLevel: String, Codable {
+	/// Informational notice.
+	case info
+	/// Warning that does not fail the Session.
+	case warning
+	/// Error notice.
+	case error
+}
+
+/// Persisted `notice` payload.
+public struct SessionNotice: Codable {
+	/// Notice severity.
+	public let level: NoticeLevel
+	/// Notice text.
+	public let message: String
+
+	public init(level: NoticeLevel, message: String) {
+		self.level = level
+		self.message = message
+	}
+}
+
+/// Live-only `assistant_delta` and `thinking_delta` payload.
+public struct SessionDelta: Codable {
+	/// Message the delta belongs to.
+	public let messageId: EntityId
+	/// Incremental text or thinking content.
+	public let delta: String
+
+	public init(messageId: EntityId, delta: String) {
+		self.messageId = messageId
+		self.delta = delta
+	}
+}
+
+/// Live-only `steering_updated` payload.
+/// 
+/// Reports the current queued and live steering counts without encoding
+/// message bodies.
+public struct SessionSteeringUpdated: Codable {
+	/// Messages queued with OMP `steer`.
+	public let queuedSteering: UInt32
+	/// Messages queued with OMP `follow_up`.
+	public let queuedFollowUp: UInt32
+	/// Messages delivered by mid-turn steering.
+	public let liveSteered: UInt32
+
+	public init(queuedSteering: UInt32, queuedFollowUp: UInt32, liveSteered: UInt32) {
+		self.queuedSteering = queuedSteering
+		self.queuedFollowUp = queuedFollowUp
+		self.liveSteered = liveSteered
+	}
+}
+
+/// Live Session status states reported over ephemeral streams.
+public enum SessionStatusState: String, Codable {
+	/// No turn is running.
+	case idle
+	/// A turn is running.
+	case busy
+	/// OMP compaction is running.
+	case compacting
+	/// The Session child exited.
+	case exited
+}
+
+/// Live-only `session_status` payload.
+public struct SessionStatusPayload: Codable {
+	/// Current Session status state.
+	public let state: SessionStatusState
+
+	public init(state: SessionStatusState) {
+		self.state = state
+	}
+}
+
+/// In-flight assistant message carried by a live Session snapshot.
+public struct SessionActiveMessage: Codable {
+	/// Message id of the active assistant message.
+	public let messageId: EntityId
+	/// Blocks completed so far for the active message.
+	public let blocks: [AssistantBlock]
+
+	public init(messageId: EntityId, blocks: [AssistantBlock]) {
+		self.messageId = messageId
+		self.blocks = blocks
+	}
+}
+
+/// One pending tool call carried by a live Session snapshot.
+public struct SessionPendingTool: Codable {
+	/// Stable tool call id.
+	public let toolCallId: EntityId
+	/// Tool name.
+	public let toolName: String
+
+	public init(toolCallId: EntityId, toolName: String) {
+		self.toolCallId = toolCallId
+		self.toolName = toolName
+	}
+}
+
+/// Live-only `session_snapshot` payload sent first after stream subscribe.
+/// 
+/// `activeMessage` is omitted when no turn is active; `pendingTools` is empty
+/// when no tool calls are outstanding.
+public struct SessionSnapshotPayload: Codable {
+	/// Current Session status state.
+	public let state: SessionStatusState
+	/// In-flight assistant message when a turn is active.
+	public let activeMessage: SessionActiveMessage?
+	/// Tool calls currently awaiting a result.
+	public let pendingTools: [SessionPendingTool]
+
+	public init(state: SessionStatusState, activeMessage: SessionActiveMessage?, pendingTools: [SessionPendingTool]) {
+		self.state = state
+		self.activeMessage = activeMessage
+		self.pendingTools = pendingTools
+	}
+}
+
 /// Closed typed bridge envelope union.
 /// 
 /// Tagged adjacently with `type` (snake_case) and `content`.
@@ -2146,6 +2574,180 @@ public enum BridgeEnvelope: Codable {
 			try container.encode(content, forKey: .content)
 		case .openerRequest(let content):
 			try container.encode(CodingKeys.openerRequest, forKey: .type)
+			try container.encode(content, forKey: .content)
+		}
+	}
+}
+
+/// Normalized Session event union used for both live streams and persisted
+/// transcript entries (ADR 0004).
+/// 
+/// Adjacently tagged as `{type, content}` with snake_case tags and camelCase
+/// payload fields. Unknown tags are rejected; unknown JSON fields inside a
+/// recognized variant are ignored per ADR 0003.
+public enum SessionEvent: Codable {
+	/// Citizen or Mind message delivered to the Session.
+	case userMessage(SessionUserMessage)
+	/// Completed assistant message with ordered text and thinking blocks.
+	case assistantMessage(SessionAssistantMessage)
+	/// Tool call started; over-cap arguments carry a truncation marker.
+	case toolCallStarted(SessionToolCallStarted)
+	/// Tool call finished; over-cap results carry a truncation marker.
+	case toolCallFinished(SessionToolCallFinished)
+	/// Failed turn with raw typed adapter failure fields.
+	case turnFailed(SessionTurnFailed)
+	/// Context compaction result and optional token counts.
+	case contextCompacted(SessionContextCompacted)
+	/// Persisted model switch for the Session.
+	case modelChanged(SessionModelChanged)
+	/// Informational or error notice for the Session.
+	case notice(SessionNotice)
+	/// Live-only assistant text delta.
+	case assistantDelta(SessionDelta)
+	/// Live-only thinking delta.
+	case thinkingDelta(SessionDelta)
+	/// Live-only steering queue counters.
+	case steeringUpdated(SessionSteeringUpdated)
+	/// Live-only Session status transition.
+	case sessionStatus(SessionStatusPayload)
+	/// First live payload after subscribing to a Session stream.
+	case sessionSnapshot(SessionSnapshotPayload)
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case userMessage = "user_message",
+			assistantMessage = "assistant_message",
+			toolCallStarted = "tool_call_started",
+			toolCallFinished = "tool_call_finished",
+			turnFailed = "turn_failed",
+			contextCompacted = "context_compacted",
+			modelChanged = "model_changed",
+			notice,
+			assistantDelta = "assistant_delta",
+			thinkingDelta = "thinking_delta",
+			steeringUpdated = "steering_updated",
+			sessionStatus = "session_status",
+			sessionSnapshot = "session_snapshot"
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case type, content
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .type) {
+			switch type {
+			case .userMessage:
+				if let content = try? container.decode(SessionUserMessage.self, forKey: .content) {
+					self = .userMessage(content)
+					return
+				}
+			case .assistantMessage:
+				if let content = try? container.decode(SessionAssistantMessage.self, forKey: .content) {
+					self = .assistantMessage(content)
+					return
+				}
+			case .toolCallStarted:
+				if let content = try? container.decode(SessionToolCallStarted.self, forKey: .content) {
+					self = .toolCallStarted(content)
+					return
+				}
+			case .toolCallFinished:
+				if let content = try? container.decode(SessionToolCallFinished.self, forKey: .content) {
+					self = .toolCallFinished(content)
+					return
+				}
+			case .turnFailed:
+				if let content = try? container.decode(SessionTurnFailed.self, forKey: .content) {
+					self = .turnFailed(content)
+					return
+				}
+			case .contextCompacted:
+				if let content = try? container.decode(SessionContextCompacted.self, forKey: .content) {
+					self = .contextCompacted(content)
+					return
+				}
+			case .modelChanged:
+				if let content = try? container.decode(SessionModelChanged.self, forKey: .content) {
+					self = .modelChanged(content)
+					return
+				}
+			case .notice:
+				if let content = try? container.decode(SessionNotice.self, forKey: .content) {
+					self = .notice(content)
+					return
+				}
+			case .assistantDelta:
+				if let content = try? container.decode(SessionDelta.self, forKey: .content) {
+					self = .assistantDelta(content)
+					return
+				}
+			case .thinkingDelta:
+				if let content = try? container.decode(SessionDelta.self, forKey: .content) {
+					self = .thinkingDelta(content)
+					return
+				}
+			case .steeringUpdated:
+				if let content = try? container.decode(SessionSteeringUpdated.self, forKey: .content) {
+					self = .steeringUpdated(content)
+					return
+				}
+			case .sessionStatus:
+				if let content = try? container.decode(SessionStatusPayload.self, forKey: .content) {
+					self = .sessionStatus(content)
+					return
+				}
+			case .sessionSnapshot:
+				if let content = try? container.decode(SessionSnapshotPayload.self, forKey: .content) {
+					self = .sessionSnapshot(content)
+					return
+				}
+			}
+		}
+		throw DecodingError.typeMismatch(SessionEvent.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for SessionEvent"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .userMessage(let content):
+			try container.encode(CodingKeys.userMessage, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .assistantMessage(let content):
+			try container.encode(CodingKeys.assistantMessage, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .toolCallStarted(let content):
+			try container.encode(CodingKeys.toolCallStarted, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .toolCallFinished(let content):
+			try container.encode(CodingKeys.toolCallFinished, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .turnFailed(let content):
+			try container.encode(CodingKeys.turnFailed, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .contextCompacted(let content):
+			try container.encode(CodingKeys.contextCompacted, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .modelChanged(let content):
+			try container.encode(CodingKeys.modelChanged, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .notice(let content):
+			try container.encode(CodingKeys.notice, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .assistantDelta(let content):
+			try container.encode(CodingKeys.assistantDelta, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .thinkingDelta(let content):
+			try container.encode(CodingKeys.thinkingDelta, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .steeringUpdated(let content):
+			try container.encode(CodingKeys.steeringUpdated, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .sessionStatus(let content):
+			try container.encode(CodingKeys.sessionStatus, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .sessionSnapshot(let content):
+			try container.encode(CodingKeys.sessionSnapshot, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -2357,6 +2959,38 @@ public func encodeErrorCodeJSON(_ value: ErrorCode) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeNoticeLevel(_ data: Data) throws -> NoticeLevel {
+	try ContractWire.decode(NoticeLevel.self, from: data)
+}
+
+public func decodeNoticeLevel(_ json: String) throws -> NoticeLevel {
+	try ContractWire.decode(NoticeLevel.self, from: json)
+}
+
+public func encodeNoticeLevel(_ value: NoticeLevel) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeNoticeLevelJSON(_ value: NoticeLevel) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProvider(_ data: Data) throws -> Provider {
+	try ContractWire.decode(Provider.self, from: data)
+}
+
+public func decodeProvider(_ json: String) throws -> Provider {
+	try ContractWire.decode(Provider.self, from: json)
+}
+
+public func encodeProvider(_ value: Provider) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProviderJSON(_ value: Provider) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeResyncReason(_ data: Data) throws -> ResyncReason {
 	try ContractWire.decode(ResyncReason.self, from: data)
 }
@@ -2389,6 +3023,22 @@ public func encodeServerFrameKindJSON(_ value: ServerFrameKind) throws -> String
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeSessionStatusState(_ data: Data) throws -> SessionStatusState {
+	try ContractWire.decode(SessionStatusState.self, from: data)
+}
+
+public func decodeSessionStatusState(_ json: String) throws -> SessionStatusState {
+	try ContractWire.decode(SessionStatusState.self, from: json)
+}
+
+public func encodeSessionStatusState(_ value: SessionStatusState) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionStatusStateJSON(_ value: SessionStatusState) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeStreamTopicKind(_ data: Data) throws -> StreamTopicKind {
 	try ContractWire.decode(StreamTopicKind.self, from: data)
 }
@@ -2402,6 +3052,22 @@ public func encodeStreamTopicKind(_ value: StreamTopicKind) throws -> Data {
 }
 
 public func encodeStreamTopicKindJSON(_ value: StreamTopicKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeToolOrigin(_ data: Data) throws -> ToolOrigin {
+	try ContractWire.decode(ToolOrigin.self, from: data)
+}
+
+public func decodeToolOrigin(_ json: String) throws -> ToolOrigin {
+	try ContractWire.decode(ToolOrigin.self, from: json)
+}
+
+public func encodeToolOrigin(_ value: ToolOrigin) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeToolOriginJSON(_ value: ToolOrigin) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -3653,6 +4319,118 @@ public func encodeResyncRequiredFrameJSON(_ value: ResyncRequiredFrame) throws -
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeSessionActiveMessage(_ data: Data) throws -> SessionActiveMessage {
+	try ContractWire.decode(SessionActiveMessage.self, from: data)
+}
+
+public func decodeSessionActiveMessage(_ json: String) throws -> SessionActiveMessage {
+	try ContractWire.decode(SessionActiveMessage.self, from: json)
+}
+
+public func encodeSessionActiveMessage(_ value: SessionActiveMessage) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionActiveMessageJSON(_ value: SessionActiveMessage) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionAssistantMessage(_ data: Data) throws -> SessionAssistantMessage {
+	try ContractWire.decode(SessionAssistantMessage.self, from: data)
+}
+
+public func decodeSessionAssistantMessage(_ json: String) throws -> SessionAssistantMessage {
+	try ContractWire.decode(SessionAssistantMessage.self, from: json)
+}
+
+public func encodeSessionAssistantMessage(_ value: SessionAssistantMessage) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionAssistantMessageJSON(_ value: SessionAssistantMessage) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionContextCompacted(_ data: Data) throws -> SessionContextCompacted {
+	try ContractWire.decode(SessionContextCompacted.self, from: data)
+}
+
+public func decodeSessionContextCompacted(_ json: String) throws -> SessionContextCompacted {
+	try ContractWire.decode(SessionContextCompacted.self, from: json)
+}
+
+public func encodeSessionContextCompacted(_ value: SessionContextCompacted) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionContextCompactedJSON(_ value: SessionContextCompacted) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionDelta(_ data: Data) throws -> SessionDelta {
+	try ContractWire.decode(SessionDelta.self, from: data)
+}
+
+public func decodeSessionDelta(_ json: String) throws -> SessionDelta {
+	try ContractWire.decode(SessionDelta.self, from: json)
+}
+
+public func encodeSessionDelta(_ value: SessionDelta) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionDeltaJSON(_ value: SessionDelta) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionModelChanged(_ data: Data) throws -> SessionModelChanged {
+	try ContractWire.decode(SessionModelChanged.self, from: data)
+}
+
+public func decodeSessionModelChanged(_ json: String) throws -> SessionModelChanged {
+	try ContractWire.decode(SessionModelChanged.self, from: json)
+}
+
+public func encodeSessionModelChanged(_ value: SessionModelChanged) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionModelChangedJSON(_ value: SessionModelChanged) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionNotice(_ data: Data) throws -> SessionNotice {
+	try ContractWire.decode(SessionNotice.self, from: data)
+}
+
+public func decodeSessionNotice(_ json: String) throws -> SessionNotice {
+	try ContractWire.decode(SessionNotice.self, from: json)
+}
+
+public func encodeSessionNotice(_ value: SessionNotice) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionNoticeJSON(_ value: SessionNotice) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionPendingTool(_ data: Data) throws -> SessionPendingTool {
+	try ContractWire.decode(SessionPendingTool.self, from: data)
+}
+
+public func decodeSessionPendingTool(_ json: String) throws -> SessionPendingTool {
+	try ContractWire.decode(SessionPendingTool.self, from: json)
+}
+
+public func encodeSessionPendingTool(_ value: SessionPendingTool) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionPendingToolJSON(_ value: SessionPendingTool) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeSessionSnapshot(_ data: Data) throws -> SessionSnapshot {
 	try ContractWire.decode(SessionSnapshot.self, from: data)
 }
@@ -3666,6 +4444,182 @@ public func encodeSessionSnapshot(_ value: SessionSnapshot) throws -> Data {
 }
 
 public func encodeSessionSnapshotJSON(_ value: SessionSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionSnapshotPayload(_ data: Data) throws -> SessionSnapshotPayload {
+	try ContractWire.decode(SessionSnapshotPayload.self, from: data)
+}
+
+public func decodeSessionSnapshotPayload(_ json: String) throws -> SessionSnapshotPayload {
+	try ContractWire.decode(SessionSnapshotPayload.self, from: json)
+}
+
+public func encodeSessionSnapshotPayload(_ value: SessionSnapshotPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionSnapshotPayloadJSON(_ value: SessionSnapshotPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionStatusPayload(_ data: Data) throws -> SessionStatusPayload {
+	try ContractWire.decode(SessionStatusPayload.self, from: data)
+}
+
+public func decodeSessionStatusPayload(_ json: String) throws -> SessionStatusPayload {
+	try ContractWire.decode(SessionStatusPayload.self, from: json)
+}
+
+public func encodeSessionStatusPayload(_ value: SessionStatusPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionStatusPayloadJSON(_ value: SessionStatusPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionSteeringUpdated(_ data: Data) throws -> SessionSteeringUpdated {
+	try ContractWire.decode(SessionSteeringUpdated.self, from: data)
+}
+
+public func decodeSessionSteeringUpdated(_ json: String) throws -> SessionSteeringUpdated {
+	try ContractWire.decode(SessionSteeringUpdated.self, from: json)
+}
+
+public func encodeSessionSteeringUpdated(_ value: SessionSteeringUpdated) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionSteeringUpdatedJSON(_ value: SessionSteeringUpdated) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionTextBlock(_ data: Data) throws -> SessionTextBlock {
+	try ContractWire.decode(SessionTextBlock.self, from: data)
+}
+
+public func decodeSessionTextBlock(_ json: String) throws -> SessionTextBlock {
+	try ContractWire.decode(SessionTextBlock.self, from: json)
+}
+
+public func encodeSessionTextBlock(_ value: SessionTextBlock) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionTextBlockJSON(_ value: SessionTextBlock) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionThinkingBlock(_ data: Data) throws -> SessionThinkingBlock {
+	try ContractWire.decode(SessionThinkingBlock.self, from: data)
+}
+
+public func decodeSessionThinkingBlock(_ json: String) throws -> SessionThinkingBlock {
+	try ContractWire.decode(SessionThinkingBlock.self, from: json)
+}
+
+public func encodeSessionThinkingBlock(_ value: SessionThinkingBlock) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionThinkingBlockJSON(_ value: SessionThinkingBlock) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionToolCallFinished(_ data: Data) throws -> SessionToolCallFinished {
+	try ContractWire.decode(SessionToolCallFinished.self, from: data)
+}
+
+public func decodeSessionToolCallFinished(_ json: String) throws -> SessionToolCallFinished {
+	try ContractWire.decode(SessionToolCallFinished.self, from: json)
+}
+
+public func encodeSessionToolCallFinished(_ value: SessionToolCallFinished) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionToolCallFinishedJSON(_ value: SessionToolCallFinished) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionToolCallStarted(_ data: Data) throws -> SessionToolCallStarted {
+	try ContractWire.decode(SessionToolCallStarted.self, from: data)
+}
+
+public func decodeSessionToolCallStarted(_ json: String) throws -> SessionToolCallStarted {
+	try ContractWire.decode(SessionToolCallStarted.self, from: json)
+}
+
+public func encodeSessionToolCallStarted(_ value: SessionToolCallStarted) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionToolCallStartedJSON(_ value: SessionToolCallStarted) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionTruncationMarker(_ data: Data) throws -> SessionTruncationMarker {
+	try ContractWire.decode(SessionTruncationMarker.self, from: data)
+}
+
+public func decodeSessionTruncationMarker(_ json: String) throws -> SessionTruncationMarker {
+	try ContractWire.decode(SessionTruncationMarker.self, from: json)
+}
+
+public func encodeSessionTruncationMarker(_ value: SessionTruncationMarker) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionTruncationMarkerJSON(_ value: SessionTruncationMarker) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionTurnFailed(_ data: Data) throws -> SessionTurnFailed {
+	try ContractWire.decode(SessionTurnFailed.self, from: data)
+}
+
+public func decodeSessionTurnFailed(_ json: String) throws -> SessionTurnFailed {
+	try ContractWire.decode(SessionTurnFailed.self, from: json)
+}
+
+public func encodeSessionTurnFailed(_ value: SessionTurnFailed) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionTurnFailedJSON(_ value: SessionTurnFailed) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionUsage(_ data: Data) throws -> SessionUsage {
+	try ContractWire.decode(SessionUsage.self, from: data)
+}
+
+public func decodeSessionUsage(_ json: String) throws -> SessionUsage {
+	try ContractWire.decode(SessionUsage.self, from: json)
+}
+
+public func encodeSessionUsage(_ value: SessionUsage) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionUsageJSON(_ value: SessionUsage) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionUserMessage(_ data: Data) throws -> SessionUserMessage {
+	try ContractWire.decode(SessionUserMessage.self, from: data)
+}
+
+public func decodeSessionUserMessage(_ json: String) throws -> SessionUserMessage {
+	try ContractWire.decode(SessionUserMessage.self, from: json)
+}
+
+public func encodeSessionUserMessage(_ value: SessionUserMessage) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionUserMessageJSON(_ value: SessionUserMessage) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -3845,6 +4799,22 @@ public func encodeWithdrawCardJSON(_ value: WithdrawCard) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeAssistantBlock(_ data: Data) throws -> AssistantBlock {
+	try ContractWire.decode(AssistantBlock.self, from: data)
+}
+
+public func decodeAssistantBlock(_ json: String) throws -> AssistantBlock {
+	try ContractWire.decode(AssistantBlock.self, from: json)
+}
+
+public func encodeAssistantBlock(_ value: AssistantBlock) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeAssistantBlockJSON(_ value: AssistantBlock) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeBridgeEnvelope(_ data: Data) throws -> BridgeEnvelope {
 	try ContractWire.decode(BridgeEnvelope.self, from: data)
 }
@@ -3922,6 +4892,22 @@ public func encodeCommandResult(_ value: CommandResult) throws -> Data {
 }
 
 public func encodeCommandResultJSON(_ value: CommandResult) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionEvent(_ data: Data) throws -> SessionEvent {
+	try ContractWire.decode(SessionEvent.self, from: data)
+}
+
+public func decodeSessionEvent(_ json: String) throws -> SessionEvent {
+	try ContractWire.decode(SessionEvent.self, from: json)
+}
+
+public func encodeSessionEvent(_ value: SessionEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionEventJSON(_ value: SessionEvent) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 

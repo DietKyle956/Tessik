@@ -1,0 +1,1 @@
+{"content":{"action":"compact","reason":"context_threshold","tokensAfter":96000,"tokensBefore":240000},"type":"context_compacted"}
