@@ -29,6 +29,11 @@ use crate::rpc::protocol::{
 };
 use crate::rpc::queue::BoundedEventQueue;
 
+/// Upper bound on waiting for the writer thread to drain queued commands and
+/// close child stdin during graceful disposal before detaching it and moving
+/// on to the bounded child-exit waits.
+const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Bounded waits used by [`RpcConnection::dispose_gracefully`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisposeTiming {
@@ -445,6 +450,8 @@ struct Shared {
     queue: BoundedEventQueue,
     child: ChildShared,
     threads: Mutex<Threads>,
+    writer_finished: Mutex<bool>,
+    writer_finished_condvar: Condvar,
 }
 
 impl Shared {
@@ -486,19 +493,70 @@ impl Shared {
         }
     }
 
-    fn join_writer_except_current(&self) {
+    fn mark_writer_finished(&self) {
+        let mut finished = self
+            .writer_finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *finished = true;
+        drop(finished);
+        self.writer_finished_condvar.notify_all();
+    }
+
+    fn wait_for_writer_finished(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut finished = self
+            .writer_finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if *finished {
+                return true;
+            }
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return *finished;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let (guard, _) = self
+                        .writer_finished_condvar
+                        .wait_timeout(finished, remaining)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    finished = guard;
+                }
+                None => {
+                    finished = self
+                        .writer_finished_condvar
+                        .wait(finished)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for the writer thread to finish draining and
+    /// close stdin, then joins it. Returns `false` after detaching the writer
+    /// handle if it did not finish within the bound.
+    fn join_writer_timeout(&self, timeout: Duration) -> bool {
         let current = thread::current().id();
         let handle = {
             let mut threads = self.lock_threads();
             if threads.writer_id == Some(current) {
-                None
-            } else {
-                threads.writer.take()
+                return true;
             }
+            threads.writer.take()
         };
-        if let Some(handle) = handle {
-            let _ = handle.join();
+        let Some(handle) = handle else {
+            return true;
+        };
+        if !self.wait_for_writer_finished(timeout) {
+            drop(handle);
+            return false;
         }
+        let _ = handle.join();
+        true
     }
 
     fn detach_threads_except_current(&self) {
@@ -601,6 +659,8 @@ impl RpcConnection {
                 writer_id: None,
                 stderr_id: None,
             }),
+            writer_finished: Mutex::new(false),
+            writer_finished_condvar: Condvar::new(),
         });
 
         let stderr_handle = match stderr {
@@ -618,27 +678,30 @@ impl RpcConnection {
         };
 
         let writer_shared = Arc::clone(&shared);
-        let writer_handle = match thread::Builder::new()
-            .name("rpc-writer".to_string())
-            .spawn(move || writer_loop(writer_shared, Box::new(stdin), receiver))
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                let failure = RpcFailure::Io { kind: error.kind() };
-                {
-                    let mut state = shared.lock_state();
-                    state.disposed = true;
-                    state.terminal = Some(failure.clone());
-                    state.outbound = None;
+        let writer_handle =
+            match thread::Builder::new()
+                .name("rpc-writer".to_string())
+                .spawn(move || {
+                    writer_loop(Arc::clone(&writer_shared), Box::new(stdin), receiver);
+                    writer_shared.mark_writer_finished();
+                }) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let failure = RpcFailure::Io { kind: error.kind() };
+                    {
+                        let mut state = shared.lock_state();
+                        state.disposed = true;
+                        state.terminal = Some(failure.clone());
+                        state.outbound = None;
+                    }
+                    shared.child.kill_and_reap();
+                    shared.queue.close_with_failure(failure.clone());
+                    if let Some(handle) = stderr_handle {
+                        let _ = handle.join();
+                    }
+                    return Err(failure);
                 }
-                shared.child.kill_and_reap();
-                shared.queue.close_with_failure(failure.clone());
-                if let Some(handle) = stderr_handle {
-                    let _ = handle.join();
-                }
-                return Err(failure);
-            }
-        };
+            };
 
         let reader_shared = Arc::clone(&shared);
         let reader_handle = match thread::Builder::new()
@@ -926,7 +989,14 @@ impl RpcConnection {
 
         // Dropping the last outbound sender makes the writer drain queued
         // commands (including abort) and then drop child stdin, delivering EOF.
-        self.shared.join_writer_except_current();
+        // Wait only a bounded time so a child that stopped reading stdin cannot
+        // wedge disposal before the graceful wait and forced tree kill. If the
+        // writer stalls, detach the transport threads; killing the tree later
+        // closes the pipes and unblocks the writer.
+        let writer_drain_timeout = WRITER_DRAIN_TIMEOUT.min(options.timing.graceful_wait);
+        if !self.shared.join_writer_timeout(writer_drain_timeout) {
+            self.shared.detach_threads_except_current();
+        }
 
         let mut exited_before_kill = false;
         let mut forced_kill = false;
@@ -1186,9 +1256,84 @@ fn handle_frame(shared: &Shared, frame: Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::DisposeTiming;
-    use crate::rpc::limits::{DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT};
-    use std::time::Duration;
+    use super::{DisposeOptions, DisposeOutcome, DisposeTiming, RpcChildHandle, RpcConnection};
+    use crate::rpc::limits::{DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT, RpcLimits};
+    use serde_json::json;
+    use std::io::{self, Read, Write};
+    use std::process::ExitStatus;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct GateState {
+        writer_started: bool,
+        released: bool,
+    }
+
+    type Gate = Arc<(Mutex<GateState>, Condvar)>;
+
+    struct BlockingWriter {
+        gate: Gate,
+    }
+
+    impl Write for BlockingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let (lock, condvar) = &*self.gate;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.writer_started = true;
+            condvar.notify_all();
+            while !state.released {
+                state = condvar
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct BlockingReader {
+        gate: Gate,
+    }
+
+    impl Read for BlockingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            let (lock, condvar) = &*self.gate;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !state.released {
+                state = condvar
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "released"))
+        }
+    }
+
+    struct NeverExitingChild {
+        kills: Arc<AtomicUsize>,
+    }
+
+    impl RpcChildHandle for NeverExitingChild {
+        fn kill(&mut self) -> io::Result<()> {
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            Ok(None)
+        }
+
+        fn wait(&mut self) -> io::Result<ExitStatus> {
+            Err(io::Error::other("fake child does not exit"))
+        }
+    }
 
     #[test]
     fn dispose_timing_defaults_match_named_constants_and_adr_0004() {
@@ -1197,5 +1342,97 @@ mod tests {
         assert_eq!(timing.kill_wait, DISPOSE_KILL_WAIT);
         assert_eq!(timing.graceful_wait, Duration::from_secs(5));
         assert_eq!(timing.kill_wait, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dispose_gracefully_is_bounded_when_writer_is_wedged_with_queued_commands() {
+        let gate: Gate = Arc::new((
+            Mutex::new(GateState {
+                writer_started: false,
+                released: false,
+            }),
+            Condvar::new(),
+        ));
+        let kills = Arc::new(AtomicUsize::new(0));
+        let connection = RpcConnection::from_parts(
+            BlockingWriter {
+                gate: Arc::clone(&gate),
+            },
+            BlockingReader {
+                gate: Arc::clone(&gate),
+            },
+            NeverExitingChild {
+                kills: Arc::clone(&kills),
+            },
+            RpcLimits::default(),
+        )
+        .expect("build blocked connection");
+
+        connection
+            .send_command("prompt", json!({"prompt": "first"}))
+            .expect("enqueue first command");
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !state.writer_started {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "writer never started writing");
+                let (guard, _) = condvar
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = guard;
+            }
+        }
+        // The writer is parked inside write_all for the first command; this
+        // second 64 KiB command stays queued behind it.
+        connection
+            .send_command("prompt", json!({"prompt": "x".repeat(64 * 1024)}))
+            .expect("enqueue queued command");
+
+        let timing = DisposeTiming {
+            graceful_wait: Duration::from_millis(50),
+            kill_wait: Duration::from_millis(50),
+        };
+        let started = Instant::now();
+        let outcome = connection.dispose_gracefully(DisposeOptions {
+            send_abort: false,
+            timing,
+        });
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            outcome,
+            DisposeOutcome {
+                exited_before_kill: false,
+                forced_kill: true,
+                exited: false,
+                leftover_warning: true,
+                status_code: None,
+            }
+        );
+        assert!(
+            elapsed >= timing.graceful_wait + timing.kill_wait,
+            "dispose did not honor the bounded waits: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "wedged writer prevented bounded dispose: {elapsed:?}"
+        );
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+        assert!(connection.is_disposed());
+
+        // Unblock the detached transport threads so the test leaves none
+        // parked behind.
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.released = true;
+            condvar.notify_all();
+        }
     }
 }
