@@ -230,6 +230,25 @@ mod unix {
         assert_eq!(text, expected);
     }
 
+    fn assert_failures_unordered(actual: &[HostToolFailure], expected: &[HostToolFailure]) {
+        let mut remaining: Vec<&HostToolFailure> = actual.iter().collect();
+        for expected_failure in expected {
+            let index = remaining
+                .iter()
+                .position(|failure| *failure == expected_failure)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing failure {expected_failure:?} in {remaining:?}; expected {expected:?}"
+                    )
+                });
+            remaining.remove(index);
+        }
+        assert!(
+            remaining.is_empty(),
+            "unexpected extra failures {remaining:?}; expected {expected:?}"
+        );
+    }
+
     fn result_by_id<'a>(results: &'a [Value], id: &str) -> &'a Value {
         results
             .iter()
@@ -566,9 +585,9 @@ mod unix {
         assert_eq!(recorded[0].id, "own-task");
 
         let failures = session.take_host_tool_failures();
-        assert_eq!(
-            failures,
-            vec![
+        assert_failures_unordered(
+            &failures,
+            &[
                 HostToolFailure::Refused {
                     code: HostToolRefusalCode::UnauthorizedTool,
                 },
@@ -578,7 +597,7 @@ mod unix {
                 HostToolFailure::Refused {
                     code: HostToolRefusalCode::UnknownField,
                 },
-            ]
+            ],
         );
         session.dispose();
     }
@@ -1093,14 +1112,14 @@ mod unix {
         assert!(!result_text(panicked).contains(ARGUMENT_SENTINEL));
 
         let failures = session.take_host_tool_failures();
-        assert_eq!(
-            failures,
-            vec![
+        assert_failures_unordered(
+            &failures,
+            &[
                 HostToolFailure::Refused {
                     code: HostToolRefusalCode::HandlerRefused,
                 },
                 HostToolFailure::HandlerPanicked,
-            ]
+            ],
         );
         for failure in &failures {
             let rendered = format!("{failure} {failure:?}");
