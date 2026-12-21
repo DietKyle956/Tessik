@@ -20,6 +20,7 @@ pub enum ChunkErrorReason {
     ChunkTooLarge,
     NestedChunk,
     Incomplete,
+    TooManyReassemblies,
 }
 
 impl fmt::Display for ChunkErrorReason {
@@ -38,6 +39,9 @@ impl fmt::Display for ChunkErrorReason {
             Self::NestedChunk => formatter.write_str("reassembled payload is a nested rpc_chunk"),
             Self::Incomplete => {
                 formatter.write_str("rpc_chunk sequence ended before all chunks arrived")
+            }
+            Self::TooManyReassemblies => {
+                formatter.write_str("maximum concurrent rpc_chunk reassemblies reached")
             }
         }
     }

@@ -153,6 +153,49 @@ fn fails_early_when_buffered_partial_line_exceeds_cap() {
 }
 
 #[test]
+fn early_oversize_check_does_not_count_pending_trailing_cr() {
+    let limits = RpcLimits {
+        max_frame_bytes: 32,
+        ..Default::default()
+    };
+
+    let mut exact_crlf = FrameDecoder::new(limits.clone());
+    let mut exact = frame_of_len(32);
+    exact.push(b'\r');
+    exact_crlf.feed(&exact);
+    assert!(exact_crlf.next_frame().is_none());
+    exact_crlf.feed(b"\n");
+    assert_eq!(
+        exact_crlf.next_frame(),
+        Some(Ok(json!({"type": "ready", "pad": "a".repeat(32 - 25)})))
+    );
+
+    let mut pending_cr = FrameDecoder::new(limits.clone());
+    let mut oversize_pending_cr = frame_of_len(33);
+    oversize_pending_cr.push(b'\r');
+    pending_cr.feed(&oversize_pending_cr);
+    assert_eq!(
+        pending_cr.next_frame(),
+        Some(Err(FramingFailure::OversizeFrame {
+            limit_bytes: 32,
+            observed_bytes: 33,
+        }))
+    );
+
+    let mut newline_crlf = FrameDecoder::new(limits);
+    let mut oversize_crlf = frame_of_len(33);
+    oversize_crlf.extend_from_slice(b"\r\n");
+    newline_crlf.feed(&oversize_crlf);
+    assert_eq!(
+        newline_crlf.next_frame(),
+        Some(Err(FramingFailure::OversizeFrame {
+            limit_bytes: 32,
+            observed_bytes: 33,
+        }))
+    );
+}
+
+#[test]
 fn prior_valid_frame_is_emitted_before_oversize_failure() {
     let limits = RpcLimits {
         max_frame_bytes: 32,
@@ -392,6 +435,119 @@ fn enforces_reassembled_byte_cap() {
             observed_bytes: first_len + second_len,
         }))
     );
+}
+
+#[test]
+fn enforces_aggregate_reassembled_byte_cap_across_chunk_ids() {
+    let limits = RpcLimits {
+        max_reassembled_bytes: 5,
+        ..Default::default()
+    };
+    let first = chunk_frames("aggregate-first", b"abcdefgh", 3).expect("split first");
+    let second = chunk_frames("aggregate-second", b"abcdefgh", 3).expect("split second");
+
+    let mut decoder = FrameDecoder::new(limits);
+    feed_json_frame(&mut decoder, &first[0]);
+    assert!(decoder.next_frame().is_none());
+    feed_json_frame(&mut decoder, &second[0]);
+
+    assert_eq!(
+        decoder.next_frame(),
+        Some(Err(FramingFailure::ReassembledCapExceeded {
+            limit_bytes: 5,
+            observed_bytes: 6,
+        }))
+    );
+    assert!(decoder.next_frame().is_none());
+    assert!(decoder.finish().is_none());
+}
+
+#[test]
+fn completed_chunk_sequence_frees_aggregate_reassembly_budget() {
+    let first_frame = json!({"type": "ready", "data": "abcdefgh"});
+    let second_frame = json!({"type": "ready", "data": "ijklmnop"});
+    let first_bytes = serde_json::to_vec(&first_frame).expect("serialize first");
+    let second_bytes = serde_json::to_vec(&second_frame).expect("serialize second");
+    assert_eq!(first_bytes.len(), second_bytes.len());
+    let limits = RpcLimits {
+        max_reassembled_bytes: first_bytes.len(),
+        ..Default::default()
+    };
+    let first_chunks = chunk_frames("free-first", &first_bytes, 5).expect("split first");
+    let second_chunks = chunk_frames("free-second", &second_bytes, 5).expect("split second");
+    assert!(first_chunks.len() > 1 && second_chunks.len() > 1);
+
+    let mut decoder = FrameDecoder::new(limits);
+    for chunk in &first_chunks[..first_chunks.len() - 1] {
+        feed_json_frame(&mut decoder, chunk);
+        assert!(decoder.next_frame().is_none());
+    }
+    feed_json_frame(&mut decoder, &first_chunks[first_chunks.len() - 1]);
+    assert_eq!(decoder.next_frame(), Some(Ok(first_frame)));
+
+    for chunk in &second_chunks[..second_chunks.len() - 1] {
+        feed_json_frame(&mut decoder, chunk);
+        assert!(decoder.next_frame().is_none());
+    }
+    feed_json_frame(&mut decoder, &second_chunks[second_chunks.len() - 1]);
+    assert_eq!(decoder.next_frame(), Some(Ok(second_frame)));
+    assert!(decoder.next_frame().is_none());
+    assert!(decoder.finish().is_none());
+}
+
+#[test]
+fn rejects_new_chunk_sequence_at_max_in_flight_limit() {
+    let limits = RpcLimits {
+        max_in_flight_reassemblies: 1,
+        ..Default::default()
+    };
+    let first = chunk_frames("in-flight-first", b"abcdefgh", 3).expect("split first");
+    let second = chunk_frames("in-flight-second", b"abcdefgh", 3).expect("split second");
+    assert!(first.len() > 1 && second.len() > 1);
+
+    let mut decoder = FrameDecoder::new(limits);
+    feed_json_frame(&mut decoder, &first[0]);
+    assert!(decoder.next_frame().is_none());
+    feed_json_frame(&mut decoder, &second[0]);
+
+    assert_eq!(
+        decoder.next_frame(),
+        Some(Err(FramingFailure::InvalidChunk {
+            reason: ChunkErrorReason::TooManyReassemblies,
+        }))
+    );
+    assert!(decoder.next_frame().is_none());
+    assert!(decoder.finish().is_none());
+}
+
+#[test]
+fn completed_chunk_sequence_frees_in_flight_slot() {
+    let limits = RpcLimits {
+        max_in_flight_reassemblies: 1,
+        ..Default::default()
+    };
+    let frame = json!({"type": "ready", "data": "abcdefgh"});
+    let payload = serde_json::to_vec(&frame).expect("serialize payload");
+    let first_chunks = chunk_frames("slot-first", &payload, 5).expect("split first");
+    let second_chunks = chunk_frames("slot-second", &payload, 5).expect("split second");
+    assert!(first_chunks.len() > 1 && second_chunks.len() > 1);
+
+    let mut decoder = FrameDecoder::new(limits);
+    for chunk in &first_chunks[..first_chunks.len() - 1] {
+        feed_json_frame(&mut decoder, chunk);
+        assert!(decoder.next_frame().is_none());
+    }
+    feed_json_frame(&mut decoder, &first_chunks[first_chunks.len() - 1]);
+    assert_eq!(decoder.next_frame(), Some(Ok(frame.clone())));
+
+    for chunk in &second_chunks[..second_chunks.len() - 1] {
+        feed_json_frame(&mut decoder, chunk);
+        assert!(decoder.next_frame().is_none());
+    }
+    feed_json_frame(&mut decoder, &second_chunks[second_chunks.len() - 1]);
+    assert_eq!(decoder.next_frame(), Some(Ok(frame)));
+    assert!(decoder.next_frame().is_none());
+    assert!(decoder.finish().is_none());
 }
 
 fn base64_decode_len(chunk: &Value) -> usize {

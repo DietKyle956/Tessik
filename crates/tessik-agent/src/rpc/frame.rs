@@ -24,6 +24,7 @@ pub struct FrameDecoder {
     limits: RpcLimits,
     buffer: Vec<u8>,
     reassembly: HashMap<String, Reassembly>,
+    reassembled_bytes: usize,
     failure: Option<FramingFailure>,
 }
 
@@ -33,6 +34,7 @@ impl FrameDecoder {
             limits,
             buffer: Vec::new(),
             reassembly: HashMap::new(),
+            reassembled_bytes: 0,
             failure: None,
         }
     }
@@ -52,16 +54,17 @@ impl FrameDecoder {
         loop {
             let Some(newline) = self.buffer.iter().position(|&byte| byte == b'\n') else {
                 let buffered = self.buffer.len();
-                if buffered > self.limits.max_frame_bytes {
-                    let potential_crlf = buffered == self.limits.max_frame_bytes + 1
-                        && self.buffer.last() == Some(&b'\r');
-                    if !potential_crlf {
-                        let failure = FramingFailure::OversizeFrame {
-                            limit_bytes: self.limits.max_frame_bytes,
-                            observed_bytes: buffered,
-                        };
-                        return Some(Err(self.fail(failure)));
-                    }
+                let content_bytes = if self.buffer.last() == Some(&b'\r') {
+                    buffered.saturating_sub(1)
+                } else {
+                    buffered
+                };
+                if content_bytes > self.limits.max_frame_bytes {
+                    let failure = FramingFailure::OversizeFrame {
+                        limit_bytes: self.limits.max_frame_bytes,
+                        observed_bytes: content_bytes,
+                    };
+                    return Some(Err(self.fail(failure)));
                 }
                 return None;
             };
@@ -148,6 +151,7 @@ impl FrameDecoder {
             });
         }
 
+        let in_flight_reassemblies = self.reassembly.len();
         match self.reassembly.entry(chunk.chunk_id.clone()) {
             Entry::Occupied(mut entry) => {
                 let state = entry.get_mut();
@@ -161,7 +165,7 @@ impl FrameDecoder {
                         reason: ChunkErrorReason::UnexpectedIndex,
                     });
                 }
-                let observed = state.bytes.len().saturating_add(decoded.len());
+                let observed = self.reassembled_bytes.saturating_add(decoded.len());
                 if observed > self.limits.max_reassembled_bytes {
                     return Err(FramingFailure::ReassembledCapExceeded {
                         limit_bytes: self.limits.max_reassembled_bytes,
@@ -169,9 +173,12 @@ impl FrameDecoder {
                     });
                 }
                 state.bytes.extend_from_slice(&decoded);
+                self.reassembled_bytes = observed;
                 state.next_index += 1;
                 if state.next_index == state.total {
                     let state = entry.remove();
+                    self.reassembled_bytes =
+                        self.reassembled_bytes.saturating_sub(state.bytes.len());
                     parse_reassembled(&state.bytes).map(Some)
                 } else {
                     Ok(None)
@@ -183,10 +190,18 @@ impl FrameDecoder {
                         reason: ChunkErrorReason::UnexpectedIndex,
                     });
                 }
-                if decoded.len() > self.limits.max_reassembled_bytes {
+                if chunk.total > 1
+                    && in_flight_reassemblies >= self.limits.max_in_flight_reassemblies
+                {
+                    return Err(FramingFailure::InvalidChunk {
+                        reason: ChunkErrorReason::TooManyReassemblies,
+                    });
+                }
+                let observed = self.reassembled_bytes.saturating_add(decoded.len());
+                if observed > self.limits.max_reassembled_bytes {
                     return Err(FramingFailure::ReassembledCapExceeded {
                         limit_bytes: self.limits.max_reassembled_bytes,
-                        observed_bytes: decoded.len(),
+                        observed_bytes: observed,
                     });
                 }
                 if chunk.total == 1 {
@@ -197,6 +212,7 @@ impl FrameDecoder {
                     next_index: 1,
                     bytes: decoded,
                 });
+                self.reassembled_bytes = observed;
                 Ok(None)
             }
         }
@@ -205,6 +221,7 @@ impl FrameDecoder {
     fn fail(&mut self, failure: FramingFailure) -> FramingFailure {
         self.buffer.clear();
         self.reassembly.clear();
+        self.reassembled_bytes = 0;
         self.failure = Some(failure.clone());
         failure
     }

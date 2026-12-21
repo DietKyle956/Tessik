@@ -4,7 +4,8 @@ use tessik_agent::rpc::limits::{
     ABORT_COMMAND_TIMEOUT, CONTROL_COMMAND_TIMEOUT, INBOUND_HIGH_WATER_BYTES,
     INBOUND_HIGH_WATER_FRAMES, INBOUND_LOW_WATER_BYTES, INBOUND_LOW_WATER_FRAMES,
     INBOUND_MAX_BYTES, INBOUND_MAX_FRAMES, MAX_CHUNK_BYTES, MAX_FRAME_BYTES,
-    MAX_HOST_COMMAND_BYTES, MAX_REASSEMBLED_BYTES, OUTBOUND_QUEUE_CAPACITY, RpcLimits,
+    MAX_HOST_COMMAND_BYTES, MAX_IN_FLIGHT_REASSEMBLIES, MAX_REASSEMBLED_BYTES,
+    OUTBOUND_QUEUE_CAPACITY, RpcLimits,
 };
 use tessik_agent::rpc::protocol::{
     ABORT_FRAME_TYPE, ABORT_RESULT_FRAME_TYPE, CHUNK_DATA_FIELD, CHUNK_ID_FIELD, CHUNK_INDEX_FIELD,
@@ -23,6 +24,7 @@ use tessik_agent::rpc::protocol::{
 fn limits_constants_match_adr_0004() {
     assert_eq!(MAX_FRAME_BYTES, 1_048_576);
     assert_eq!(MAX_REASSEMBLED_BYTES, 67_108_864);
+    assert_eq!(MAX_IN_FLIGHT_REASSEMBLIES, 64);
     assert_eq!(MAX_HOST_COMMAND_BYTES, 1_048_576);
     assert_eq!(MAX_CHUNK_BYTES, 262_144);
     assert_eq!(OUTBOUND_QUEUE_CAPACITY, 64);
@@ -370,6 +372,7 @@ fn rpc_limits_default_mirrors_constants() {
         RpcLimits {
             max_frame_bytes: MAX_FRAME_BYTES,
             max_reassembled_bytes: MAX_REASSEMBLED_BYTES,
+            max_in_flight_reassemblies: MAX_IN_FLIGHT_REASSEMBLIES,
             max_host_command_bytes: MAX_HOST_COMMAND_BYTES,
             max_chunk_bytes: MAX_CHUNK_BYTES,
             outbound_queue_capacity: OUTBOUND_QUEUE_CAPACITY,

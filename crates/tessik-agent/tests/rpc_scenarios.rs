@@ -655,7 +655,27 @@ fn assert_expected_failure(name: &str, expected: &ExpectedFailure, actual: &RpcF
 
 #[test]
 fn failure_oversize_and_reassembly_cases_are_typed_and_dispose_child() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
     let reassembly_frame = json!({"type": "message_end", "data": "x".repeat(64)});
+    let aggregate_chunk_data = STANDARD.encode([b'a'; 20]);
+    let aggregate_first_line = json!({
+        "type": "rpc_chunk",
+        "chunkId": "aggregate-1",
+        "index": 0,
+        "total": 2,
+        "data": aggregate_chunk_data.clone(),
+    })
+    .to_string();
+    let aggregate_second_line = json!({
+        "type": "rpc_chunk",
+        "chunkId": "aggregate-2",
+        "index": 0,
+        "total": 2,
+        "data": aggregate_chunk_data,
+    })
+    .to_string();
     let cap_limits = RpcLimits {
         max_reassembled_bytes: 32,
         ..Default::default()
@@ -719,11 +739,28 @@ fn failure_oversize_and_reassembly_cases_are_typed_and_dispose_child() {
                     "chunkSize": 16,
                 }],
             }),
-            cap_limits,
+            cap_limits.clone(),
             FailureTrigger::Recv,
             ExpectedFailure::Framing(FramingFailure::ReassembledCapExceeded {
                 limit_bytes: 32,
                 observed_bytes: 48,
+            }),
+        ),
+        (
+            "aggregate_reassembled_cap_exceeded",
+            json!({
+                "emitReady": false,
+                "readStdin": false,
+                "steps": [
+                    {"op": "emitLine", "line": aggregate_first_line},
+                    {"op": "emitLine", "line": aggregate_second_line},
+                ],
+            }),
+            cap_limits,
+            FailureTrigger::Recv,
+            ExpectedFailure::Framing(FramingFailure::ReassembledCapExceeded {
+                limit_bytes: 32,
+                observed_bytes: 40,
             }),
         ),
         (

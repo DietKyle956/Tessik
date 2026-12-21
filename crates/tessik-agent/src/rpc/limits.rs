@@ -6,6 +6,8 @@ use std::time::Duration;
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 /// Maximum reassembled `rpc_chunk` payload size (64 MiB).
 pub const MAX_REASSEMBLED_BYTES: usize = 67_108_864;
+/// Maximum concurrent in-flight `rpc_chunk` reassembly sequences.
+pub const MAX_IN_FLIGHT_REASSEMBLIES: usize = 64;
 /// Maximum single-line host-to-OMP command size (1 MiB).
 pub const MAX_HOST_COMMAND_BYTES: usize = 1_048_576;
 /// Maximum base64 payload carried by one chunk frame (256 KiB).
@@ -37,6 +39,7 @@ pub const ABORT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct RpcLimits {
     pub max_frame_bytes: usize,
     pub max_reassembled_bytes: usize,
+    pub max_in_flight_reassemblies: usize,
     pub max_host_command_bytes: usize,
     pub max_chunk_bytes: usize,
     pub outbound_queue_capacity: usize,
@@ -55,6 +58,7 @@ impl Default for RpcLimits {
         Self {
             max_frame_bytes: MAX_FRAME_BYTES,
             max_reassembled_bytes: MAX_REASSEMBLED_BYTES,
+            max_in_flight_reassemblies: MAX_IN_FLIGHT_REASSEMBLIES,
             max_host_command_bytes: MAX_HOST_COMMAND_BYTES,
             max_chunk_bytes: MAX_CHUNK_BYTES,
             outbound_queue_capacity: OUTBOUND_QUEUE_CAPACITY,
