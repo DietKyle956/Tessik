@@ -1001,10 +1001,11 @@ impl RpcConnection {
 
     /// Gracefully disposes the connection using the ADR-0004 timing.
     ///
-    /// When `options.send_abort` is set, sends a best-effort `abort` command
-    /// bounded by the configured abort timeout and ignores refusal or timeout.
-    /// It then stops outbound commands and closes child stdin so EOF is
-    /// delivered. A bounded writer-drain phase waits up to
+    /// When `options.send_abort` is set, enqueues a best-effort `abort` command
+    /// without awaiting its response, ignoring enqueue refusal or an already
+    /// disposed connection. It then stops outbound commands and closes child
+    /// stdin so EOF is delivered after the writer flushes the queued abort. A
+    /// bounded writer-drain phase waits up to
     /// `WRITER_DRAIN_TIMEOUT.min(timing.graceful_wait)` for the writer to
     /// flush queued commands and close stdin, detaching a wedged writer rather
     /// than blocking disposal.
@@ -1029,7 +1030,10 @@ impl RpcConnection {
         }
 
         if options.send_abort {
-            let _ = self.abort();
+            // Enqueue only: the abort response is not awaited so a child that
+            // never acknowledges abort cannot stall teardown. The writer
+            // drains queued commands before closing stdin.
+            let _ = self.send_command(ABORT_FRAME_TYPE, Value::Null);
         }
 
         let failure = {

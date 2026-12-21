@@ -1281,6 +1281,53 @@ fn dispose_gracefully_sends_abort_before_closing_stdin() {
 }
 
 #[test]
+fn dispose_gracefully_does_not_wait_for_unacknowledged_abort() {
+    let limits = RpcLimits::default();
+    assert_eq!(
+        limits.abort_command_timeout,
+        Duration::from_secs(5),
+        "test must exercise the default abort timeout"
+    );
+    let (connection, state, kills) = fake_connection(FakeBehavior::NeverExits, limits);
+    let timing = DisposeTiming {
+        graceful_wait: Duration::from_millis(60),
+        kill_wait: Duration::from_millis(60),
+    };
+
+    let started = Instant::now();
+    let outcome = connection.dispose_gracefully(DisposeOptions {
+        send_abort: true,
+        timing,
+    });
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        outcome,
+        DisposeOutcome {
+            exited_before_kill: false,
+            forced_kill: true,
+            exited: false,
+            leftover_warning: true,
+            status_code: None,
+        }
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "dispose stalled on unacknowledged abort: {elapsed:?}"
+    );
+    assert_eq!(kills.load(Ordering::SeqCst), 1);
+    let lines = fake_written_lines(&state);
+    assert_eq!(lines.len(), 1, "expected exactly one abort command");
+    let abort: Value = serde_json::from_str(&lines[0]).expect("abort command JSON");
+    assert_eq!(abort["type"], "abort");
+    assert!(abort["id"].is_u64());
+    assert_eq!(
+        state.lock().expect("fake stdin lock").events,
+        vec!["write", "close", "kill"]
+    );
+}
+
+#[test]
 fn dispose_defaults_match_adr_0004_timing() {
     let timing = DisposeTiming::default();
     assert_eq!(timing.graceful_wait, DISPOSE_GRACEFUL_WAIT);
