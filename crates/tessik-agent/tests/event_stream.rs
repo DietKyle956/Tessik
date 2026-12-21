@@ -14,7 +14,7 @@ mod unix {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use crate::common::{CONTRACT_EVENT_TYPES, RAW_ONLY_FRAME_TYPES};
+    use crate::common::{CONTRACT_EVENT_TYPES, NoopHandler, RAW_ONLY_FRAME_TYPES};
     use serde_json::{Value, json};
     use tessik_agent::SessionEventError;
     use tessik_agent::launch::{HostEnvironment, SessionModel, SessionProfile, SessionRequest};
@@ -28,6 +28,7 @@ mod unix {
         Provider, SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
         SESSION_RESULT_JSON_MAX_BYTES, SessionEvent, SessionStatusState, SessionUsage,
     };
+    use tessik_core::HostToolScope;
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
 
@@ -110,6 +111,9 @@ mod unix {
                 },
                 &self.keychain,
                 Vec::new(),
+                Arc::new(NoopHandler {
+                    scope: HostToolScope::Mind,
+                }),
                 RpcLimits::default(),
             )
             .expect("open session")

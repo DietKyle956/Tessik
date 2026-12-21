@@ -9,13 +9,16 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tessik_contract::{SessionEvent, SessionStatusState};
+use tessik_core::HostToolHandler;
 use tessik_core::keychain::Keychain;
 use tessik_core::redaction::Redactor;
 
+use crate::host_tool::{HostToolBridge, HostToolCancelReason, HostToolFailure};
 use crate::launch::{
     HostEnvironment, LaunchError, LaunchPlan, PreparedSession, SessionProfile, SessionRequest,
     append_transcript_events, prepare_session,
@@ -29,8 +32,9 @@ use crate::rpc::error::{
 };
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::protocol::{
-    GET_STATE_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE, READY_PROTOCOL_VERSION,
-    SET_HOST_TOOLS_FRAME_TYPE,
+    GET_STATE_FRAME_TYPE, HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_CANCEL_FRAME_TYPE,
+    HOST_TOOL_UPDATE_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE,
+    READY_PROTOCOL_VERSION, SET_HOST_TOOLS_FRAME_TYPE,
 };
 use crate::rpc::schema::canonical_schema_hash;
 
@@ -196,6 +200,7 @@ pub struct Session<'a> {
     limits: RpcLimits,
     host_tools: Vec<Value>,
     host_tool_names: Vec<String>,
+    host_tool_bridge: Arc<HostToolBridge>,
     connection: Option<RpcConnection>,
     normalizer: SessionNormalizer,
     pending_events: VecDeque<SessionEvent>,
@@ -217,6 +222,7 @@ impl<'a> Session<'a> {
         binary: VerifiedOmpBinary,
         keychain: &'a dyn Keychain,
         host_tools: Vec<Value>,
+        host_tool_handler: Arc<dyn HostToolHandler>,
         limits: RpcLimits,
     ) -> Result<Self, LaunchError> {
         let host_tool_names = validate_host_tools(&host_tools).map_err(LaunchError::Rpc)?;
@@ -232,6 +238,12 @@ impl<'a> Session<'a> {
                 redactor.register_secret(secret);
             }
         }
+        let host_tool_bridge = Arc::new(HostToolBridge::new(
+            host_tool_handler,
+            redactor.clone(),
+            prepared.profile().kind(),
+            &limits,
+        ));
         Ok(Self {
             prepared,
             host,
@@ -240,6 +252,7 @@ impl<'a> Session<'a> {
             limits,
             host_tools,
             host_tool_names,
+            host_tool_bridge,
             connection: None,
             normalizer: SessionNormalizer::new(session_id, redactor),
             pending_events: VecDeque::new(),
@@ -394,9 +407,10 @@ impl<'a> Session<'a> {
             if let Some(error) = &self.terminal {
                 return Err(error.to_error());
             }
+            self.expire_host_tool_calls();
+            let now = Instant::now();
             let remaining = match deadline {
                 Some(deadline) => {
-                    let now = Instant::now();
                     if now >= deadline {
                         return Err(SessionEventError::Timeout { timeout });
                     }
@@ -404,26 +418,63 @@ impl<'a> Session<'a> {
                 }
                 None => timeout,
             };
-            let Some(connection) = self.connection.as_ref() else {
-                return Err(SessionEventError::NotStarted);
+            let wait = match self.host_tool_bridge.next_deadline() {
+                Some(host_deadline) => remaining.min(host_deadline.saturating_duration_since(now)),
+                None => remaining,
             };
-            match connection.recv_frame_timeout(remaining) {
-                Ok(Some(frame)) => {
-                    let batch = self.normalizer.normalize(&frame);
-                    if !batch.events.is_empty() {
-                        append_transcript_events(self.prepared.paths(), &batch.events)?;
-                        self.pending_events.extend(batch.events);
+            if wait.is_zero() {
+                continue;
+            }
+            let result = {
+                let Some(connection) = self.connection.as_ref() else {
+                    return Err(SessionEventError::NotStarted);
+                };
+                connection.recv_frame_timeout(wait)
+            };
+            match result {
+                Ok(Some(frame)) => match frame.get("type").and_then(Value::as_str) {
+                    Some(HOST_TOOL_CALL_FRAME_TYPE) => {
+                        if let Some(connection) = self.connection.as_ref() {
+                            let handle = connection.handle();
+                            HostToolBridge::submit_frame(&self.host_tool_bridge, &frame, &handle);
+                        }
                     }
-                    if let Some(usage) = batch.usage {
-                        self.record_usage(usage)?;
+                    Some(HOST_TOOL_CANCEL_FRAME_TYPE) => {
+                        self.host_tool_bridge.handle_cancel_frame(&frame);
+                    }
+                    Some(HOST_TOOL_UPDATE_FRAME_TYPE) => {}
+                    _ => {
+                        let batch = self.normalizer.normalize(&frame);
+                        if !batch.events.is_empty() {
+                            append_transcript_events(self.prepared.paths(), &batch.events)?;
+                            self.pending_events.extend(batch.events);
+                        }
+                        if let Some(usage) = batch.usage {
+                            self.record_usage(usage)?;
+                        }
+                    }
+                },
+                Ok(None) => {
+                    if deadline.is_none() && wait == remaining {
+                        return Err(SessionEventError::Timeout { timeout });
                     }
                 }
-                Ok(None) => return Err(SessionEventError::Timeout { timeout }),
                 Err(failure) => {
                     self.handle_terminal(TerminalFailure::Rpc(failure));
                 }
             }
         }
+    }
+
+    fn expire_host_tool_calls(&self) {
+        if self.host_tool_bridge.pending_count() == 0 {
+            return;
+        }
+        let Some(connection) = self.connection.as_ref() else {
+            return;
+        };
+        let handle = connection.handle();
+        self.host_tool_bridge.expire_due(Instant::now(), &handle);
     }
 
     fn record_usage(&mut self, usage: UsageFact) -> Result<(), SessionEventError> {
@@ -453,15 +504,49 @@ impl<'a> Session<'a> {
         self.normalizer.status()
     }
 
+    /// Number of host tool calls currently pending in workers.
+    pub fn pending_host_tool_calls(&self) -> usize {
+        self.host_tool_bridge.pending_count()
+    }
+
+    /// Drain typed host tool failures recorded since the last call.
+    pub fn take_host_tool_failures(&mut self) -> Vec<HostToolFailure> {
+        self.host_tool_bridge.take_failures()
+    }
+
+    /// Cancel pending host tool calls for a turn abort and send `abort`.
+    ///
+    /// Pending calls are dropped with [`HostToolCancelReason::TurnAbort`]
+    /// before the connection's abort command is sent; no host tool result is
+    /// sent for a dropped call.
+    pub fn abort(&mut self) -> Result<(), RpcFailure> {
+        self.host_tool_bridge
+            .cancel_all(HostToolCancelReason::TurnAbort);
+        if let Some(connection) = self.connection.as_ref() {
+            connection.abort().map(|_| ())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Immediately dispose the child process tree, if any.
     pub fn dispose(&mut self) {
-        if let Some(connection) = self.connection.take() {
-            connection.dispose();
-            self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
+        if self.connection.is_some() {
+            self.host_tool_bridge
+                .cancel_all(HostToolCancelReason::Disposed);
+            if let Some(connection) = self.connection.take() {
+                connection.dispose();
+                self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
+            }
         }
     }
 
     fn handle_terminal(&mut self, failure: TerminalFailure) {
+        let cancel_reason = match &failure {
+            TerminalFailure::Rpc(RpcFailure::Disposed) => HostToolCancelReason::Disposed,
+            _ => HostToolCancelReason::ChildExited,
+        };
+        self.host_tool_bridge.cancel_all(cancel_reason);
         if self.terminal.is_some() {
             return;
         }

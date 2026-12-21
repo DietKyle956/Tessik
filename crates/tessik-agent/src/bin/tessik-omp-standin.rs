@@ -18,9 +18,10 @@ use tessik_agent::omp::sha256_hex;
 use tessik_agent::rpc::limits::{MAX_CHUNK_BYTES, MAX_FRAME_BYTES, MAX_REASSEMBLED_BYTES};
 use tessik_agent::rpc::protocol::{
     ABORT_FRAME_TYPE, ABORT_RESULT_FRAME_TYPE, GET_STATE_FRAME_TYPE, GET_STATE_RESULT_FRAME_TYPE,
-    HOST_TOOL_CALL_FRAME_TYPE, NEGOTIATE_PROTOCOL_FRAME_TYPE, NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE,
-    NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE, READY_PROTOCOL_VERSION,
-    SET_HOST_TOOLS_FRAME_TYPE, SET_HOST_TOOLS_RESULT_FRAME_TYPE, chunk_frames,
+    HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE, NEGOTIATE_PROTOCOL_FRAME_TYPE,
+    NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE,
+    READY_PROTOCOL_VERSION, SET_HOST_TOOLS_FRAME_TYPE, SET_HOST_TOOLS_RESULT_FRAME_TYPE,
+    chunk_frames,
 };
 use tessik_agent::rpc::schema::canonical_schema_hash;
 
@@ -308,6 +309,9 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
                 None
             };
             observer.record_control_command(frame_type, id, tools);
+            if frame_type == HOST_TOOL_RESULT_FRAME_TYPE {
+                observer.record_host_tool_result(command.clone());
+            }
             observer.persist()?;
         }
         if let Some(response) = control_response(&scenario, &command, &mut surface) {
@@ -947,6 +951,7 @@ struct Lifecycle {
     started: Option<TimedEvent>,
     ready: Option<TimedEvent>,
     control_commands: Vec<ControlCommandEvent>,
+    host_tool_results: Vec<Value>,
     stdin_closed: Option<TimedEvent>,
     exited: Option<ExitEvent>,
 }
@@ -1144,6 +1149,12 @@ impl Observer {
                     id,
                     tools,
                 });
+        }
+    }
+
+    fn record_host_tool_result(&mut self, frame: Value) {
+        if let Some(observation) = self.observation.as_mut() {
+            observation.lifecycle.host_tool_results.push(frame);
         }
     }
 

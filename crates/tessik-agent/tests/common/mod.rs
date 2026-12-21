@@ -9,9 +9,25 @@ use std::fs;
 use std::process::Command;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tessik_agent::rpc::connection::RpcConnection;
 use tessik_agent::rpc::limits::RpcLimits;
+use tessik_core::{HostToolCall, HostToolHandler, HostToolRefusal, HostToolScope};
+
+/// No-op host tool handler for Session open and event-stream tests.
+pub struct NoopHandler {
+    pub scope: HostToolScope,
+}
+
+impl HostToolHandler for NoopHandler {
+    fn scope(&self) -> &HostToolScope {
+        &self.scope
+    }
+
+    fn handle(&self, _call: &HostToolCall) -> Result<Value, HostToolRefusal> {
+        Ok(json!({}))
+    }
+}
 
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 

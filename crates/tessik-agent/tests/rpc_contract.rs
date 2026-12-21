@@ -386,6 +386,8 @@ fn rpc_limits_default_mirrors_constants() {
             control_command_timeout: CONTROL_COMMAND_TIMEOUT,
             ready_timeout: READY_TIMEOUT,
             abort_command_timeout: ABORT_COMMAND_TIMEOUT,
+            max_pending_host_tool_calls: tessik_core::MAX_PENDING_HOST_TOOL_CALLS,
+            host_tool_call_timeout: tessik_core::HOST_TOOL_CALL_TIMEOUT,
         }
     );
 }
