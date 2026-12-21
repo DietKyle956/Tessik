@@ -31,7 +31,8 @@ mod unix {
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
     const SENTINEL_KEY: &str = "sk-session-open-sentinel-7a3f9c2e1b";
-    const SHORT_TIMEOUT: Duration = Duration::from_millis(25);
+    const READY_TIMEOUT: Duration = Duration::from_millis(25);
+    const CONTROL_STAGE_TIMEOUT: Duration = Duration::from_millis(500);
 
     struct FakeKeychain {
         entries: BTreeMap<String, Secret>,
@@ -708,7 +709,7 @@ mod unix {
     fn ready_timeout_fails_closed_with_handshake_timeout() {
         let world = TestWorld::new();
         let limits = RpcLimits {
-            ready_timeout: SHORT_TIMEOUT,
+            ready_timeout: READY_TIMEOUT,
             ..RpcLimits::default()
         };
         let mut session = world.open_session(SessionProfile::mind(), mind_host_tools(), limits);
@@ -718,7 +719,7 @@ mod unix {
             &mut session,
             RpcFailure::HandshakeTimeout {
                 stage: HandshakeStage::Ready,
-                timeout: SHORT_TIMEOUT,
+                timeout: READY_TIMEOUT,
             },
         );
     }
@@ -752,7 +753,7 @@ mod unix {
         for (scenario, stage) in cases {
             let world = TestWorld::new();
             let limits = RpcLimits {
-                control_command_timeout: SHORT_TIMEOUT,
+                control_command_timeout: CONTROL_STAGE_TIMEOUT,
                 ..RpcLimits::default()
             };
             let mut session = world.open_session(SessionProfile::mind(), mind_host_tools(), limits);
@@ -762,7 +763,7 @@ mod unix {
                 &mut session,
                 RpcFailure::HandshakeTimeout {
                     stage,
-                    timeout: SHORT_TIMEOUT,
+                    timeout: CONTROL_STAGE_TIMEOUT,
                 },
             );
         }
