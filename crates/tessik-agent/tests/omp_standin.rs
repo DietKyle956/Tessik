@@ -19,6 +19,26 @@ const SENTINEL_KEY: &str = "tessik-standin-sentinel-deepseek-key-0123456789abcde
 const SENTINEL_KEY_SHA256: &str =
     "066ea9e1b70daa208ce35ea34b1c73af0c2f0226683d455679e98e56f70b7fd4";
 
+/// Runtime-injected internal variables that can appear in a child's raw
+/// environment despite env_clear: the LLVM profile runtime adds
+/// `__LLVM_PROFILE_RT_INIT_ONCE` under cargo llvm-cov, and macOS adds
+/// `__CF_USER_TEXT_ENCODING`. Neither is launcher-controlled.
+const RUNTIME_INJECTED_ENV_KEYS: &[&str] =
+    &["__LLVM_PROFILE_RT_INIT_ONCE", "__CF_USER_TEXT_ENCODING"];
+
+/// Returns the observed environment keys with runtime-injected internal
+/// variables removed, so exact comparisons still catch any unexpected
+/// launcher or ambient key.
+fn observed_env_keys_without_runtime_injected(observation: &Value) -> Vec<String> {
+    observation["envKeys"]
+        .as_array()
+        .expect("observation envKeys array")
+        .iter()
+        .map(|key| key.as_str().expect("envKey string").to_string())
+        .filter(|key| !RUNTIME_INJECTED_ENV_KEYS.contains(&key.as_str()))
+        .collect()
+}
+
 struct Standin {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -409,7 +429,10 @@ fn omp_launch_reads_home_scenario_and_observes_sanitized_env() {
         fs::canonicalize(observed_cwd).expect("canonical observed cwd"),
         fs::canonicalize(&world.cwd).expect("canonical expected cwd")
     );
-    assert_eq!(observation["envKeys"], json!(["DEEPSEEK_API_KEY", "HOME"]));
+    assert_eq!(
+        observed_env_keys_without_runtime_injected(&observation),
+        vec!["DEEPSEEK_API_KEY", "HOME"]
+    );
     assert_eq!(
         observation["envValues"],
         json!({"HOME": world.home.to_string_lossy()})
@@ -783,7 +806,10 @@ fn omp_home_falls_back_to_system_prompt_parent_when_home_env_absent() {
 
     let bytes = fs::read(root.join("standin-observation.json")).expect("fallback observation");
     let observation: Value = serde_json::from_slice(&bytes).expect("fallback observation JSON");
-    assert_eq!(observation["envKeys"], json!(["DEEPSEEK_API_KEY"]));
+    assert_eq!(
+        observed_env_keys_without_runtime_injected(&observation),
+        vec!["DEEPSEEK_API_KEY"]
+    );
     let paths = observation["observedPaths"]
         .as_array()
         .expect("observedPaths array");
