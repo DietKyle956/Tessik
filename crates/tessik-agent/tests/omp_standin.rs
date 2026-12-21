@@ -288,19 +288,25 @@ impl OmpWorld {
     }
 
     fn wait_for_observation(&self, predicate: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            if let Some(observation) = self.try_read_observation()
-                && predicate(&observation)
-            {
-                return observation;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for observation condition"
-            );
-            thread::sleep(Duration::from_millis(5));
+        wait_for_observation_file(&self.observation_path(), predicate)
+    }
+}
+
+fn wait_for_observation_file(path: &Path, predicate: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Ok(bytes) = fs::read(path)
+            && let Ok(observation) = serde_json::from_slice::<Value>(&bytes)
+            && predicate(&observation)
+        {
+            return observation;
         }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for observation condition at {}",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1188,12 +1194,29 @@ fn startup_errors_exit_2_with_concise_stderr() {
 
 #[test]
 fn ready_delay_and_emit_ready_false_are_honored() {
+    const READY_DELAY_MS: u64 = 150;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let observation_path = dir.path().join("observation.json");
     let mut delayed = Standin::spawn_scenario(&json!({
-        "readyDelayMs": 150,
+        "readyDelayMs": READY_DELAY_MS,
         "readStdin": false,
+        "observationPath": observation_path.to_string_lossy(),
     }));
-    delayed.expect_no_line(Duration::from_millis(50));
     assert_eq!(delayed.recv_json()["type"], "ready");
+    let observation = wait_for_observation_file(&observation_path, |observation| {
+        observation["lifecycle"]["ready"].is_object()
+    });
+    let started_at = observation["lifecycle"]["started"]["atMs"]
+        .as_u64()
+        .expect("started atMs");
+    let ready_at = observation["lifecycle"]["ready"]["atMs"]
+        .as_u64()
+        .expect("ready atMs");
+    let ready_delay_ms = ready_at.saturating_sub(started_at);
+    assert!(
+        ready_delay_ms >= READY_DELAY_MS,
+        "ready emitted {ready_delay_ms}ms after start, expected at least {READY_DELAY_MS}ms"
+    );
     assert!(
         delayed.child.try_wait().expect("try_wait").is_none(),
         "stand-in exited while parked"
