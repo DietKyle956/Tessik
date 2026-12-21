@@ -7,6 +7,10 @@ import {
   CheckSource,
   CheckStatus,
   ErrorCode,
+  NoticeLevel,
+  Provider,
+  SessionStatusState,
+  ToolOrigin,
   decodeBridgeEnvelope,
   decodeBridgeOpenerKind,
   decodeBridgeTheme,
@@ -43,10 +47,16 @@ import {
   decodeHelloFrame,
   decodeHubNameSetEvent,
   decodeMetaResponse,
+  decodeNoticeLevel,
+  decodeProvider,
   decodeResyncRequiredFrame,
+  decodeSessionEvent,
+  decodeSessionStatusState,
+  decodeSessionTruncationMarker,
   decodeSnapshot,
   decodeStreamFrame,
   decodeSubscribeStreamFrame,
+  decodeToolOrigin,
   decodeUnsubscribeStreamFrame,
   decodeWake,
   decodeWakeKind,
@@ -84,10 +94,15 @@ import {
   encodeHelloFrame,
   encodeHubNameSetEvent,
   encodeMetaResponse,
+  encodeNoticeLevel,
+  encodeProvider,
   encodeResyncRequiredFrame,
+  encodeSessionEvent,
+  encodeSessionStatusState,
   encodeSnapshot,
   encodeStreamFrame,
   encodeSubscribeStreamFrame,
+  encodeToolOrigin,
   encodeUnsubscribeStreamFrame,
   encodeWake,
   encodeWakeKind,
@@ -912,10 +927,231 @@ const FIXTURES: readonly FixtureCase[] = [
       addUnknownField(root);
     },
   ),
+  defineFixture(
+    "session_user_message.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_assistant_message.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      const content = objectAt(root, "content");
+      addUnknownField(content);
+      const block = firstItemAt(content, "blocks");
+      addUnknownField(block);
+      addUnknownField(objectAt(block, "content"));
+      addUnknownField(objectAt(content, "usage"));
+    },
+  ),
+  defineFixture(
+    "session_assistant_message_usage_without_cost.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      const content = objectAt(root, "content");
+      addUnknownField(content);
+      const block = firstItemAt(content, "blocks");
+      addUnknownField(block);
+      addUnknownField(objectAt(block, "content"));
+      addUnknownField(objectAt(content, "usage"));
+    },
+  ),
+  defineFixture(
+    "session_assistant_message_without_usage.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      const content = objectAt(root, "content");
+      addUnknownField(content);
+      const block = firstItemAt(content, "blocks");
+      addUnknownField(block);
+      addUnknownField(objectAt(block, "content"));
+    },
+  ),
+  defineFixture(
+    "session_tool_call_started.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_tool_call_started_truncated.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_tool_call_finished.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_tool_call_finished_truncated.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_turn_failed.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_turn_failed_minimal.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_context_compacted.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_context_compacted_minimal.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_model_changed.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_notice.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_assistant_delta.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_thinking_delta.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_steering_updated.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_status.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_snapshot.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      const content = objectAt(root, "content");
+      addUnknownField(content);
+      const activeMessage = objectAt(content, "activeMessage");
+      addUnknownField(activeMessage);
+      const block = firstItemAt(activeMessage, "blocks");
+      addUnknownField(block);
+      addUnknownField(objectAt(block, "content"));
+      addUnknownField(firstItemAt(content, "pendingTools"));
+    },
+  ),
+  defineFixture(
+    "session_snapshot_idle.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 67 fixture files and every contract category", () => {
+  test("cover all 87 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -973,6 +1209,26 @@ describe("canonical fixtures", () => {
       "mark_card_read_command.json",
       "meta.json",
       "reply_to_card_command.json",
+      "session_assistant_delta.json",
+      "session_assistant_message.json",
+      "session_assistant_message_usage_without_cost.json",
+      "session_assistant_message_without_usage.json",
+      "session_context_compacted.json",
+      "session_context_compacted_minimal.json",
+      "session_model_changed.json",
+      "session_notice.json",
+      "session_snapshot.json",
+      "session_snapshot_idle.json",
+      "session_status.json",
+      "session_steering_updated.json",
+      "session_thinking_delta.json",
+      "session_tool_call_finished.json",
+      "session_tool_call_finished_truncated.json",
+      "session_tool_call_started.json",
+      "session_tool_call_started_truncated.json",
+      "session_turn_failed.json",
+      "session_turn_failed_minimal.json",
+      "session_user_message.json",
       "snapshot.json",
       "wake_card_answered.json",
       "wake_card_replied.json",
@@ -1045,6 +1301,26 @@ describe("canonical fixtures", () => {
       "event",
       "events",
       "meta",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
+      "session",
       "snapshot",
       "wake",
       "wake",
@@ -1686,5 +1962,436 @@ describe("card reply and read contract coverage", () => {
     for (const forbidden of ["body", "thread", "evidence"]) {
       expect(parsed.payload.content).not.toHaveProperty(forbidden);
     }
+  });
+});
+
+describe("session event contract coverage", () => {
+  test("SessionEvent encodes adjacent type/content with camelCase fields", () => {
+    const started = decodeSessionEvent({
+      type: "tool_call_started",
+      content: {
+        toolCallId: "0190d8f0-0000-7000-8000-000000000401",
+        toolName: "read",
+        argumentsJson: '{"path":"README.md"}',
+        origin: "built_in",
+      },
+    });
+    const encoded = encodeSessionEvent(started);
+    const encodedObject = JSON.parse(encoded) as {
+      type: string;
+      content: Record<string, unknown>;
+    };
+    expect(Object.keys(encodedObject).sort()).toEqual(["content", "type"]);
+    expect(encodedObject.type).toBe("tool_call_started");
+    expect(Object.keys(encodedObject.content).sort()).toEqual([
+      "argumentsJson",
+      "origin",
+      "toolCallId",
+      "toolName",
+    ]);
+    expect(encodedObject.content.toolCallId).toBe(
+      "0190d8f0-0000-7000-8000-000000000401",
+    );
+    expect(encoded).not.toContain("tool_call_id");
+    expect(encoded).not.toContain("arguments_json");
+    expect(decodeSessionEvent(encoded)).toEqual(started);
+
+    const assistant = decodeSessionEvent({
+      type: "assistant_message",
+      content: {
+        messageId: "0190d8f0-0000-7000-8000-000000000302",
+        blocks: [
+          { type: "text", content: { text: "hello" } },
+          { type: "thinking", content: { thinking: "hmm" } },
+        ],
+        stopReason: "stop",
+      },
+    });
+    const assistantEncoded = JSON.parse(encodeSessionEvent(assistant)) as {
+      type: string;
+      content: {
+        messageId: string;
+        stopReason: string;
+        blocks: Record<string, unknown>[];
+      };
+    };
+    expect(assistantEncoded.type).toBe("assistant_message");
+    expect(Object.keys(assistantEncoded.content).sort()).toEqual([
+      "blocks",
+      "messageId",
+      "stopReason",
+    ]);
+    expect(assistantEncoded.content.messageId).toBe(
+      "0190d8f0-0000-7000-8000-000000000302",
+    );
+    expect(assistantEncoded.content.stopReason).toBe("stop");
+    expect(assistantEncoded.content.blocks).toEqual([
+      { content: { text: "hello" }, type: "text" },
+      { content: { thinking: "hmm" }, type: "thinking" },
+    ]);
+    expect(decodeSessionEvent(encodeSessionEvent(assistant))).toEqual(
+      assistant,
+    );
+  });
+
+  test("all persisted, live-only, and snapshot tags decode and round-trip", () => {
+    const cases: readonly {
+      type: string;
+      content: Record<string, unknown>;
+    }[] = [
+      {
+        type: "user_message",
+        content: {
+          messageId: "0190d8f0-0000-7000-8000-000000000301",
+          text: "Summarize",
+          steering: false,
+        },
+      },
+      {
+        type: "assistant_message",
+        content: {
+          messageId: "0190d8f0-0000-7000-8000-000000000302",
+          blocks: [],
+          stopReason: "stop",
+        },
+      },
+      {
+        type: "tool_call_started",
+        content: {
+          toolCallId: "0190d8f0-0000-7000-8000-000000000401",
+          toolName: "read",
+          argumentsJson: "{}",
+          origin: "built_in",
+        },
+      },
+      {
+        type: "tool_call_finished",
+        content: {
+          toolCallId: "0190d8f0-0000-7000-8000-000000000401",
+          toolName: "read",
+          isError: false,
+          resultJson: "{}",
+          truncated: false,
+        },
+      },
+      {
+        type: "turn_failed",
+        content: { stopReason: "error" },
+      },
+      {
+        type: "context_compacted",
+        content: {},
+      },
+      {
+        type: "model_changed",
+        content: { provider: "deepseek", modelId: "deepseek-v4-flash" },
+      },
+      {
+        type: "notice",
+        content: { level: "warning", message: "Careful." },
+      },
+      {
+        type: "assistant_delta",
+        content: {
+          messageId: "0190d8f0-0000-7000-8000-000000000601",
+          delta: "The test ",
+        },
+      },
+      {
+        type: "thinking_delta",
+        content: {
+          messageId: "0190d8f0-0000-7000-8000-000000000602",
+          delta: "Check the contract ",
+        },
+      },
+      {
+        type: "steering_updated",
+        content: {
+          queuedSteering: 0,
+          queuedFollowUp: 2,
+          liveSteered: 1,
+        },
+      },
+      {
+        type: "session_status",
+        content: { state: "busy" },
+      },
+      {
+        type: "session_snapshot",
+        content: { state: "idle", pendingTools: [] },
+      },
+    ];
+
+    for (const { type, content } of cases) {
+      const decoded = decodeSessionEvent({ type, content });
+      expect(decoded).toEqual({ type, content });
+      expect(decodeSessionEvent(encodeSessionEvent(decoded))).toEqual(decoded);
+    }
+  });
+
+  test("optional usage and token fields stay absent unless explicitly present", async () => {
+    const withoutUsage = decodeSessionEvent(
+      await readFixture("session_assistant_message_without_usage.json"),
+    );
+    expect(withoutUsage.type).toBe("assistant_message");
+    if (withoutUsage.type !== "assistant_message") {
+      throw new Error("expected assistant_message");
+    }
+    expect(withoutUsage.content).not.toHaveProperty("usage");
+    expect(withoutUsage.content.usage).toBeUndefined();
+    expect(encodeSessionEvent(withoutUsage)).not.toContain('"usage"');
+
+    const usageWithoutCost = decodeSessionEvent(
+      await readFixture("session_assistant_message_usage_without_cost.json"),
+    );
+    expect(usageWithoutCost.type).toBe("assistant_message");
+    if (usageWithoutCost.type !== "assistant_message") {
+      throw new Error("expected assistant_message");
+    }
+    expect(usageWithoutCost.content.usage).toEqual({
+      inputTokens: 100,
+      outputTokens: 25,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 125,
+    });
+    expect(usageWithoutCost.content.usage).toHaveProperty(
+      "cacheReadTokens",
+      0,
+    );
+    for (const field of [
+      "reasoningTokens",
+      "contextTokens",
+      "costInputUsd",
+      "costOutputUsd",
+      "costCacheReadUsd",
+      "costCacheWriteUsd",
+      "costTotalUsd",
+    ]) {
+      expect(usageWithoutCost.content.usage).not.toHaveProperty(field);
+      expect(encodeSessionEvent(usageWithoutCost)).not.toContain(
+        `"${field}"`,
+      );
+    }
+
+    const fullUsage = decodeSessionEvent(
+      await readFixture("session_assistant_message.json"),
+    );
+    expect(fullUsage.type).toBe("assistant_message");
+    if (fullUsage.type !== "assistant_message") {
+      throw new Error("expected assistant_message");
+    }
+    expect(fullUsage.content.usage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 340,
+      cacheReadTokens: 100,
+      cacheWriteTokens: 50,
+      totalTokens: 1690,
+      reasoningTokens: 80,
+      contextTokens: 2048,
+      costInputUsd: 0.0012,
+      costOutputUsd: 0.0034,
+      costCacheReadUsd: 0.0001,
+      costCacheWriteUsd: 0.0002,
+      costTotalUsd: 0.0049,
+    });
+
+    const zeroUsage = {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 0,
+      reasoningTokens: 0,
+      contextTokens: 0,
+      costInputUsd: 0,
+      costOutputUsd: 0,
+      costCacheReadUsd: 0,
+      costCacheWriteUsd: 0,
+      costTotalUsd: 0,
+    };
+    const zeroed = decodeSessionEvent({
+      type: "assistant_message",
+      content: {
+        messageId: "0190d8f0-0000-7000-8000-000000000305",
+        blocks: [],
+        stopReason: "stop",
+        usage: zeroUsage,
+      },
+    });
+    expect(zeroed.type).toBe("assistant_message");
+    if (zeroed.type !== "assistant_message") {
+      throw new Error("expected assistant_message");
+    }
+    expect(zeroed.content.usage).toEqual(zeroUsage);
+    const zeroedEncoded = encodeSessionEvent(zeroed);
+    for (const field of Object.keys(zeroUsage)) {
+      expect(zeroedEncoded).toContain(`"${field}":0`);
+    }
+    expect(decodeSessionEvent(zeroedEncoded)).toEqual(zeroed);
+
+    const compactedMinimal = decodeSessionEvent(
+      await readFixture("session_context_compacted_minimal.json"),
+    );
+    expect(compactedMinimal).toEqual({ type: "context_compacted", content: {} });
+    expect(encodeSessionEvent(compactedMinimal)).toBe(
+      '{"content":{},"type":"context_compacted"}\n',
+    );
+
+    const turnFailedMinimal = decodeSessionEvent(
+      await readFixture("session_turn_failed_minimal.json"),
+    );
+    expect(turnFailedMinimal).toEqual({
+      type: "turn_failed",
+      content: { stopReason: "error" },
+    });
+    expect(encodeSessionEvent(turnFailedMinimal)).toBe(
+      '{"content":{"stopReason":"error"},"type":"turn_failed"}\n',
+    );
+  });
+
+  test("truncation markers parse as typed JSON and tool_call_finished preserves the flag", async () => {
+    const startedTruncated = decodeSessionEvent(
+      await readFixture("session_tool_call_started_truncated.json"),
+    );
+    expect(startedTruncated.type).toBe("tool_call_started");
+    if (startedTruncated.type !== "tool_call_started") {
+      throw new Error("expected tool_call_started");
+    }
+    expect(JSON.parse(startedTruncated.content.argumentsJson)).toEqual({
+      truncated: true,
+      limitBytes: 262144,
+      originalBytes: 524288,
+    });
+    expect(
+      decodeSessionTruncationMarker(startedTruncated.content.argumentsJson),
+    ).toEqual({
+      truncated: true,
+      limitBytes: 262144,
+      originalBytes: 524288,
+    });
+
+    const startedPlain = decodeSessionEvent(
+      await readFixture("session_tool_call_started.json"),
+    );
+    expect(startedPlain.type).toBe("tool_call_started");
+    if (startedPlain.type !== "tool_call_started") {
+      throw new Error("expected tool_call_started");
+    }
+    expect(JSON.parse(startedPlain.content.argumentsJson)).toEqual({
+      path: "crates/tessik-contract/src/lib.rs",
+    });
+    expect(JSON.parse(startedPlain.content.argumentsJson)).not.toHaveProperty(
+      "truncated",
+    );
+
+    const finishedTruncated = decodeSessionEvent(
+      await readFixture("session_tool_call_finished_truncated.json"),
+    );
+    expect(finishedTruncated.type).toBe("tool_call_finished");
+    if (finishedTruncated.type !== "tool_call_finished") {
+      throw new Error("expected tool_call_finished");
+    }
+    expect(finishedTruncated.content.truncated).toBe(true);
+    expect(JSON.parse(finishedTruncated.content.resultJson)).toEqual({
+      truncated: true,
+      limitBytes: 262144,
+      originalBytes: 1048576,
+    });
+    expect(
+      decodeSessionTruncationMarker(finishedTruncated.content.resultJson),
+    ).toEqual({
+      truncated: true,
+      limitBytes: 262144,
+      originalBytes: 1048576,
+    });
+
+    const finishedPlain = decodeSessionEvent(
+      await readFixture("session_tool_call_finished.json"),
+    );
+    expect(finishedPlain.type).toBe("tool_call_finished");
+    if (finishedPlain.type !== "tool_call_finished") {
+      throw new Error("expected tool_call_finished");
+    }
+    expect(finishedPlain.content.truncated).toBe(false);
+    expect(JSON.parse(finishedPlain.content.resultJson)).toEqual({
+      bytes: 42,
+      path: "README.md",
+    });
+  });
+
+  test("Provider, ToolOrigin, NoticeLevel, and SessionStatusState wire values round-trip", () => {
+    const providers: readonly [Provider, string][] = [
+      [Provider.Deepseek, "deepseek"],
+      [Provider.Zai, "zai"],
+      [Provider.LocalJev, "local_jev"],
+    ];
+    for (const [value, wire] of providers) {
+      expect(decodeProvider(JSON.stringify(wire))).toBe(value);
+      expect(encodeProvider(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeProvider(JSON.stringify("future_provider"))).toThrow();
+
+    const origins: readonly [ToolOrigin, string][] = [
+      [ToolOrigin.BuiltIn, "built_in"],
+      [ToolOrigin.Host, "host"],
+    ];
+    for (const [value, wire] of origins) {
+      expect(decodeToolOrigin(JSON.stringify(wire))).toBe(value);
+      expect(encodeToolOrigin(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeToolOrigin(JSON.stringify("future_origin"))).toThrow();
+
+    const levels: readonly [NoticeLevel, string][] = [
+      [NoticeLevel.Info, "info"],
+      [NoticeLevel.Warning, "warning"],
+      [NoticeLevel.Error, "error"],
+    ];
+    for (const [value, wire] of levels) {
+      expect(decodeNoticeLevel(JSON.stringify(wire))).toBe(value);
+      expect(encodeNoticeLevel(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeNoticeLevel(JSON.stringify("future_level"))).toThrow();
+
+    const states: readonly [SessionStatusState, string][] = [
+      [SessionStatusState.Idle, "idle"],
+      [SessionStatusState.Busy, "busy"],
+      [SessionStatusState.Compacting, "compacting"],
+      [SessionStatusState.Exited, "exited"],
+    ];
+    for (const [value, wire] of states) {
+      expect(decodeSessionStatusState(JSON.stringify(wire))).toBe(value);
+      expect(encodeSessionStatusState(value)).toBe(
+        `${JSON.stringify(wire)}\n`,
+      );
+    }
+    expect(() =>
+      decodeSessionStatusState(JSON.stringify("future_state")),
+    ).toThrow();
+  });
+
+  test("SessionEvent rejects unknown tags and malformed content", () => {
+    expect(() =>
+      decodeSessionEvent({ type: "future_event", content: {} }),
+    ).toThrow();
+    expect(() => decodeSessionEvent({})).toThrow();
+    expect(() => decodeSessionEvent({ type: 1, content: {} })).toThrow();
+    expect(() => decodeSessionEvent({ type: "user_message" })).toThrow();
+    expect(() =>
+      decodeSessionEvent({
+        type: "user_message",
+        content: { messageId: "m", text: "t", steering: "no" },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeSessionEvent({
+        type: "assistant_message",
+        content: {
+          messageId: "m",
+          blocks: [{ type: "image", content: {} }],
+          stopReason: "stop",
+        },
+      }),
+    ).toThrow();
   });
 });

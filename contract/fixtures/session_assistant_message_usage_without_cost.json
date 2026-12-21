@@ -1,0 +1,1 @@
+{"content":{"blocks":[{"content":{"text":"The contract round-trips."},"type":"text"}],"messageId":"0190d8f0-0000-7000-8000-000000000303","stopReason":"stop","usage":{"cacheReadTokens":0,"cacheWriteTokens":0,"inputTokens":100,"outputTokens":25,"totalTokens":125}},"type":"assistant_message"}

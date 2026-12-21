@@ -1,0 +1,1 @@
+{"content":{"isError":false,"resultJson":"{\"bytes\":42,\"path\":\"README.md\"}","toolCallId":"0190d8f0-0000-7000-8000-000000000401","toolName":"read","truncated":false},"type":"tool_call_finished"}
