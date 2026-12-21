@@ -280,7 +280,9 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
             .ready_frame
             .clone()
             .unwrap_or_else(default_ready_frame);
+        observer.record_ready();
         write_frame(&mut stdout, &ready)?;
+        observer.persist()?;
     }
     execute_steps(&mut stdout, &scenario.steps, &mut observer)?;
 
@@ -943,6 +945,7 @@ fn resolve_observation_path(home: Option<&Path>, configured: Option<&str>) -> Op
 #[serde(rename_all = "camelCase")]
 struct Lifecycle {
     started: Option<TimedEvent>,
+    ready: Option<TimedEvent>,
     control_commands: Vec<ControlCommandEvent>,
     stdin_closed: Option<TimedEvent>,
     exited: Option<ExitEvent>,
@@ -1103,6 +1106,18 @@ impl Observer {
         };
         if let Some(observation) = self.observation.as_mut() {
             observation.lifecycle.started = Some(TimedEvent {
+                seq,
+                at_ms: now_ms(),
+            });
+        }
+    }
+
+    fn record_ready(&mut self) {
+        let Some(seq) = self.alloc_seq() else {
+            return;
+        };
+        if let Some(observation) = self.observation.as_mut() {
+            observation.lifecycle.ready = Some(TimedEvent {
                 seq,
                 at_ms: now_ms(),
             });
