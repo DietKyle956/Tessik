@@ -2,12 +2,10 @@
 //!
 //! The connection owns the piped stdin/stdout/stderr transport, bounded
 //! outbound command queue, bounded inbound event queue, pending request
-//! correlation, and immediate child kill/reap when the connection fails. Child
-//! stderr is drained in bounded chunks into a fixed buffer and discarded; no
-//! raw stderr is logged. Process-tree teardown (Unix process group, Windows
-//! Job Object) and graceful dispose timing belong to TES-64 and enter through
-//! [`RpcChildHandle`]; this layer does not implement them. Framing, limits,
-//! and error vocabulary come from the sibling RPC primitives.
+//! correlation, process-tree teardown, and graceful disposal. Child stderr is
+//! drained in bounded chunks into a fixed buffer and discarded; no raw stderr
+//! is logged. Framing, limits, and error vocabulary come from the sibling RPC
+//! primitives.
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
@@ -22,7 +20,10 @@ use serde_json::{Map, Value};
 
 use crate::rpc::error::{CommandKind, FramingFailure, QueueDirection, RpcFailure};
 use crate::rpc::frame::{FrameDecoder, encode_command_line};
-use crate::rpc::limits::RpcLimits;
+use crate::rpc::limits::{
+    DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT, RpcLimits, WRITER_DRAIN_TIMEOUT,
+};
+use crate::rpc::process_tree::ProcessTreeChild;
 use crate::rpc::protocol::{
     ABORT_FRAME_TYPE, GET_STATE_FRAME_TYPE, NEGOTIATE_PROTOCOL_FRAME_TYPE,
     NEGOTIATED_PROTOCOL_VERSION, SET_HOST_TOOLS_FRAME_TYPE, is_control_result_frame_type,
@@ -30,11 +31,68 @@ use crate::rpc::protocol::{
 };
 use crate::rpc::queue::BoundedEventQueue;
 
+/// Bounded waits used by [`RpcConnection::dispose_gracefully`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisposeTiming {
+    /// How long to wait for the direct child to exit after an optional abort
+    /// and stdin close, before killing the process tree.
+    pub graceful_wait: Duration,
+    /// How long to wait for the process tree to exit after the forced kill.
+    pub kill_wait: Duration,
+}
+
+impl Default for DisposeTiming {
+    fn default() -> Self {
+        Self {
+            graceful_wait: DISPOSE_GRACEFUL_WAIT,
+            kill_wait: DISPOSE_KILL_WAIT,
+        }
+    }
+}
+
+/// Options for [`RpcConnection::dispose_gracefully`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisposeOptions {
+    /// Send a best-effort `abort` command before closing stdin. Defaults to
+    /// `true` so normal graceful dispose asks an active turn to stop.
+    pub send_abort: bool,
+    /// Bounded waits for graceful exit and forced process-tree kill.
+    pub timing: DisposeTiming,
+}
+
+impl Default for DisposeOptions {
+    fn default() -> Self {
+        Self {
+            send_abort: true,
+            timing: DisposeTiming::default(),
+        }
+    }
+}
+
+/// Observable result of [`RpcConnection::dispose_gracefully`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisposeOutcome {
+    /// The direct child exited within the graceful window before the process
+    /// tree kill was needed for it.
+    pub exited_before_kill: bool,
+    /// The direct child was still running after the graceful window, so the
+    /// process tree had to be force-killed. Descendants are tree-killed even
+    /// when this is `false` because the direct child exited gracefully.
+    pub forced_kill: bool,
+    /// The direct child's exit was confirmed.
+    pub exited: bool,
+    /// Direct child exit could not be confirmed, or the process tree kill
+    /// failed or did not exit within the bounded waits; a payload-free warning
+    /// was logged.
+    pub leftover_warning: bool,
+    /// Direct child exit code, when the platform reported one.
+    pub status_code: Option<i32>,
+}
+
 /// Handle to the child process owned by an [`RpcConnection`].
 ///
-/// This trait is the seam for process lifecycle work. TES-64 replaces the
-/// immediate child kill/reap used on connection failure with process-tree
-/// (Unix process group, Windows Job Object) and graceful teardown behavior.
+/// This trait is the seam for process lifecycle work so tests can substitute
+/// fake children while [`ProcessTreeChild`] provides real tree teardown.
 pub trait RpcChildHandle: Send {
     fn kill(&mut self) -> io::Result<()>;
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
@@ -55,11 +113,24 @@ impl RpcChildHandle for Child {
     }
 }
 
+enum ExitObservation {
+    Exited(ExitStatus),
+    ReapedWithoutStatus,
+    StillRunning,
+}
+
+enum TerminateOutcome {
+    ExitedBeforeKill(ExitStatus),
+    KilledAndExited(ExitStatus),
+    Leftover,
+}
+
 struct ChildState {
     child: Option<Box<dyn RpcChildHandle>>,
     exit_status: Option<ExitStatus>,
     reaped: bool,
     reaping: bool,
+    tree_killed: bool,
 }
 
 struct ChildShared {
@@ -75,6 +146,7 @@ impl ChildShared {
                 exit_status: None,
                 reaped: false,
                 reaping: false,
+                tree_killed: false,
             }),
             condvar: Condvar::new(),
         }
@@ -90,6 +162,19 @@ impl ChildShared {
         let mut state = self.lock_state();
         loop {
             if state.reaped {
+                // The direct child already exited, but the process tree still
+                // needs terminating so surviving descendants do not outlive
+                // disposal.
+                if !state.tree_killed {
+                    match state.child.as_mut() {
+                        Some(child) => {
+                            if child.kill().is_ok() {
+                                state.tree_killed = true;
+                            }
+                        }
+                        None => state.tree_killed = true,
+                    }
+                }
                 return state.exit_status;
             }
             if state.reaping {
@@ -117,6 +202,7 @@ impl ChildShared {
             state.exit_status = status;
             state.reaped = true;
             state.reaping = false;
+            state.tree_killed = true;
             drop(state);
             self.condvar.notify_all();
             return status;
@@ -141,7 +227,16 @@ impl ChildShared {
                 Some(Ok(Some(status))) => {
                     state.exit_status = Some(status);
                     state.reaped = true;
-                    state.child = None;
+                    if !state.tree_killed {
+                        match state.child.as_mut() {
+                            Some(child) => {
+                                if child.kill().is_ok() {
+                                    state.tree_killed = true;
+                                }
+                            }
+                            None => state.tree_killed = true,
+                        }
+                    }
                     drop(state);
                     self.condvar.notify_all();
                     return Some(status);
@@ -154,7 +249,16 @@ impl ChildShared {
                 Some(Err(_)) => {
                     state.exit_status = None;
                     state.reaped = true;
-                    state.child = None;
+                    if !state.tree_killed {
+                        match state.child.as_mut() {
+                            Some(child) => {
+                                if child.kill().is_ok() {
+                                    state.tree_killed = true;
+                                }
+                            }
+                            None => state.tree_killed = true,
+                        }
+                    }
                     drop(state);
                     self.condvar.notify_all();
                     return None;
@@ -198,6 +302,189 @@ impl ChildShared {
             }
         }
     }
+
+    fn current_exit(&self) -> ExitObservation {
+        let state = self.lock_state();
+        if state.reaped {
+            return match state.exit_status {
+                Some(status) => ExitObservation::Exited(status),
+                None => ExitObservation::ReapedWithoutStatus,
+            };
+        }
+        ExitObservation::StillRunning
+    }
+
+    fn poll_exit(&self) -> ExitObservation {
+        let mut state = self.lock_state();
+        if state.reaped {
+            return match state.exit_status {
+                Some(status) => ExitObservation::Exited(status),
+                None => ExitObservation::ReapedWithoutStatus,
+            };
+        }
+        if state.reaping {
+            return ExitObservation::StillRunning;
+        }
+        match state.child.as_mut().map(|child| child.try_wait()) {
+            Some(Ok(Some(status))) => {
+                state.exit_status = Some(status);
+                state.reaped = true;
+                drop(state);
+                self.condvar.notify_all();
+                ExitObservation::Exited(status)
+            }
+            Some(Ok(None)) => ExitObservation::StillRunning,
+            Some(Err(_)) => {
+                state.exit_status = None;
+                state.reaped = true;
+                drop(state);
+                self.condvar.notify_all();
+                ExitObservation::ReapedWithoutStatus
+            }
+            None => ExitObservation::StillRunning,
+        }
+    }
+
+    fn wait_for_direct_exit(&self, timeout: Duration) -> ExitObservation {
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            match self.poll_exit() {
+                ExitObservation::Exited(status) => return ExitObservation::Exited(status),
+                ExitObservation::ReapedWithoutStatus => {
+                    return ExitObservation::ReapedWithoutStatus;
+                }
+                ExitObservation::StillRunning => {}
+            }
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return self.current_exit();
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    fn terminate_tree_and_wait(&self, timeout: Duration) -> TerminateOutcome {
+        let deadline = Instant::now().checked_add(timeout);
+        let child = {
+            let mut state = self.lock_state();
+            loop {
+                if state.reaped {
+                    if !state.tree_killed {
+                        match state.child.as_mut() {
+                            Some(child) => {
+                                if child.kill().is_ok() {
+                                    state.tree_killed = true;
+                                }
+                            }
+                            None => state.tree_killed = true,
+                        }
+                    }
+                    return match state.exit_status {
+                        Some(status) => TerminateOutcome::ExitedBeforeKill(status),
+                        None => TerminateOutcome::Leftover,
+                    };
+                }
+                let taken = if state.reaping {
+                    None
+                } else {
+                    state.child.take()
+                };
+                if let Some(mut child) = taken {
+                    state.reaping = true;
+                    if child.kill().is_ok() {
+                        state.tree_killed = true;
+                    }
+                    break child;
+                }
+                match deadline {
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return TerminateOutcome::Leftover;
+                        }
+                        let remaining = deadline.saturating_duration_since(now);
+                        let (guard, _) = self
+                            .condvar
+                            .wait_timeout(state, remaining)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state = guard;
+                    }
+                    None => {
+                        state = self
+                            .condvar
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+            }
+        };
+
+        let mut child = child;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    drop(child);
+                    let mut state = self.lock_state();
+                    state.reaping = false;
+                    state.reaped = true;
+                    state.exit_status = Some(status);
+                    drop(state);
+                    self.condvar.notify_all();
+                    return TerminateOutcome::KilledAndExited(status);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    drop(child);
+                    let mut state = self.lock_state();
+                    state.reaping = false;
+                    state.reaped = true;
+                    state.exit_status = None;
+                    drop(state);
+                    self.condvar.notify_all();
+                    return TerminateOutcome::Leftover;
+                }
+            }
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let mut state = self.lock_state();
+                        state.reaping = false;
+                        state.child = Some(child);
+                        drop(state);
+                        self.condvar.notify_all();
+                        return TerminateOutcome::Leftover;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    /// Terminates the whole process tree even when the direct child has
+    /// already exited, so surviving descendants do not outlive disposal.
+    fn terminate_tree(&self) -> bool {
+        let mut state = self.lock_state();
+        if state.tree_killed {
+            return true;
+        }
+        let result = match state.child.as_mut() {
+            Some(child) => child.kill(),
+            None => Ok(()),
+        };
+        if result.is_ok() {
+            state.tree_killed = true;
+        }
+        result.is_ok()
+    }
 }
 
 struct ConnectionState {
@@ -223,6 +510,8 @@ struct Shared {
     queue: BoundedEventQueue,
     child: ChildShared,
     threads: Mutex<Threads>,
+    writer_finished: Mutex<bool>,
+    writer_finished_condvar: Condvar,
 }
 
 impl Shared {
@@ -238,7 +527,7 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn join_threads_except_current(&self) {
+    fn join_threads_except_current(&self, timeout: Duration) {
         let current = thread::current().id();
         let mut handles = Vec::new();
         {
@@ -259,16 +548,93 @@ impl Shared {
                 handles.push(handle);
             }
         }
+        let started = Instant::now();
         for handle in handles {
-            let _ = handle.join();
+            loop {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                    break;
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    // Detach instead of blocking forever on a thread whose
+                    // pipe is still held open by a surviving descendant.
+                    drop(handle);
+                    break;
+                }
+                thread::sleep((timeout - elapsed).min(Duration::from_millis(1)));
+            }
+        }
+    }
+
+    fn mark_writer_finished(&self) {
+        let mut finished = self
+            .writer_finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *finished = true;
+        drop(finished);
+        self.writer_finished_condvar.notify_all();
+    }
+
+    fn wait_for_writer_finished(&self, timeout: Duration) -> bool {
+        let started = Instant::now();
+        let mut finished = self
+            .writer_finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if *finished {
+                return true;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                return *finished;
+            }
+            let remaining = timeout - elapsed;
+            let (guard, _) = self
+                .writer_finished_condvar
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            finished = guard;
+        }
+    }
+
+    /// Waits up to `timeout` for the writer thread to finish draining queued
+    /// commands and close stdin. The caller joins or detaches the writer only
+    /// after closing the inbound queue so a paused reader cannot block first.
+    fn wait_for_writer_drain(&self, timeout: Duration) -> bool {
+        let current = thread::current().id();
+        if self.lock_threads().writer_id == Some(current) {
+            return true;
+        }
+        self.wait_for_writer_finished(timeout)
+    }
+
+    fn detach_writer_except_current(&self) {
+        let current = thread::current().id();
+        let mut threads = self.lock_threads();
+        if threads.writer_id != Some(current) {
+            threads.writer.take();
+        }
+    }
+
+    fn detach_threads_except_current(&self) {
+        let current = thread::current().id();
+        let mut threads = self.lock_threads();
+        if threads.reader_id != Some(current) {
+            threads.reader.take();
+        }
+        if threads.writer_id != Some(current) {
+            threads.writer.take();
+        }
+        if threads.stderr_id != Some(current) {
+            threads.stderr.take();
         }
     }
 }
 
 /// Live RPC v2 connection to one adapter child process.
-///
-/// Disposal here is immediate child kill/reap for connection failure. Graceful
-/// process-tree teardown is owned by TES-64 through [`RpcChildHandle`].
 pub struct RpcConnection {
     shared: Arc<Shared>,
 }
@@ -286,17 +652,16 @@ impl RpcConnection {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
+        let mut child = ProcessTreeChild::spawn(command)
             .map_err(|error| RpcFailure::Io { kind: error.kind() })?;
-        let Some(stdin) = child.stdin.take() else {
+        let Some(stdin) = child.take_stdin() else {
             let _ = child.kill();
             let _ = child.wait();
             return Err(RpcFailure::Io {
                 kind: ErrorKind::Other,
             });
         };
-        let Some(stdout) = child.stdout.take() else {
+        let Some(stdout) = child.take_stdout() else {
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
@@ -304,7 +669,7 @@ impl RpcConnection {
                 kind: ErrorKind::Other,
             });
         };
-        let Some(stderr) = child.stderr.take() else {
+        let Some(stderr) = child.take_stderr() else {
             drop(stdin);
             drop(stdout);
             let _ = child.kill();
@@ -354,6 +719,8 @@ impl RpcConnection {
                 writer_id: None,
                 stderr_id: None,
             }),
+            writer_finished: Mutex::new(false),
+            writer_finished_condvar: Condvar::new(),
         });
 
         let stderr_handle = match stderr {
@@ -371,27 +738,30 @@ impl RpcConnection {
         };
 
         let writer_shared = Arc::clone(&shared);
-        let writer_handle = match thread::Builder::new()
-            .name("rpc-writer".to_string())
-            .spawn(move || writer_loop(writer_shared, Box::new(stdin), receiver))
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                let failure = RpcFailure::Io { kind: error.kind() };
-                {
-                    let mut state = shared.lock_state();
-                    state.disposed = true;
-                    state.terminal = Some(failure.clone());
-                    state.outbound = None;
+        let writer_handle =
+            match thread::Builder::new()
+                .name("rpc-writer".to_string())
+                .spawn(move || {
+                    writer_loop(Arc::clone(&writer_shared), Box::new(stdin), receiver);
+                    writer_shared.mark_writer_finished();
+                }) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let failure = RpcFailure::Io { kind: error.kind() };
+                    {
+                        let mut state = shared.lock_state();
+                        state.disposed = true;
+                        state.terminal = Some(failure.clone());
+                        state.outbound = None;
+                    }
+                    shared.child.kill_and_reap();
+                    shared.queue.close_with_failure(failure.clone());
+                    if let Some(handle) = stderr_handle {
+                        let _ = handle.join();
+                    }
+                    return Err(failure);
                 }
-                shared.child.kill_and_reap();
-                shared.queue.close_with_failure(failure.clone());
-                if let Some(handle) = stderr_handle {
-                    let _ = handle.join();
-                }
-                return Err(failure);
-            }
-        };
+            };
 
         let reader_shared = Arc::clone(&shared);
         let reader_handle = match thread::Builder::new()
@@ -595,12 +965,11 @@ impl RpcConnection {
     }
 
     /// Terminates the connection idempotently, immediately kills and reaps the
-    /// child for connection failure, closes the inbound queue, wakes all
-    /// waiters, and joins the transport threads.
+    /// child process tree for connection failure, closes the inbound queue,
+    /// wakes all waiters, and joins the transport threads.
     ///
-    /// This is immediate child disposal, not TES-64's process-tree graceful
-    /// teardown (abort, stdin close, bounded wait), which extends
-    /// [`RpcChildHandle`].
+    /// This is immediate disposal with no graceful wait; [`Self::dispose_gracefully`]
+    /// provides the bounded abort/stdin-close/wait/kill teardown.
     pub fn dispose(&self) {
         let (failure, waiters) = {
             let mut state = self.shared.lock_state();
@@ -626,7 +995,185 @@ impl RpcConnection {
         for sender in waiters {
             let _ = sender.send(Err(failure.clone()));
         }
-        self.shared.join_threads_except_current();
+        self.shared
+            .join_threads_except_current(WRITER_DRAIN_TIMEOUT);
+    }
+
+    /// Gracefully disposes the connection using the ADR-0004 timing.
+    ///
+    /// When `options.send_abort` is set, enqueues a best-effort `abort` command
+    /// without awaiting its response, ignoring enqueue refusal or an already
+    /// disposed connection. It then stops outbound commands and closes child
+    /// stdin so EOF is delivered after the writer flushes the queued abort. A
+    /// bounded writer-drain phase waits up to
+    /// `WRITER_DRAIN_TIMEOUT.min(timing.graceful_wait)` for the writer to
+    /// flush queued commands and close stdin, detaching a wedged writer rather
+    /// than blocking disposal.
+    ///
+    /// Next it waits up to `timing.graceful_wait` for the direct child to
+    /// exit. The process tree is terminated even when the direct child exits
+    /// gracefully, so surviving descendants are removed on that path too. If
+    /// the direct child is still running after the graceful window, the whole
+    /// process tree is force-killed and the direct child is given up to
+    /// `timing.kill_wait` to exit. The inbound queue is then closed so waiting
+    /// receivers and a reader paused at the inbound high-water mark wake
+    /// before the transport threads are joined with a bounded timeout (or
+    /// detached when the tree is left over).
+    ///
+    /// Pending request waiters wake with [`RpcFailure::Disposed`]. If the
+    /// connection was already disposed this returns without sending or killing
+    /// again, reporting the observed exit state.
+    pub fn dispose_gracefully(&self, options: DisposeOptions) -> DisposeOutcome {
+        let already_disposed = self.shared.lock_state().disposed;
+        if already_disposed {
+            return self.already_disposed_outcome();
+        }
+
+        if options.send_abort {
+            // Enqueue only: the abort response is not awaited so a child that
+            // never acknowledges abort cannot stall teardown. The writer
+            // drains queued commands before closing stdin.
+            let _ = self.send_command(ABORT_FRAME_TYPE, Value::Null);
+        }
+
+        let failure = {
+            let mut state = self.shared.lock_state();
+            if state.disposed {
+                drop(state);
+                return self.already_disposed_outcome();
+            }
+            state.disposed = true;
+            let failure = match &state.terminal {
+                Some(failure) => failure.clone(),
+                None => {
+                    let failure = RpcFailure::Disposed;
+                    state.terminal = Some(failure.clone());
+                    failure
+                }
+            };
+            state.outbound = None;
+            let waiters = state
+                .pending
+                .drain()
+                .map(|(_, sender)| sender)
+                .collect::<Vec<_>>();
+            drop(state);
+            for sender in waiters {
+                let _ = sender.send(Err(failure.clone()));
+            }
+            failure
+        };
+
+        // Dropping the last outbound sender makes the writer drain queued
+        // commands (including abort) and then drop child stdin, delivering EOF.
+        // Wait only a bounded time so a child that stopped reading stdin cannot
+        // wedge disposal before the graceful wait and forced tree kill. If the
+        // writer stalls, detach only the writer; killing the tree later closes
+        // the pipes and unblocks it, and the remaining threads are joined only
+        // after the inbound queue is closed below.
+        let writer_drain_timeout = WRITER_DRAIN_TIMEOUT.min(options.timing.graceful_wait);
+        if !self.shared.wait_for_writer_drain(writer_drain_timeout) {
+            self.shared.detach_writer_except_current();
+        }
+
+        let mut exited_before_kill = false;
+        let mut forced_kill = false;
+        let mut exited = false;
+        let mut leftover_warning = false;
+        let mut status_code = None;
+
+        match self
+            .shared
+            .child
+            .wait_for_direct_exit(options.timing.graceful_wait)
+        {
+            ExitObservation::Exited(status) => {
+                exited_before_kill = true;
+                exited = true;
+                status_code = status.code();
+                // The direct child exited gracefully, but descendants in the
+                // process group or Job may still be alive. Terminate the tree
+                // without reporting a forced kill of the direct child.
+                if !self.shared.child.terminate_tree() {
+                    leftover_warning = true;
+                }
+            }
+            ExitObservation::ReapedWithoutStatus => {
+                exited_before_kill = true;
+                leftover_warning = true;
+                let _ = self.shared.child.terminate_tree();
+            }
+            ExitObservation::StillRunning => {
+                match self
+                    .shared
+                    .child
+                    .terminate_tree_and_wait(options.timing.kill_wait)
+                {
+                    TerminateOutcome::ExitedBeforeKill(status) => {
+                        exited_before_kill = true;
+                        exited = true;
+                        status_code = status.code();
+                    }
+                    TerminateOutcome::KilledAndExited(status) => {
+                        forced_kill = true;
+                        exited = true;
+                        status_code = status.code();
+                    }
+                    TerminateOutcome::Leftover => {
+                        forced_kill = true;
+                        leftover_warning = true;
+                    }
+                }
+            }
+        }
+
+        // Close the inbound queue before joining any transport thread so a
+        // reader paused at the inbound high-water mark is woken and exits.
+        self.shared.queue.close_with_failure(failure);
+        if leftover_warning {
+            tracing::warn!("RPC child process tree did not exit cleanly during dispose");
+            self.shared.detach_threads_except_current();
+        } else {
+            let thread_join_timeout = WRITER_DRAIN_TIMEOUT.min(options.timing.kill_wait);
+            self.shared.join_threads_except_current(thread_join_timeout);
+        }
+
+        DisposeOutcome {
+            exited_before_kill,
+            forced_kill,
+            exited,
+            leftover_warning,
+            status_code,
+        }
+    }
+
+    fn already_disposed_outcome(&self) -> DisposeOutcome {
+        match self.shared.child.current_exit() {
+            ExitObservation::Exited(status) => DisposeOutcome {
+                exited_before_kill: false,
+                forced_kill: false,
+                exited: true,
+                leftover_warning: false,
+                status_code: status.code(),
+            },
+            ExitObservation::ReapedWithoutStatus => {
+                tracing::warn!("RPC child process tree did not exit cleanly during dispose");
+                DisposeOutcome {
+                    exited_before_kill: false,
+                    forced_kill: false,
+                    exited: false,
+                    leftover_warning: true,
+                    status_code: None,
+                }
+            }
+            ExitObservation::StillRunning => DisposeOutcome {
+                exited_before_kill: false,
+                forced_kill: false,
+                exited: false,
+                leftover_warning: false,
+                status_code: None,
+            },
+        }
     }
 
     /// Returns whether the connection is disposed or terminal.
@@ -681,7 +1228,7 @@ fn finish_terminal(shared: &Shared, failure: RpcFailure, kill_child: bool) -> bo
     for sender in waiters {
         let _ = sender.send(Err(failure.clone()));
     }
-    shared.join_threads_except_current();
+    shared.join_threads_except_current(WRITER_DRAIN_TIMEOUT);
     true
 }
 

@@ -4,5 +4,9 @@ pub mod connection;
 pub mod error;
 pub mod frame;
 pub mod limits;
+pub mod process_tree;
 pub mod protocol;
 pub mod queue;
+
+pub use connection::{DisposeOptions, DisposeOutcome, DisposeTiming};
+pub use process_tree::ProcessTreeChild;

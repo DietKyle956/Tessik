@@ -1,15 +1,43 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+const SENTINEL_KEY: &str = "tessik-standin-sentinel-deepseek-key-0123456789abcdef";
+/// Known-good SHA-256 hex digest of `SENTINEL_KEY` bytes.
+const SENTINEL_KEY_SHA256: &str =
+    "066ea9e1b70daa208ce35ea34b1c73af0c2f0226683d455679e98e56f70b7fd4";
+
+/// Runtime-injected internal variables that can appear in a child's raw
+/// environment despite env_clear: the LLVM profile runtime adds
+/// `__LLVM_PROFILE_RT_INIT_ONCE` under cargo llvm-cov, and macOS adds
+/// `__CF_USER_TEXT_ENCODING`. Neither is launcher-controlled.
+const RUNTIME_INJECTED_ENV_KEYS: &[&str] =
+    &["__LLVM_PROFILE_RT_INIT_ONCE", "__CF_USER_TEXT_ENCODING"];
+
+/// Returns the observed environment keys with runtime-injected internal
+/// variables removed, so exact comparisons still catch any unexpected
+/// launcher or ambient key.
+fn observed_env_keys_without_runtime_injected(observation: &Value) -> Vec<String> {
+    observation["envKeys"]
+        .as_array()
+        .expect("observation envKeys array")
+        .iter()
+        .map(|key| key.as_str().expect("envKey string").to_string())
+        .filter(|key| !RUNTIME_INJECTED_ENV_KEYS.contains(&key.as_str()))
+        .collect()
+}
 
 struct Standin {
     child: Child,
@@ -55,6 +83,24 @@ impl Standin {
                 command.env_remove("TESSIK_OMP_STANDIN_SCENARIO");
             }
         }
+        Self::from_command(command)
+    }
+
+    fn spawn_omp(home: &Path, cwd: &Path, args: &[String]) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tessik-omp-standin"));
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("HOME", home)
+            .env("DEEPSEEK_API_KEY", SENTINEL_KEY)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        Self::from_command(command)
+    }
+
+    fn from_command(mut command: Command) -> Self {
         let mut child = command.spawn().expect("spawn stand-in");
         let stdin = child.stdin.take().expect("stdin pipe");
         let stdout = child.stdout.take().expect("stdout pipe");
@@ -128,6 +174,775 @@ impl Drop for Standin {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set mode");
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+struct OmpWorld {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    cwd: PathBuf,
+    session_dir: PathBuf,
+    system_prompt: PathBuf,
+    config: PathBuf,
+}
+
+impl OmpWorld {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir(&home).expect("create home");
+        set_mode(&home, 0o700);
+        let cwd = root.join("cwd");
+        fs::create_dir(&cwd).expect("create cwd");
+        let session_dir = root.join("session");
+        fs::create_dir(&session_dir).expect("create session dir");
+        set_mode(&session_dir, 0o700);
+        let system_prompt = root.join("system-prompt.md");
+        fs::write(&system_prompt, "system prompt").expect("write system prompt");
+        set_mode(&system_prompt, 0o600);
+        let config = root.join("overlay.toml");
+        fs::write(&config, "overlay = true\n").expect("write config");
+        set_mode(&config, 0o600);
+        Self {
+            _dir: dir,
+            home,
+            cwd,
+            session_dir,
+            system_prompt,
+            config,
+        }
+    }
+
+    fn scenario_path(&self) -> PathBuf {
+        self.home.join("standin-scenario.json")
+    }
+
+    fn observation_path(&self) -> PathBuf {
+        self.home.join("standin-observation.json")
+    }
+
+    fn write_scenario(&self, scenario: &Value) {
+        fs::write(
+            self.scenario_path(),
+            serde_json::to_vec(scenario).expect("serialize scenario"),
+        )
+        .expect("write scenario");
+    }
+
+    fn args(&self) -> Vec<String> {
+        vec![
+            "--mode".to_string(),
+            "rpc".to_string(),
+            "--no-ui".to_string(),
+            "--cwd".to_string(),
+            self.cwd.to_string_lossy().into_owned(),
+            "--session-dir".to_string(),
+            self.session_dir.to_string_lossy().into_owned(),
+            "--system-prompt".to_string(),
+            self.system_prompt.to_string_lossy().into_owned(),
+            "--model".to_string(),
+            "deepseek/deepseek-chat".to_string(),
+            "--thinking".to_string(),
+            "high".to_string(),
+            "--approval-mode".to_string(),
+            "yolo".to_string(),
+            "--no-extensions".to_string(),
+            "--no-skills".to_string(),
+            "--no-rules".to_string(),
+            "--no-lsp".to_string(),
+            "--no-pty".to_string(),
+            "--config".to_string(),
+            self.config.to_string_lossy().into_owned(),
+            "--no-tools".to_string(),
+        ]
+    }
+
+    fn spawn(&self) -> Standin {
+        self.spawn_with_args(&self.args())
+    }
+
+    fn spawn_with_args(&self, args: &[String]) -> Standin {
+        Standin::spawn_omp(&self.home, &self.cwd, args)
+    }
+
+    fn read_observation(&self) -> Value {
+        self.try_read_observation()
+            .expect("observation file present and valid JSON")
+    }
+
+    fn try_read_observation(&self) -> Option<Value> {
+        let bytes = fs::read(self.observation_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn observation_text(&self) -> String {
+        fs::read_to_string(self.observation_path()).expect("read observation text")
+    }
+
+    fn wait_for_observation(&self, predicate: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(observation) = self.try_read_observation()
+                && predicate(&observation)
+            {
+                return observation;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for observation condition"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn descendant_pids(observation: &Value) -> Vec<u32> {
+    observation["descendantPids"]
+        .as_array()
+        .expect("descendantPids array")
+        .iter()
+        .map(|pid| u32::try_from(pid.as_u64().expect("pid number")).expect("pid fits u32"))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn pid_alive(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.chars().next())
+            .is_some_and(|state| state != 'Z' && state != 'X'),
+        Err(_) => false,
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
+}
+
+#[cfg(unix)]
+fn force_kill(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(windows)]
+fn force_kill(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F", "/T"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+struct DescendantGuard {
+    pids: Vec<u32>,
+}
+
+impl DescendantGuard {
+    fn new(pids: Vec<u32>) -> Self {
+        Self { pids }
+    }
+
+    fn force_kill_all(&self) {
+        for pid in &self.pids {
+            force_kill(*pid);
+        }
+    }
+
+    fn wait_all_dead(&self) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if self.pids.iter().all(|pid| !pid_alive(*pid)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for descendants to die"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for DescendantGuard {
+    fn drop(&mut self) {
+        self.force_kill_all();
+    }
+}
+
+#[test]
+fn omp_launch_reads_home_scenario_and_observes_sanitized_env() {
+    let world = OmpWorld::new();
+    world.write_scenario(&json!({
+        "getState": {"dumpTools": [{"name": "from_home_scenario"}]},
+        "observePaths": [{"name": "overlay", "path": world.config.to_string_lossy()}],
+    }));
+
+    let mut standin = world.spawn();
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    standin.send_json(&json!({"type": "get_state", "id": 2}));
+    let state = standin.recv_json();
+    assert_eq!(state["type"], "get_state_result");
+    assert_eq!(state["id"], 2);
+    assert_eq!(state["success"], true);
+    assert_eq!(state["dumpTools"], json!([{"name": "from_home_scenario"}]));
+
+    standin.send_json(&json!({"type": "abort", "id": 10}));
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "abort_result", "id": 10, "success": true})
+    );
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let observation = world.read_observation();
+    assert_eq!(
+        observation["argv"],
+        json!(world.args().iter().map(String::as_str).collect::<Vec<_>>())
+    );
+    let observed_cwd = PathBuf::from(observation["cwd"].as_str().expect("cwd string"));
+    assert_eq!(
+        fs::canonicalize(observed_cwd).expect("canonical observed cwd"),
+        fs::canonicalize(&world.cwd).expect("canonical expected cwd")
+    );
+    assert_eq!(
+        observed_env_keys_without_runtime_injected(&observation),
+        vec!["DEEPSEEK_API_KEY", "HOME"]
+    );
+    assert_eq!(
+        observation["envValues"],
+        json!({"HOME": world.home.to_string_lossy()})
+    );
+    assert_eq!(
+        observation["envKeyHashes"],
+        json!({"DEEPSEEK_API_KEY": SENTINEL_KEY_SHA256})
+    );
+    assert_eq!(
+        observation["flags"],
+        json!({
+            "mode": "rpc",
+            "cwd": world.cwd.to_string_lossy(),
+            "sessionDir": world.session_dir.to_string_lossy(),
+            "systemPrompt": world.system_prompt.to_string_lossy(),
+            "model": "deepseek/deepseek-chat",
+            "thinking": "high",
+            "approvalMode": "yolo",
+            "config": world.config.to_string_lossy(),
+            "tools": null,
+            "resume": null,
+            "noUi": true,
+            "noExtensions": true,
+            "noSkills": true,
+            "noRules": true,
+            "noLsp": true,
+            "noPty": true,
+            "noTools": true,
+        })
+    );
+    assert_eq!(observation["repeatedArgs"], json!([]));
+    assert_eq!(observation["unknownArgs"], json!([]));
+    assert_eq!(observation["descendantPids"], json!([]));
+
+    let observed_paths = observation["observedPaths"]
+        .as_array()
+        .expect("observedPaths");
+    let find_path = |name: &str| {
+        observed_paths
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap_or_else(|| panic!("missing observed path {name}"))
+            .clone()
+    };
+    let home = find_path("home");
+    assert_eq!(home["path"], world.home.to_string_lossy().as_ref());
+    assert_eq!(home["exists"], true);
+    assert_eq!(home["isDir"], true);
+    assert_eq!(home["isFile"], false);
+    let prompt = find_path("systemPrompt");
+    assert_eq!(prompt["exists"], true);
+    assert_eq!(prompt["isFile"], true);
+    assert_eq!(prompt["isDir"], false);
+    let session = find_path("sessionDir");
+    assert_eq!(session["exists"], true);
+    assert_eq!(session["isDir"], true);
+    let overlay = find_path("overlay");
+    assert_eq!(overlay["exists"], true);
+    assert_eq!(overlay["isFile"], true);
+    #[cfg(unix)]
+    {
+        assert_eq!(home["mode"], "0700");
+        assert_eq!(prompt["mode"], "0600");
+        assert_eq!(overlay["mode"], "0600");
+        assert_eq!(session["mode"], "0700");
+    }
+    #[cfg(not(unix))]
+    {
+        assert!(home["mode"].is_null());
+    }
+
+    let lifecycle = &observation["lifecycle"];
+    let started_seq = lifecycle["started"]["seq"].as_u64().expect("started seq");
+    assert_eq!(started_seq, 1);
+    let commands = lifecycle["controlCommands"]
+        .as_array()
+        .expect("controlCommands array");
+    let get_state = commands
+        .iter()
+        .find(|entry| entry["type"] == "get_state")
+        .expect("get_state command recorded");
+    assert_eq!(get_state["id"], 2);
+    let abort = commands
+        .iter()
+        .find(|entry| entry["type"] == "abort")
+        .expect("abort command recorded");
+    assert_eq!(abort["id"], 10);
+    let abort_seq = abort["seq"].as_u64().expect("abort seq");
+    let stdin_closed_seq = lifecycle["stdinClosed"]["seq"]
+        .as_u64()
+        .expect("stdinClosed seq");
+    let exited_seq = lifecycle["exited"]["seq"].as_u64().expect("exited seq");
+    assert!(started_seq < get_state["seq"].as_u64().unwrap());
+    assert!(abort_seq < stdin_closed_seq);
+    assert!(stdin_closed_seq < exited_seq);
+    assert_eq!(lifecycle["exited"]["code"], 0);
+
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(world.observation_path())
+            .expect("observation metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(!world.observation_text().contains(SENTINEL_KEY));
+}
+
+#[test]
+fn legacy_scenario_observation_path_records_abort_and_descendants() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let observation_path = dir.path().join("legacy-observation.json");
+    let scenario_path = scenario_file(
+        &dir,
+        &json!({
+            "observationPath": observation_path.to_string_lossy(),
+            "spawnDescendant": true,
+            "ignoreStdinClose": true,
+        }),
+    );
+    let read_observation = || -> Option<Value> {
+        let bytes = fs::read(&observation_path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    };
+
+    let mut standin = Standin::spawn_with_args(&[&scenario_path]);
+    assert_eq!(standin.recv_json()["type"], "ready");
+    let observation = read_observation().expect("legacy observation written");
+    let pids = descendant_pids(&observation);
+    assert_eq!(pids.len(), 2);
+    let guard = DescendantGuard::new(pids.clone());
+    for pid in &pids {
+        assert!(pid_alive(*pid), "descendant {pid} should be alive");
+    }
+
+    standin.send_json(&json!({"type": "abort", "id": 5}));
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "abort_result", "id": 5, "success": true})
+    );
+    let observation = read_observation().expect("observation after abort");
+    let abort = observation["lifecycle"]["controlCommands"]
+        .as_array()
+        .expect("controlCommands array")
+        .iter()
+        .find(|entry| entry["type"] == "abort")
+        .expect("abort recorded");
+    assert_eq!(abort["id"], 5);
+
+    standin.close_stdin();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(observation) = read_observation()
+            && !observation["lifecycle"]["stdinClosed"].is_null()
+        {
+            assert!(observation["lifecycle"]["exited"].is_null());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for legacy stdinClosed observation"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    standin.child.kill().expect("kill stand-in");
+    let _ = standin.child.wait();
+    guard.force_kill_all();
+    guard.wait_all_dead();
+
+    let observation = read_observation().expect("final legacy observation");
+    assert!(observation["flags"]["mode"].is_null());
+    assert!(observation["lifecycle"]["exited"].is_null());
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&observation_path)
+            .expect("legacy observation metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn omp_launch_absent_scenario_uses_defaults_and_writes_observation() {
+    let world = OmpWorld::new();
+
+    let mut standin = world.spawn();
+    let ready = standin.recv_json();
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["protocolVersion"], 1);
+    assert_eq!(ready["supportedProtocolVersions"], json!([1, 2]));
+
+    standin.send_json(&json!({
+        "type": "negotiate_protocol",
+        "id": 1,
+        "protocolVersion": 2,
+    }));
+    assert_eq!(
+        standin.recv_json(),
+        json!({
+            "type": "negotiate_protocol_result",
+            "id": 1,
+            "success": true,
+            "protocolVersion": 2,
+        })
+    );
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let observation = world.read_observation();
+    assert_eq!(observation["descendantPids"], json!([]));
+    assert!(
+        observation["lifecycle"]["started"]["seq"]
+            .as_u64()
+            .is_some()
+    );
+    assert!(
+        observation["lifecycle"]["stdinClosed"]["seq"]
+            .as_u64()
+            .is_some()
+    );
+    assert_eq!(observation["lifecycle"]["exited"]["code"], 0);
+    assert!(!world.observation_text().contains(SENTINEL_KEY));
+}
+
+#[test]
+fn omp_observation_records_repeated_and_unknown_args() {
+    let world = OmpWorld::new();
+    let resume_path = world._dir.path().join("resume.jsonl");
+    let mut args = world.args();
+    args.extend([
+        "--tools".to_string(),
+        "read,bash".to_string(),
+        "--resume".to_string(),
+        resume_path.to_string_lossy().into_owned(),
+        "--model".to_string(),
+        "deepseek/deepseek-reasoner".to_string(),
+        "--future-flag".to_string(),
+        "future-value".to_string(),
+        "--unknown=thing".to_string(),
+    ]);
+
+    let mut standin = world.spawn_with_args(&args);
+    assert_eq!(standin.recv_json()["type"], "ready");
+    standin.send_json(&json!({"type": "abort", "id": 3}));
+    assert_eq!(standin.recv_json()["type"], "abort_result");
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let observation = world.read_observation();
+    assert_eq!(
+        observation["argv"],
+        json!(args.iter().map(String::as_str).collect::<Vec<_>>())
+    );
+    assert_eq!(observation["flags"]["model"], "deepseek/deepseek-chat");
+    assert_eq!(observation["flags"]["tools"], "read,bash");
+    assert_eq!(
+        observation["flags"]["resume"],
+        resume_path.to_string_lossy().as_ref()
+    );
+    let repeated = observation["repeatedArgs"]
+        .as_array()
+        .expect("repeatedArgs");
+    assert!(
+        repeated.contains(&json!("--model")),
+        "repeatedArgs {repeated:?}"
+    );
+    assert!(
+        repeated.contains(&json!("deepseek/deepseek-reasoner")),
+        "repeatedArgs {repeated:?}"
+    );
+    let unknown = observation["unknownArgs"].as_array().expect("unknownArgs");
+    assert!(
+        unknown.contains(&json!("--future-flag")),
+        "unknownArgs {unknown:?}"
+    );
+    assert!(
+        unknown.contains(&json!("future-value")),
+        "unknownArgs {unknown:?}"
+    );
+    assert!(
+        unknown.contains(&json!("--unknown=thing")),
+        "unknownArgs {unknown:?}"
+    );
+}
+
+#[test]
+fn omp_malformed_launch_arguments_exit_2_without_leaking_env() {
+    let world = OmpWorld::new();
+    for args in [
+        vec!["--mode"],
+        vec!["--mode", "rpc", "--model"],
+        vec!["--mode", "rpc", "--no-ui=true"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tessik-omp-standin"))
+            .args(&args)
+            .env_clear()
+            .env("HOME", &world.home)
+            .env("DEEPSEEK_API_KEY", SENTINEL_KEY)
+            .output()
+            .expect("run stand-in");
+        assert_eq!(output.status.code(), Some(2), "args {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.trim().is_empty(), "args {args:?}");
+        assert!(
+            !stderr.contains(SENTINEL_KEY),
+            "stderr leaked sentinel for args {args:?}"
+        );
+    }
+    assert!(!world.observation_path().exists());
+}
+
+#[test]
+fn omp_scenario_observation_path_overrides_default_location() {
+    let world = OmpWorld::new();
+    let custom = world._dir.path().join("custom-observation.json");
+    world.write_scenario(&json!({
+        "observationPath": custom.to_string_lossy(),
+    }));
+
+    let mut standin = world.spawn();
+    assert_eq!(standin.recv_json()["type"], "ready");
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    assert!(!world.observation_path().exists());
+    let bytes = fs::read(&custom).expect("custom observation written");
+    let observation: Value = serde_json::from_slice(&bytes).expect("custom observation JSON");
+    assert_eq!(observation["lifecycle"]["exited"]["code"], 0);
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&custom)
+            .expect("custom observation metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn omp_home_falls_back_to_system_prompt_parent_when_home_env_absent() {
+    let world = OmpWorld::new();
+    let root = world._dir.path();
+    fs::write(
+        root.join("standin-scenario.json"),
+        serde_json::to_vec(&json!({
+            "getState": {"dumpTools": ["fallback-home"]},
+        }))
+        .expect("serialize fallback scenario"),
+    )
+    .expect("write fallback scenario");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessik-omp-standin"));
+    command
+        .args(world.args())
+        .current_dir(&world.cwd)
+        .env_clear()
+        .env("DEEPSEEK_API_KEY", SENTINEL_KEY)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut standin = Standin::from_command(command);
+    assert_eq!(standin.recv_json()["type"], "ready");
+    standin.send_json(&json!({"type": "get_state", "id": 1}));
+    assert_eq!(standin.recv_json()["dumpTools"], json!(["fallback-home"]));
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let bytes = fs::read(root.join("standin-observation.json")).expect("fallback observation");
+    let observation: Value = serde_json::from_slice(&bytes).expect("fallback observation JSON");
+    assert_eq!(
+        observed_env_keys_without_runtime_injected(&observation),
+        vec!["DEEPSEEK_API_KEY"]
+    );
+    let paths = observation["observedPaths"]
+        .as_array()
+        .expect("observedPaths array");
+    let home = paths
+        .iter()
+        .find(|entry| entry["name"] == "home")
+        .expect("home observed path");
+    assert_eq!(home["path"], root.to_string_lossy().as_ref());
+}
+
+#[test]
+fn omp_spawn_descendant_records_live_pids_that_survive_parent_exit() {
+    let world = OmpWorld::new();
+    world.write_scenario(&json!({
+        "spawnDescendant": true,
+        "descendantDelayMs": 20,
+    }));
+
+    let mut standin = world.spawn();
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    let observation = world.read_observation();
+    let pids = descendant_pids(&observation);
+    assert_eq!(pids.len(), 2, "default depth spawns child and grandchild");
+    let guard = DescendantGuard::new(pids.clone());
+    for pid in &pids {
+        assert!(pid_alive(*pid), "descendant {pid} should be alive");
+    }
+    assert!(!world.observation_text().contains(SENTINEL_KEY));
+
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+    for pid in &pids {
+        assert!(
+            pid_alive(*pid),
+            "descendant {pid} should outlive the stand-in"
+        );
+    }
+
+    guard.force_kill_all();
+    guard.wait_all_dead();
+    for pid in &pids {
+        assert!(
+            !pid_alive(*pid),
+            "descendant {pid} should be dead after kill"
+        );
+    }
+}
+
+#[test]
+fn omp_descendant_on_stdin_close_spawns_after_stdin_closes() {
+    let world = OmpWorld::new();
+    world.write_scenario(&json!({"descendantOnStdinClose": true}));
+
+    let mut standin = world.spawn();
+    assert_eq!(standin.recv_json()["type"], "ready");
+    assert_eq!(descendant_pids(&world.read_observation()).len(), 0);
+
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let observation = world.read_observation();
+    let pids = descendant_pids(&observation);
+    assert_eq!(pids.len(), 2);
+    assert!(
+        observation["lifecycle"]["stdinClosed"]["seq"]
+            .as_u64()
+            .is_some()
+    );
+    let guard = DescendantGuard::new(pids.clone());
+    for pid in &pids {
+        assert!(pid_alive(*pid), "descendant {pid} should be alive");
+    }
+    guard.force_kill_all();
+    guard.wait_all_dead();
+}
+
+#[test]
+fn omp_ignore_stdin_close_keeps_standin_alive_until_killed() {
+    let world = OmpWorld::new();
+    world.write_scenario(&json!({"ignoreStdinClose": true}));
+
+    let mut standin = world.spawn();
+    assert_eq!(standin.recv_json()["type"], "ready");
+    standin.close_stdin();
+
+    let observation = world
+        .wait_for_observation(|observation| !observation["lifecycle"]["stdinClosed"].is_null());
+    assert!(observation["lifecycle"]["exited"].is_null());
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        standin.child.try_wait().expect("try_wait").is_none(),
+        "stand-in exited despite ignoreStdinClose"
+    );
+
+    standin.child.kill().expect("kill stand-in");
+    let status = standin.child.wait().expect("wait killed stand-in");
+    assert!(!status.success());
+
+    let observation = world.read_observation();
+    assert!(
+        observation["lifecycle"]["stdinClosed"]
+            .as_object()
+            .is_some()
+    );
+    assert!(observation["lifecycle"]["exited"].is_null());
+}
+
+#[test]
+fn omp_stay_alive_after_stdin_close_honors_delay_before_exit() {
+    let world = OmpWorld::new();
+    world.write_scenario(&json!({"stayAliveAfterStdinCloseMs": 1000}));
+
+    let mut standin = world.spawn();
+    assert_eq!(standin.recv_json()["type"], "ready");
+    standin.close_stdin();
+
+    world.wait_for_observation(|observation| !observation["lifecycle"]["stdinClosed"].is_null());
+    assert!(
+        standin.child.try_wait().expect("try_wait").is_none(),
+        "stand-in exited before stayAliveAfterStdinCloseMs elapsed"
+    );
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let observation = world.read_observation();
+    let stdin_closed_seq = observation["lifecycle"]["stdinClosed"]["seq"]
+        .as_u64()
+        .expect("stdinClosed seq");
+    let exited_seq = observation["lifecycle"]["exited"]["seq"]
+        .as_u64()
+        .expect("exited seq");
+    assert!(stdin_closed_seq < exited_seq);
+    assert_eq!(observation["lifecycle"]["exited"]["code"], 0);
 }
 
 #[test]
