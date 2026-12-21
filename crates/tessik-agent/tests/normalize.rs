@@ -4,8 +4,13 @@
 //! normalizer implementation. Raw OMP frame tags never appear in emitted
 //! events.
 
+mod common;
+
+use common::{CONTRACT_EVENT_TYPES, RAW_ONLY_FRAME_TYPES};
 use serde_json::{Value, json};
-use tessik_agent::normalize::{NormalizedBatch, SessionNormalizer, UsageFact};
+use tessik_agent::normalize::{
+    NormalizedBatch, SessionNormalizer, ToolAuditEntry, ToolAuditPhase, UsageFact,
+};
 use tessik_contract::{
     AssistantBlock, NoticeLevel, Provider, SESSION_ARGUMENTS_JSON_MAX_BYTES,
     SESSION_ERROR_MESSAGE_MAX_BYTES, SESSION_RESULT_JSON_MAX_BYTES, SessionAssistantMessage,
@@ -17,8 +22,10 @@ use tessik_contract::{
 use tessik_core::Secret;
 use tessik_core::redaction::Redactor;
 
+const SESSION_ID: &str = "session-normalize";
+
 fn normalizer() -> SessionNormalizer {
-    SessionNormalizer::new(Redactor::default())
+    SessionNormalizer::new(SESSION_ID.to_string(), Redactor::default())
 }
 
 fn empty() -> NormalizedBatch {
@@ -32,44 +39,6 @@ fn expected_event(value: Value) -> SessionEvent {
 fn usage(value: Value) -> SessionUsage {
     serde_json::from_value(value).expect("expected usage literal")
 }
-
-// Raw OMP frame types that are not also contract event variant names.
-// `model_changed` and `notice` share their contract tag by design; every
-// other raw frame tag must never appear in a normalized event.
-const RAW_ONLY_FRAME_TYPES: &[&str] = &[
-    "message_end",
-    "tool_execution_start",
-    "tool_execution_update",
-    "tool_execution_end",
-    "prompt_result",
-    "auto_compaction_start",
-    "auto_compaction_end",
-    "message_update",
-    "message_start",
-    "queue_update",
-    "agent_start",
-    "turn_start",
-    "turn_end",
-    "agent_end",
-    "session_settled",
-    "session_snapshot",
-];
-
-const CONTRACT_EVENT_TYPES: &[&str] = &[
-    "user_message",
-    "assistant_message",
-    "tool_call_started",
-    "tool_call_finished",
-    "turn_failed",
-    "context_compacted",
-    "model_changed",
-    "notice",
-    "assistant_delta",
-    "thinking_delta",
-    "steering_updated",
-    "session_status",
-    "session_snapshot",
-];
 
 fn assert_no_raw_tags(batch: &NormalizedBatch) {
     for event in &batch.events {
@@ -224,6 +193,7 @@ fn assistant_message_preserves_raw_block_order_and_usage_with_cost() {
     assert_eq!(
         batch.usage,
         Some(UsageFact {
+            session_id: SESSION_ID.to_string(),
             message_id: "msg-assistant-1".to_string(),
             provider: Some(Provider::Deepseek),
             model_id: Some("deepseek-v4-flash".to_string()),
@@ -291,6 +261,7 @@ fn assistant_usage_without_cost_leaves_optional_fields_absent() {
     assert_eq!(
         batch.usage,
         Some(UsageFact {
+            session_id: SESSION_ID.to_string(),
             message_id: "msg-assistant-2".to_string(),
             provider: Some(Provider::Zai),
             model_id: Some("glm-5".to_string()),
@@ -349,6 +320,7 @@ fn assistant_usage_keeps_explicit_zero_values() {
     assert_eq!(
         batch.usage,
         Some(UsageFact {
+            session_id: SESSION_ID.to_string(),
             message_id: "msg-assistant-zero".to_string(),
             provider: Some(Provider::LocalJev),
             model_id: Some("jev-local".to_string()),
@@ -428,7 +400,7 @@ fn invalid_required_usage_omits_usage_instead_of_guessing() {
 }
 
 #[test]
-fn duplicate_assistant_message_id_produces_usage_fact_once() {
+fn duplicate_assistant_message_id_emits_usage_fact_on_every_frame() {
     let mut normalizer = normalizer();
     let frame = json!({
         "type": "message_end",
@@ -449,16 +421,27 @@ fn duplicate_assistant_message_id_produces_usage_fact_once() {
         },
     });
 
+    let expected_usage_fact = UsageFact {
+        session_id: SESSION_ID.to_string(),
+        message_id: "msg-assistant-dup".to_string(),
+        provider: Some(Provider::Deepseek),
+        model_id: Some("deepseek-v4-flash".to_string()),
+        usage: usage(json!({
+            "inputTokens": 10,
+            "outputTokens": 5,
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "totalTokens": 15,
+        })),
+    };
+
     let first = normalizer.normalize(&frame);
     let second = normalizer.normalize(&frame);
 
     assert_eq!(first.events.len(), 1);
-    assert_eq!(
-        first.usage.as_ref().map(|fact| fact.message_id.as_str()),
-        Some("msg-assistant-dup")
-    );
+    assert_eq!(first.usage.as_ref(), Some(&expected_usage_fact));
     assert_eq!(second.events.len(), 1);
-    assert_eq!(second.usage, None);
+    assert_eq!(second.usage.as_ref(), Some(&expected_usage_fact));
     assert_eq!(
         second.events,
         vec![expected_event(json!({
@@ -552,7 +535,7 @@ fn bash_command_arguments_and_edit_facts_are_preserved_without_synthesizing_fiel
 }
 
 #[test]
-fn missing_tool_arguments_serialize_as_json_null_not_invented_objects() {
+fn missing_tool_arguments_skip_start_frame_without_event_pending_tool_or_audit() {
     let mut normalizer = normalizer();
     let batch = normalizer.normalize(&json!({
         "type": "tool_execution_start",
@@ -560,19 +543,50 @@ fn missing_tool_arguments_serialize_as_json_null_not_invented_objects() {
         "toolName": "ls",
     }));
 
+    assert_eq!(batch, empty());
+    assert!(normalizer.tool_audits().is_empty());
+    assert_eq!(
+        normalizer.snapshot_event(),
+        expected_event(json!({
+            "type": "session_snapshot",
+            "content": {"state": "idle", "pendingTools": []},
+        }))
+    );
+}
+
+#[test]
+fn explicit_null_tool_arguments_are_preserved_as_reported_null() {
+    let mut normalizer = normalizer();
+    let batch = normalizer.normalize(&json!({
+        "type": "tool_execution_start",
+        "toolCallId": "tool-null-args",
+        "toolName": "ls",
+        "args": null,
+    }));
+
     assert_eq!(
         batch.events,
         vec![SessionEvent::ToolCallStarted(SessionToolCallStarted {
-            tool_call_id: "tool-missing-args".to_string(),
+            tool_call_id: "tool-null-args".to_string(),
             tool_name: "ls".to_string(),
             arguments_json: "null".to_string(),
             origin: ToolOrigin::BuiltIn,
         })]
     );
+    let expected = vec![ToolAuditEntry {
+        tool_call_id: "tool-null-args".to_string(),
+        tool_name: "ls".to_string(),
+        phase: ToolAuditPhase::Started,
+        arguments_json: Some("null".to_string()),
+        result_json: None,
+        is_error: None,
+        truncated: None,
+    }];
+    assert_eq!(normalizer.tool_audits(), expected.as_slice());
 }
 
 #[test]
-fn tool_execution_end_emits_finished_event_and_defaults_missing_result_to_null() {
+fn tool_execution_end_emits_finished_event_with_reported_result() {
     let mut normalizer = normalizer();
     let with_result = normalizer.normalize(&json!({
         "type": "tool_execution_end",
@@ -598,23 +612,72 @@ fn tool_execution_end_emits_finished_event_and_defaults_missing_result_to_null()
         }
     );
     assert_no_raw_tags(&with_result);
+}
+
+#[test]
+fn missing_tool_result_skips_end_frame_without_event_pending_removal_or_audit() {
+    let mut normalizer = normalizer();
+    let started = normalizer.normalize(&json!({
+        "type": "tool_execution_start",
+        "toolCallId": "tool-missing-result",
+        "toolName": "bash",
+        "args": {"command": "true"},
+    }));
+    assert_eq!(started.events.len(), 1);
+    let audits_after_start = normalizer.tool_audits().len();
 
     let without_result = normalizer.normalize(&json!({
         "type": "tool_execution_end",
-        "toolCallId": "tool-call-2",
+        "toolCallId": "tool-missing-result",
         "toolName": "bash",
         "isError": true,
     }));
+
+    assert_eq!(without_result, empty());
+    assert_eq!(normalizer.tool_audits().len(), audits_after_start);
     assert_eq!(
-        without_result.events,
+        normalizer.snapshot_event(),
+        expected_event(json!({
+            "type": "session_snapshot",
+            "content": {
+                "state": "idle",
+                "pendingTools": [{"toolCallId": "tool-missing-result", "toolName": "bash"}],
+            },
+        }))
+    );
+}
+
+#[test]
+fn explicit_null_tool_result_is_preserved_as_reported_null() {
+    let mut normalizer = normalizer();
+    let batch = normalizer.normalize(&json!({
+        "type": "tool_execution_end",
+        "toolCallId": "tool-null-result",
+        "toolName": "bash",
+        "result": null,
+        "isError": true,
+    }));
+
+    assert_eq!(
+        batch.events,
         vec![SessionEvent::ToolCallFinished(SessionToolCallFinished {
-            tool_call_id: "tool-call-2".to_string(),
+            tool_call_id: "tool-null-result".to_string(),
             tool_name: "bash".to_string(),
             is_error: true,
             result_json: "null".to_string(),
             truncated: false,
         })]
     );
+    let expected = vec![ToolAuditEntry {
+        tool_call_id: "tool-null-result".to_string(),
+        tool_name: "bash".to_string(),
+        phase: ToolAuditPhase::Finished,
+        arguments_json: None,
+        result_json: Some("null".to_string()),
+        is_error: Some(true),
+        truncated: Some(false),
+    }];
+    assert_eq!(normalizer.tool_audits(), expected.as_slice());
 }
 
 #[test]
@@ -644,7 +707,16 @@ fn tool_execution_end_requires_typed_ids_and_is_error_bool() {
         "isError": false,
     }));
     assert_eq!(missing_id, empty());
+
+    let missing_result = normalizer.normalize(&json!({
+        "type": "tool_execution_end",
+        "toolCallId": "tool-call-1",
+        "toolName": "read",
+        "isError": false,
+    }));
+    assert_eq!(missing_result, empty());
     assert_eq!(normalizer.snapshot_event(), before);
+    assert!(normalizer.tool_audits().is_empty());
 }
 
 #[test]
@@ -678,6 +750,217 @@ fn tool_execution_update_emits_nothing_and_leaves_pending_tools_unchanged() {
             },
         }))
     );
+}
+
+#[test]
+fn tool_start_update_end_record_three_audit_phases() {
+    let mut normalizer = normalizer();
+    normalizer.normalize(&json!({
+        "type": "tool_execution_start",
+        "toolCallId": "tool-three",
+        "toolName": "bash",
+        "args": {"command": "echo hi"},
+    }));
+    assert_eq!(
+        normalizer.normalize(&json!({
+            "type": "tool_execution_update",
+            "toolCallId": "tool-three",
+            "toolName": "bash",
+            "partialResult": "hi\n",
+        })),
+        empty()
+    );
+    normalizer.normalize(&json!({
+        "type": "tool_execution_end",
+        "toolCallId": "tool-three",
+        "toolName": "bash",
+        "result": "ok",
+        "isError": false,
+    }));
+
+    let audits = normalizer.tool_audits();
+    assert_eq!(audits.len(), 3);
+    assert_eq!(
+        audits.iter().map(|entry| entry.phase).collect::<Vec<_>>(),
+        vec![
+            ToolAuditPhase::Started,
+            ToolAuditPhase::Updated,
+            ToolAuditPhase::Finished
+        ]
+    );
+    assert_eq!(
+        audits[0].arguments_json.as_deref(),
+        Some("{\"command\":\"echo hi\"}")
+    );
+    assert_eq!(audits[0].result_json, None);
+    assert_eq!(audits[0].is_error, None);
+    assert_eq!(audits[0].truncated, None);
+    assert_eq!(audits[1].arguments_json, None);
+    assert_eq!(audits[1].result_json.as_deref(), Some("\"hi\\n\""));
+    assert_eq!(audits[1].is_error, None);
+    assert_eq!(audits[1].truncated, Some(false));
+    assert_eq!(audits[2].arguments_json, None);
+    assert_eq!(audits[2].result_json.as_deref(), Some("\"ok\""));
+    assert_eq!(audits[2].is_error, Some(false));
+    assert_eq!(audits[2].truncated, Some(false));
+}
+
+#[test]
+fn tool_lifecycle_is_audited_with_only_reported_fields() {
+    let mut normalizer = normalizer();
+    let start = normalizer.normalize(&json!({
+        "type": "tool_execution_start",
+        "toolCallId": "tool-audit",
+        "toolName": "bash",
+        "args": {"command": "echo hi"},
+        "rawStartSecret": "START-SECRET-NEVER-AUDIT",
+    }));
+    assert_eq!(start.events.len(), 1);
+
+    let partial_only = normalizer.normalize(&json!({
+        "type": "tool_execution_update",
+        "toolCallId": "tool-audit",
+        "toolName": "bash",
+        "partialResult": "chunk",
+        "unknownRaw": "RAW-FRAME-SECRET",
+    }));
+    assert_eq!(partial_only, empty());
+
+    let args_update = normalizer.normalize(&json!({
+        "type": "tool_execution_update",
+        "toolCallId": "tool-audit",
+        "toolName": "bash",
+        "args": {"path": "src/lib.rs"},
+    }));
+    assert_eq!(args_update, empty());
+
+    let result_update = normalizer.normalize(&json!({
+        "type": "tool_execution_update",
+        "toolCallId": "tool-audit",
+        "toolName": "bash",
+        "result": {"done": true},
+        "isError": true,
+        "extra": "EXCLUDED",
+    }));
+    assert_eq!(result_update, empty());
+
+    let empty_update = normalizer.normalize(&json!({
+        "type": "tool_execution_update",
+        "toolCallId": "tool-audit",
+        "toolName": "bash",
+    }));
+    assert_eq!(empty_update, empty());
+
+    let malformed_update = normalizer.normalize(&json!({
+        "type": "tool_execution_update",
+        "toolCallId": "missing-name",
+        "partialResult": "x",
+    }));
+    assert_eq!(malformed_update, empty());
+
+    let end = normalizer.normalize(&json!({
+        "type": "tool_execution_end",
+        "toolCallId": "tool-audit",
+        "toolName": "bash",
+        "result": {"exitCode": 0},
+        "isError": false,
+    }));
+    assert_eq!(end.events.len(), 1);
+
+    let expected = vec![
+        ToolAuditEntry {
+            tool_call_id: "tool-audit".to_string(),
+            tool_name: "bash".to_string(),
+            phase: ToolAuditPhase::Started,
+            arguments_json: Some("{\"command\":\"echo hi\"}".to_string()),
+            result_json: None,
+            is_error: None,
+            truncated: None,
+        },
+        ToolAuditEntry {
+            tool_call_id: "tool-audit".to_string(),
+            tool_name: "bash".to_string(),
+            phase: ToolAuditPhase::Updated,
+            arguments_json: None,
+            result_json: Some("\"chunk\"".to_string()),
+            is_error: None,
+            truncated: Some(false),
+        },
+        ToolAuditEntry {
+            tool_call_id: "tool-audit".to_string(),
+            tool_name: "bash".to_string(),
+            phase: ToolAuditPhase::Updated,
+            arguments_json: Some("{\"path\":\"src/lib.rs\"}".to_string()),
+            result_json: None,
+            is_error: None,
+            truncated: Some(false),
+        },
+        ToolAuditEntry {
+            tool_call_id: "tool-audit".to_string(),
+            tool_name: "bash".to_string(),
+            phase: ToolAuditPhase::Updated,
+            arguments_json: None,
+            result_json: Some("{\"done\":true}".to_string()),
+            is_error: Some(true),
+            truncated: Some(false),
+        },
+        ToolAuditEntry {
+            tool_call_id: "tool-audit".to_string(),
+            tool_name: "bash".to_string(),
+            phase: ToolAuditPhase::Updated,
+            arguments_json: None,
+            result_json: None,
+            is_error: None,
+            truncated: None,
+        },
+        ToolAuditEntry {
+            tool_call_id: "tool-audit".to_string(),
+            tool_name: "bash".to_string(),
+            phase: ToolAuditPhase::Finished,
+            arguments_json: None,
+            result_json: Some("{\"exitCode\":0}".to_string()),
+            is_error: Some(false),
+            truncated: Some(false),
+        },
+    ];
+    assert_eq!(normalizer.tool_audits(), expected.as_slice());
+    let audit_debug = format!("{:?}", normalizer.tool_audits());
+    assert!(!audit_debug.contains("START-SECRET-NEVER-AUDIT"));
+    assert!(!audit_debug.contains("RAW-FRAME-SECRET"));
+    assert!(!audit_debug.contains("EXCLUDED"));
+}
+
+#[test]
+fn tool_update_over_cap_payloads_set_audit_truncation_flag() {
+    let mut normalizer = normalizer();
+    let over_args = "a".repeat(SESSION_ARGUMENTS_JSON_MAX_BYTES - 10);
+    let over_result = "r".repeat(SESSION_RESULT_JSON_MAX_BYTES - 10);
+
+    let args_update = normalizer.normalize(&json!({
+        "type": "tool_execution_update",
+        "toolCallId": "tool-update-args",
+        "toolName": "edit",
+        "args": {"path": over_args},
+    }));
+    assert_eq!(args_update, empty());
+    assert_eq!(
+        normalizer.tool_audits()[0].arguments_json.as_deref(),
+        Some("{\"limitBytes\":262144,\"originalBytes\":262145,\"truncated\":true}")
+    );
+    assert_eq!(normalizer.tool_audits()[0].truncated, Some(true));
+
+    let result_update = normalizer.normalize(&json!({
+        "type": "tool_execution_update",
+        "toolCallId": "tool-update-result",
+        "toolName": "bash",
+        "partialResult": {"path": over_result},
+    }));
+    assert_eq!(result_update, empty());
+    assert_eq!(
+        normalizer.tool_audits()[1].result_json.as_deref(),
+        Some("{\"limitBytes\":262144,\"originalBytes\":262145,\"truncated\":true}")
+    );
+    assert_eq!(normalizer.tool_audits()[1].truncated, Some(true));
 }
 
 #[test]
@@ -783,6 +1066,14 @@ fn tool_arguments_at_exact_cap_are_preserved_and_over_cap_use_marker() {
             origin: ToolOrigin::BuiltIn,
         })]
     );
+    let audits = normalizer.tool_audits();
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0].truncated, None);
+    assert_eq!(audits[1].truncated, None);
+    assert_eq!(
+        audits[1].arguments_json.as_deref(),
+        Some("{\"limitBytes\":262144,\"originalBytes\":262145,\"truncated\":true}")
+    );
 }
 
 #[test]
@@ -832,6 +1123,12 @@ fn tool_result_at_exact_cap_is_preserved_and_over_cap_sets_truncated_flag() {
             truncated: true,
         })]
     );
+    let audits = normalizer.tool_audits();
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0].truncated, Some(false));
+    assert_eq!(audits[0].is_error, Some(false));
+    assert_eq!(audits[1].truncated, Some(true));
+    assert_eq!(audits[1].is_error, Some(false));
 }
 
 // ---------------------------------------------------------------------------
@@ -969,7 +1266,7 @@ fn prompt_result_error_requires_stop_reason_and_skips_malformed() {
 fn error_message_redacts_bearer_sk_and_registered_secret_before_capping() {
     let mut redactor = Redactor::default();
     redactor.register_secret(Secret::new("registered-secret-value"));
-    let mut normalizer = SessionNormalizer::new(redactor);
+    let mut normalizer = SessionNormalizer::new(SESSION_ID.to_string(), redactor);
     let raw_message = format!(
         "Bearer bearer-token-1 sk-live-secret-2 registered-secret-value {}",
         "x".repeat(4_097)

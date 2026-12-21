@@ -5,8 +5,6 @@
 //! carry only normalized payload fields, live-only deltas and status changes
 //! stay ephemeral, and malformed or unknown frames yield an empty batch.
 
-use std::collections::HashSet;
-
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tessik_contract::{
@@ -20,13 +18,41 @@ use tessik_contract::{
 };
 use tessik_core::redaction::{Redactor, redact_and_cap};
 
-/// Usage reported by one new assistant message id in this normalizer.
+/// Usage reported by one assistant message in this Session.
+///
+/// The normalizer emits a fact for every valid `message_end` with usage,
+/// including duplicate message ids; deduplication and persistence happen at
+/// the Session write boundary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageFact {
+    pub session_id: String,
     pub message_id: String,
     pub provider: Option<Provider>,
     pub model_id: Option<String>,
     pub usage: SessionUsage,
+}
+
+/// Phase of one built-in tool execution frame recorded in the tool audit log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolAuditPhase {
+    Started,
+    Updated,
+    Finished,
+}
+
+/// Typed audit entry for one built-in tool execution frame.
+///
+/// Absent fields stay `None`; raw frame fields outside this set never leave
+/// the normalizer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolAuditEntry {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub phase: ToolAuditPhase,
+    pub arguments_json: Option<String>,
+    pub result_json: Option<String>,
+    pub is_error: Option<bool>,
+    pub truncated: Option<bool>,
 }
 
 /// Normalized output of one raw OMP frame.
@@ -45,26 +71,28 @@ struct CompactionState {
 
 /// Stateful normalizer for one Session stream.
 pub struct SessionNormalizer {
+    session_id: String,
     redactor: Redactor,
     status: SessionStatusState,
     turn_active: bool,
     active_message: Option<SessionActiveMessage>,
     pending_tools: Vec<SessionPendingTool>,
     compaction: Option<CompactionState>,
-    seen_usage_messages: HashSet<String>,
+    tool_audits: Vec<ToolAuditEntry>,
 }
 
 impl SessionNormalizer {
     /// Create a normalizer in the initial `Idle` state.
-    pub fn new(redactor: Redactor) -> Self {
+    pub fn new(session_id: String, redactor: Redactor) -> Self {
         Self {
+            session_id,
             redactor,
             status: SessionStatusState::Idle,
             turn_active: false,
             active_message: None,
             pending_tools: Vec::new(),
             compaction: None,
-            seen_usage_messages: HashSet::new(),
+            tool_audits: Vec::new(),
         }
     }
 
@@ -77,7 +105,7 @@ impl SessionNormalizer {
         match frame_type {
             "message_end" => self.handle_message_end(frame),
             "tool_execution_start" => self.handle_tool_execution_start(frame),
-            "tool_execution_update" => NormalizedBatch::default(),
+            "tool_execution_update" => self.handle_tool_execution_update(frame),
             "tool_execution_end" => self.handle_tool_execution_end(frame),
             "prompt_result" => self.handle_prompt_result(frame),
             "auto_compaction_start" => self.handle_auto_compaction_start(frame),
@@ -108,6 +136,11 @@ impl SessionNormalizer {
     /// Current live Session status.
     pub fn status(&self) -> SessionStatusState {
         self.status
+    }
+
+    /// Typed audit entries recorded for built-in tool execution frames.
+    pub fn tool_audits(&self) -> &[ToolAuditEntry] {
+        &self.tool_audits
     }
 
     /// Mark the child exited and clear in-flight state.
@@ -196,10 +229,9 @@ impl SessionNormalizer {
                 .map(Vec::as_slice),
         );
         let usage = parse_usage(message.get("usage"));
-        let usage_fact = match usage.clone() {
-            Some(usage) => self.record_usage_fact(&message_id, message, usage),
-            None => None,
-        };
+        let usage_fact = usage
+            .clone()
+            .map(|usage| self.usage_fact(&message_id, message, usage));
         self.active_message = None;
         NormalizedBatch {
             events: vec![SessionEvent::AssistantMessage(SessionAssistantMessage {
@@ -212,21 +244,19 @@ impl SessionNormalizer {
         }
     }
 
-    fn record_usage_fact(
-        &mut self,
+    fn usage_fact(
+        &self,
         message_id: &str,
         message: &Map<String, Value>,
         usage: SessionUsage,
-    ) -> Option<UsageFact> {
-        if message_id.is_empty() || !self.seen_usage_messages.insert(message_id.to_owned()) {
-            return None;
-        }
-        Some(UsageFact {
+    ) -> UsageFact {
+        UsageFact {
+            session_id: self.session_id.clone(),
             message_id: message_id.to_owned(),
             provider: parse_provider(message.get("provider")),
             model_id: parse_model_id(message.get("model")),
             usage,
-        })
+        }
     }
 
     fn handle_tool_execution_start(&mut self, frame: &Value) -> NormalizedBatch {
@@ -236,10 +266,16 @@ impl SessionNormalizer {
         let Some(tool_name) = nonempty_str(frame, "toolName").map(str::to_owned) else {
             return NormalizedBatch::default();
         };
-        let Some(raw_arguments) = compact_json(frame.get("args").unwrap_or(&Value::Null)) else {
+        let Some(args) = frame.get("args") else {
+            return NormalizedBatch::default();
+        };
+        let Some(raw_arguments) = compact_json(args) else {
             return NormalizedBatch::default();
         };
         let (arguments_json, _) = cap_json(raw_arguments, SESSION_ARGUMENTS_JSON_MAX_BYTES);
+        // The contract intentionally has no `truncated` field on started
+        // (TES-61/ADR mismatch resolution); an over-cap `argumentsJson`
+        // carries the typed marker instead, which itself signals truncation.
         if let Some(existing) = self
             .pending_tools
             .iter_mut()
@@ -252,6 +288,15 @@ impl SessionNormalizer {
                 tool_name: tool_name.clone(),
             });
         }
+        self.tool_audits.push(ToolAuditEntry {
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            phase: ToolAuditPhase::Started,
+            arguments_json: Some(arguments_json.clone()),
+            result_json: None,
+            is_error: None,
+            truncated: None,
+        });
         NormalizedBatch {
             events: vec![SessionEvent::ToolCallStarted(SessionToolCallStarted {
                 tool_call_id,
@@ -261,6 +306,56 @@ impl SessionNormalizer {
             })],
             usage: None,
         }
+    }
+
+    fn handle_tool_execution_update(&mut self, frame: &Value) -> NormalizedBatch {
+        let Some(tool_call_id) = nonempty_str(frame, "toolCallId").map(str::to_owned) else {
+            return NormalizedBatch::default();
+        };
+        let Some(tool_name) = nonempty_str(frame, "toolName").map(str::to_owned) else {
+            return NormalizedBatch::default();
+        };
+
+        // `tool_execution_update` streams execution progress for an existing
+        // tool invocation. It does not define a new tool or rename one, so
+        // `pendingTools` stays unchanged; only the typed audit entry records
+        // the reported fields below. When both `result` and `partialResult`
+        // are present, the full `result` field takes precedence.
+        let mut truncated = None;
+        let arguments_json = match frame.get("args") {
+            Some(args) => match compact_json(args) {
+                Some(raw) => {
+                    let (capped, was_truncated) = cap_json(raw, SESSION_ARGUMENTS_JSON_MAX_BYTES);
+                    truncated = Some(was_truncated);
+                    Some(capped)
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let result_source = frame.get("result").or_else(|| frame.get("partialResult"));
+        let result_json = match result_source {
+            Some(result) => match compact_json(result) {
+                Some(raw) => {
+                    let (capped, was_truncated) = cap_json(raw, SESSION_RESULT_JSON_MAX_BYTES);
+                    truncated = Some(truncated.unwrap_or(false) || was_truncated);
+                    Some(capped)
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let is_error = frame.get("isError").and_then(Value::as_bool);
+        self.tool_audits.push(ToolAuditEntry {
+            tool_call_id,
+            tool_name,
+            phase: ToolAuditPhase::Updated,
+            arguments_json,
+            result_json,
+            is_error,
+            truncated,
+        });
+        NormalizedBatch::default()
     }
 
     fn handle_tool_execution_end(&mut self, frame: &Value) -> NormalizedBatch {
@@ -273,12 +368,24 @@ impl SessionNormalizer {
         let Some(is_error) = frame.get("isError").and_then(Value::as_bool) else {
             return NormalizedBatch::default();
         };
-        let Some(raw_result) = compact_json(frame.get("result").unwrap_or(&Value::Null)) else {
+        let Some(result) = frame.get("result") else {
+            return NormalizedBatch::default();
+        };
+        let Some(raw_result) = compact_json(result) else {
             return NormalizedBatch::default();
         };
         let (result_json, truncated) = cap_json(raw_result, SESSION_RESULT_JSON_MAX_BYTES);
         self.pending_tools
             .retain(|tool| tool.tool_call_id != tool_call_id);
+        self.tool_audits.push(ToolAuditEntry {
+            tool_call_id: tool_call_id.clone(),
+            tool_name: tool_name.clone(),
+            phase: ToolAuditPhase::Finished,
+            arguments_json: None,
+            result_json: Some(result_json.clone()),
+            is_error: Some(is_error),
+            truncated: Some(truncated),
+        });
         NormalizedBatch {
             events: vec![SessionEvent::ToolCallFinished(SessionToolCallFinished {
                 tool_call_id,
@@ -683,12 +790,8 @@ fn parse_blocks(items: Option<&[Value]>) -> Vec<AssistantBlock> {
 }
 
 fn parse_provider(value: Option<&Value>) -> Option<Provider> {
-    match value.and_then(Value::as_str)? {
-        "deepseek" => Some(Provider::Deepseek),
-        "zai" => Some(Provider::Zai),
-        "local_jev" => Some(Provider::LocalJev),
-        _ => None,
-    }
+    let raw = value?.as_str()?;
+    serde_json::from_value::<Provider>(Value::String(raw.to_owned())).ok()
 }
 
 fn parse_model_id(value: Option<&Value>) -> Option<String> {

@@ -3,6 +3,8 @@
 //! adapter; every test observes only normalized `SessionEvent` values and the
 //! app-owned transcript.
 
+mod common;
+
 #[cfg(unix)]
 mod unix {
     use std::collections::BTreeMap;
@@ -12,10 +14,11 @@ mod unix {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use crate::common::{CONTRACT_EVENT_TYPES, RAW_ONLY_FRAME_TYPES};
     use serde_json::{Value, json};
     use tessik_agent::SessionEventError;
     use tessik_agent::launch::{HostEnvironment, SessionModel, SessionProfile, SessionRequest};
-    use tessik_agent::normalize::UsageFact;
+    use tessik_agent::normalize::{ToolAuditEntry, ToolAuditPhase, UsageFact};
     use tessik_agent::omp::VerifiedOmpBinary;
     use tessik_agent::rpc::error::RpcFailure;
     use tessik_agent::rpc::limits::RpcLimits;
@@ -33,41 +36,6 @@ mod unix {
     const SENTINEL_KEY: &str = "sk-session-event-stream-sentinel-7a3f9c2e";
     const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
     const QUIET_TIMEOUT: Duration = Duration::from_millis(100);
-
-    const RAW_ONLY_FRAME_TYPES: &[&str] = &[
-        "message_end",
-        "tool_execution_start",
-        "tool_execution_update",
-        "tool_execution_end",
-        "prompt_result",
-        "auto_compaction_start",
-        "auto_compaction_end",
-        "message_update",
-        "message_start",
-        "queue_update",
-        "agent_start",
-        "turn_start",
-        "turn_end",
-        "agent_end",
-        "session_settled",
-        "session_snapshot",
-    ];
-
-    const CONTRACT_EVENT_TYPES: &[&str] = &[
-        "user_message",
-        "assistant_message",
-        "tool_call_started",
-        "tool_call_finished",
-        "turn_failed",
-        "context_compacted",
-        "model_changed",
-        "notice",
-        "assistant_delta",
-        "thinking_delta",
-        "steering_updated",
-        "session_status",
-        "session_snapshot",
-    ];
 
     struct FakeKeychain {
         entries: BTreeMap<String, Secret>,
@@ -1062,7 +1030,7 @@ mod unix {
     }
 
     #[test]
-    fn builtin_tool_audit_preserves_reported_facts_and_skips_updates() {
+    fn builtin_tool_audit_tracks_start_update_end_and_skips_missing_payloads() {
         let world = TestWorld::new();
         let mut session = world.open(SessionProfile::drone());
         let transcript = session.prepared().paths().transcript_path.clone();
@@ -1087,6 +1055,14 @@ mod unix {
                 "args": {"path": "src/lib.rs", "oldText": "before", "newText": "after"},
             })),
             emit(json!({
+                "type": "tool_execution_update",
+                "toolCallId": "tool-edit",
+                "toolName": "edit",
+                "partialResult": "RAW-TOOL-UPDATE-NEVER-LEAK",
+                "args": {"command": "raw-tool-args-never-leak"},
+                "unknownRawField": "RAW-UNKNOWN-FIELD-NEVER-LEAK",
+            })),
+            emit(json!({
                 "type": "tool_execution_end",
                 "toolCallId": "tool-edit",
                 "toolName": "edit",
@@ -1108,9 +1084,8 @@ mod unix {
                 "type": "tool_execution_update",
                 "toolCallId": "tool-live",
                 "toolName": "bash",
-                "partialResult": "RAW-TOOL-UPDATE-NEVER-LEAK",
-                "args": {"command": "raw-tool-args-never-leak"},
                 "result": {"secret": "RAW-TOOL-RESULT-NEVER-LEAK"},
+                "isError": true,
             })),
         ]));
         scenario["getState"]["builtinTools"] = json!([
@@ -1161,25 +1136,6 @@ mod unix {
                     "truncated": false,
                 },
             })),
-            expected(json!({
-                "type": "tool_call_started",
-                "content": {
-                    "toolCallId": "tool-ls",
-                    "toolName": "ls",
-                    "argumentsJson": "null",
-                    "origin": "built_in",
-                },
-            })),
-            expected(json!({
-                "type": "tool_call_finished",
-                "content": {
-                    "toolCallId": "tool-ls",
-                    "toolName": "ls",
-                    "isError": true,
-                    "resultJson": "null",
-                    "truncated": false,
-                },
-            })),
         ];
 
         let mut returned = Vec::new();
@@ -1192,6 +1148,71 @@ mod unix {
             session.next_event(QUIET_TIMEOUT),
             Err(SessionEventError::Timeout { .. })
         ));
+
+        let expected_audits = vec![
+            ToolAuditEntry {
+                tool_call_id: "tool-bash".to_string(),
+                tool_name: "bash".to_string(),
+                phase: ToolAuditPhase::Started,
+                arguments_json: Some(
+                    "{\"command\":\"cargo test --locked\",\"timeout\":30}".to_string(),
+                ),
+                result_json: None,
+                is_error: None,
+                truncated: None,
+            },
+            ToolAuditEntry {
+                tool_call_id: "tool-bash".to_string(),
+                tool_name: "bash".to_string(),
+                phase: ToolAuditPhase::Finished,
+                arguments_json: None,
+                result_json: Some("{\"exitCode\":0,\"stdout\":\"ok\"}".to_string()),
+                is_error: Some(false),
+                truncated: Some(false),
+            },
+            ToolAuditEntry {
+                tool_call_id: "tool-edit".to_string(),
+                tool_name: "edit".to_string(),
+                phase: ToolAuditPhase::Started,
+                arguments_json: Some(
+                    "{\"newText\":\"after\",\"oldText\":\"before\",\"path\":\"src/lib.rs\"}"
+                        .to_string(),
+                ),
+                result_json: None,
+                is_error: None,
+                truncated: None,
+            },
+            ToolAuditEntry {
+                tool_call_id: "tool-edit".to_string(),
+                tool_name: "edit".to_string(),
+                phase: ToolAuditPhase::Updated,
+                arguments_json: Some("{\"command\":\"raw-tool-args-never-leak\"}".to_string()),
+                result_json: Some("\"RAW-TOOL-UPDATE-NEVER-LEAK\"".to_string()),
+                is_error: None,
+                truncated: Some(false),
+            },
+            ToolAuditEntry {
+                tool_call_id: "tool-edit".to_string(),
+                tool_name: "edit".to_string(),
+                phase: ToolAuditPhase::Finished,
+                arguments_json: None,
+                result_json: Some("{\"changed\":true,\"path\":\"src/lib.rs\"}".to_string()),
+                is_error: Some(false),
+                truncated: Some(false),
+            },
+            ToolAuditEntry {
+                tool_call_id: "tool-live".to_string(),
+                tool_name: "bash".to_string(),
+                phase: ToolAuditPhase::Updated,
+                arguments_json: None,
+                result_json: Some("{\"secret\":\"RAW-TOOL-RESULT-NEVER-LEAK\"}".to_string()),
+                is_error: Some(true),
+                truncated: Some(false),
+            },
+        ];
+        assert_eq!(session.tool_audits(), expected_audits.as_slice());
+        let audit_debug = format!("{:?}", session.tool_audits());
+        assert!(!audit_debug.contains("RAW-UNKNOWN-FIELD-NEVER-LEAK"));
 
         for event in &returned {
             let text = serde_json::to_string(event).expect("serialize");
@@ -1425,18 +1446,21 @@ mod unix {
             recorded,
             vec![
                 UsageFact {
+                    session_id: "event-stream".to_string(),
                     message_id: "msg-usage-cost".to_string(),
                     provider: Some(Provider::Deepseek),
                     model_id: Some("deepseek-v4-flash".to_string()),
                     usage: expected_usage(cost_usage_json),
                 },
                 UsageFact {
+                    session_id: "event-stream".to_string(),
                     message_id: "msg-usage-no-cost".to_string(),
                     provider: Some(Provider::Zai),
                     model_id: Some("glm-5".to_string()),
                     usage: expected_usage(no_cost_usage_json),
                 },
                 UsageFact {
+                    session_id: "event-stream".to_string(),
                     message_id: "msg-usage-zero".to_string(),
                     provider: Some(Provider::Deepseek),
                     model_id: Some("deepseek-v4-flash".to_string()),
@@ -1546,14 +1570,251 @@ mod unix {
         let error = session
             .next_event(EVENT_TIMEOUT)
             .expect_err("recorder failure must propagate");
+        assert!(
+            std::error::Error::source(&error).is_some(),
+            "recorder error source must be preserved"
+        );
         match error {
-            SessionEventError::UsageRecorder(message) => {
-                assert!(message.contains("recorder rejected fact"));
+            SessionEventError::UsageRecorder(error) => {
+                assert!(error.to_string().contains("recorder rejected fact"));
             }
             other => panic!("expected usage recorder error, got {other:?}"),
         }
         let event = next_checked(&mut session);
         assert!(matches!(event, SessionEvent::AssistantMessage(_)));
+    }
+
+    #[test]
+    fn usage_recorder_retries_failed_fact_on_replayed_frame_and_records_once() {
+        struct RetryingRecorder {
+            attempts: Arc<Mutex<usize>>,
+            facts: Arc<Mutex<Vec<UsageFact>>>,
+        }
+        impl UsageRecorder for RetryingRecorder {
+            fn record_usage(
+                &mut self,
+                usage: UsageFact,
+            ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                let mut attempts = self.attempts.lock().expect("lock attempts");
+                *attempts += 1;
+                if *attempts == 1 {
+                    return Err("first attempt rejected".into());
+                }
+                self.facts.lock().expect("lock facts").push(usage);
+                Ok(())
+            }
+        }
+
+        let attempts = Arc::new(Mutex::new(0usize));
+        let facts = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Box::new(RetryingRecorder {
+            attempts: Arc::clone(&attempts),
+            facts: Arc::clone(&facts),
+        });
+        let world = TestWorld::new();
+        let mut session = world.open(SessionProfile::mind());
+        session.set_usage_recorder(recorder);
+        let retry_frame = json!({
+            "type": "message_end",
+            "messageId": "msg-usage-retry",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Retried usage."}],
+                "provider": "deepseek",
+                "model": "deepseek-v4-flash",
+                "usage": {
+                    "input": 3,
+                    "output": 4,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 7,
+                },
+                "stopReason": "stop",
+            },
+        });
+        write_scenario(
+            &session,
+            &scenario_with_steps(json!([
+                emit(retry_frame.clone()),
+                emit(retry_frame.clone()),
+                emit(retry_frame),
+            ])),
+        );
+
+        let error = session
+            .next_event(EVENT_TIMEOUT)
+            .expect_err("first recorder attempt must fail");
+        match error {
+            SessionEventError::UsageRecorder(error) => {
+                assert!(error.to_string().contains("first attempt rejected"));
+            }
+            other => panic!("expected usage recorder error, got {other:?}"),
+        }
+        for _ in 0..3 {
+            let event = next_checked(&mut session);
+            assert!(matches!(event, SessionEvent::AssistantMessage(_)));
+        }
+        assert!(matches!(
+            session.next_event(QUIET_TIMEOUT),
+            Err(SessionEventError::Timeout { .. })
+        ));
+
+        assert_eq!(*attempts.lock().expect("attempts"), 2);
+        let recorded = facts.lock().expect("facts").clone();
+        assert_eq!(
+            recorded,
+            vec![UsageFact {
+                session_id: "event-stream".to_string(),
+                message_id: "msg-usage-retry".to_string(),
+                provider: Some(Provider::Deepseek),
+                model_id: Some("deepseek-v4-flash".to_string()),
+                usage: expected_usage(json!({
+                    "inputTokens": 3,
+                    "outputTokens": 4,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "totalTokens": 7,
+                })),
+            }]
+        );
+    }
+
+    #[test]
+    fn usage_facts_without_recorder_are_buffered_once_for_take() {
+        let world = TestWorld::new();
+        let mut session = world.open(SessionProfile::mind());
+        let frame = json!({
+            "type": "message_end",
+            "messageId": "msg-usage-pending",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Pending usage."}],
+                "provider": "zai",
+                "model": "glm-5",
+                "usage": {
+                    "input": 8,
+                    "output": 2,
+                    "cacheRead": 0,
+                    "cacheWrite": 0,
+                    "totalTokens": 10,
+                },
+                "stopReason": "stop",
+            },
+        });
+        write_scenario(
+            &session,
+            &scenario_with_steps(json!([emit(frame.clone()), emit(frame)])),
+        );
+
+        for _ in 0..2 {
+            let event = next_checked(&mut session);
+            assert!(matches!(event, SessionEvent::AssistantMessage(_)));
+        }
+        let taken = session.take_usage_facts();
+        assert_eq!(
+            taken,
+            vec![UsageFact {
+                session_id: "event-stream".to_string(),
+                message_id: "msg-usage-pending".to_string(),
+                provider: Some(Provider::Zai),
+                model_id: Some("glm-5".to_string()),
+                usage: expected_usage(json!({
+                    "inputTokens": 8,
+                    "outputTokens": 2,
+                    "cacheReadTokens": 0,
+                    "cacheWriteTokens": 0,
+                    "totalTokens": 10,
+                })),
+            }]
+        );
+        assert!(session.take_usage_facts().is_empty());
+    }
+
+    #[test]
+    fn subscription_first_payload_is_snapshot_mid_turn_then_live_events() {
+        let world = TestWorld::new();
+        let mut session = world.open(SessionProfile::mind());
+        write_scenario(
+            &session,
+            &scenario_with_steps(json!([
+                emit(json!({"type": "turn_start"})),
+                emit(json!({
+                    "type": "message_start",
+                    "messageId": "msg-sub-live",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Working on the task."}],
+                    },
+                })),
+                emit(json!({
+                    "type": "tool_execution_start",
+                    "toolCallId": "tool-sub-live",
+                    "toolName": "bash",
+                    "args": {"command": "sleep 1"},
+                })),
+                emit(json!({
+                    "type": "queue_update",
+                    "steering": [{"text": "focus"}],
+                    "followUp": [],
+                    "liveSteered": 0,
+                })),
+            ])),
+        );
+
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "session_status",
+                "content": {"state": "busy"},
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "tool_call_started",
+                "content": {
+                    "toolCallId": "tool-sub-live",
+                    "toolName": "bash",
+                    "argumentsJson": "{\"command\":\"sleep 1\"}",
+                    "origin": "built_in",
+                },
+            }))
+        );
+
+        let (snapshot, live) = {
+            let mut subscription = session.subscribe();
+            let snapshot = subscription
+                .next_event(EVENT_TIMEOUT)
+                .expect("first subscription payload is snapshot");
+            let live = subscription
+                .next_event(EVENT_TIMEOUT)
+                .expect("second subscription payload is live event");
+            (snapshot, live)
+        };
+
+        assert_eq!(
+            snapshot,
+            expected(json!({
+                "type": "session_snapshot",
+                "content": {
+                    "state": "busy",
+                    "activeMessage": {
+                        "messageId": "msg-sub-live",
+                        "blocks": [
+                            {"type": "text", "content": {"text": "Working on the task."}},
+                        ],
+                    },
+                    "pendingTools": [{"toolCallId": "tool-sub-live", "toolName": "bash"}],
+                },
+            }))
+        );
+        assert_eq!(
+            live,
+            expected(json!({
+                "type": "steering_updated",
+                "content": {"queuedSteering": 1, "queuedFollowUp": 0, "liveSteered": 0},
+            }))
+        );
     }
 
     #[test]

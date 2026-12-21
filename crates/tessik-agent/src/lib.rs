@@ -20,4 +20,4 @@ pub mod omp;
 pub mod rpc;
 pub mod session;
 
-pub use session::{Session, SessionEventError, SessionState, UsageRecorder};
+pub use session::{Session, SessionEventError, SessionState, SessionSubscription, UsageRecorder};

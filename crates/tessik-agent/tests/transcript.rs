@@ -8,7 +8,8 @@ mod unix {
 
     use serde_json::json;
     use tessik_agent::launch::{
-        LaunchError, SessionPaths, append_transcript_event, is_persisted_transcript_event,
+        LaunchError, SessionPaths, append_transcript_event, append_transcript_events,
+        is_persisted_transcript_event,
     };
     use tessik_contract::SessionEvent;
 
@@ -315,5 +316,66 @@ mod unix {
             fs::read(&target).expect("read symlink target"),
             b"{\"keep\":true}\n"
         );
+    }
+
+    #[test]
+    fn batch_append_writes_persisted_events_in_order_skips_live_only_and_preserves_existing_content()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tessik_home = dir.path().join("tessik-state");
+        let paths = paths_with_sessions_parent(&tessik_home, "sess-batch");
+        fs::create_dir(&paths.session_root).expect("create session root");
+        fs::set_permissions(&paths.session_root, fs::Permissions::from_mode(0o755))
+            .expect("loose session root mode");
+        let prefix = b"{\"event\":\"preexisting\"}\n";
+        fs::write(&paths.transcript_path, prefix).expect("write existing transcript");
+        fs::set_permissions(&paths.transcript_path, fs::Permissions::from_mode(0o644))
+            .expect("loose transcript mode");
+
+        let mut events = Vec::new();
+        let user = persisted_events().remove(0);
+        let notice = persisted_events()
+            .into_iter()
+            .find(|event| matches!(event, SessionEvent::Notice(_)))
+            .expect("notice fixture");
+        let live = live_only_events();
+        events.push(user.clone());
+        events.push(live[0].clone());
+        events.push(notice.clone());
+        events.push(live[1].clone());
+        events.push(live[3].clone());
+
+        let written = append_transcript_events(&paths, &events).expect("append batch");
+        assert_eq!(written, 2);
+
+        let mut expected = prefix.to_vec();
+        for event in [&user, &notice] {
+            let mut line = serde_json::to_string(event).expect("serialize event");
+            line.push('\n');
+            expected.extend_from_slice(line.as_bytes());
+        }
+        assert_eq!(
+            fs::read(&paths.transcript_path).expect("read transcript"),
+            expected
+        );
+        let root_meta = fs::symlink_metadata(&paths.session_root).expect("stat session root");
+        assert_eq!(root_meta.permissions().mode() & 0o777, 0o700);
+        let file_meta = fs::symlink_metadata(&paths.transcript_path).expect("stat transcript");
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn batch_append_of_live_only_events_touches_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tessik_home = dir.path().join("fresh-tessik-state");
+        let paths =
+            SessionPaths::for_session(&tessik_home, "sess-batch-live").expect("session paths");
+
+        assert_eq!(
+            append_transcript_events(&paths, &live_only_events()).expect("live-only batch"),
+            0
+        );
+        assert!(!paths.session_root.exists());
+        assert!(!paths.transcript_path.exists());
     }
 }

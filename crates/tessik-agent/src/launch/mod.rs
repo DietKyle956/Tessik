@@ -25,7 +25,7 @@ pub use profile::{
 };
 pub use session::{
     PreparedSession, SessionPaths, SessionRequest, append_transcript_event,
-    is_persisted_transcript_event, prepare_session,
+    append_transcript_events, is_persisted_transcript_event, prepare_session,
 };
 
 use std::fmt;

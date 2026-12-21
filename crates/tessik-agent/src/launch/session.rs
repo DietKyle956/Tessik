@@ -96,6 +96,47 @@ pub fn is_persisted_transcript_event(event: &SessionEvent) -> bool {
     )
 }
 
+/// Append persisted normalized Session events to the Session transcript as
+/// compact single-line JSONL records, returning how many were written.
+///
+/// Live-only events are filtered out. Every persisted event is serialized
+/// before any filesystem mutation, so a serialization failure writes nothing.
+/// All persisted lines are appended in one `O_NOFOLLOW` append-only write and
+/// flush after ensuring the Session root directory is `0700` and the
+/// transcript file is `0600` (ADR 0004, 0011).
+pub fn append_transcript_events(
+    paths: &SessionPaths,
+    events: &[SessionEvent],
+) -> Result<usize, LaunchError> {
+    let mut payload = String::new();
+    let mut count = 0usize;
+    for event in events {
+        if !is_persisted_transcript_event(event) {
+            continue;
+        }
+        let mut line =
+            serde_json::to_string(event).map_err(|_| LaunchError::TranscriptSerialization)?;
+        line.push('\n');
+        payload.push_str(&line);
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+
+    #[cfg(unix)]
+    {
+        ensure_transcript_root(&paths.session_root)?;
+        append_managed_file(&paths.transcript_path, payload.as_bytes())?;
+        Ok(count)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (paths, payload);
+        Err(LaunchError::OwnerOnlyUnsupported)
+    }
+}
+
 /// Append one persisted normalized Session event to the Session transcript as
 /// a compact single-line JSONL record.
 ///
@@ -106,25 +147,7 @@ pub fn append_transcript_event(
     paths: &SessionPaths,
     event: &SessionEvent,
 ) -> Result<bool, LaunchError> {
-    if !is_persisted_transcript_event(event) {
-        return Ok(false);
-    }
-
-    let mut line =
-        serde_json::to_string(event).map_err(|_| LaunchError::TranscriptSerialization)?;
-    line.push('\n');
-
-    #[cfg(unix)]
-    {
-        ensure_transcript_root(&paths.session_root)?;
-        append_managed_file(&paths.transcript_path, line.as_bytes())?;
-        Ok(true)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (paths, line);
-        Err(LaunchError::OwnerOnlyUnsupported)
-    }
+    Ok(append_transcript_events(paths, std::slice::from_ref(event))? > 0)
 }
 
 /// Inputs required to prepare one isolated Session.
