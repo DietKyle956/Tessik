@@ -7,6 +7,8 @@
 //! (ADR 0001, 0004).
 //!
 //! This crate currently implements pinned OMP binary manifest parsing,
-//! resolution, verification, and the startup version probe.
+//! resolution, verification, the startup version probe, and the OMP RPC v2
+//! contract primitives (limits and raw frame codec).
 
 pub mod omp;
+pub mod rpc;
