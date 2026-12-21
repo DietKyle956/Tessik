@@ -1,0 +1,75 @@
+//! ADR-0004 RPC limits defined once and injectable for deterministic tests.
+
+use std::time::Duration;
+
+/// Maximum individual stdout frame payload size (1 MiB).
+pub const MAX_FRAME_BYTES: usize = 1_048_576;
+/// Maximum reassembled `rpc_chunk` payload size (64 MiB).
+pub const MAX_REASSEMBLED_BYTES: usize = 67_108_864;
+/// Maximum concurrent in-flight `rpc_chunk` reassembly sequences.
+pub const MAX_IN_FLIGHT_REASSEMBLIES: usize = 64;
+/// Maximum single-line host-to-OMP command size (1 MiB).
+pub const MAX_HOST_COMMAND_BYTES: usize = 1_048_576;
+/// Maximum base64 payload carried by one chunk frame (256 KiB).
+pub const MAX_CHUNK_BYTES: usize = 262_144;
+/// Maximum queued outbound host commands.
+pub const OUTBOUND_QUEUE_CAPACITY: usize = 64;
+/// Inbound queue high-water mark in bytes.
+pub const INBOUND_HIGH_WATER_BYTES: usize = 8 * 1024 * 1024;
+/// Inbound queue high-water mark in frames.
+pub const INBOUND_HIGH_WATER_FRAMES: usize = 1024;
+/// Inbound queue low-water mark in bytes (50% hysteresis; ADR leaves the
+/// numeric value open).
+pub const INBOUND_LOW_WATER_BYTES: usize = 4 * 1024 * 1024;
+/// Inbound queue low-water mark in frames.
+pub const INBOUND_LOW_WATER_FRAMES: usize = 512;
+/// Inbound queue hard cap in bytes: high-water plus one maximum frame.
+pub const INBOUND_MAX_BYTES: usize = INBOUND_HIGH_WATER_BYTES + MAX_FRAME_BYTES;
+/// Inbound queue hard cap in frames: high-water plus one frame.
+pub const INBOUND_MAX_FRAMES: usize = INBOUND_HIGH_WATER_FRAMES + 1;
+/// Timeout for control command acknowledgements.
+pub const CONTROL_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout for `abort` acknowledgement.
+pub const ABORT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Injectable RPC limits. Production uses [`RpcLimits::default`]; tests
+/// override individual fields to keep framing and backpressure tests fast and
+/// deterministic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcLimits {
+    pub max_frame_bytes: usize,
+    pub max_reassembled_bytes: usize,
+    pub max_in_flight_reassemblies: usize,
+    pub max_host_command_bytes: usize,
+    pub max_chunk_bytes: usize,
+    pub outbound_queue_capacity: usize,
+    pub inbound_high_water_bytes: usize,
+    pub inbound_high_water_frames: usize,
+    pub inbound_low_water_bytes: usize,
+    pub inbound_low_water_frames: usize,
+    pub inbound_max_bytes: usize,
+    pub inbound_max_frames: usize,
+    pub control_command_timeout: Duration,
+    pub abort_command_timeout: Duration,
+}
+
+impl Default for RpcLimits {
+    fn default() -> Self {
+        Self {
+            max_frame_bytes: MAX_FRAME_BYTES,
+            max_reassembled_bytes: MAX_REASSEMBLED_BYTES,
+            max_in_flight_reassemblies: MAX_IN_FLIGHT_REASSEMBLIES,
+            max_host_command_bytes: MAX_HOST_COMMAND_BYTES,
+            max_chunk_bytes: MAX_CHUNK_BYTES,
+            outbound_queue_capacity: OUTBOUND_QUEUE_CAPACITY,
+            inbound_high_water_bytes: INBOUND_HIGH_WATER_BYTES,
+            inbound_high_water_frames: INBOUND_HIGH_WATER_FRAMES,
+            inbound_low_water_bytes: INBOUND_LOW_WATER_BYTES,
+            inbound_low_water_frames: INBOUND_LOW_WATER_FRAMES,
+            inbound_max_bytes: INBOUND_MAX_BYTES,
+            inbound_max_frames: INBOUND_MAX_FRAMES,
+            control_command_timeout: CONTROL_COMMAND_TIMEOUT,
+            abort_command_timeout: ABORT_COMMAND_TIMEOUT,
+        }
+    }
+}
