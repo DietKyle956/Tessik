@@ -1332,7 +1332,11 @@ fn emit_chunks_splits_compact_frame_into_rpc_chunks() {
 
 #[test]
 fn host_tool_call_step_delay_and_crash_exit_code() {
+    const STEP_DELAY_MS: u64 = 150;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let observation_path = dir.path().join("observation.json");
     let mut standin = Standin::spawn_scenario(&json!({
+        "observationPath": observation_path.to_string_lossy(),
         "steps": [
             {
                 "op": "emitHostToolCall",
@@ -1341,7 +1345,7 @@ fn host_tool_call_step_delay_and_crash_exit_code() {
                 "toolName": "read_file",
                 "arguments": {"path": "notes.txt"},
             },
-            {"op": "delay", "ms": 150},
+            {"op": "delay", "ms": STEP_DELAY_MS},
             {"op": "emit", "frame": {"type": "notice", "message": "after-delay"}},
         ],
     }));
@@ -1358,13 +1362,31 @@ fn host_tool_call_step_delay_and_crash_exit_code() {
             "arguments": {"path": "notes.txt"},
         })
     );
-    standin.expect_no_line(Duration::from_millis(50));
     assert_eq!(
         standin.recv_json(),
         json!({"type": "notice", "message": "after-delay"})
     );
     standin.close_stdin();
     assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let observation = wait_for_observation_file(&observation_path, |observation| {
+        observation["lifecycle"]["exited"].is_object()
+    });
+    let steps = observation["lifecycle"]["steps"]
+        .as_array()
+        .expect("steps array");
+    let ops: Vec<&str> = steps
+        .iter()
+        .map(|step| step["op"].as_str().expect("step op"))
+        .collect();
+    assert_eq!(ops, vec!["emitHostToolCall", "delay", "emit"]);
+    let delay_at = steps[1]["atMs"].as_u64().expect("delay atMs");
+    let notice_at = steps[2]["atMs"].as_u64().expect("emit atMs");
+    let elapsed = notice_at.saturating_sub(delay_at);
+    assert!(
+        elapsed >= STEP_DELAY_MS,
+        "notice emitted {elapsed}ms after delay started, expected at least {STEP_DELAY_MS}ms"
+    );
 
     let mut crashing = Standin::spawn_scenario(&json!({
         "readStdin": false,

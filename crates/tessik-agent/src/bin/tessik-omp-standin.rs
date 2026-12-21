@@ -514,12 +514,25 @@ fn control_response(
     Some(response)
 }
 
+fn step_op(step: &Step) -> &'static str {
+    match step {
+        Step::Emit { .. } => "emit",
+        Step::EmitLine { .. } => "emitLine",
+        Step::EmitOversize { .. } => "emitOversize",
+        Step::EmitChunks { .. } => "emitChunks",
+        Step::EmitHostToolCall { .. } => "emitHostToolCall",
+        Step::Delay { .. } => "delay",
+        Step::Crash { .. } => "crash",
+    }
+}
+
 fn execute_steps(
     stdout: &mut impl Write,
     steps: &[Step],
     observer: &mut Observer,
 ) -> Result<(), String> {
     for step in steps {
+        observer.record_step(step_op(step));
         match step {
             Step::Emit { frame } => write_frame(stdout, frame)?,
             Step::EmitLine { line } => write_line(stdout, line)?,
@@ -1087,6 +1100,7 @@ fn resume_session_id(path: &Path) -> String {
 struct Lifecycle {
     started: Option<TimedEvent>,
     ready: Option<TimedEvent>,
+    steps: Vec<StepEvent>,
     control_commands: Vec<ControlCommandEvent>,
     host_tool_results: Vec<Value>,
     stdin_closed: Option<TimedEvent>,
@@ -1098,6 +1112,14 @@ struct Lifecycle {
 struct TimedEvent {
     seq: u64,
     at_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StepEvent {
+    seq: u64,
+    at_ms: u64,
+    op: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1270,6 +1292,19 @@ impl Observer {
             observation.lifecycle.ready = Some(TimedEvent {
                 seq,
                 at_ms: now_ms(),
+            });
+        }
+    }
+
+    fn record_step(&mut self, op: &str) {
+        let Some(seq) = self.alloc_seq() else {
+            return;
+        };
+        if let Some(observation) = self.observation.as_mut() {
+            observation.lifecycle.steps.push(StepEvent {
+                seq,
+                at_ms: now_ms(),
+                op: op.to_string(),
             });
         }
     }
