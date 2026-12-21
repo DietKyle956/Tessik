@@ -61,6 +61,7 @@ fn activity_visibility_matches_contract_visible_set_and_fixtures() {
         "card_read_event.json",
         "hub_name_set_event.json",
         "session_renewed_event.json",
+        "session_renewed_resume_failure_event.json",
     ] {
         let event_type = fixture_event_type(excluded);
         assert!(

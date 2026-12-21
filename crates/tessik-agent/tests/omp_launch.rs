@@ -21,13 +21,13 @@ mod unix {
     use sha2::{Digest, Sha256};
     use tessik_agent::launch::{
         ExtraExtensionHook, HostEnvironment, LaunchContext, LaunchError, LaunchPlan,
-        NO_EXTRA_EXTENSION_HOOK, NoExtraExtensionHook, PreparedSession, SessionKind, SessionModel,
-        SessionPaths, SessionProfile, SessionRequest, prepare_session,
+        NO_EXTRA_EXTENSION_HOOK, NoExtraExtensionHook, PreparedSession, SessionModel, SessionPaths,
+        SessionProfile, SessionRequest, prepare_session,
     };
     use tessik_agent::omp::VerifiedOmpBinary;
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_agent::rpc::{DisposeOptions, DisposeTiming};
-    use tessik_contract::Provider;
+    use tessik_contract::{Provider, SessionKind};
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
 

@@ -139,6 +139,24 @@ describe("server frame dispatch", () => {
     expect(eventOutcome.event.payload.reason).toBe("file_missing");
   });
 
+  test("event frame wrapping session_renewed resume failure fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("session_renewed_resume_failure_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("session_renewed");
+    expect(eventOutcome.event).toEqual(decodeSessionRenewedEvent(event));
+    expect(eventOutcome.event.seq).toBe(7);
+    expect(eventOutcome.event.type).toBe("session_renewed");
+    expect(eventOutcome.event.payload.reason).toBe("file_corrupt");
+    expect(eventOutcome.event.payload.resumeFailure).toBe(
+      "reported_file_mismatch",
+    );
+  });
+
   test("event frame wrapping card_created fixture dispatches to typed event", async () => {
     const event = await readFixtureObject("card_created_event.json");
     const frameInput = { kind: "event", event };
@@ -379,6 +397,25 @@ describe("event dispatch", () => {
       "0190d8f0-0000-7000-8000-000000000802",
     );
     expect(outcome.event.payload.reason).toBe("file_missing");
+  });
+
+  test("session_renewed_resume_failure_event fixture dispatches as typed session_renewed event", async () => {
+    const raw = await readFixture("session_renewed_resume_failure_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("session_renewed");
+    expect(outcome.event).toEqual(decodeSessionRenewedEvent(raw));
+    expect(outcome.event.seq).toBe(7);
+    expect(outcome.event.payload.reason).toBe("file_corrupt");
+    expect(outcome.event.payload.resumeFailure).toBe("reported_file_mismatch");
+  });
+
+  test("session_renewed event with unknown payload resumeFailure requests snapshot resync", async () => {
+    const event = await readFixtureObject(
+      "session_renewed_resume_failure_event.json",
+    );
+    objectAt(event, "payload").resumeFailure = "future_failure";
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
   });
 
   test("card_created_event fixture dispatches as typed card_created event", async () => {

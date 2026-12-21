@@ -39,3 +39,5 @@ CREATE TABLE sessions (
 
 CREATE INDEX idx_sessions_status ON sessions (status);
 CREATE INDEX idx_sessions_drone ON sessions (drone_id);
+CREATE UNIQUE INDEX idx_sessions_one_open_per_dir ON sessions (session_dir)
+    WHERE status = 'open';

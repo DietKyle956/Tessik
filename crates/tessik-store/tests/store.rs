@@ -160,7 +160,7 @@ fn opens_with_required_schema_indexes_and_pragmas() {
     assert_eq!(fk.3, "RESTRICT");
     assert_eq!(fk.4, "RESTRICT");
 
-    let expected_indexes: [(&str, &str, &[&str]); 13] = [
+    let expected_indexes: [(&str, &str, &[&str]); 14] = [
         ("idx_events_project_seq", "events", &["project_id", "seq"]),
         ("idx_events_task_seq", "events", &["task_id", "seq"]),
         ("idx_events_drone_seq", "events", &["drone_id", "seq"]),
@@ -190,6 +190,11 @@ fn opens_with_required_schema_indexes_and_pragmas() {
         ),
         ("idx_sessions_status", "sessions", &["status"]),
         ("idx_sessions_drone", "sessions", &["drone_id"]),
+        (
+            "idx_sessions_one_open_per_dir",
+            "sessions",
+            &["session_dir"],
+        ),
     ];
     for (index_name, table_name, expected_columns) in expected_indexes {
         let owner_table: Option<String> = conn

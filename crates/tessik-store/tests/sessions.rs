@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
 use tessik_contract::{
-    ActorKind, EVENT_SESSION_RENEWED, EventActor, SessionKind, SessionRenewedReason,
+    ActorKind, EVENT_SESSION_RENEWED, EventActor, EventPayload, SessionKind, SessionRenewedPayload,
+    SessionRenewedReason, SessionRenewedResumeFailure,
 };
 use tessik_core::{
     OpenSessionRecord, RenewSessionRecord, SessionLedger, SessionLedgerError, SessionRecord,
@@ -49,6 +50,7 @@ fn renew_record(previous: u128, id: u128, reason: SessionRenewedReason) -> Renew
         tools_hash: hash('f'),
         cwd: "/tmp/tessik work/next".to_string(),
         reason,
+        resume_failure: None,
         created_at_ms: RENEWED_AT_MS,
     }
 }
@@ -117,7 +119,11 @@ fn migration_v7_creates_sessions_table_constraints_and_indexes() {
         ]
     );
 
-    for index in ["idx_sessions_status", "idx_sessions_drone"] {
+    for index in [
+        "idx_sessions_status",
+        "idx_sessions_drone",
+        "idx_sessions_one_open_per_dir",
+    ] {
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
@@ -176,6 +182,29 @@ fn migration_v7_creates_sessions_table_constraints_and_indexes() {
         )
         .is_err()
     );
+    // At most one open row per session_dir.
+    assert!(
+        conn.execute(
+            insert_sql,
+            params![
+                "s-open-dup",
+                "mind",
+                Option::<String>::None,
+                "dir",
+                "other.jsonl",
+                good_hash,
+                good_hash,
+                good_hash,
+                "/work",
+                "open",
+                0i64,
+                0i64,
+                Option::<i64>::None,
+            ]
+        )
+        .is_err(),
+        "duplicate open row for the same session_dir must be refused"
+    );
     let cases: Vec<(&str, &str, &str)> = vec![
         ("s2", "bad", "kind"),
         ("s3", "mind", "bad status"),
@@ -193,7 +222,8 @@ fn migration_v7_creates_sessions_table_constraints_and_indexes() {
     for (id, kind, case) in cases {
         let mut row_id = id;
         let mut drone_id: Option<&str> = None;
-        let mut session_dir = "dir";
+        let unique_dir = format!("dir-{id}");
+        let mut session_dir = unique_dir.as_str();
         let mut native = "file.jsonl";
         let mut stamp = good_hash.as_str();
         let prompt_hash = good_hash.as_str();
@@ -465,7 +495,9 @@ fn renewals_refuse_invalid_targets_and_leave_state_unchanged() {
     let db = dir.path().join("hub.db");
     let store = Store::open(&db).expect("open store");
     store.open_session(open_record(1)).expect("open previous");
-    store.open_session(open_record(2)).expect("open other");
+    let mut other = open_record(2);
+    other.session_dir = "other-directory".to_string();
+    store.open_session(other).expect("open other");
 
     let assert_unchanged = || {
         assert_eq!(session_row_count(&db), 2);
@@ -701,4 +733,184 @@ fn store_is_usable_as_dyn_session_ledger_and_new_ids_are_v7() {
         ledger.open_session(conflicting).expect_err("duplicate"),
         SessionLedgerError::DuplicateId
     );
+}
+
+#[test]
+fn open_session_lookup_by_dir_returns_current_row_and_ignores_closed() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let mut input = open_record(1);
+    input.session_dir = "lookup-directory".to_string();
+    let opened = store.open_session(input.clone()).expect("open");
+    assert_eq!(
+        store
+            .get_open_session_by_dir(&input.session_dir)
+            .expect("lookup open"),
+        Some(opened.clone())
+    );
+    assert_eq!(
+        store
+            .get_open_session_by_dir("missing-directory")
+            .expect("lookup missing"),
+        None
+    );
+    for invalid in ["", ".", "..", "a/b", "a\\b", "bad\nname"] {
+        assert!(matches!(
+            store.get_open_session_by_dir(invalid),
+            Err(StoreError::Session(SessionLedgerError::InvalidSessionDir))
+        ));
+    }
+    let ledger: &dyn SessionLedger = &store;
+    assert_eq!(
+        ledger
+            .get_open_session_by_dir(&input.session_dir)
+            .expect("ledger lookup"),
+        Some(opened.clone())
+    );
+
+    let mut renewal = renew_record(1, 2, SessionRenewedReason::PromptChanged);
+    renewal.session_dir = input.session_dir.clone();
+    let outcome = store.renew_session(renewal).expect("renew");
+    let current = store
+        .get_open_session_by_dir(&input.session_dir)
+        .expect("lookup renewed")
+        .expect("open row");
+    assert_eq!(current, outcome.current);
+    assert_eq!(current.id, entity(2));
+    assert_eq!(
+        store.get_session(&entity(1)).expect("closed row"),
+        Some(outcome.previous)
+    );
+    store.close_clean().expect("close clean");
+
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        conn.execute(
+            "INSERT INTO sessions (id, kind, drone_id, session_dir, native_session_file, \
+             stamp, prompt_hash, tools_hash, cwd, status, created_at, updated_at, closed_at) \
+             VALUES (?1, 'mind', NULL, 'closed-only', 'file.jsonl', ?2, ?2, ?2, '/work', \
+             'closed', 1, 2, 2)",
+            params![entity(3), hash('a')],
+        )
+        .expect("insert closed row");
+    }
+    let reopened = Store::open(&db).expect("reopen store");
+    assert_eq!(
+        reopened
+            .get_open_session_by_dir("closed-only")
+            .expect("lookup closed-only"),
+        None
+    );
+    assert_eq!(
+        reopened
+            .get_open_session_by_dir("lookup-directory")
+            .expect("lookup current after reopen")
+            .expect("open row"),
+        outcome.current
+    );
+}
+
+#[test]
+fn duplicate_open_session_dir_is_refused_atomically() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let mut first_input = open_record(1);
+    first_input.session_dir = "duplicate-directory".to_string();
+    let first = store.open_session(first_input.clone()).expect("open first");
+
+    let mut duplicate_input = open_record(2);
+    duplicate_input.session_dir = first_input.session_dir.clone();
+    let error = store
+        .open_session(duplicate_input)
+        .expect_err("duplicate open directory");
+    assert!(
+        matches!(error, StoreError::Conflict),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(store.get_session(&entity(2)).expect("lookup new row"), None);
+    assert_eq!(session_row_count(&db), 1);
+    assert_eq!(event_row_count(&db), 0);
+    assert_eq!(
+        store
+            .get_open_session_by_dir(&first_input.session_dir)
+            .expect("lookup open")
+            .expect("row"),
+        first
+    );
+}
+
+#[test]
+fn renewal_persists_optional_resume_failure_only_when_present() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    store.open_session(open_record(1)).expect("open");
+
+    let without = renew_record(1, 2, SessionRenewedReason::FileMissing);
+    store
+        .renew_session(without.clone())
+        .expect("renew without failure");
+    let failure = Some(SessionRenewedResumeFailure::ReportedFileMismatch);
+    let mut with = renew_record(2, 3, SessionRenewedReason::FileCorrupt);
+    with.resume_failure = failure;
+    store
+        .renew_session(with.clone())
+        .expect("renew with failure");
+
+    let expected_none = EventPayload::from_session_renewed(&SessionRenewedPayload {
+        previous_session_id: without.previous_session_id.clone(),
+        session_id: without.id.clone(),
+        reason: without.reason,
+        resume_failure: None,
+    });
+    let expected_some = EventPayload::from_session_renewed(&SessionRenewedPayload {
+        previous_session_id: with.previous_session_id.clone(),
+        session_id: with.id.clone(),
+        reason: with.reason,
+        resume_failure: failure,
+    });
+
+    let events = store.events(&query()).expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].payload, expected_none);
+    assert!(!events[0].payload.fields.contains_key("resumeFailure"));
+    assert_eq!(events[1].payload, expected_some);
+    assert_eq!(
+        events[1].payload.fields.get("resumeFailure"),
+        Some(&serde_json::Value::String(
+            "reported_file_mismatch".to_string()
+        ))
+    );
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open");
+    let raw_rows: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload_json FROM events WHERE type = 'session_renewed' \
+                 ORDER BY seq ASC",
+            )
+            .expect("prepare payload query");
+        let rows = stmt.query_map([], |row| row.get(0)).expect("payload rows");
+        rows.collect::<Result<_, _>>().expect("payload json")
+    };
+    assert_eq!(raw_rows.len(), 2);
+    assert!(!raw_rows[0].contains("resumeFailure"));
+    let decoded_none: SessionRenewedPayload =
+        serde_json::from_str(&raw_rows[0]).expect("decode none payload");
+    assert_eq!(decoded_none.resume_failure, None);
+    let decoded_none_event: EventPayload =
+        serde_json::from_str(&raw_rows[0]).expect("decode none event payload");
+    assert_eq!(decoded_none_event, expected_none);
+    assert!(raw_rows[1].contains("\"resumeFailure\":\"reported_file_mismatch\""));
+    let decoded_some: SessionRenewedPayload =
+        serde_json::from_str(&raw_rows[1]).expect("decode some payload");
+    assert_eq!(decoded_some.resume_failure, failure);
+    let decoded_some_event: EventPayload =
+        serde_json::from_str(&raw_rows[1]).expect("decode some event payload");
+    assert_eq!(decoded_some_event, expected_some);
 }

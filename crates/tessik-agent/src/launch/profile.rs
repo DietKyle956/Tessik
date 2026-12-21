@@ -1,8 +1,7 @@
 //! Session kind, built-in tool policy, shared compaction defaults, and the
 //! validated Session model selection (ADR 0004, 0005, 0007).
 
-use tessik_contract::Provider;
-pub use tessik_contract::SessionKind;
+use tessik_contract::{Provider, SessionKind};
 
 use crate::launch::LaunchError;
 

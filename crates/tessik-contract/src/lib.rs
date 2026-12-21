@@ -353,9 +353,10 @@ impl EventPayload {
 
     /// Creates the payload for a `session_renewed` event.
     ///
-    /// The payload carries only the compact `previousSessionId`, `sessionId`,
-    /// and `reason` fields; prompts, worktree paths, and transcripts never
-    /// travel in event payloads.
+    /// The payload carries the compact `previousSessionId`, `sessionId`, and
+    /// `reason` fields plus `resumeFailure` only when a failed resume caused
+    /// the renewal; prompts, worktree paths, and transcripts never travel in
+    /// event payloads.
     pub fn from_session_renewed(payload: &SessionRenewedPayload) -> Self {
         let mut fields = BTreeMap::new();
         fields.insert(
@@ -370,6 +371,12 @@ impl EventPayload {
             "reason".to_string(),
             serde_json::Value::String(payload.reason.as_str().to_string()),
         );
+        if let Some(resume_failure) = payload.resume_failure {
+            fields.insert(
+                "resumeFailure".to_string(),
+                serde_json::Value::String(resume_failure.as_str().to_string()),
+            );
+        }
         Self { fields }
     }
 

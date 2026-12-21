@@ -15,20 +15,23 @@ mod unix {
     use crate::common::NoopHandler;
     use serde_json::{Value, json};
     use tessik_agent::launch::{
-        HostEnvironment, SessionModel, SessionPaths, SessionProfile, SessionRequest,
+        HostEnvironment, LaunchError, SessionModel, SessionPaths, SessionProfile, SessionRequest,
         compute_resume_stamp,
     };
     use tessik_agent::omp::VerifiedOmpBinary;
     use tessik_agent::rpc::connection::{DisposeOptions, DisposeTiming};
     use tessik_agent::rpc::error::{CapabilityMismatchDetail, RpcFailure};
     use tessik_agent::rpc::limits::RpcLimits;
-    use tessik_agent::session::{Session, SessionState};
+    use tessik_agent::session::{Session, SessionClock, SessionClockError, SessionState};
     use tessik_contract::{
         ActorKind, EVENT_SESSION_RENEWED, Provider, SessionKind, SessionRenewedReason,
+        SessionRenewedResumeFailure,
     };
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
-    use tessik_core::{HostToolHandler, HostToolScope, OpenSessionRecord, SessionRowStatus};
+    use tessik_core::{
+        HostToolHandler, HostToolScope, OpenSessionRecord, SessionLedgerError, SessionRowStatus,
+    };
     use tessik_store::{EventsQuery, Store, StoredEvent};
 
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
@@ -92,14 +95,15 @@ mod unix {
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn open(
+        fn try_open_with_drone_id(
             &self,
             session_id: &str,
             profile: SessionProfile,
             host_tools: Vec<Value>,
             system_prompt: &str,
             drone_cwd: Option<&Path>,
-        ) -> Session<'_> {
+            drone_id: Option<&str>,
+        ) -> Result<Session<'_>, LaunchError> {
             let tessik_home = self.tessik_home();
             let request = SessionRequest::new(
                 &tessik_home,
@@ -108,7 +112,8 @@ mod unix {
                 test_model(),
                 system_prompt,
                 drone_cwd,
-            );
+            )
+            .with_drone_id(drone_id);
             let scope = if profile.is_mind() {
                 HostToolScope::Mind
             } else {
@@ -128,7 +133,46 @@ mod unix {
                 self.store.clone(),
                 RpcLimits::default(),
             )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn open_with_drone_id(
+            &self,
+            session_id: &str,
+            profile: SessionProfile,
+            host_tools: Vec<Value>,
+            system_prompt: &str,
+            drone_cwd: Option<&Path>,
+            drone_id: Option<&str>,
+        ) -> Session<'_> {
+            self.try_open_with_drone_id(
+                session_id,
+                profile,
+                host_tools,
+                system_prompt,
+                drone_cwd,
+                drone_id,
+            )
             .expect("open session")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn open(
+            &self,
+            session_id: &str,
+            profile: SessionProfile,
+            host_tools: Vec<Value>,
+            system_prompt: &str,
+            drone_cwd: Option<&Path>,
+        ) -> Session<'_> {
+            self.open_with_drone_id(
+                session_id,
+                profile,
+                host_tools,
+                system_prompt,
+                drone_cwd,
+                None,
+            )
         }
 
         fn write_scenario(&self, session: &Session<'_>, overrides: &Value) {
@@ -194,6 +238,30 @@ mod unix {
         }
     }
 
+    struct FixedClock {
+        now_ms: i64,
+    }
+
+    impl FixedClock {
+        fn new(now_ms: i64) -> Self {
+            Self { now_ms }
+        }
+    }
+
+    impl SessionClock for FixedClock {
+        fn now_unix_ms(&self) -> Result<i64, SessionClockError> {
+            Ok(self.now_ms)
+        }
+    }
+
+    struct FailingClock(SessionClockError);
+
+    impl SessionClock for FailingClock {
+        fn now_unix_ms(&self) -> Result<i64, SessionClockError> {
+            Err(self.0)
+        }
+    }
+
     fn binary() -> VerifiedOmpBinary {
         VerifiedOmpBinary {
             path: PathBuf::from(STANDIN_PATH),
@@ -251,11 +319,13 @@ mod unix {
         previous: &str,
         current: &str,
         reason: SessionRenewedReason,
+        drone_id: Option<&str>,
+        resume_failure: Option<&str>,
     ) {
         assert_eq!(event.event_type, EVENT_SESSION_RENEWED);
         assert_eq!(event.actor.kind, ActorKind::Host);
         assert_eq!(event.refs.session_id.as_deref(), Some(current));
-        assert_eq!(event.refs.drone_id, None);
+        assert_eq!(event.refs.drone_id.as_deref(), drone_id);
         assert_eq!(
             event
                 .payload
@@ -276,6 +346,21 @@ mod unix {
             event.payload.fields.get("reason").and_then(Value::as_str),
             Some(reason.as_str())
         );
+        match resume_failure {
+            Some(expected) => assert_eq!(
+                event
+                    .payload
+                    .fields
+                    .get("resumeFailure")
+                    .and_then(Value::as_str),
+                Some(expected),
+                "renewed event must record the typed resume failure cause"
+            ),
+            None => assert!(
+                !event.payload.fields.contains_key("resumeFailure"),
+                "renewal not caused by a failed resume must omit resumeFailure"
+            ),
+        }
     }
 
     #[test]
@@ -495,6 +580,8 @@ mod unix {
             old_id,
             &new_id,
             SessionRenewedReason::PromptChanged,
+            None,
+            None,
         );
 
         let history = world.read_history();
@@ -609,6 +696,8 @@ mod unix {
             old_id,
             &new_id,
             SessionRenewedReason::ToolsChanged,
+            None,
+            None,
         );
         let history = world.read_history();
         assert_eq!(history.len(), 2);
@@ -666,6 +755,8 @@ mod unix {
             .expect("read old row")
             .expect("old row");
         assert_eq!(row1.status, SessionRowStatus::Closed);
+        assert_eq!(row1.drone_id, None);
+        assert_eq!(row2.drone_id, None);
         assert_eq!(row2.status, SessionRowStatus::Open);
         assert_eq!(row2.session_dir, id);
         assert_eq!(row2.cwd, worktree_b.to_string_lossy().into_owned());
@@ -684,6 +775,8 @@ mod unix {
             id,
             &new_id,
             SessionRenewedReason::WorktreeChanged,
+            None,
+            None,
         );
         let history = world.read_history();
         assert_eq!(history.len(), 2);
@@ -749,7 +842,14 @@ mod unix {
 
         let events = world.renewed_events();
         assert_eq!(events.len(), 1);
-        assert_renewed_event(&events[0], id, &new_id, SessionRenewedReason::FileMissing);
+        assert_renewed_event(
+            &events[0],
+            id,
+            &new_id,
+            SessionRenewedReason::FileMissing,
+            None,
+            None,
+        );
         let history = world.read_history();
         assert_eq!(history.len(), 1);
         assert!(history[0]["flags"]["resume"].is_null());
@@ -802,7 +902,14 @@ mod unix {
 
         let events = world.renewed_events();
         assert_eq!(events.len(), 1);
-        assert_renewed_event(&events[0], id, &new_id, SessionRenewedReason::FileCorrupt);
+        assert_renewed_event(
+            &events[0],
+            id,
+            &new_id,
+            SessionRenewedReason::FileCorrupt,
+            None,
+            None,
+        );
         let history = world.read_history();
         assert_eq!(history.len(), 2);
         assert!(
@@ -863,7 +970,14 @@ mod unix {
 
         let events = world.renewed_events();
         assert_eq!(events.len(), 1);
-        assert_renewed_event(&events[0], id, &new_id, SessionRenewedReason::FileCorrupt);
+        assert_renewed_event(
+            &events[0],
+            id,
+            &new_id,
+            SessionRenewedReason::FileCorrupt,
+            None,
+            Some(SessionRenewedResumeFailure::RpcProcessExited.as_str()),
+        );
 
         let history = world.read_history();
         assert_eq!(
@@ -893,38 +1007,353 @@ mod unix {
         let id = "sess-guidance";
         let native;
         let bytes;
-        let home;
+        let coding_agent_dir;
+        let row_before;
         {
             let mut session = world.open(id, SessionProfile::mind(), tools.clone(), PROMPT, None);
             world.write_scenario(&session, &json!({}));
             session.ensure_started().expect("fresh start");
-            let row = world.store.get_session(id).expect("read row").expect("row");
-            native = world.tessik_home().join(&row.native_session_file);
+            row_before = world.store.get_session(id).expect("read row").expect("row");
+            native = world.tessik_home().join(&row_before.native_session_file);
             bytes = fs::read(&native).expect("native bytes");
-            home = session.prepared().paths().home.clone();
+            coding_agent_dir = session.prepared().paths().coding_agent_dir.clone();
             stop_session(&mut session);
         }
-        fs::write(
-            home.join("guidance.md"),
-            "standing guidance edited outside stamp inputs\n",
-        )
-        .expect("write guidance");
+
+        // ADR-0013: runtime guidance is dynamic prose resolved per read and
+        // never part of the static OMP system prompt or tool surface, so the
+        // adapter resume-stamp inputs remain exactly prompt, tools, and kind.
+        let write_runtime_guidance = |version: &str| {
+            let skill_dir = coding_agent_dir.join("skills").join("standing-guidance");
+            fs::create_dir_all(&skill_dir).expect("create skill dir");
+            fs::write(
+                coding_agent_dir.join("AGENTS.md"),
+                format!("runtime guidance personal instructions {version}\n"),
+            )
+            .expect("write runtime instructions");
+            fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("runtime guidance skill {version}\n"),
+            )
+            .expect("write runtime skill");
+            fs::write(
+                coding_agent_dir.join("guidance.md"),
+                format!("runtime guidance prose {version}\n"),
+            )
+            .expect("write runtime guidance");
+        };
+        write_runtime_guidance("v1");
 
         {
-            let mut session = world.open(id, SessionProfile::mind(), tools, PROMPT, None);
+            let mut session = world.open(id, SessionProfile::mind(), tools.clone(), PROMPT, None);
             session.ensure_started().expect("guidance edit resumes");
+            assert_eq!(session.session_id(), id);
+            assert_eq!(session.session_dir(), id);
+            stop_session(&mut session);
+        }
+        assert_eq!(fs::read(&native).expect("native bytes"), bytes);
+        assert!(world.renewed_events().is_empty());
+        assert_eq!(world.read_history().len(), 2);
+        assert_eq!(
+            world
+                .store
+                .get_open_session_by_dir(id)
+                .expect("read open row")
+                .expect("open row"),
+            row_before
+        );
+
+        write_runtime_guidance("v2");
+        {
+            let mut session = world.open(id, SessionProfile::mind(), tools, PROMPT, None);
+            session
+                .ensure_started()
+                .expect("second guidance edit resumes");
             assert_eq!(session.session_id(), id);
             stop_session(&mut session);
         }
 
         assert_eq!(fs::read(&native).expect("native bytes"), bytes);
         assert!(world.renewed_events().is_empty());
-        let history = world.read_history();
-        assert_eq!(history.len(), 2);
         assert_eq!(
-            history[1]["flags"]["resume"].as_str(),
-            Some(native.to_string_lossy().as_ref())
+            world.store.get_session(id).expect("read row").expect("row"),
+            row_before
         );
+        let history = world.read_history();
+        assert_eq!(history.len(), 3);
+        for entry in &history[1..] {
+            assert_eq!(
+                entry["flags"]["resume"].as_str(),
+                Some(native.to_string_lossy().as_ref())
+            );
+        }
+    }
+
+    #[test]
+    fn reopening_after_renewal_by_original_closed_id_finds_current_open_row() {
+        let world = TestWorld::new();
+        let tools = host_tools();
+        let old_id = "sess-reopen-old";
+        let old_native;
+        let old_bytes;
+        {
+            let mut session = world.open(
+                old_id,
+                SessionProfile::mind(),
+                tools.clone(),
+                "prompt one",
+                None,
+            );
+            world.write_scenario(&session, &json!({}));
+            session.ensure_started().expect("fresh start");
+            let row = world
+                .store
+                .get_session(old_id)
+                .expect("read row")
+                .expect("row");
+            old_native = world.tessik_home().join(&row.native_session_file);
+            old_bytes = fs::read(&old_native).expect("native bytes");
+            stop_session(&mut session);
+        }
+
+        let new_id;
+        let new_native;
+        let row2;
+        {
+            let mut session = world.open(
+                old_id,
+                SessionProfile::mind(),
+                tools.clone(),
+                "prompt two",
+                None,
+            );
+            session.ensure_started().expect("prompt renewal");
+            new_id = session.session_id().to_owned();
+            row2 = world
+                .store
+                .get_session(&new_id)
+                .expect("read new row")
+                .expect("new row");
+            new_native = world.tessik_home().join(&row2.native_session_file);
+            stop_session(&mut session);
+        }
+        assert_ne!(new_id, old_id);
+
+        {
+            let mut session = world.open(old_id, SessionProfile::mind(), tools, "prompt two", None);
+            assert_eq!(session.session_id(), new_id);
+            assert_eq!(session.session_dir(), old_id);
+            session
+                .ensure_started()
+                .expect("reopen by original closed id resumes current open row");
+            assert_eq!(session.session_id(), new_id);
+            assert_eq!(session.session_dir(), old_id);
+            stop_session(&mut session);
+        }
+
+        assert!(world.renewed_events().len() == 1);
+        assert_eq!(
+            world
+                .store
+                .get_session(old_id)
+                .expect("read old row")
+                .expect("old row")
+                .status,
+            SessionRowStatus::Closed
+        );
+        assert_eq!(
+            world
+                .store
+                .get_session(&new_id)
+                .expect("read new row")
+                .expect("new row"),
+            row2
+        );
+        assert_eq!(fs::read(&old_native).expect("old native"), old_bytes);
+        let history = world.read_history();
+        assert_eq!(history.len(), 3);
+        assert_eq!(
+            history[2]["flags"]["resume"].as_str(),
+            Some(new_native.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn drone_id_persists_on_open_renewal_and_renewed_event_refs() {
+        let world = TestWorld::new();
+        let tools = host_tools();
+        let worktree = world.dir.path().join("drone-drone-id-worktree");
+        fs::create_dir_all(&worktree).expect("worktree");
+        let id = "sess-drone-id";
+        let drone_id = "drone-entity-123";
+        {
+            let mut session = world.open_with_drone_id(
+                id,
+                SessionProfile::drone(),
+                tools.clone(),
+                "drone prompt one",
+                Some(&worktree),
+                Some(drone_id),
+            );
+            world.write_scenario(&session, &json!({}));
+            session.ensure_started().expect("fresh drone start");
+            let row = world.store.get_session(id).expect("read row").expect("row");
+            assert_eq!(row.drone_id.as_deref(), Some(drone_id));
+            stop_session(&mut session);
+        }
+
+        let new_id;
+        let row2;
+        {
+            let mut session = world.open_with_drone_id(
+                id,
+                SessionProfile::drone(),
+                tools,
+                "drone prompt two",
+                Some(&worktree),
+                None,
+            );
+            session.ensure_started().expect("drone renewal");
+            new_id = session.session_id().to_owned();
+            row2 = world
+                .store
+                .get_session(&new_id)
+                .expect("read new row")
+                .expect("new row");
+            stop_session(&mut session);
+        }
+
+        assert_ne!(new_id, id);
+        assert_eq!(row2.drone_id.as_deref(), Some(drone_id));
+        let events = world.renewed_events();
+        assert_eq!(events.len(), 1);
+        assert_renewed_event(
+            &events[0],
+            id,
+            &new_id,
+            SessionRenewedReason::PromptChanged,
+            Some(drone_id),
+            None,
+        );
+    }
+
+    #[test]
+    fn invalid_drone_id_refuses_typed_without_ledger_mutation() {
+        let world = TestWorld::new();
+        let worktree = world.dir.path().join("drone-invalid-id-worktree");
+        fs::create_dir_all(&worktree).expect("worktree");
+        let error = match world.try_open_with_drone_id(
+            "sess-invalid-drone-id",
+            SessionProfile::drone(),
+            host_tools(),
+            PROMPT,
+            Some(&worktree),
+            Some(""),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("empty drone id must be refused"),
+        };
+        assert_eq!(
+            error,
+            LaunchError::SessionLedger(SessionLedgerError::InvalidDroneId)
+        );
+
+        let error = match world.try_open_with_drone_id(
+            "sess-invalid-drone-id",
+            SessionProfile::drone(),
+            host_tools(),
+            PROMPT,
+            Some(&worktree),
+            Some("bad\nid"),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("control-character drone id must be refused"),
+        };
+        assert_eq!(
+            error,
+            LaunchError::SessionLedger(SessionLedgerError::InvalidDroneId)
+        );
+        assert!(
+            world
+                .store
+                .get_session("sess-invalid-drone-id")
+                .expect("read row")
+                .is_none()
+        );
+        assert!(world.renewed_events().is_empty());
+        assert!(world.read_history().is_empty());
+    }
+
+    #[test]
+    fn injected_clock_determines_open_and_renewal_timestamps() {
+        let world = TestWorld::new();
+        let tools = host_tools();
+        let id = "sess-clock-fixed";
+        let initial_ms = 1_700_000_000_000;
+        let renewed_ms = 1_700_000_004_000;
+        {
+            let mut session = world.open(
+                id,
+                SessionProfile::mind(),
+                tools.clone(),
+                "prompt one",
+                None,
+            );
+            world.write_scenario(&session, &json!({}));
+            session.set_clock(Arc::new(FixedClock::new(initial_ms)));
+            session.ensure_started().expect("fresh start");
+            let row = world.store.get_session(id).expect("read row").expect("row");
+            assert_eq!(row.created_at_ms, initial_ms);
+            stop_session(&mut session);
+        }
+
+        let new_id;
+        {
+            let mut session = world.open(id, SessionProfile::mind(), tools, "prompt two", None);
+            session.set_clock(Arc::new(FixedClock::new(renewed_ms)));
+            session.ensure_started().expect("prompt renewal");
+            new_id = session.session_id().to_owned();
+            stop_session(&mut session);
+        }
+
+        let row2 = world
+            .store
+            .get_session(&new_id)
+            .expect("read new row")
+            .expect("new row");
+        assert_eq!(row2.created_at_ms, renewed_ms);
+        let events = world.renewed_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].created_at_ms, renewed_ms);
+    }
+
+    #[test]
+    fn failing_clock_refuses_typed_without_spawn_or_ledger_mutation() {
+        let world = TestWorld::new();
+        let mut session = world.open(
+            "sess-clock-fail",
+            SessionProfile::mind(),
+            host_tools(),
+            PROMPT,
+            None,
+        );
+        world.write_scenario(&session, &json!({}));
+        session.set_clock(Arc::new(FailingClock(SessionClockError::Unavailable)));
+        let error = session
+            .ensure_started()
+            .expect_err("failing clock must refuse typed");
+        assert_eq!(error, LaunchError::Clock(SessionClockError::Unavailable));
+        assert!(!session.is_spawned());
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert!(
+            world
+                .store
+                .get_session("sess-clock-fail")
+                .expect("read row")
+                .is_none()
+        );
+        assert!(world.renewed_events().is_empty());
+        assert!(world.read_history().is_empty());
     }
 
     #[test]

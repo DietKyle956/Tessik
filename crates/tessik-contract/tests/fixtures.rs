@@ -45,15 +45,15 @@ use tessik_contract::{
     SESSION_RESULT_JSON_MAX_BYTES, Sequence, ServerFrame, ServerFrameKind, SessionActiveMessage,
     SessionAssistantMessage, SessionContextCompacted, SessionDelta, SessionEvent, SessionKind,
     SessionModelChanged, SessionNotice, SessionPendingTool, SessionRenewedEvent,
-    SessionRenewedPayload, SessionRenewedReason, SessionSnapshotPayload, SessionStatusPayload,
-    SessionStatusState, SessionSteeringUpdated, SessionTextBlock, SessionThinkingBlock,
-    SessionToolCallFinished, SessionToolCallStarted, SessionTruncationMarker, SessionTurnFailed,
-    SessionUsage, SessionUserMessage, Settings, Snapshot, StreamFrame, StreamTopic,
-    StreamTopicKind, SubscribeStreamFrame, ToolOrigin, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
-    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
-    WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
-    parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
-    validate_bridge_envelope,
+    SessionRenewedPayload, SessionRenewedReason, SessionRenewedResumeFailure,
+    SessionSnapshotPayload, SessionStatusPayload, SessionStatusState, SessionSteeringUpdated,
+    SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted,
+    SessionTruncationMarker, SessionTurnFailed, SessionUsage, SessionUserMessage, Settings,
+    Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame, ToolOrigin,
+    UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
+    WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
+    WithdrawCard, bridge_direction, parse_bridge_envelope_strict, parse_protocol_major,
+    protocol_major_matches, validate_bridge_envelope,
 };
 use typeshare::U53;
 
@@ -417,6 +417,7 @@ fn session_renewed_event_fixture_round_trips_and_matches_literals() {
             previous_session_id: "0190d8f0-0000-7000-8000-000000000801".to_string(),
             session_id: "0190d8f0-0000-7000-8000-000000000802".to_string(),
             reason: SessionRenewedReason::FileMissing,
+            resume_failure: None,
         }
     );
 
@@ -470,6 +471,101 @@ fn session_renewed_wire_values_match_documented_values() {
         serde_json::from_str::<SessionRenewedReason>("\"future_reason\"").is_err(),
         "unknown renewal reasons must be rejected"
     );
+
+    let failure_cases: [(SessionRenewedResumeFailure, &str); 22] = [
+        (
+            SessionRenewedResumeFailure::ReportedFileMismatch,
+            "reported_file_mismatch",
+        ),
+        (
+            SessionRenewedResumeFailure::ReportedFileInvalid,
+            "reported_file_invalid",
+        ),
+        (
+            SessionRenewedResumeFailure::ReportedFileSymlink,
+            "reported_file_symlink",
+        ),
+        (
+            SessionRenewedResumeFailure::StoredFileRefInvalid,
+            "stored_file_ref_invalid",
+        ),
+        (
+            SessionRenewedResumeFailure::ProviderKeyMissing,
+            "provider_key_missing",
+        ),
+        (
+            SessionRenewedResumeFailure::KeychainUnavailable,
+            "keychain_unavailable",
+        ),
+        (
+            SessionRenewedResumeFailure::KeychainFailure,
+            "keychain_failure",
+        ),
+        (
+            SessionRenewedResumeFailure::LaunchConfigInvalid,
+            "launch_config_invalid",
+        ),
+        (
+            SessionRenewedResumeFailure::LaunchEnvironmentInvalid,
+            "launch_environment_invalid",
+        ),
+        (
+            SessionRenewedResumeFailure::LaunchHookFailed,
+            "launch_hook_failed",
+        ),
+        (
+            SessionRenewedResumeFailure::LaunchArgumentsRejected,
+            "launch_arguments_rejected",
+        ),
+        (
+            SessionRenewedResumeFailure::LaunchIoFailed,
+            "launch_io_failed",
+        ),
+        (
+            SessionRenewedResumeFailure::ResumeStampInvalid,
+            "resume_stamp_invalid",
+        ),
+        (SessionRenewedResumeFailure::RpcFraming, "rpc_framing"),
+        (
+            SessionRenewedResumeFailure::RpcQueueOverflow,
+            "rpc_queue_overflow",
+        ),
+        (
+            SessionRenewedResumeFailure::RpcCommandTimeout,
+            "rpc_command_timeout",
+        ),
+        (
+            SessionRenewedResumeFailure::RpcProcessExited,
+            "rpc_process_exited",
+        ),
+        (SessionRenewedResumeFailure::RpcIo, "rpc_io"),
+        (SessionRenewedResumeFailure::RpcDisposed, "rpc_disposed"),
+        (
+            SessionRenewedResumeFailure::RpcCapabilityMismatch,
+            "rpc_capability_mismatch",
+        ),
+        (SessionRenewedResumeFailure::RpcProtocol, "rpc_protocol"),
+        (
+            SessionRenewedResumeFailure::RpcHandshakeTimeout,
+            "rpc_handshake_timeout",
+        ),
+    ];
+    for (failure, wire) in failure_cases {
+        assert_eq!(failure.as_str(), wire);
+        assert_eq!(
+            serde_json::to_string(&failure).expect("resume failure encodes"),
+            format!("\"{wire}\"")
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionRenewedResumeFailure>(&format!("\"{wire}\""))
+                .expect("resume failure decodes"),
+            failure
+        );
+    }
+    assert!(
+        serde_json::from_str::<SessionRenewedResumeFailure>("\"future_failure\"").is_err(),
+        "unknown resume failure causes must be rejected"
+    );
 }
 
 #[test]
@@ -493,6 +589,7 @@ fn event_payload_from_session_renewed_produces_compact_fields() {
         previous_session_id: "0190d8f0-0000-7000-8000-000000000801".to_string(),
         session_id: "0190d8f0-0000-7000-8000-000000000802".to_string(),
         reason: SessionRenewedReason::PromptChanged,
+        resume_failure: None,
     });
     assert_eq!(payload.fields.len(), 3);
     assert_eq!(
@@ -507,9 +604,96 @@ fn event_payload_from_session_renewed_produces_compact_fields() {
         payload.fields.get("reason"),
         Some(&serde_json::json!("prompt_changed"))
     );
+    assert!(
+        !payload.fields.contains_key("resumeFailure"),
+        "absent resume_failure must stay absent"
+    );
     assert_eq!(
         serde_json::to_string(&payload).expect("payload must encode"),
         r#"{"previousSessionId":"0190d8f0-0000-7000-8000-000000000801","reason":"prompt_changed","sessionId":"0190d8f0-0000-7000-8000-000000000802"}"#
+    );
+
+    let failed_resume_payload = EventPayload::from_session_renewed(&SessionRenewedPayload {
+        previous_session_id: "0190d8f0-0000-7000-8000-000000000801".to_string(),
+        session_id: "0190d8f0-0000-7000-8000-000000000802".to_string(),
+        reason: SessionRenewedReason::FileCorrupt,
+        resume_failure: Some(SessionRenewedResumeFailure::ReportedFileMismatch),
+    });
+    assert_eq!(failed_resume_payload.fields.len(), 4);
+    assert_eq!(
+        failed_resume_payload.fields.get("resumeFailure"),
+        Some(&serde_json::json!("reported_file_mismatch"))
+    );
+    assert_eq!(
+        serde_json::to_string(&failed_resume_payload).expect("payload must encode"),
+        r#"{"previousSessionId":"0190d8f0-0000-7000-8000-000000000801","reason":"file_corrupt","resumeFailure":"reported_file_mismatch","sessionId":"0190d8f0-0000-7000-8000-000000000802"}"#
+    );
+}
+
+#[test]
+fn session_renewed_resume_failure_event_fixture_round_trips_and_matches_literals() {
+    let event: SessionRenewedEvent =
+        assert_canonical_round_trip("session_renewed_resume_failure_event.json");
+    assert_eq!(event.seq, sequence(7));
+    assert_eq!(event.event_type, EVENT_SESSION_RENEWED);
+    assert_eq!(event.created_at, "2026-12-16T16:54:00.000Z");
+    assert_eq!(
+        event.payload,
+        SessionRenewedPayload {
+            previous_session_id: "0190d8f0-0000-7000-8000-000000000801".to_string(),
+            session_id: "0190d8f0-0000-7000-8000-000000000802".to_string(),
+            reason: SessionRenewedReason::FileCorrupt,
+            resume_failure: Some(SessionRenewedResumeFailure::ReportedFileMismatch),
+        }
+    );
+
+    let value = fixture_value("session_renewed_resume_failure_event.json");
+    assert_eq!(
+        value["payload"],
+        serde_json::json!({
+            "previousSessionId": "0190d8f0-0000-7000-8000-000000000801",
+            "reason": "file_corrupt",
+            "resumeFailure": "reported_file_mismatch",
+            "sessionId": "0190d8f0-0000-7000-8000-000000000802",
+        })
+    );
+}
+
+#[test]
+fn session_renewed_resume_failure_event_tolerates_unknown_fields_on_decode() {
+    let mut value = fixture_value("session_renewed_resume_failure_event.json");
+    value["futureEventField"] = serde_json::json!(true);
+    value["payload"]["futurePayloadField"] = serde_json::json!(["ignored"]);
+    let event: SessionRenewedEvent = serde_json::from_value(value)
+        .expect("unknown session_renewed resume failure fields must be ignored");
+    assert_eq!(
+        event,
+        decode_fixture::<SessionRenewedEvent>("session_renewed_resume_failure_event.json")
+    );
+}
+
+#[test]
+fn generic_event_decodes_session_renewed_resume_failure_fixture_preserving_payload() {
+    let event: SessionRenewedEvent = decode_fixture("session_renewed_resume_failure_event.json");
+    let generic: Event = decode_fixture("session_renewed_resume_failure_event.json");
+    assert_eq!(generic.event_type, EVENT_SESSION_RENEWED);
+    assert_eq!(generic.refs, event.refs);
+    assert_eq!(
+        generic.payload,
+        EventPayload::from_session_renewed(&event.payload)
+    );
+    assert_eq!(
+        generic.payload.fields.get("resumeFailure"),
+        Some(&serde_json::Value::String(
+            "reported_file_mismatch".to_string()
+        ))
+    );
+    assert_eq!(
+        serde_json::to_string(&generic.payload).expect("payload must encode"),
+        serde_json::to_string(
+            &fixture_value("session_renewed_resume_failure_event.json")["payload"]
+        )
+        .expect("fixture payload must encode")
     );
 }
 
@@ -4879,6 +5063,7 @@ fn activity_visible_event_types_match_visible_card_event_fixtures() {
         "card_read_event.json",
         "hub_name_set_event.json",
         "session_renewed_event.json",
+        "session_renewed_resume_failure_event.json",
     ] {
         let event_type = decode_fixture::<Event>(name).event_type;
         assert!(

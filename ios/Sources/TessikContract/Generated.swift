@@ -1967,9 +1967,68 @@ public enum SessionRenewedReason: String, Codable {
 	case fileCorrupt = "file_corrupt"
 }
 
+/// Typed, sanitized cause of a failed resume attempt that triggered a fresh
+/// Session launch.
+/// 
+/// The closed [`SessionRenewedReason`] set stays unchanged; this enum supplies
+/// the finer resume failure cause recorded alongside it in
+/// [`SessionRenewedPayload::resume_failure`]. Variants carry no paths,
+/// messages, payloads, or other diagnostics.
+public enum SessionRenewedResumeFailure: String, Codable {
+	/// OMP reported a session file that resolves to a different file than the
+	/// stored native session file reference.
+	case reportedFileMismatch = "reported_file_mismatch"
+	/// OMP reported a session file path that failed validation.
+	case reportedFileInvalid = "reported_file_invalid"
+	/// OMP reported a session file path that resolves through a symlink.
+	case reportedFileSymlink = "reported_file_symlink"
+	/// The stored native session file reference or session directory failed
+	/// validation.
+	case storedFileRefInvalid = "stored_file_ref_invalid"
+	/// The selected provider key was missing.
+	case providerKeyMissing = "provider_key_missing"
+	/// The OS keychain was unavailable.
+	case keychainUnavailable = "keychain_unavailable"
+	/// The OS keychain returned another failure.
+	case keychainFailure = "keychain_failure"
+	/// The prepared Session model or launch configuration failed validation.
+	case launchConfigInvalid = "launch_config_invalid"
+	/// The child launch environment failed validation.
+	case launchEnvironmentInvalid = "launch_environment_invalid"
+	/// The extra-extension hook failed.
+	case launchHookFailed = "launch_hook_failed"
+	/// Extra launch arguments were rejected.
+	case launchArgumentsRejected = "launch_arguments_rejected"
+	/// A filesystem operation during launch failed.
+	case launchIoFailed = "launch_io_failed"
+	/// Computing or validating the resume stamp failed.
+	case resumeStampInvalid = "resume_stamp_invalid"
+	/// RPC framing failed.
+	case rpcFraming = "rpc_framing"
+	/// A bounded RPC queue overflowed.
+	case rpcQueueOverflow = "rpc_queue_overflow"
+	/// An RPC control command timed out.
+	case rpcCommandTimeout = "rpc_command_timeout"
+	/// The child process exited before the resume completed.
+	case rpcProcessExited = "rpc_process_exited"
+	/// An RPC I/O operation failed.
+	case rpcIo = "rpc_io"
+	/// The RPC connection was disposed.
+	case rpcDisposed = "rpc_disposed"
+	/// The RPC handshake reported a capability mismatch.
+	case rpcCapabilityMismatch = "rpc_capability_mismatch"
+	/// The RPC protocol handshake failed.
+	case rpcProtocol = "rpc_protocol"
+	/// The RPC open handshake timed out.
+	case rpcHandshakeTimeout = "rpc_handshake_timeout"
+}
+
 /// Compact durable facts for a renewed Session.
 /// 
-/// Prompts, paths, and transcripts never travel in the event payload.
+/// Prompts, paths, and transcripts never travel in the event payload. `reason`
+/// stays within the closed five-value [`SessionRenewedReason`] set;
+/// `resumeFailure` records why a failed resume attempt was retried as a fresh
+/// Session and is omitted when renewal was not caused by a failed resume.
 public struct SessionRenewedPayload: Codable {
 	/// Session id that was replaced.
 	public let previousSessionId: EntityId
@@ -1977,11 +2036,15 @@ public struct SessionRenewedPayload: Codable {
 	public let sessionId: EntityId
 	/// Reason the Session was renewed.
 	public let reason: SessionRenewedReason
+	/// Typed cause of a failed resume attempt, omitted when renewal was not
+	/// caused by a failed resume.
+	public let resumeFailure: SessionRenewedResumeFailure?
 
-	public init(previousSessionId: EntityId, sessionId: EntityId, reason: SessionRenewedReason) {
+	public init(previousSessionId: EntityId, sessionId: EntityId, reason: SessionRenewedReason, resumeFailure: SessionRenewedResumeFailure?) {
 		self.previousSessionId = previousSessionId
 		self.sessionId = sessionId
 		self.reason = reason
+		self.resumeFailure = resumeFailure
 	}
 }
 
@@ -3111,6 +3174,22 @@ public func encodeSessionRenewedReason(_ value: SessionRenewedReason) throws -> 
 }
 
 public func encodeSessionRenewedReasonJSON(_ value: SessionRenewedReason) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionRenewedResumeFailure(_ data: Data) throws -> SessionRenewedResumeFailure {
+	try ContractWire.decode(SessionRenewedResumeFailure.self, from: data)
+}
+
+public func decodeSessionRenewedResumeFailure(_ json: String) throws -> SessionRenewedResumeFailure {
+	try ContractWire.decode(SessionRenewedResumeFailure.self, from: json)
+}
+
+public func encodeSessionRenewedResumeFailure(_ value: SessionRenewedResumeFailure) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionRenewedResumeFailureJSON(_ value: SessionRenewedResumeFailure) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 

@@ -1023,9 +1023,74 @@ export enum SessionRenewedReason {
 }
 
 /**
+ * Typed, sanitized cause of a failed resume attempt that triggered a fresh
+ * Session launch.
+ * 
+ * The closed [`SessionRenewedReason`] set stays unchanged; this enum supplies
+ * the finer resume failure cause recorded alongside it in
+ * [`SessionRenewedPayload::resume_failure`]. Variants carry no paths,
+ * messages, payloads, or other diagnostics.
+ */
+export enum SessionRenewedResumeFailure {
+	/**
+	 * OMP reported a session file that resolves to a different file than the
+	 * stored native session file reference.
+	 */
+	ReportedFileMismatch = "reported_file_mismatch",
+	/** OMP reported a session file path that failed validation. */
+	ReportedFileInvalid = "reported_file_invalid",
+	/** OMP reported a session file path that resolves through a symlink. */
+	ReportedFileSymlink = "reported_file_symlink",
+	/**
+	 * The stored native session file reference or session directory failed
+	 * validation.
+	 */
+	StoredFileRefInvalid = "stored_file_ref_invalid",
+	/** The selected provider key was missing. */
+	ProviderKeyMissing = "provider_key_missing",
+	/** The OS keychain was unavailable. */
+	KeychainUnavailable = "keychain_unavailable",
+	/** The OS keychain returned another failure. */
+	KeychainFailure = "keychain_failure",
+	/** The prepared Session model or launch configuration failed validation. */
+	LaunchConfigInvalid = "launch_config_invalid",
+	/** The child launch environment failed validation. */
+	LaunchEnvironmentInvalid = "launch_environment_invalid",
+	/** The extra-extension hook failed. */
+	LaunchHookFailed = "launch_hook_failed",
+	/** Extra launch arguments were rejected. */
+	LaunchArgumentsRejected = "launch_arguments_rejected",
+	/** A filesystem operation during launch failed. */
+	LaunchIoFailed = "launch_io_failed",
+	/** Computing or validating the resume stamp failed. */
+	ResumeStampInvalid = "resume_stamp_invalid",
+	/** RPC framing failed. */
+	RpcFraming = "rpc_framing",
+	/** A bounded RPC queue overflowed. */
+	RpcQueueOverflow = "rpc_queue_overflow",
+	/** An RPC control command timed out. */
+	RpcCommandTimeout = "rpc_command_timeout",
+	/** The child process exited before the resume completed. */
+	RpcProcessExited = "rpc_process_exited",
+	/** An RPC I/O operation failed. */
+	RpcIo = "rpc_io",
+	/** The RPC connection was disposed. */
+	RpcDisposed = "rpc_disposed",
+	/** The RPC handshake reported a capability mismatch. */
+	RpcCapabilityMismatch = "rpc_capability_mismatch",
+	/** The RPC protocol handshake failed. */
+	RpcProtocol = "rpc_protocol",
+	/** The RPC open handshake timed out. */
+	RpcHandshakeTimeout = "rpc_handshake_timeout",
+}
+
+/**
  * Compact durable facts for a renewed Session.
  * 
- * Prompts, paths, and transcripts never travel in the event payload.
+ * Prompts, paths, and transcripts never travel in the event payload. `reason`
+ * stays within the closed five-value [`SessionRenewedReason`] set;
+ * `resumeFailure` records why a failed resume attempt was retried as a fresh
+ * Session and is omitted when renewal was not caused by a failed resume.
  */
 export interface SessionRenewedPayload {
 	/** Session id that was replaced. */
@@ -1034,6 +1099,11 @@ export interface SessionRenewedPayload {
 	sessionId: EntityId;
 	/** Reason the Session was renewed. */
 	reason: SessionRenewedReason;
+	/**
+	 * Typed cause of a failed resume attempt, omitted when renewal was not
+	 * caused by a failed resume.
+	 */
+	resumeFailure?: SessionRenewedResumeFailure;
 }
 
 /** Durable `session_renewed` domain event envelope. */
@@ -1788,6 +1858,24 @@ export function decodeSessionRenewedReason(input: unknown): SessionRenewedReason
 
 export function encodeSessionRenewedReason(value: SessionRenewedReason): string {
 	return canonicalJson(decodeSessionRenewedReasonValue(value, "SessionRenewedReason")) + "\n";
+}
+
+const SESSION_RENEWED_RESUME_FAILURE_WIRE_VALUES: ReadonlySet<string> = new Set(["reported_file_mismatch", "reported_file_invalid", "reported_file_symlink", "stored_file_ref_invalid", "provider_key_missing", "keychain_unavailable", "keychain_failure", "launch_config_invalid", "launch_environment_invalid", "launch_hook_failed", "launch_arguments_rejected", "launch_io_failed", "resume_stamp_invalid", "rpc_framing", "rpc_queue_overflow", "rpc_command_timeout", "rpc_process_exited", "rpc_io", "rpc_disposed", "rpc_capability_mismatch", "rpc_protocol", "rpc_handshake_timeout"]);
+
+function decodeSessionRenewedResumeFailureValue(input: unknown, path: string): SessionRenewedResumeFailure {
+	const value = expectString(input, path);
+	if (!SESSION_RENEWED_RESUME_FAILURE_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown SessionRenewedResumeFailure value ${JSON.stringify(value)}`);
+	}
+	return value as SessionRenewedResumeFailure;
+}
+
+export function decodeSessionRenewedResumeFailure(input: unknown): SessionRenewedResumeFailure {
+	return decodeSessionRenewedResumeFailureValue(parseJsonInput(input), "SessionRenewedResumeFailure");
+}
+
+export function encodeSessionRenewedResumeFailure(value: SessionRenewedResumeFailure): string {
+	return canonicalJson(decodeSessionRenewedResumeFailureValue(value, "SessionRenewedResumeFailure")) + "\n";
 }
 
 const SESSION_STATUS_STATE_WIRE_VALUES: ReadonlySet<string> = new Set(["idle", "busy", "compacting", "exited"]);
@@ -3767,6 +3855,10 @@ function decodeSessionRenewedPayloadValue(input: unknown, path: string): Session
 	result["sessionId"] = expectString(raw1, fieldPath(path, "sessionId"));
 	const raw2 = value["reason"];
 	result["reason"] = decodeSessionRenewedReasonValue(raw2, fieldPath(path, "reason"));
+	const raw3 = value["resumeFailure"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["resumeFailure"] = decodeSessionRenewedResumeFailureValue(raw3, fieldPath(path, "resumeFailure"));
+	}
 	return result as unknown as SessionRenewedPayload;
 }
 

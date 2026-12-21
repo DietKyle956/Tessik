@@ -5,7 +5,7 @@
 //! previous row and inserts a new open row under the same Session directory,
 //! recording the durable `session_renewed` fact in the store's transaction.
 
-use tessik_contract::{EntityId, SessionKind, SessionRenewedReason};
+use tessik_contract::{EntityId, SessionKind, SessionRenewedReason, SessionRenewedResumeFailure};
 use uuid::Uuid;
 
 /// Persisted lifecycle state of a Session row.
@@ -91,6 +91,9 @@ pub struct RenewSessionRecord {
     pub tools_hash: String,
     pub cwd: String,
     pub reason: SessionRenewedReason,
+    /// Typed cause of a failed resume retried as a fresh Session; `None` when
+    /// renewal was not caused by a failed resume.
+    pub resume_failure: Option<SessionRenewedResumeFailure>,
     pub created_at_ms: i64,
 }
 
@@ -180,6 +183,11 @@ impl std::error::Error for SessionLedgerError {}
 /// Durable Session seam shared by the store and host services.
 pub trait SessionLedger: Send + Sync {
     fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, SessionLedgerError>;
+
+    fn get_open_session_by_dir(
+        &self,
+        session_dir: &str,
+    ) -> Result<Option<SessionRecord>, SessionLedgerError>;
 
     fn open_session(&self, record: OpenSessionRecord) -> Result<SessionRecord, SessionLedgerError>;
 
@@ -584,12 +592,34 @@ mod tests {
             tools_hash: hash('c'),
             cwd: "/tmp/work".to_string(),
             reason: SessionRenewedReason::PromptChanged,
+            resume_failure: None,
             created_at_ms: 1000,
         };
         assert_eq!(
             validate_renew_session_record(&renewal),
             Err(SessionLedgerError::SessionIdUnchanged)
         );
+    }
+
+    #[test]
+    fn renew_record_validation_accepts_optional_resume_failure() {
+        let mut renewal = RenewSessionRecord {
+            previous_session_id: "s1".to_string(),
+            id: "s2".to_string(),
+            kind: SessionKind::Mind,
+            session_dir: "session-1".to_string(),
+            native_session_file: "native.jsonl".to_string(),
+            stamp: hash('a'),
+            prompt_hash: hash('b'),
+            tools_hash: hash('c'),
+            cwd: "/tmp/work".to_string(),
+            reason: SessionRenewedReason::PromptChanged,
+            resume_failure: Some(SessionRenewedResumeFailure::ReportedFileMismatch),
+            created_at_ms: 1000,
+        };
+        assert_eq!(validate_renew_session_record(&renewal), Ok(()));
+        renewal.resume_failure = None;
+        assert_eq!(validate_renew_session_record(&renewal), Ok(()));
     }
 
     #[test]

@@ -97,6 +97,27 @@ final class DispatchTests: XCTestCase {
         XCTAssertEqual(event.payload.reason.rawValue, "file_missing")
     }
 
+    func testDispatchServerSessionRenewedResumeFailureEventFrame() throws {
+        let frameJSON = try eventFrameJSON(
+            eventFixture: "session_renewed_resume_failure_event.json"
+        )
+        guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
+            XCTFail("expected event outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "event")
+        XCTAssertEqual(frame.event.seq, 7)
+        XCTAssertEqual(frame.event.type, "session_renewed")
+
+        guard case .sessionRenewed(let event) = outcome else {
+            XCTFail("expected session_renewed event outcome")
+            return
+        }
+        XCTAssertEqual(event.payload.reason.rawValue, "file_corrupt")
+        XCTAssertEqual(event.payload.resumeFailure?.rawValue, "reported_file_mismatch")
+    }
+
     func testDispatchServerCardCreatedEventFrame() throws {
         let frameJSON = try eventFrameJSON(eventFixture: "card_created_event.json")
         guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
@@ -317,6 +338,32 @@ final class DispatchTests: XCTestCase {
         XCTAssertEqual(event.seq, 6)
         XCTAssertEqual(event.type, "session_renewed")
         XCTAssertEqual(event.payload.reason.rawValue, "file_missing")
+    }
+
+    func testDispatchSessionRenewedResumeFailureEventFixture() throws {
+        let fixtureText = try loadFixture("session_renewed_resume_failure_event.json")
+        guard case .sessionRenewed(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected sessionRenewed outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 7)
+        XCTAssertEqual(event.type, "session_renewed")
+        XCTAssertEqual(event.payload.reason.rawValue, "file_corrupt")
+        XCTAssertEqual(event.payload.resumeFailure?.rawValue, "reported_file_mismatch")
+    }
+
+    func testDispatchSessionRenewedFutureResumeFailureRequestsSnapshotResync() throws {
+        let fixtureText = try mutatedFixture("session_renewed_resume_failure_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["resumeFailure"] = "future_failure"
+            root["payload"] = payload
+        }
+        guard case .snapshotResync(let reason) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected snapshotResync outcome")
+            return
+        }
+        XCTAssertTrue(reason.contains("event_payload_decode_failed"))
     }
 
     func testDispatchCardCreatedEventFixture() throws {

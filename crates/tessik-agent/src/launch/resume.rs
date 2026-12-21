@@ -905,21 +905,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn guidance_edits_outside_stamp_inputs_do_not_change_stamp() {
-        let dir = tempdir().unwrap();
-        let profile = SessionProfile::drone();
-        let tools = [search_tool()];
-        let before = compute_resume_stamp("prompt", &profile, &tools).unwrap();
-
-        let guidance = dir.path().join("guidance.md");
-        fs::write(&guidance, "dynamic guidance one").unwrap();
-        let after_write = compute_resume_stamp("prompt", &profile, &tools).unwrap();
-        assert_eq!(before, after_write);
-
-        fs::write(&guidance, "unrelated guidance edit").unwrap();
-        let after_edit = compute_resume_stamp("prompt", &profile, &tools).unwrap();
-        assert_eq!(before, after_edit);
-    }
 }

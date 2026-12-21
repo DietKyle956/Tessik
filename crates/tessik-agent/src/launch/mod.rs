@@ -21,8 +21,8 @@ pub use environment::{ALLOWED_AMBIENT_ENV_KEYS, HostEnvironment, build_child_env
 pub use hook::{ExtraExtensionHook, LaunchContext, NO_EXTRA_EXTENSION_HOOK, NoExtraExtensionHook};
 pub use overlay::{MARKETPLACE_AUTO_UPDATE_OFF, SessionOverlay};
 pub use profile::{
-    CompactionSettings, DRONE_BUILTIN_TOOLS, DRONE_TOOL_ARGS, MIND_TOOL_ARGS, SessionKind,
-    SessionModel, SessionProfile,
+    CompactionSettings, DRONE_BUILTIN_TOOLS, DRONE_TOOL_ARGS, MIND_TOOL_ARGS, SessionModel,
+    SessionProfile,
 };
 pub use resume::{
     NativeFileRefError, NativeFileStatus, ResumeStamp, ResumeStampError, StoredResumeState,
@@ -44,6 +44,7 @@ use tessik_core::SessionLedgerError;
 use tessik_core::keychain::KeychainError;
 
 use crate::rpc::error::RpcFailure;
+use crate::session::SessionClockError;
 
 /// Typed failure from Session preparation, environment construction, launch
 /// planning, or spawn.
@@ -119,6 +120,8 @@ pub enum LaunchError {
     SessionRowClosed,
     /// A fresh renewal launch did not create a distinct native Session file.
     NativeFileNotRenewed,
+    /// Reading the current time from the Session clock failed.
+    Clock(SessionClockError),
 }
 
 impl fmt::Display for LaunchError {
@@ -223,6 +226,7 @@ impl fmt::Display for LaunchError {
             Self::NativeFileNotRenewed => {
                 formatter.write_str("renewed session did not create a new native session file")
             }
+            Self::Clock(error) => write!(formatter, "session clock failure: {error}"),
         }
     }
 }
@@ -235,6 +239,7 @@ impl std::error::Error for LaunchError {
             Self::ResumeStamp(error) => Some(error),
             Self::SessionLedger(error) => Some(error),
             Self::NativeFileRef(error) => Some(error),
+            Self::Clock(error) => Some(error),
             _ => None,
         }
     }
