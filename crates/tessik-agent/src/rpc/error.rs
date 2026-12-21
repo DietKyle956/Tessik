@@ -190,6 +190,38 @@ impl fmt::Display for HandshakeStage {
     }
 }
 
+/// Typed reason a host tool definition failed wire-shape validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidToolDefinitionReason {
+    NotObject,
+    MissingName,
+    NameNotString,
+    EmptyName,
+    DuplicateName { name: String },
+    MissingDescription,
+    DescriptionNotString,
+    MissingParameters,
+    ParametersNotObject,
+}
+
+impl fmt::Display for InvalidToolDefinitionReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotObject => formatter.write_str("definition is not a JSON object"),
+            Self::MissingName => formatter.write_str("missing name"),
+            Self::NameNotString => formatter.write_str("name is not a string"),
+            Self::EmptyName => formatter.write_str("name is empty"),
+            Self::DuplicateName { name } => write!(formatter, "duplicate name `{name}`"),
+            Self::MissingDescription => formatter.write_str("missing description"),
+            Self::DescriptionNotString => formatter.write_str("description is not a string"),
+            Self::MissingParameters => formatter.write_str("missing parameters"),
+            Self::ParametersNotObject => formatter.write_str("parameters is not a JSON object"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidToolDefinitionReason {}
+
 /// Typed detail for an open-handshake capability or tool-surface mismatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapabilityMismatchDetail {
@@ -197,6 +229,9 @@ pub enum CapabilityMismatchDetail {
         name: String,
     },
     UnexpectedBuiltin {
+        name: String,
+    },
+    DuplicateTool {
         name: String,
     },
     ToolNamesMismatch {
@@ -211,8 +246,8 @@ pub enum CapabilityMismatchDetail {
     InvalidSurface {
         reason: &'static str,
     },
-    InvalidDefinition {
-        reason: &'static str,
+    InvalidToolDefinition {
+        reason: InvalidToolDefinitionReason,
     },
 }
 
@@ -223,6 +258,7 @@ impl fmt::Display for CapabilityMismatchDetail {
             Self::UnexpectedBuiltin { name } => {
                 write!(formatter, "unexpected built-in tool `{name}`")
             }
+            Self::DuplicateTool { name } => write!(formatter, "duplicate tool `{name}`"),
             Self::ToolNamesMismatch { expected, actual } => {
                 write!(
                     formatter,
@@ -244,7 +280,7 @@ impl fmt::Display for CapabilityMismatchDetail {
                 ),
             },
             Self::InvalidSurface { reason } => write!(formatter, "invalid tool surface: {reason}"),
-            Self::InvalidDefinition { reason } => {
+            Self::InvalidToolDefinition { reason } => {
                 write!(formatter, "invalid host tool definition: {reason}")
             }
         }
@@ -411,6 +447,35 @@ mod tests {
             }
             .to_string(),
             "capability mismatch: unexpected built-in tool `bash`"
+        );
+        assert_eq!(
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::DuplicateTool {
+                    name: "create_card".to_string(),
+                },
+            }
+            .to_string(),
+            "capability mismatch: duplicate tool `create_card`"
+        );
+        assert_eq!(
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::SchemaHashMismatch {
+                    tool: "create_card".to_string(),
+                    expected: "expected-hash".to_string(),
+                    actual: None,
+                },
+            }
+            .to_string(),
+            "capability mismatch: schema hash mismatch for tool `create_card`: expected expected-hash, got none"
+        );
+        assert_eq!(
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::InvalidToolDefinition {
+                    reason: InvalidToolDefinitionReason::ParametersNotObject,
+                },
+            }
+            .to_string(),
+            "capability mismatch: invalid host tool definition: parameters is not a JSON object"
         );
         assert_eq!(
             RpcFailure::Protocol {

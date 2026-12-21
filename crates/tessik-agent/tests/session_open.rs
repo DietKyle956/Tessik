@@ -10,7 +10,7 @@ mod unix {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use serde_json::{Value, json};
     use tessik_agent::launch::{
@@ -18,11 +18,12 @@ mod unix {
     };
     use tessik_agent::omp::VerifiedOmpBinary;
     use tessik_agent::rpc::error::{
-        CapabilityMismatchDetail, HandshakeStage, ProtocolFailure, RpcFailure,
+        CapabilityMismatchDetail, HandshakeStage, InvalidToolDefinitionReason, ProtocolFailure,
+        RpcFailure,
     };
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_agent::rpc::schema::canonical_schema_hash;
-    use tessik_agent::session::{Session, SessionState, SessionTrigger};
+    use tessik_agent::session::{Session, SessionState};
     use tessik_contract::Provider;
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
@@ -30,6 +31,7 @@ mod unix {
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
     const SENTINEL_KEY: &str = "sk-session-open-sentinel-7a3f9c2e1b";
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(25);
 
     struct FakeKeychain {
         entries: BTreeMap<String, Secret>,
@@ -58,6 +60,63 @@ mod unix {
 
         fn delete(&self, _account: &str) -> Result<(), KeychainError> {
             Ok(())
+        }
+    }
+
+    struct TestWorld {
+        dir: tempfile::TempDir,
+        keychain: FakeKeychain,
+    }
+
+    impl TestWorld {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().expect("tempdir"),
+                keychain: FakeKeychain::new(),
+            }
+        }
+
+        fn tessik_home(&self) -> PathBuf {
+            self.dir.path().join("tessik-state")
+        }
+
+        fn open(
+            &self,
+            profile: SessionProfile,
+            host_tools: Vec<Value>,
+            limits: RpcLimits,
+        ) -> Result<Session<'_>, LaunchError> {
+            let tessik_home = self.tessik_home();
+            let worktree = self.dir.path().join("worktree");
+            if !profile.is_mind() {
+                fs::create_dir_all(&worktree).expect("worktree");
+            }
+            let request = SessionRequest::new(
+                &tessik_home,
+                "session-open",
+                profile,
+                test_model(),
+                "system prompt",
+                (!profile.is_mind()).then_some(worktree.as_path()),
+            );
+            Session::open(
+                request,
+                host_environment(),
+                binary(),
+                &self.keychain,
+                host_tools,
+                limits,
+            )
+        }
+
+        fn open_session(
+            &self,
+            profile: SessionProfile,
+            host_tools: Vec<Value>,
+            limits: RpcLimits,
+        ) -> Session<'_> {
+            self.open(profile, host_tools, limits)
+                .expect("open session")
         }
     }
 
@@ -111,6 +170,10 @@ mod unix {
                     "type": "object",
                     "properties": {"summary": {"type": "string"}},
                 },
+                "hidden": false,
+                "loadMode": "eager",
+                "readsSkillUris": [],
+                "additionalHint": {"kept": true},
             }),
             json!({
                 "name": "core_invented_mind_tool",
@@ -182,37 +245,6 @@ mod unix {
         })
     }
 
-    fn open_session<'a>(
-        dir: &tempfile::TempDir,
-        profile: SessionProfile,
-        host_tools: Vec<Value>,
-        limits: RpcLimits,
-        keychain: &'a FakeKeychain,
-    ) -> Session<'a> {
-        let tessik_home = dir.path().join("tessik-state");
-        let worktree = dir.path().join("worktree");
-        if !profile.is_mind() {
-            fs::create_dir_all(&worktree).expect("worktree");
-        }
-        let request = SessionRequest::new(
-            &tessik_home,
-            "session-open",
-            profile,
-            test_model(),
-            "system prompt",
-            (!profile.is_mind()).then_some(worktree.as_path()),
-        );
-        Session::open(
-            request,
-            host_environment(),
-            binary(),
-            keychain,
-            host_tools,
-            limits,
-        )
-        .expect("open session")
-    }
-
     fn write_scenario(session: &Session<'_>, scenario: &Value) {
         let path = session
             .prepared()
@@ -236,20 +268,10 @@ mod unix {
     }
 
     fn read_observation(path: &Path) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(bytes) = fs::read(path)
-                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            {
-                return value;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "observation file was not written: {}",
-                path.display()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let bytes = fs::read(path).unwrap_or_else(|error| {
+            panic!("failed to read observation {}: {error}", path.display());
+        });
+        serde_json::from_slice(&bytes).expect("observation is valid JSON")
     }
 
     fn control_commands(observation: &Value) -> &Vec<Value> {
@@ -258,34 +280,96 @@ mod unix {
             .expect("controlCommands array")
     }
 
+    #[cfg(target_os = "linux")]
+    fn pid_alive(pid: u32) -> bool {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next())
+                .is_some_and(|state| state != 'Z' && state != 'X'),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn pid_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn assert_disposed_without_prompt(session: &Session<'_>, obs_path: &Path) -> Value {
+        assert!(!session.is_spawned());
+        assert_eq!(session.state(), SessionState::Prepared);
+        let observation = read_observation(obs_path);
+        let pid = u32::try_from(observation["pid"].as_u64().expect("observation pid"))
+            .expect("pid fits u32");
+        assert!(
+            !pid_alive(pid),
+            "child pid {pid} stayed alive after fail-closed disposal"
+        );
+        assert!(
+            control_commands(&observation)
+                .iter()
+                .all(|command| command["type"] != "prompt"),
+            "no prompt command may be observed on a failed open"
+        );
+        observation
+    }
+
+    fn expect_open_failure(
+        session: &mut Session<'_>,
+        obs_path: &Path,
+        expected: RpcFailure,
+    ) -> Value {
+        let error = session
+            .ensure_started()
+            .expect_err("open handshake must fail closed");
+        let actual = match error {
+            LaunchError::Rpc(failure) => failure,
+            other => panic!("expected LaunchError::Rpc, got {other:?}"),
+        };
+        assert_eq!(actual, expected);
+        assert_disposed_without_prompt(session, obs_path)
+    }
+
+    fn expect_open_timeout(session: &mut Session<'_>, expected: RpcFailure) {
+        let error = session
+            .ensure_started()
+            .expect_err("open handshake must time out");
+        let actual = match error {
+            LaunchError::Rpc(failure) => failure,
+            other => panic!("expected LaunchError::Rpc, got {other:?}"),
+        };
+        assert_eq!(actual, expected);
+        assert!(!session.is_spawned());
+        assert_eq!(session.state(), SessionState::Prepared);
+    }
+
     #[test]
     fn mind_open_handshake_is_lazy_and_sends_complete_host_tool_definitions() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
+        let world = TestWorld::new();
         let tools = mind_host_tools();
-        let mut session = open_session(
-            &dir,
-            SessionProfile::mind(),
-            tools.clone(),
-            RpcLimits::default(),
-            &keychain,
-        );
+        let mut session =
+            world.open_session(SessionProfile::mind(), tools.clone(), RpcLimits::default());
         let obs_path = observation_path(&session);
-        write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
 
         // Opening or consulting the Session must not spawn a child.
         assert_eq!(session.state(), SessionState::Prepared);
         assert!(!session.is_spawned());
         assert!(session.connection().is_none());
         assert_eq!(session.host_tools(), tools.as_slice());
-        std::thread::sleep(Duration::from_millis(100));
         assert!(
             !obs_path.exists(),
-            "session spawn must be lazy until first trigger"
+            "session spawn must be lazy until the first prompt or dispatch"
         );
 
+        write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
         session
-            .ensure_started(SessionTrigger::Prompt)
+            .ensure_started()
             .expect("mind open handshake succeeds");
         assert!(session.is_spawned());
         assert_eq!(session.state(), SessionState::Started);
@@ -320,25 +404,18 @@ mod unix {
     }
 
     #[test]
-    fn drone_open_handshake_succeeds_with_exact_builtins_and_dispatch_trigger() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
+    fn drone_open_handshake_succeeds_with_exact_builtins() {
+        let world = TestWorld::new();
         let tools = drone_host_tools();
-        let mut session = open_session(
-            &dir,
-            SessionProfile::drone(),
-            tools.clone(),
-            RpcLimits::default(),
-            &keychain,
-        );
+        let mut session =
+            world.open_session(SessionProfile::drone(), tools.clone(), RpcLimits::default());
         let obs_path = observation_path(&session);
-        write_scenario(&session, &stateful_scenario(SessionProfile::drone()));
-
         assert!(!session.is_spawned());
         assert!(!obs_path.exists());
 
+        write_scenario(&session, &stateful_scenario(SessionProfile::drone()));
         session
-            .ensure_started(SessionTrigger::Dispatch)
+            .ensure_started()
             .expect("drone open handshake succeeds");
         assert!(session.is_spawned());
 
@@ -354,81 +431,13 @@ mod unix {
         assert!(!session.is_spawned());
     }
 
-    #[cfg(target_os = "linux")]
-    fn pid_alive(pid: u32) -> bool {
-        match fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat
-                .rsplit_once(") ")
-                .and_then(|(_, rest)| rest.chars().next())
-                .is_some_and(|state| state != 'Z' && state != 'X'),
-            Err(_) => false,
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "linux")))]
-    fn pid_alive(pid: u32) -> bool {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
-    }
-
-    fn wait_pid_dead(pid: u32) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while pid_alive(pid) {
-            assert!(
-                Instant::now() < deadline,
-                "child pid {pid} stayed alive after fail-closed disposal"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn assert_disposed_without_prompt(session: &Session<'_>, obs_path: &Path) -> Value {
-        assert!(!session.is_spawned());
-        assert_eq!(session.state(), SessionState::Prepared);
-        let observation = read_observation(obs_path);
-        let pid = u32::try_from(observation["pid"].as_u64().expect("observation pid"))
-            .expect("pid fits u32");
-        wait_pid_dead(pid);
-        assert!(
-            control_commands(&observation)
-                .iter()
-                .all(|command| command["type"] != "prompt"),
-            "no prompt command may be observed on a failed open"
-        );
-        observation
-    }
-
-    fn expect_open_failure(
-        session: &mut Session<'_>,
-        obs_path: &Path,
-        expected: RpcFailure,
-    ) -> Value {
-        let error = session
-            .ensure_started(SessionTrigger::Prompt)
-            .expect_err("open handshake must fail closed");
-        let actual = match error {
-            LaunchError::Rpc(failure) => failure,
-            other => panic!("expected LaunchError::Rpc, got {other:?}"),
-        };
-        assert_eq!(actual, expected);
-        assert_disposed_without_prompt(session, obs_path)
-    }
-
     #[test]
     fn missing_host_tool_after_install_fails_closed_and_disposes_child() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
-        let tools = mind_host_tools();
-        let mut session = open_session(
-            &dir,
+        let world = TestWorld::new();
+        let mut session = world.open_session(
             SessionProfile::mind(),
-            tools,
+            mind_host_tools(),
             RpcLimits::default(),
-            &keychain,
         );
         let obs_path = observation_path(&session);
         write_scenario(
@@ -455,14 +464,11 @@ mod unix {
 
     #[test]
     fn unexpected_builtin_in_initial_get_state_fails_closed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
-        let mut session = open_session(
-            &dir,
+        let world = TestWorld::new();
+        let mut session = world.open_session(
             SessionProfile::mind(),
             mind_host_tools(),
             RpcLimits::default(),
-            &keychain,
         );
         let obs_path = observation_path(&session);
         write_scenario(
@@ -488,8 +494,7 @@ mod unix {
 
     #[test]
     fn returned_tool_names_must_match_requested_names_in_order() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
+        let world = TestWorld::new();
         let tools = mind_host_tools();
         let expected: Vec<String> = tools
             .iter()
@@ -497,13 +502,7 @@ mod unix {
             .collect();
         let mut actual = expected.clone();
         actual.swap(0, 1);
-        let mut session = open_session(
-            &dir,
-            SessionProfile::mind(),
-            tools,
-            RpcLimits::default(),
-            &keychain,
-        );
+        let mut session = world.open_session(SessionProfile::mind(), tools, RpcLimits::default());
         let obs_path = observation_path(&session);
         write_scenario(
             &session,
@@ -529,19 +528,12 @@ mod unix {
 
     #[test]
     fn canonical_schema_hash_mismatch_fails_closed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
+        let world = TestWorld::new();
         let tools = mind_host_tools();
         let expected_hash = canonical_schema_hash(&tools[1]);
         let wrong_hash =
             "0000000000000000000000000000000000000000000000000000000000000000".to_string();
-        let mut session = open_session(
-            &dir,
-            SessionProfile::mind(),
-            tools,
-            RpcLimits::default(),
-            &keychain,
-        );
+        let mut session = world.open_session(SessionProfile::mind(), tools, RpcLimits::default());
         let obs_path = observation_path(&session);
         write_scenario(
             &session,
@@ -570,15 +562,74 @@ mod unix {
     }
 
     #[test]
-    fn protocol_refusal_fails_closed_with_typed_protocol_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
-        let mut session = open_session(
-            &dir,
+    fn missing_schema_hash_in_reget_state_fails_closed_with_schema_hash_mismatch() {
+        let world = TestWorld::new();
+        let tools = mind_host_tools();
+        let expected_hash = canonical_schema_hash(&tools[1]);
+        let mut session = world.open_session(SessionProfile::mind(), tools, RpcLimits::default());
+        let obs_path = observation_path(&session);
+        write_scenario(
+            &session,
+            &json!({
+                "getState": {
+                    "statefulTools": true,
+                    "builtinTools": [],
+                    "omitHostSchemaHash": ["create_card"],
+                },
+            }),
+        );
+
+        expect_open_failure(
+            &mut session,
+            &obs_path,
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::SchemaHashMismatch {
+                    tool: "create_card".to_string(),
+                    expected: expected_hash,
+                    actual: None,
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn duplicate_dump_tool_entry_fails_closed() {
+        let world = TestWorld::new();
+        let mut session = world.open_session(
             SessionProfile::mind(),
             mind_host_tools(),
             RpcLimits::default(),
-            &keychain,
+        );
+        let obs_path = observation_path(&session);
+        write_scenario(
+            &session,
+            &json!({
+                "getState": {
+                    "statefulTools": true,
+                    "builtinTools": [],
+                    "duplicateHostTools": ["create_card"],
+                },
+            }),
+        );
+
+        expect_open_failure(
+            &mut session,
+            &obs_path,
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::DuplicateTool {
+                    name: "create_card".to_string(),
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn protocol_refusal_fails_closed_with_typed_protocol_error() {
+        let world = TestWorld::new();
+        let mut session = world.open_session(
+            SessionProfile::mind(),
+            mind_host_tools(),
+            RpcLimits::default(),
         );
         let obs_path = observation_path(&session);
         write_scenario(
@@ -620,14 +671,11 @@ mod unix {
             ),
         ];
         for (ready_fields, expected_failure) in cases {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let keychain = FakeKeychain::new();
-            let mut session = open_session(
-                &dir,
+            let world = TestWorld::new();
+            let mut session = world.open_session(
                 SessionProfile::mind(),
                 mind_host_tools(),
                 RpcLimits::default(),
-                &keychain,
             );
             let obs_path = observation_path(&session);
             let mut ready = json!({
@@ -658,28 +706,19 @@ mod unix {
 
     #[test]
     fn ready_timeout_fails_closed_with_handshake_timeout() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
+        let world = TestWorld::new();
         let limits = RpcLimits {
-            ready_timeout: Duration::from_millis(60),
+            ready_timeout: SHORT_TIMEOUT,
             ..RpcLimits::default()
         };
-        let mut session = open_session(
-            &dir,
-            SessionProfile::mind(),
-            mind_host_tools(),
-            limits,
-            &keychain,
-        );
-        let obs_path = observation_path(&session);
+        let mut session = world.open_session(SessionProfile::mind(), mind_host_tools(), limits);
         write_scenario(&session, &json!({"emitReady": false}));
 
-        expect_open_failure(
+        expect_open_timeout(
             &mut session,
-            &obs_path,
             RpcFailure::HandshakeTimeout {
                 stage: HandshakeStage::Ready,
-                timeout: Duration::from_millis(60),
+                timeout: SHORT_TIMEOUT,
             },
         );
     }
@@ -711,55 +750,40 @@ mod unix {
             ),
         ];
         for (scenario, stage) in cases {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let keychain = FakeKeychain::new();
-            let control_timeout = Duration::from_millis(60);
+            let world = TestWorld::new();
             let limits = RpcLimits {
-                control_command_timeout: control_timeout,
+                control_command_timeout: SHORT_TIMEOUT,
                 ..RpcLimits::default()
             };
-            let mut session = open_session(
-                &dir,
-                SessionProfile::mind(),
-                mind_host_tools(),
-                limits,
-                &keychain,
-            );
-            let obs_path = observation_path(&session);
+            let mut session = world.open_session(SessionProfile::mind(), mind_host_tools(), limits);
             write_scenario(&session, &scenario);
 
-            expect_open_failure(
+            expect_open_timeout(
                 &mut session,
-                &obs_path,
                 RpcFailure::HandshakeTimeout {
                     stage,
-                    timeout: control_timeout,
+                    timeout: SHORT_TIMEOUT,
                 },
             );
         }
     }
 
     #[test]
-    fn repeated_triggers_reuse_one_verified_child_without_respawning() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
-        let mut session = open_session(
-            &dir,
+    fn repeated_ensure_started_reuses_one_verified_child_without_respawning() {
+        let world = TestWorld::new();
+        let mut session = world.open_session(
             SessionProfile::mind(),
             mind_host_tools(),
             RpcLimits::default(),
-            &keychain,
         );
         let obs_path = observation_path(&session);
         write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
 
-        session
-            .ensure_started(SessionTrigger::Prompt)
-            .expect("first trigger starts session");
+        session.ensure_started().expect("first call starts session");
         let first = session.connection().expect("connection") as *const _;
         session
-            .ensure_started(SessionTrigger::Dispatch)
-            .expect("second trigger reuses connection");
+            .ensure_started()
+            .expect("second call reuses connection");
         let second = session.connection().expect("connection") as *const _;
         assert_eq!(first, second);
 
@@ -782,16 +806,12 @@ mod unix {
 
     #[test]
     fn prestart_set_host_tools_replaces_stored_set_without_spawning() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
-        let initial_tools = mind_host_tools();
+        let world = TestWorld::new();
         let replacement = drone_host_tools();
-        let mut session = open_session(
-            &dir,
+        let mut session = world.open_session(
             SessionProfile::mind(),
-            initial_tools,
+            mind_host_tools(),
             RpcLimits::default(),
-            &keychain,
         );
         let obs_path = observation_path(&session);
 
@@ -800,12 +820,11 @@ mod unix {
             .expect("prestart replacement stores definitions");
         assert!(!session.is_spawned());
         assert_eq!(session.host_tools(), replacement.as_slice());
-        std::thread::sleep(Duration::from_millis(100));
         assert!(!obs_path.exists(), "prestart replacement must not spawn");
 
         write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
         session
-            .ensure_started(SessionTrigger::Prompt)
+            .ensure_started()
             .expect("handshake sends replacement set");
         let observation = read_observation(&obs_path);
         let set_command = control_commands(&observation)
@@ -817,24 +836,57 @@ mod unix {
     }
 
     #[test]
+    fn prestart_set_host_tools_rejects_invalid_definition_without_spawning() {
+        let world = TestWorld::new();
+        let original = mind_host_tools();
+        let mut session = world.open_session(
+            SessionProfile::mind(),
+            original.clone(),
+            RpcLimits::default(),
+        );
+        let obs_path = observation_path(&session);
+
+        let error = session
+            .set_host_tools(vec![json!({
+                "name": "broken",
+                "description": "Missing object parameters",
+                "parameters": [],
+            })])
+            .expect_err("malformed prestart definition must be refused");
+        let actual = match error {
+            LaunchError::Rpc(failure) => failure,
+            other => panic!("expected LaunchError::Rpc, got {other:?}"),
+        };
+        assert_eq!(
+            actual,
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::InvalidToolDefinition {
+                    reason: InvalidToolDefinitionReason::ParametersNotObject,
+                },
+            }
+        );
+        assert!(!session.is_spawned());
+        assert_eq!(session.host_tools(), original.as_slice());
+        assert!(
+            !obs_path.exists(),
+            "rejected prestart definition must not spawn"
+        );
+    }
+
+    #[test]
     fn set_host_tools_after_start_sends_complete_replacement_every_call() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
+        let world = TestWorld::new();
         let tools_a = mind_host_tools();
         let tools_b = drone_host_tools();
-        let mut session = open_session(
-            &dir,
+        let mut session = world.open_session(
             SessionProfile::mind(),
             tools_a.clone(),
             RpcLimits::default(),
-            &keychain,
         );
         let obs_path = observation_path(&session);
         write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
 
-        session
-            .ensure_started(SessionTrigger::Prompt)
-            .expect("initial open succeeds");
+        session.ensure_started().expect("initial open succeeds");
         session
             .set_host_tools(tools_b.clone())
             .expect("replacement install succeeds");
@@ -860,9 +912,53 @@ mod unix {
     }
 
     #[test]
+    fn poststart_set_host_tools_rejects_invalid_definition_without_sending_or_mutating() {
+        let world = TestWorld::new();
+        let original = mind_host_tools();
+        let mut session = world.open_session(
+            SessionProfile::mind(),
+            original.clone(),
+            RpcLimits::default(),
+        );
+        let obs_path = observation_path(&session);
+        write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
+        session.ensure_started().expect("initial open succeeds");
+
+        let error = session
+            .set_host_tools(vec![json!({
+                "name": "broken",
+                "parameters": {"type": "object"},
+            })])
+            .expect_err("malformed poststart definition must be refused");
+        let actual = match error {
+            LaunchError::Rpc(failure) => failure,
+            other => panic!("expected LaunchError::Rpc, got {other:?}"),
+        };
+        assert_eq!(
+            actual,
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::InvalidToolDefinition {
+                    reason: InvalidToolDefinitionReason::MissingDescription,
+                },
+            }
+        );
+        assert!(session.is_spawned());
+        assert_eq!(session.host_tools(), original.as_slice());
+        let observation = read_observation(&obs_path);
+        let set_commands = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "set_host_tools")
+            .count();
+        assert_eq!(
+            set_commands, 1,
+            "rejected poststart definition must not be sent to the child"
+        );
+        session.dispose();
+    }
+
+    #[test]
     fn set_host_tools_replacement_failure_disposes_child_fail_closed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
+        let world = TestWorld::new();
         let tools_a = mind_host_tools();
         let ghost_tool = json!({
             "name": "ghost_tool",
@@ -870,13 +966,7 @@ mod unix {
             "parameters": {"type": "object"},
         });
         let tools_c = vec![ghost_tool, tools_a[0].clone()];
-        let mut session = open_session(
-            &dir,
-            SessionProfile::mind(),
-            tools_a,
-            RpcLimits::default(),
-            &keychain,
-        );
+        let mut session = world.open_session(SessionProfile::mind(), tools_a, RpcLimits::default());
         let obs_path = observation_path(&session);
         write_scenario(
             &session,
@@ -890,7 +980,7 @@ mod unix {
         );
 
         session
-            .ensure_started(SessionTrigger::Prompt)
+            .ensure_started()
             .expect("initial open succeeds without ghost tool");
         let error = session
             .set_host_tools(tools_c.clone())
@@ -940,14 +1030,11 @@ mod unix {
             ),
         ];
         for (scenario, command) in cases {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let keychain = FakeKeychain::new();
-            let mut session = open_session(
-                &dir,
+            let world = TestWorld::new();
+            let mut session = world.open_session(
                 SessionProfile::mind(),
                 mind_host_tools(),
                 RpcLimits::default(),
-                &keychain,
             );
             let obs_path = observation_path(&session);
             write_scenario(&session, &scenario);
@@ -964,33 +1051,74 @@ mod unix {
 
     #[test]
     fn invalid_host_tool_definitions_fail_closed_without_spawning() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let keychain = FakeKeychain::new();
-        let tessik_home = dir.path().join("tessik-state");
-        let request = SessionRequest::new(
-            &tessik_home,
-            "invalid-tools",
-            SessionProfile::mind(),
-            test_model(),
-            "system prompt",
-            None,
-        );
-        let error = Session::open(
-            request,
-            host_environment(),
-            binary(),
-            &keychain,
-            vec![json!({"description": "missing name"})],
-            RpcLimits::default(),
-        )
-        .err()
-        .expect("invalid definition must be refused");
-        assert!(matches!(
-            error,
-            LaunchError::Rpc(RpcFailure::CapabilityMismatch {
-                detail: CapabilityMismatchDetail::InvalidDefinition { .. },
-            })
-        ));
-        assert!(!tessik_home.exists());
+        let cases = [
+            (
+                "non-object definition",
+                vec![json!("not-an-object")],
+                InvalidToolDefinitionReason::NotObject,
+            ),
+            (
+                "missing name",
+                vec![json!({"description": "missing name", "parameters": {}})],
+                InvalidToolDefinitionReason::MissingName,
+            ),
+            (
+                "non-string name",
+                vec![json!({"name": 7, "description": "bad name", "parameters": {}})],
+                InvalidToolDefinitionReason::NameNotString,
+            ),
+            (
+                "empty name",
+                vec![json!({"name": "", "description": "empty name", "parameters": {}})],
+                InvalidToolDefinitionReason::EmptyName,
+            ),
+            (
+                "duplicate name",
+                vec![
+                    json!({"name": "dup", "description": "one", "parameters": {}}),
+                    json!({"name": "dup", "description": "two", "parameters": {}}),
+                ],
+                InvalidToolDefinitionReason::DuplicateName {
+                    name: "dup".to_string(),
+                },
+            ),
+            (
+                "missing description",
+                vec![json!({"name": "tool", "parameters": {}})],
+                InvalidToolDefinitionReason::MissingDescription,
+            ),
+            (
+                "non-string description",
+                vec![json!({"name": "tool", "description": 9, "parameters": {}})],
+                InvalidToolDefinitionReason::DescriptionNotString,
+            ),
+            (
+                "missing parameters",
+                vec![json!({"name": "tool", "description": "no schema"})],
+                InvalidToolDefinitionReason::MissingParameters,
+            ),
+            (
+                "non-object parameters",
+                vec![json!({"name": "tool", "description": "bad schema", "parameters": []})],
+                InvalidToolDefinitionReason::ParametersNotObject,
+            ),
+        ];
+        for (label, host_tools, expected_reason) in cases {
+            let world = TestWorld::new();
+            let error = world
+                .open(SessionProfile::mind(), host_tools, RpcLimits::default())
+                .err()
+                .expect("invalid definition must be refused");
+            match error {
+                LaunchError::Rpc(RpcFailure::CapabilityMismatch {
+                    detail: CapabilityMismatchDetail::InvalidToolDefinition { reason },
+                }) => assert_eq!(reason, expected_reason, "{label}"),
+                other => panic!("{label}: expected invalid definition refusal, got {other:?}"),
+            }
+            assert!(
+                !world.tessik_home().exists(),
+                "{label}: validation must run before preparing files"
+            );
+        }
     }
 }

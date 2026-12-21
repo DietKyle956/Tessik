@@ -389,13 +389,3 @@ fn rpc_limits_default_mirrors_constants() {
         }
     );
 }
-
-#[test]
-fn rpc_limits_ready_timeout_is_injectable() {
-    let limits = RpcLimits {
-        ready_timeout: Duration::from_millis(37),
-        ..RpcLimits::default()
-    };
-    assert_eq!(limits.ready_timeout, Duration::from_millis(37));
-    assert_eq!(RpcLimits::default().ready_timeout, Duration::from_secs(10));
-}

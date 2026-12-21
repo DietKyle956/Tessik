@@ -125,6 +125,8 @@ struct GetStateConfig {
     stateful_tools: bool,
     builtin_tools: Vec<Value>,
     omit_host_tools: Vec<String>,
+    duplicate_host_tools: Vec<String>,
+    omit_host_schema_hash: Vec<String>,
     schema_hash_overrides: BTreeMap<String, String>,
 }
 
@@ -137,6 +139,8 @@ impl Default for GetStateConfig {
             stateful_tools: false,
             builtin_tools: Vec::new(),
             omit_host_tools: Vec::new(),
+            duplicate_host_tools: Vec::new(),
+            omit_host_schema_hash: Vec::new(),
             schema_hash_overrides: BTreeMap::new(),
         }
     }
@@ -180,12 +184,28 @@ impl ToolSurface {
             if config.omit_host_tools.iter().any(|omitted| omitted == name) {
                 continue;
             }
-            let schema_hash = config
-                .schema_hash_overrides
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| canonical_schema_hash(definition));
-            entries.push(json!({"name": name, "schemaHash": schema_hash}));
+            let entry = if config
+                .omit_host_schema_hash
+                .iter()
+                .any(|omitted| omitted == name)
+            {
+                json!({"name": name})
+            } else {
+                let schema_hash = config
+                    .schema_hash_overrides
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| canonical_schema_hash(definition));
+                json!({"name": name, "schemaHash": schema_hash})
+            };
+            entries.push(entry.clone());
+            if config
+                .duplicate_host_tools
+                .iter()
+                .any(|duplicate| duplicate == name)
+            {
+                entries.push(entry);
+            }
         }
         Value::Array(entries)
     }

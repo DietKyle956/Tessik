@@ -42,8 +42,10 @@ pub fn canonical_json(value: &Value) -> String {
 /// Compute the canonical schema hash for a host tool definition.
 ///
 /// The hash is lowercase hex SHA-256 over the canonical JSON of the
-/// definition's `parameters` value. A missing `parameters` field hashes the
-/// empty JSON object `{}`.
+/// definition's `parameters` value. Callers must validate definitions first
+/// (see `Session::open` and `Session::set_host_tools`); a missing `parameters`
+/// field only hashes the empty JSON object `{}` and can never verify against
+/// an accepted host tool surface.
 pub fn canonical_schema_hash(definition: &Value) -> String {
     let empty = Value::Object(serde_json::Map::new());
     let parameters = definition.get("parameters").unwrap_or(&empty);

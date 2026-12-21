@@ -8,7 +8,6 @@
 //! hash verification. Any failure disposes the child before returning.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -20,26 +19,16 @@ use crate::launch::{
 };
 use crate::omp::VerifiedOmpBinary;
 use crate::rpc::connection::RpcConnection;
-use crate::rpc::error::{CapabilityMismatchDetail, HandshakeStage, ProtocolFailure, RpcFailure};
+use crate::rpc::error::{
+    CapabilityMismatchDetail, HandshakeStage, InvalidToolDefinitionReason, ProtocolFailure,
+    RpcFailure,
+};
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::protocol::{
     GET_STATE_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE, READY_PROTOCOL_VERSION,
     SET_HOST_TOOLS_FRAME_TYPE,
 };
 use crate::rpc::schema::canonical_schema_hash;
-
-/// Public trigger that gates lazy child spawn for an open Session.
-///
-/// The first prompt or dispatch calls [`Session::ensure_started`] with its
-/// trigger; later triggers reuse the verified live connection without
-/// respawning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionTrigger {
-    /// First prompt submission for this Session.
-    Prompt,
-    /// First dispatch of this Session.
-    Dispatch,
-}
 
 /// Observable lifecycle state of an open [`Session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +39,8 @@ pub enum SessionState {
     Started,
 }
 
-/// An open OMP Session whose child spawns lazily on the first trigger.
+/// An open OMP Session whose child spawns lazily on the first prompt or
+/// dispatch.
 ///
 /// Construction via [`Session::open`] prepares isolated `0700`/`0600` files
 /// and validates the supplied host tool definitions without spawning. The
@@ -62,17 +52,18 @@ pub struct Session<'a> {
     host: HostEnvironment,
     binary: VerifiedOmpBinary,
     keychain: &'a dyn Keychain,
-    resume: Option<PathBuf>,
     limits: RpcLimits,
     host_tools: Vec<Value>,
+    host_tool_names: Vec<String>,
     connection: Option<RpcConnection>,
 }
 
 impl<'a> Session<'a> {
     /// Prepare a Session's files and construct an open, unspawned Session.
     ///
-    /// This validates and stores the complete core-supplied host tool
-    /// definitions, calls [`prepare_session`], and performs no child spawn.
+    /// This validates the complete core-supplied host tool definitions before
+    /// touching disk, stores their validated names, calls [`prepare_session`],
+    /// and performs no child spawn.
     pub fn open(
         request: SessionRequest<'_>,
         host: HostEnvironment,
@@ -81,52 +72,18 @@ impl<'a> Session<'a> {
         host_tools: Vec<Value>,
         limits: RpcLimits,
     ) -> Result<Self, LaunchError> {
-        validate_host_tools(&host_tools).map_err(LaunchError::Rpc)?;
+        let host_tool_names = validate_host_tools(&host_tools).map_err(LaunchError::Rpc)?;
         let prepared = prepare_session(request)?;
-        Ok(Self::from_validated(
-            prepared, host, binary, keychain, host_tools, limits,
-        ))
-    }
-
-    /// Construct an open, unspawned Session from an already prepared Session.
-    pub fn from_prepared(
-        prepared: PreparedSession,
-        host: HostEnvironment,
-        binary: VerifiedOmpBinary,
-        keychain: &'a dyn Keychain,
-        host_tools: Vec<Value>,
-        limits: RpcLimits,
-    ) -> Result<Self, LaunchError> {
-        validate_host_tools(&host_tools).map_err(LaunchError::Rpc)?;
-        Ok(Self::from_validated(
-            prepared, host, binary, keychain, host_tools, limits,
-        ))
-    }
-
-    fn from_validated(
-        prepared: PreparedSession,
-        host: HostEnvironment,
-        binary: VerifiedOmpBinary,
-        keychain: &'a dyn Keychain,
-        host_tools: Vec<Value>,
-        limits: RpcLimits,
-    ) -> Self {
-        Self {
+        Ok(Self {
             prepared,
             host,
             binary,
             keychain,
-            resume: None,
             limits,
             host_tools,
+            host_tool_names,
             connection: None,
-        }
-    }
-
-    /// Set the optional native session file passed with `--resume`.
-    pub fn with_resume(mut self, resume: Option<PathBuf>) -> Self {
-        self.resume = resume;
-        self
+        })
     }
 
     /// Prepared isolated Session files and metadata.
@@ -160,22 +117,27 @@ impl<'a> Session<'a> {
         self.connection.as_ref()
     }
 
-    /// Single gate used by the first prompt or dispatch.
+    /// Single lazy-spawn gate called before the first prompt or dispatch sends
+    /// any command.
     ///
-    /// The first trigger spawns one child and runs the complete mandatory open
+    /// The first call spawns one child and runs the complete mandatory open
     /// handshake against the stored complete host tool definitions. Later
-    /// triggers reuse the verified live connection and never respawn. Any
-    /// spawn or handshake failure disposes the child before returning.
-    pub fn ensure_started(&mut self, _trigger: SessionTrigger) -> Result<(), LaunchError> {
+    /// calls reuse the verified live connection and never respawn. Any spawn
+    /// or handshake failure disposes the child before returning.
+    ///
+    /// This is only the gate; prompt and dispatch command surfaces belong to
+    /// their own issue and call this method before sending anything.
+    pub fn ensure_started(&mut self) -> Result<(), LaunchError> {
         if self.connection.is_some() {
             return Ok(());
         }
-        let plan = LaunchPlan::with_resume(&self.prepared, &self.host, self.resume.as_deref());
+        let plan = LaunchPlan::with_defaults(&self.prepared, &self.host);
         let connection = plan.spawn(&self.binary, self.keychain, self.limits.clone())?;
         if let Err(failure) = perform_open_handshake(
             &connection,
             *self.prepared.profile(),
             &self.host_tools,
+            &self.host_tool_names,
             &self.limits,
         ) {
             connection.dispose();
@@ -187,26 +149,31 @@ impl<'a> Session<'a> {
 
     /// Replace the complete host tool definition set.
     ///
-    /// Before the child starts this only stores the validated complete set and
-    /// never spawns. When already started it sends the complete new set (the
-    /// adapter never merges or caches a partial map), re-verifies the exact
-    /// returned `toolNames` and every canonical schema hash in `dumpTools`,
-    /// and disposes the child fail-closed on any mismatch.
+    /// Validation runs once before any state change or wire traffic. A
+    /// rejected definition never spawns, never mutates the stored set, and is
+    /// never sent to the child. Before the child starts this stores the
+    /// validated complete set and never spawns. When already started it sends
+    /// the complete new set (the adapter never merges or caches a partial
+    /// map), re-verifies the exact returned `toolNames` and every canonical
+    /// schema hash in `dumpTools`, and disposes the child fail-closed on any
+    /// mismatch.
     pub fn set_host_tools(&mut self, host_tools: Vec<Value>) -> Result<(), LaunchError> {
-        validate_host_tools(&host_tools).map_err(LaunchError::Rpc)?;
-        self.host_tools = host_tools;
+        let host_tool_names = validate_host_tools(&host_tools).map_err(LaunchError::Rpc)?;
         let result = match self.connection.as_ref() {
             Some(connection) => install_and_verify_host_tools(
                 connection,
                 *self.prepared.profile(),
-                &self.host_tools,
+                &host_tools,
+                &host_tool_names,
             ),
-            None => return Ok(()),
+            None => Ok(()),
         };
         if let Err(failure) = result {
             self.dispose();
             return Err(LaunchError::Rpc(failure));
         }
+        self.host_tools = host_tools;
+        self.host_tool_names = host_tool_names;
         Ok(())
     }
 
@@ -223,29 +190,63 @@ fn validate_host_tools(host_tools: &[Value]) -> Result<Vec<String>, RpcFailure> 
     let mut seen = HashSet::new();
     for definition in host_tools {
         let Some(object) = definition.as_object() else {
-            return Err(invalid_definition(
-                "host tool definition must be a JSON object",
-            ));
+            return Err(invalid_definition(InvalidToolDefinitionReason::NotObject));
         };
-        let Some(name) = object.get("name").and_then(Value::as_str) else {
-            return Err(invalid_definition(
-                "host tool definition must carry a string name",
-            ));
+        let name = match object.get("name") {
+            Some(Value::String(name)) if name.is_empty() => {
+                return Err(invalid_definition(InvalidToolDefinitionReason::EmptyName));
+            }
+            Some(Value::String(name)) => name,
+            Some(_) => {
+                return Err(invalid_definition(
+                    InvalidToolDefinitionReason::NameNotString,
+                ));
+            }
+            None => {
+                return Err(invalid_definition(InvalidToolDefinitionReason::MissingName));
+            }
         };
-        if name.is_empty() {
-            return Err(invalid_definition("host tool name must not be empty"));
-        }
         if !seen.insert(name.to_string()) {
-            return Err(invalid_definition("host tool names must be unique"));
+            return Err(invalid_definition(
+                InvalidToolDefinitionReason::DuplicateName {
+                    name: name.to_string(),
+                },
+            ));
+        }
+        match object.get("description") {
+            Some(Value::String(_)) => {}
+            Some(_) => {
+                return Err(invalid_definition(
+                    InvalidToolDefinitionReason::DescriptionNotString,
+                ));
+            }
+            None => {
+                return Err(invalid_definition(
+                    InvalidToolDefinitionReason::MissingDescription,
+                ));
+            }
+        }
+        match object.get("parameters") {
+            Some(Value::Object(_)) => {}
+            Some(_) => {
+                return Err(invalid_definition(
+                    InvalidToolDefinitionReason::ParametersNotObject,
+                ));
+            }
+            None => {
+                return Err(invalid_definition(
+                    InvalidToolDefinitionReason::MissingParameters,
+                ));
+            }
         }
         names.push(name.to_string());
     }
     Ok(names)
 }
 
-fn invalid_definition(reason: &'static str) -> RpcFailure {
+fn invalid_definition(reason: InvalidToolDefinitionReason) -> RpcFailure {
     RpcFailure::CapabilityMismatch {
-        detail: CapabilityMismatchDetail::InvalidDefinition { reason },
+        detail: CapabilityMismatchDetail::InvalidToolDefinition { reason },
     }
 }
 
@@ -268,6 +269,7 @@ fn perform_open_handshake(
     connection: &RpcConnection,
     profile: SessionProfile,
     host_tools: &[Value],
+    host_tool_names: &[String],
     limits: &RpcLimits,
 ) -> Result<(), RpcFailure> {
     let ready = wait_for_ready(connection, limits.ready_timeout)?;
@@ -276,7 +278,7 @@ fn perform_open_handshake(
     let state = get_state_success(connection)?;
     let surface = parse_dump_tools(&state)?;
     verify_builtin_surface(&surface, profile, &[])?;
-    install_and_verify_host_tools(connection, profile, host_tools)?;
+    install_and_verify_host_tools(connection, profile, host_tools, host_tool_names)?;
     Ok(())
 }
 
@@ -376,8 +378,8 @@ fn install_and_verify_host_tools(
     connection: &RpcConnection,
     profile: SessionProfile,
     host_tools: &[Value],
+    expected_names: &[String],
 ) -> Result<(), RpcFailure> {
-    let expected_names = validate_host_tools(host_tools)?;
     let result = connection
         .set_host_tools(host_tools.to_vec())
         .map_err(|failure| map_control_failure(failure, HandshakeStage::SetHostTools))?;
@@ -388,19 +390,19 @@ fn install_and_verify_host_tools(
             },
         });
     }
-    let actual_names = parse_tool_names(&result, &expected_names)?;
-    if actual_names != expected_names {
+    let actual_names = parse_tool_names(&result, expected_names)?;
+    if actual_names.as_slice() != expected_names {
         return Err(RpcFailure::CapabilityMismatch {
             detail: CapabilityMismatchDetail::ToolNamesMismatch {
-                expected: expected_names,
+                expected: expected_names.to_vec(),
                 actual: actual_names,
             },
         });
     }
     let state = get_state_success(connection)?;
     let surface = parse_dump_tools(&state)?;
-    verify_builtin_surface(&surface, profile, &expected_names)?;
-    verify_host_tool_schemas(&surface, host_tools, &expected_names)?;
+    verify_builtin_surface(&surface, profile, expected_names)?;
+    verify_host_tool_schemas(&surface, host_tools, expected_names)?;
     Ok(())
 }
 
@@ -437,6 +439,7 @@ fn parse_dump_tools(state_result: &Value) -> Result<Vec<DumpTool>, RpcFailure> {
         .and_then(Value::as_array)
         .ok_or_else(|| invalid_surface("get_state result dumpTools is not an array"))?;
     let mut parsed = Vec::with_capacity(tools.len());
+    let mut seen_names = HashSet::new();
     for entry in tools {
         let object = entry
             .as_object()
@@ -446,6 +449,13 @@ fn parse_dump_tools(state_result: &Value) -> Result<Vec<DumpTool>, RpcFailure> {
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
             .ok_or_else(|| invalid_surface("dumpTools entry is missing a string name"))?;
+        if !seen_names.insert(name.to_string()) {
+            return Err(RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::DuplicateTool {
+                    name: name.to_string(),
+                },
+            });
+        }
         let schema_hash = match object.get("schemaHash") {
             None => None,
             Some(Value::String(hash)) => Some(hash.clone()),
@@ -481,9 +491,8 @@ fn verify_builtin_surface(
         }
     }
     let allowed: HashSet<&str> = allowed_extra.iter().map(String::as_str).collect();
-    let mut seen = HashSet::new();
     for actual in &actual_names {
-        if !seen.insert(*actual) || (!expected.contains(actual) && !allowed.contains(actual)) {
+        if !expected.contains(actual) && !allowed.contains(actual) {
             return Err(RpcFailure::CapabilityMismatch {
                 detail: CapabilityMismatchDetail::UnexpectedBuiltin {
                     name: (*actual).to_string(),

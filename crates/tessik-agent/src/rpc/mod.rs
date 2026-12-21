@@ -11,4 +11,3 @@ pub mod schema;
 
 pub use connection::{DisposeOptions, DisposeOutcome, DisposeTiming};
 pub use process_tree::ProcessTreeChild;
-pub use schema::{canonical_json, canonical_schema_hash};

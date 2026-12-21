@@ -19,4 +19,4 @@ pub mod omp;
 pub mod rpc;
 pub mod session;
 
-pub use session::{Session, SessionState, SessionTrigger};
+pub use session::{Session, SessionState};
