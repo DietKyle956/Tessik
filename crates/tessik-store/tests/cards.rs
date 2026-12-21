@@ -338,7 +338,6 @@ fn schema_v6_adds_validated_evidence_column_and_refreshes_terminal_freeze_trigge
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
     assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
-    assert_eq!(version, 6);
 
     let column_count: i64 = conn
         .query_row(
@@ -467,7 +466,6 @@ fn migration_v2_schema_enforces_cards_constraints_and_revision_immutability() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user version");
     assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
-    assert_eq!(version, 6);
 
     for table in ["cards", "card_revisions"] {
         let count: i64 = conn

@@ -793,7 +793,10 @@ mod tests {
         {
             let prepared = prepare_session(&drone_ok).unwrap();
             assert_eq!(prepared.cwd(), worktree.as_path());
-            assert_eq!(prepared.profile().kind(), crate::launch::SessionKind::Drone);
+            assert_eq!(
+                prepared.profile().kind(),
+                tessik_contract::SessionKind::Drone
+            );
         }
         #[cfg(not(unix))]
         assert!(matches!(
@@ -814,6 +817,7 @@ mod tests {
             model: invalid_model,
             system_prompt: "prompt",
             drone_cwd: None,
+            drone_id: None,
         };
         assert!(matches!(
             prepare_session(&invalid_request),

@@ -1953,6 +1953,120 @@ public struct HubNameSetEvent: Codable {
 	}
 }
 
+/// Why a Session was renewed under a new session id (ADR 0004).
+public enum SessionRenewedReason: String, Codable {
+	/// The Session prompt changed.
+	case promptChanged = "prompt_changed"
+	/// The Session tool set changed.
+	case toolsChanged = "tools_changed"
+	/// The Session worktree changed.
+	case worktreeChanged = "worktree_changed"
+	/// The persisted Session file was missing.
+	case fileMissing = "file_missing"
+	/// The persisted Session file was corrupt.
+	case fileCorrupt = "file_corrupt"
+}
+
+/// Typed, sanitized cause of a failed resume attempt that triggered a fresh
+/// Session launch.
+/// 
+/// The closed [`SessionRenewedReason`] set stays unchanged; this enum supplies
+/// the finer resume failure cause recorded alongside it in
+/// [`SessionRenewedPayload::resume_failure`]. Variants carry no paths,
+/// messages, payloads, or other diagnostics.
+public enum SessionRenewedResumeFailure: String, Codable {
+	/// OMP reported a session file that resolves to a different file than the
+	/// stored native session file reference.
+	case reportedFileMismatch = "reported_file_mismatch"
+	/// OMP reported a session file path that failed validation.
+	case reportedFileInvalid = "reported_file_invalid"
+	/// OMP reported a session file path that resolves through a symlink.
+	case reportedFileSymlink = "reported_file_symlink"
+	/// The stored native session file reference or session directory failed
+	/// validation.
+	case storedFileRefInvalid = "stored_file_ref_invalid"
+	/// The selected provider key was missing.
+	case providerKeyMissing = "provider_key_missing"
+	/// The OS keychain was unavailable.
+	case keychainUnavailable = "keychain_unavailable"
+	/// The OS keychain returned another failure.
+	case keychainFailure = "keychain_failure"
+	/// The prepared Session model or launch configuration failed validation.
+	case launchConfigInvalid = "launch_config_invalid"
+	/// The child launch environment failed validation.
+	case launchEnvironmentInvalid = "launch_environment_invalid"
+	/// The extra-extension hook failed.
+	case launchHookFailed = "launch_hook_failed"
+	/// Extra launch arguments were rejected.
+	case launchArgumentsRejected = "launch_arguments_rejected"
+	/// A filesystem operation during launch failed.
+	case launchIoFailed = "launch_io_failed"
+	/// Computing or validating the resume stamp failed.
+	case resumeStampInvalid = "resume_stamp_invalid"
+	/// RPC framing failed.
+	case rpcFraming = "rpc_framing"
+	/// A bounded RPC queue overflowed.
+	case rpcQueueOverflow = "rpc_queue_overflow"
+	/// An RPC control command timed out.
+	case rpcCommandTimeout = "rpc_command_timeout"
+	/// The child process exited before the resume completed.
+	case rpcProcessExited = "rpc_process_exited"
+	/// An RPC I/O operation failed.
+	case rpcIo = "rpc_io"
+	/// The RPC connection was disposed.
+	case rpcDisposed = "rpc_disposed"
+	/// The RPC handshake reported a capability mismatch.
+	case rpcCapabilityMismatch = "rpc_capability_mismatch"
+	/// The RPC protocol handshake failed.
+	case rpcProtocol = "rpc_protocol"
+	/// The RPC open handshake timed out.
+	case rpcHandshakeTimeout = "rpc_handshake_timeout"
+}
+
+/// Compact durable facts for a renewed Session.
+/// 
+/// Prompts, paths, and transcripts never travel in the event payload. `reason`
+/// stays within the closed five-value [`SessionRenewedReason`] set;
+/// `resumeFailure` records why a failed resume attempt was retried as a fresh
+/// Session and is omitted when renewal was not caused by a failed resume.
+public struct SessionRenewedPayload: Codable {
+	/// Session id that was replaced.
+	public let previousSessionId: EntityId
+	/// New Session id.
+	public let sessionId: EntityId
+	/// Reason the Session was renewed.
+	public let reason: SessionRenewedReason
+	/// Typed cause of a failed resume attempt, omitted when renewal was not
+	/// caused by a failed resume.
+	public let resumeFailure: SessionRenewedResumeFailure?
+
+	public init(previousSessionId: EntityId, sessionId: EntityId, reason: SessionRenewedReason, resumeFailure: SessionRenewedResumeFailure?) {
+		self.previousSessionId = previousSessionId
+		self.sessionId = sessionId
+		self.reason = reason
+		self.resumeFailure = resumeFailure
+	}
+}
+
+/// Durable `session_renewed` domain event envelope.
+public struct SessionRenewedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: SessionRenewedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: SessionRenewedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
 /// Persisted `user_message` payload.
 public struct SessionUserMessage: Codable {
 	/// Stable normalized transcript message id.
@@ -2579,6 +2693,14 @@ public enum BridgeEnvelope: Codable {
 	}
 }
 
+/// Kind of Session profile: orchestrator Mind or Task Drone.
+public enum SessionKind: String, Codable {
+	/// Orchestrator Mind Session.
+	case mind
+	/// Task Drone Session.
+	case drone
+}
+
 /// Normalized Session event union used for both live streams and persisted
 /// transcript entries (ADR 0004).
 /// 
@@ -3020,6 +3142,54 @@ public func encodeServerFrameKind(_ value: ServerFrameKind) throws -> Data {
 }
 
 public func encodeServerFrameKindJSON(_ value: ServerFrameKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionKind(_ data: Data) throws -> SessionKind {
+	try ContractWire.decode(SessionKind.self, from: data)
+}
+
+public func decodeSessionKind(_ json: String) throws -> SessionKind {
+	try ContractWire.decode(SessionKind.self, from: json)
+}
+
+public func encodeSessionKind(_ value: SessionKind) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionKindJSON(_ value: SessionKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionRenewedReason(_ data: Data) throws -> SessionRenewedReason {
+	try ContractWire.decode(SessionRenewedReason.self, from: data)
+}
+
+public func decodeSessionRenewedReason(_ json: String) throws -> SessionRenewedReason {
+	try ContractWire.decode(SessionRenewedReason.self, from: json)
+}
+
+public func encodeSessionRenewedReason(_ value: SessionRenewedReason) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionRenewedReasonJSON(_ value: SessionRenewedReason) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionRenewedResumeFailure(_ data: Data) throws -> SessionRenewedResumeFailure {
+	try ContractWire.decode(SessionRenewedResumeFailure.self, from: data)
+}
+
+public func decodeSessionRenewedResumeFailure(_ json: String) throws -> SessionRenewedResumeFailure {
+	try ContractWire.decode(SessionRenewedResumeFailure.self, from: json)
+}
+
+public func encodeSessionRenewedResumeFailure(_ value: SessionRenewedResumeFailure) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionRenewedResumeFailureJSON(_ value: SessionRenewedResumeFailure) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -4431,6 +4601,38 @@ public func encodeSessionPendingToolJSON(_ value: SessionPendingTool) throws -> 
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeSessionRenewedEvent(_ data: Data) throws -> SessionRenewedEvent {
+	try ContractWire.decode(SessionRenewedEvent.self, from: data)
+}
+
+public func decodeSessionRenewedEvent(_ json: String) throws -> SessionRenewedEvent {
+	try ContractWire.decode(SessionRenewedEvent.self, from: json)
+}
+
+public func encodeSessionRenewedEvent(_ value: SessionRenewedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionRenewedEventJSON(_ value: SessionRenewedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionRenewedPayload(_ data: Data) throws -> SessionRenewedPayload {
+	try ContractWire.decode(SessionRenewedPayload.self, from: data)
+}
+
+public func decodeSessionRenewedPayload(_ json: String) throws -> SessionRenewedPayload {
+	try ContractWire.decode(SessionRenewedPayload.self, from: json)
+}
+
+public func encodeSessionRenewedPayload(_ value: SessionRenewedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionRenewedPayloadJSON(_ value: SessionRenewedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeSessionSnapshot(_ data: Data) throws -> SessionSnapshot {
 	try ContractWire.decode(SessionSnapshot.self, from: data)
 }
@@ -4987,6 +5189,7 @@ public enum ContractEventOutcome {
 	case cardRevised(CardRevisedEvent)
 	case cardWithdrawn(CardWithdrawnEvent)
 	case hubNameSet(HubNameSetEvent)
+	case sessionRenewed(SessionRenewedEvent)
 	case snapshotResync(reason: String)
 
 	public var eventType: String? {
@@ -5005,6 +5208,8 @@ public enum ContractEventOutcome {
 			return "card_withdrawn"
 		case .hubNameSet:
 			return "hub_name_set"
+		case .sessionRenewed:
+			return "session_renewed"
 		case .snapshotResync:
 			return nil
 		}
@@ -5076,6 +5281,13 @@ public func dispatchEventObject(_ object: [String: Any]) -> ContractEventOutcome
 			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
 		}
 		return .hubNameSet(event)
+	case "session_renewed":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(SessionRenewedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .sessionRenewed(event)
 	default:
 		return .snapshotResync(reason: "unknown_event_type:\(eventType)")
 	}

@@ -405,8 +405,8 @@ fn yaml_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch::profile::{SessionKind, SessionProfile};
-    use tessik_contract::Provider;
+    use crate::launch::profile::SessionProfile;
+    use tessik_contract::{Provider, SessionKind};
 
     fn deepseek_model() -> SessionModel {
         SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").unwrap()

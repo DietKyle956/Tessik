@@ -1008,6 +1008,114 @@ export interface HubNameSetEvent {
 	payload: HubNameSet;
 }
 
+/** Why a Session was renewed under a new session id (ADR 0004). */
+export enum SessionRenewedReason {
+	/** The Session prompt changed. */
+	PromptChanged = "prompt_changed",
+	/** The Session tool set changed. */
+	ToolsChanged = "tools_changed",
+	/** The Session worktree changed. */
+	WorktreeChanged = "worktree_changed",
+	/** The persisted Session file was missing. */
+	FileMissing = "file_missing",
+	/** The persisted Session file was corrupt. */
+	FileCorrupt = "file_corrupt",
+}
+
+/**
+ * Typed, sanitized cause of a failed resume attempt that triggered a fresh
+ * Session launch.
+ * 
+ * The closed [`SessionRenewedReason`] set stays unchanged; this enum supplies
+ * the finer resume failure cause recorded alongside it in
+ * [`SessionRenewedPayload::resume_failure`]. Variants carry no paths,
+ * messages, payloads, or other diagnostics.
+ */
+export enum SessionRenewedResumeFailure {
+	/**
+	 * OMP reported a session file that resolves to a different file than the
+	 * stored native session file reference.
+	 */
+	ReportedFileMismatch = "reported_file_mismatch",
+	/** OMP reported a session file path that failed validation. */
+	ReportedFileInvalid = "reported_file_invalid",
+	/** OMP reported a session file path that resolves through a symlink. */
+	ReportedFileSymlink = "reported_file_symlink",
+	/**
+	 * The stored native session file reference or session directory failed
+	 * validation.
+	 */
+	StoredFileRefInvalid = "stored_file_ref_invalid",
+	/** The selected provider key was missing. */
+	ProviderKeyMissing = "provider_key_missing",
+	/** The OS keychain was unavailable. */
+	KeychainUnavailable = "keychain_unavailable",
+	/** The OS keychain returned another failure. */
+	KeychainFailure = "keychain_failure",
+	/** The prepared Session model or launch configuration failed validation. */
+	LaunchConfigInvalid = "launch_config_invalid",
+	/** The child launch environment failed validation. */
+	LaunchEnvironmentInvalid = "launch_environment_invalid",
+	/** The extra-extension hook failed. */
+	LaunchHookFailed = "launch_hook_failed",
+	/** Extra launch arguments were rejected. */
+	LaunchArgumentsRejected = "launch_arguments_rejected",
+	/** A filesystem operation during launch failed. */
+	LaunchIoFailed = "launch_io_failed",
+	/** Computing or validating the resume stamp failed. */
+	ResumeStampInvalid = "resume_stamp_invalid",
+	/** RPC framing failed. */
+	RpcFraming = "rpc_framing",
+	/** A bounded RPC queue overflowed. */
+	RpcQueueOverflow = "rpc_queue_overflow",
+	/** An RPC control command timed out. */
+	RpcCommandTimeout = "rpc_command_timeout",
+	/** The child process exited before the resume completed. */
+	RpcProcessExited = "rpc_process_exited",
+	/** An RPC I/O operation failed. */
+	RpcIo = "rpc_io",
+	/** The RPC connection was disposed. */
+	RpcDisposed = "rpc_disposed",
+	/** The RPC handshake reported a capability mismatch. */
+	RpcCapabilityMismatch = "rpc_capability_mismatch",
+	/** The RPC protocol handshake failed. */
+	RpcProtocol = "rpc_protocol",
+	/** The RPC open handshake timed out. */
+	RpcHandshakeTimeout = "rpc_handshake_timeout",
+}
+
+/**
+ * Compact durable facts for a renewed Session.
+ * 
+ * Prompts, paths, and transcripts never travel in the event payload. `reason`
+ * stays within the closed five-value [`SessionRenewedReason`] set;
+ * `resumeFailure` records why a failed resume attempt was retried as a fresh
+ * Session and is omitted when renewal was not caused by a failed resume.
+ */
+export interface SessionRenewedPayload {
+	/** Session id that was replaced. */
+	previousSessionId: EntityId;
+	/** New Session id. */
+	sessionId: EntityId;
+	/** Reason the Session was renewed. */
+	reason: SessionRenewedReason;
+	/**
+	 * Typed cause of a failed resume attempt, omitted when renewal was not
+	 * caused by a failed resume.
+	 */
+	resumeFailure?: SessionRenewedResumeFailure;
+}
+
+/** Durable `session_renewed` domain event envelope. */
+export interface SessionRenewedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: SessionRenewedPayload;
+}
+
 /** Persisted `user_message` payload. */
 export interface SessionUserMessage {
 	/** Stable normalized transcript message id. */
@@ -1324,6 +1432,14 @@ export type BridgeEnvelope =
 	| { type: "find_marks", content: BridgeFindMarks }
 	| { type: "key_offer", content: BridgeKeyOffer }
 	| { type: "opener_request", content: BridgeOpenerRequest };
+
+/** Kind of Session profile: orchestrator Mind or Task Drone. */
+export enum SessionKind {
+	/** Orchestrator Mind Session. */
+	Mind = "mind",
+	/** Task Drone Session. */
+	Drone = "drone",
+}
 
 /**
  * Normalized Session event union used for both live streams and persisted
@@ -1706,6 +1822,60 @@ export function decodeServerFrameKind(input: unknown): ServerFrameKind {
 
 export function encodeServerFrameKind(value: ServerFrameKind): string {
 	return canonicalJson(decodeServerFrameKindValue(value, "ServerFrameKind")) + "\n";
+}
+
+const SESSION_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["mind", "drone"]);
+
+function decodeSessionKindValue(input: unknown, path: string): SessionKind {
+	const value = expectString(input, path);
+	if (!SESSION_KIND_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown SessionKind value ${JSON.stringify(value)}`);
+	}
+	return value as SessionKind;
+}
+
+export function decodeSessionKind(input: unknown): SessionKind {
+	return decodeSessionKindValue(parseJsonInput(input), "SessionKind");
+}
+
+export function encodeSessionKind(value: SessionKind): string {
+	return canonicalJson(decodeSessionKindValue(value, "SessionKind")) + "\n";
+}
+
+const SESSION_RENEWED_REASON_WIRE_VALUES: ReadonlySet<string> = new Set(["prompt_changed", "tools_changed", "worktree_changed", "file_missing", "file_corrupt"]);
+
+function decodeSessionRenewedReasonValue(input: unknown, path: string): SessionRenewedReason {
+	const value = expectString(input, path);
+	if (!SESSION_RENEWED_REASON_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown SessionRenewedReason value ${JSON.stringify(value)}`);
+	}
+	return value as SessionRenewedReason;
+}
+
+export function decodeSessionRenewedReason(input: unknown): SessionRenewedReason {
+	return decodeSessionRenewedReasonValue(parseJsonInput(input), "SessionRenewedReason");
+}
+
+export function encodeSessionRenewedReason(value: SessionRenewedReason): string {
+	return canonicalJson(decodeSessionRenewedReasonValue(value, "SessionRenewedReason")) + "\n";
+}
+
+const SESSION_RENEWED_RESUME_FAILURE_WIRE_VALUES: ReadonlySet<string> = new Set(["reported_file_mismatch", "reported_file_invalid", "reported_file_symlink", "stored_file_ref_invalid", "provider_key_missing", "keychain_unavailable", "keychain_failure", "launch_config_invalid", "launch_environment_invalid", "launch_hook_failed", "launch_arguments_rejected", "launch_io_failed", "resume_stamp_invalid", "rpc_framing", "rpc_queue_overflow", "rpc_command_timeout", "rpc_process_exited", "rpc_io", "rpc_disposed", "rpc_capability_mismatch", "rpc_protocol", "rpc_handshake_timeout"]);
+
+function decodeSessionRenewedResumeFailureValue(input: unknown, path: string): SessionRenewedResumeFailure {
+	const value = expectString(input, path);
+	if (!SESSION_RENEWED_RESUME_FAILURE_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown SessionRenewedResumeFailure value ${JSON.stringify(value)}`);
+	}
+	return value as SessionRenewedResumeFailure;
+}
+
+export function decodeSessionRenewedResumeFailure(input: unknown): SessionRenewedResumeFailure {
+	return decodeSessionRenewedResumeFailureValue(parseJsonInput(input), "SessionRenewedResumeFailure");
+}
+
+export function encodeSessionRenewedResumeFailure(value: SessionRenewedResumeFailure): string {
+	return canonicalJson(decodeSessionRenewedResumeFailureValue(value, "SessionRenewedResumeFailure")) + "\n";
 }
 
 const SESSION_STATUS_STATE_WIRE_VALUES: ReadonlySet<string> = new Set(["idle", "busy", "compacting", "exited"]);
@@ -3642,6 +3812,56 @@ function decodeSessionPendingToolValue(input: unknown, path: string): SessionPen
 	return result as unknown as SessionPendingTool;
 }
 
+export function decodeSessionRenewedEvent(input: unknown): SessionRenewedEvent {
+	return decodeSessionRenewedEventValue(parseJsonInput(input), "SessionRenewedEvent");
+}
+
+export function encodeSessionRenewedEvent(value: SessionRenewedEvent): string {
+	return canonicalJson(decodeSessionRenewedEventValue(value, "SessionRenewedEvent")) + "\n";
+}
+
+function decodeSessionRenewedEventValue(input: unknown, path: string): SessionRenewedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeSessionRenewedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as SessionRenewedEvent;
+}
+
+export function decodeSessionRenewedPayload(input: unknown): SessionRenewedPayload {
+	return decodeSessionRenewedPayloadValue(parseJsonInput(input), "SessionRenewedPayload");
+}
+
+export function encodeSessionRenewedPayload(value: SessionRenewedPayload): string {
+	return canonicalJson(decodeSessionRenewedPayloadValue(value, "SessionRenewedPayload")) + "\n";
+}
+
+function decodeSessionRenewedPayloadValue(input: unknown, path: string): SessionRenewedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["previousSessionId"];
+	result["previousSessionId"] = expectString(raw0, fieldPath(path, "previousSessionId"));
+	const raw1 = value["sessionId"];
+	result["sessionId"] = expectString(raw1, fieldPath(path, "sessionId"));
+	const raw2 = value["reason"];
+	result["reason"] = decodeSessionRenewedReasonValue(raw2, fieldPath(path, "reason"));
+	const raw3 = value["resumeFailure"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["resumeFailure"] = decodeSessionRenewedResumeFailureValue(raw3, fieldPath(path, "resumeFailure"));
+	}
+	return result as unknown as SessionRenewedPayload;
+}
+
 export function decodeSessionSnapshot(input: unknown): SessionSnapshot {
 	return decodeSessionSnapshotValue(parseJsonInput(input), "SessionSnapshot");
 }
@@ -4599,6 +4819,7 @@ export type EventDispatchOutcome =
 	| { kind: "event"; eventType: "card_revised"; event: CardRevisedEvent }
 	| { kind: "event"; eventType: "card_withdrawn"; event: CardWithdrawnEvent }
 	| { kind: "event"; eventType: "hub_name_set"; event: HubNameSetEvent }
+	| { kind: "event"; eventType: "session_renewed"; event: SessionRenewedEvent }
 	| { kind: "snapshot_resync"; reason: string };
 
 export function dispatchEvent(input: unknown): EventDispatchOutcome {
@@ -4658,6 +4879,12 @@ export function dispatchEvent(input: unknown): EventDispatchOutcome {
 		case "hub_name_set":
 			try {
 				return { kind: "event", eventType: "hub_name_set", event: decodeHubNameSetEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "session_renewed":
+			try {
+				return { kind: "event", eventType: "session_renewed", event: decodeSessionRenewedEventValue(object, "Event") };
 			} catch (error) {
 				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
 			}

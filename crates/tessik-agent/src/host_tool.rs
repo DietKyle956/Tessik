@@ -28,13 +28,13 @@ use tessik_core::{
     dispatch_host_tool,
 };
 
-use crate::launch::SessionKind;
 use crate::rpc::connection::RpcConnectionHandle;
 use crate::rpc::error::RpcFailure;
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::protocol::{
     HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_CANCEL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE,
 };
+use tessik_contract::SessionKind;
 
 /// Reason a pending host tool call was cancelled or dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

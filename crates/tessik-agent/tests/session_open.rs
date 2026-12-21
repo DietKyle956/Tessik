@@ -72,13 +72,18 @@ mod unix {
     struct TestWorld {
         dir: tempfile::TempDir,
         keychain: FakeKeychain,
+        store: Arc<tessik_store::Store>,
     }
 
     impl TestWorld {
         fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store =
+                Arc::new(tessik_store::Store::open(&dir.path().join("hub.db")).expect("store"));
             Self {
-                dir: tempfile::tempdir().expect("tempdir"),
+                dir,
                 keychain: FakeKeychain::new(),
+                store,
             }
         }
 
@@ -121,6 +126,7 @@ mod unix {
                 &self.keychain,
                 host_tools,
                 handler,
+                self.store.clone(),
                 limits,
             )
         }

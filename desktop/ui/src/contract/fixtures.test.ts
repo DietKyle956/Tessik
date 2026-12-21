@@ -9,6 +9,9 @@ import {
   ErrorCode,
   NoticeLevel,
   Provider,
+  SessionKind,
+  SessionRenewedReason,
+  SessionRenewedResumeFailure,
   SessionStatusState,
   ToolOrigin,
   decodeBridgeEnvelope,
@@ -51,6 +54,10 @@ import {
   decodeProvider,
   decodeResyncRequiredFrame,
   decodeSessionEvent,
+  decodeSessionKind,
+  decodeSessionRenewedEvent,
+  decodeSessionRenewedReason,
+  decodeSessionRenewedResumeFailure,
   decodeSessionStatusState,
   decodeSessionTruncationMarker,
   decodeSnapshot,
@@ -98,6 +105,10 @@ import {
   encodeProvider,
   encodeResyncRequiredFrame,
   encodeSessionEvent,
+  encodeSessionKind,
+  encodeSessionRenewedEvent,
+  encodeSessionRenewedReason,
+  encodeSessionRenewedResumeFailure,
   encodeSessionStatusState,
   encodeSnapshot,
   encodeStreamFrame,
@@ -799,6 +810,30 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "session_renewed_event.json",
+    "event",
+    decodeSessionRenewedEvent,
+    encodeSessionRenewedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "session_renewed_resume_failure_event.json",
+    "event",
+    decodeSessionRenewedEvent,
+    encodeSessionRenewedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
     "error.json",
     "error",
     decodeErrorEnvelope,
@@ -1151,7 +1186,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 87 fixture files and every contract category", () => {
+  test("cover all 89 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -1217,6 +1252,8 @@ describe("canonical fixtures", () => {
       "session_context_compacted_minimal.json",
       "session_model_changed.json",
       "session_notice.json",
+      "session_renewed_event.json",
+      "session_renewed_resume_failure_event.json",
       "session_snapshot.json",
       "session_snapshot_idle.json",
       "session_status.json",
@@ -1292,6 +1329,8 @@ describe("canonical fixtures", () => {
       "command-result",
       "error",
       "error",
+      "event",
+      "event",
       "event",
       "event",
       "event",
@@ -1380,6 +1419,109 @@ describe("card contract coverage", () => {
       expect(encodeCardAuthor(value)).toBe(`${JSON.stringify(wire)}\n`);
     }
     expect(() => decodeCardAuthor(JSON.stringify("future_author"))).toThrow();
+  });
+
+  test("SessionKind wire values round-trip", () => {
+    const cases: readonly [SessionKind, string][] = [
+      [SessionKind.Mind, "mind"],
+      [SessionKind.Drone, "drone"],
+    ];
+    for (const [value, wire] of cases) {
+      expect(decodeSessionKind(JSON.stringify(wire))).toBe(value);
+      expect(encodeSessionKind(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeSessionKind(JSON.stringify("future_kind"))).toThrow();
+  });
+
+  test("SessionRenewedReason wire values round-trip", () => {
+    const cases: readonly [SessionRenewedReason, string][] = [
+      [SessionRenewedReason.PromptChanged, "prompt_changed"],
+      [SessionRenewedReason.ToolsChanged, "tools_changed"],
+      [SessionRenewedReason.WorktreeChanged, "worktree_changed"],
+      [SessionRenewedReason.FileMissing, "file_missing"],
+      [SessionRenewedReason.FileCorrupt, "file_corrupt"],
+    ];
+    for (const [value, wire] of cases) {
+      expect(decodeSessionRenewedReason(JSON.stringify(wire))).toBe(value);
+      expect(encodeSessionRenewedReason(value)).toBe(
+        `${JSON.stringify(wire)}\n`,
+      );
+    }
+    expect(() =>
+      decodeSessionRenewedReason(JSON.stringify("future_reason")),
+    ).toThrow();
+  });
+
+  test("SessionRenewedResumeFailure wire values round-trip", () => {
+    const cases: readonly [SessionRenewedResumeFailure, string][] = [
+      [
+        SessionRenewedResumeFailure.ReportedFileMismatch,
+        "reported_file_mismatch",
+      ],
+      [
+        SessionRenewedResumeFailure.ReportedFileInvalid,
+        "reported_file_invalid",
+      ],
+      [
+        SessionRenewedResumeFailure.ReportedFileSymlink,
+        "reported_file_symlink",
+      ],
+      [
+        SessionRenewedResumeFailure.StoredFileRefInvalid,
+        "stored_file_ref_invalid",
+      ],
+      [
+        SessionRenewedResumeFailure.ProviderKeyMissing,
+        "provider_key_missing",
+      ],
+      [
+        SessionRenewedResumeFailure.KeychainUnavailable,
+        "keychain_unavailable",
+      ],
+      [SessionRenewedResumeFailure.KeychainFailure, "keychain_failure"],
+      [
+        SessionRenewedResumeFailure.LaunchConfigInvalid,
+        "launch_config_invalid",
+      ],
+      [
+        SessionRenewedResumeFailure.LaunchEnvironmentInvalid,
+        "launch_environment_invalid",
+      ],
+      [SessionRenewedResumeFailure.LaunchHookFailed, "launch_hook_failed"],
+      [
+        SessionRenewedResumeFailure.LaunchArgumentsRejected,
+        "launch_arguments_rejected",
+      ],
+      [SessionRenewedResumeFailure.LaunchIoFailed, "launch_io_failed"],
+      [
+        SessionRenewedResumeFailure.ResumeStampInvalid,
+        "resume_stamp_invalid",
+      ],
+      [SessionRenewedResumeFailure.RpcFraming, "rpc_framing"],
+      [SessionRenewedResumeFailure.RpcQueueOverflow, "rpc_queue_overflow"],
+      [SessionRenewedResumeFailure.RpcCommandTimeout, "rpc_command_timeout"],
+      [SessionRenewedResumeFailure.RpcProcessExited, "rpc_process_exited"],
+      [SessionRenewedResumeFailure.RpcIo, "rpc_io"],
+      [SessionRenewedResumeFailure.RpcDisposed, "rpc_disposed"],
+      [
+        SessionRenewedResumeFailure.RpcCapabilityMismatch,
+        "rpc_capability_mismatch",
+      ],
+      [SessionRenewedResumeFailure.RpcProtocol, "rpc_protocol"],
+      [
+        SessionRenewedResumeFailure.RpcHandshakeTimeout,
+        "rpc_handshake_timeout",
+      ],
+    ];
+    for (const [value, wire] of cases) {
+      expect(decodeSessionRenewedResumeFailure(JSON.stringify(wire))).toBe(value);
+      expect(encodeSessionRenewedResumeFailure(value)).toBe(
+        `${JSON.stringify(wire)}\n`,
+      );
+    }
+    expect(() =>
+      decodeSessionRenewedResumeFailure(JSON.stringify("future_failure")),
+    ).toThrow();
   });
 
   test("CardStatus wire values round-trip", () => {

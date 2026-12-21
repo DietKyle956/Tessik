@@ -22,4 +22,7 @@ pub mod rpc;
 pub mod session;
 
 pub use host_tool::{HostToolCancelReason, HostToolErrorCode, HostToolFailure};
-pub use session::{Session, SessionEventError, SessionState, SessionSubscription, UsageRecorder};
+pub use session::{
+    Session, SessionClock, SessionClockError, SessionEventError, SessionState, SessionSubscription,
+    SystemClock, UsageRecorder,
+};

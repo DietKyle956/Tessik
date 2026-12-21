@@ -1516,7 +1516,6 @@ fn schema_v6_enforces_resolution_wake_constraints_triggers_and_card_freeze() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
     assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
-    assert_eq!(version, 6);
 
     for trigger in [
         "card_resolutions_no_update",
@@ -2133,7 +2132,7 @@ fn upgrades_version_4_database_to_version_6() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 6);
+    assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
     let stored: Option<String> = conn
         .query_row(
             "SELECT evidence_json FROM cards WHERE id = 'card-open'",
@@ -2218,7 +2217,7 @@ fn upgrades_version_2_database_to_version_6() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 6);
+    assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
 }
 
 #[test]
@@ -2314,7 +2313,7 @@ fn upgrades_version_3_database_to_version_6() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 6);
+    assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
     for trigger in [
         "card_revisions_terminal_insert_freeze",
         "card_resolutions_terminal_insert_freeze",

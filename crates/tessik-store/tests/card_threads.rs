@@ -140,7 +140,6 @@ fn migration_v6_creates_immutable_card_messages_and_monotonic_read_at_trigger() 
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
     assert_eq!(version, i64::from(tessik_store::SUPPORTED_SCHEMA_VERSION));
-    assert_eq!(version, 6);
 
     let table_count: i64 = conn
         .query_row(
