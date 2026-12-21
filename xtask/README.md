@@ -18,9 +18,45 @@ directory as the repository root, so run it from the repository root.
   shutdown and temp-home removal. Every check prints one structured
   `PASS <name>` or `FAIL <name>: <detail>` line; the command exits zero only
   when every check passes.
+- `cargo xtask omp-manifest --check`: verify `resources/omp/manifest.json`
+  through the shared strict parser in `tessik-agent` and verify staged target
+  binaries. Never performs network access and never writes files.
+- `cargo xtask omp-manifest --update --version <version> --assets-dir <dir>`:
+  rewrite `resources/omp/manifest.json` deterministically from local standalone
+  release assets in `<dir>`, computing each target SHA-256 offline.
 
 Unknown commands, missing flags, and extra arguments exit nonzero and print
 usage to stderr with exit code 2.
+
+## Pinned OMP manifest
+
+`resources/omp/manifest.json` pins one standalone OMP version, the RPC
+protocol version, per-target download URLs, lowercase hex SHA-256 hashes for
+five supported targets (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
+`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and
+`x86_64-pc-windows-msvc`), and capability flags including
+`native_mid_turn_steering`.
+
+`omp-manifest --check` delegates parsing and schema validation to
+`tessik_agent::omp::OmpManifest` (strict JSON, duplicate keys, unknown fields,
+required target coverage, URLs, hashes, capabilities), prints a per-target
+report, and fails closed on any manifest defect. If a target binary is staged
+at `resources/omp/<target>/omp` (or `omp.exe` for `x86_64-pc-windows-msvc`),
+the command computes its SHA-256 and fails on mismatch; absent staged binaries
+are reported as absent.
+
+`omp-manifest --update` is an explicit offline maintenance path. xtask has no
+HTTP client dependency, so the command accepts local release assets rather
+than performing network downloads. The `<dir>` argument must contain the five
+release assets named `omp-darwin-arm64`, `omp-linux-arm64`, `omp-darwin-x64`,
+`omp-windows-x64.exe`, and `omp-linux-x64`; hashes are computed from those
+files and URLs are derived from the pinned release download template
+`https://github.com/can1357/oh-my-pi/releases/download/v<version>/<asset>`.
+Existing protocol and capability flags are preserved, targets are written in
+sorted order, the output is validated through the shared parser before writing,
+and a missing asset or malformed existing manifest leaves the file untouched.
+The pure transformation is exposed as `omp_manifest::build_manifest_from_release`
+with the `ReleaseAssetSource` seam for offline tests.
 
 ## Generated contract files
 
@@ -190,3 +226,11 @@ missing, unknown, or extra arguments exit 2 with usage on stderr.
 `card-harness --check` boots the Hub, exits zero, and prints structured `PASS`
 lines. Module unit tests cover structured report/failure formatting, `hub.json`
 parsing, HTTP response parsing, fixture shape, and reference host page policy.
+
+`tests/omp_manifest.rs` spawns the real `xtask` binary in temporary repositories
+to verify valid manifest checks without mutation, missing manifests, missing,
+unknown, and duplicate targets, malformed JSON/version/protocol/URL/hash/
+capability entries, staged binary checksum verification for Linux and Windows
+naming, deterministic offline manifest updates from local assets, fail-closed
+missing assets and malformed existing manifests, usage errors exiting 2, and
+the in-memory `ReleaseAssetSource` maintenance seam.

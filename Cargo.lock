@@ -1591,6 +1591,14 @@ dependencies = [
 [[package]]
 name = "tessik-agent"
 version = "0.1.0"
+dependencies = [
+ "nix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "tessik-cli"
@@ -2166,6 +2174,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tessik-agent",
  "tessik-contract",
  "tessik-core",
  "tessik-hub",
