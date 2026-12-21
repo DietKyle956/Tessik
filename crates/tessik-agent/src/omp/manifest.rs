@@ -33,7 +33,13 @@ pub const SUPPORTED_TARGETS: [&str; 5] = [
 pub struct OmpManifest {
     /// Pinned OMP version, without the `omp/` prefix.
     pub version: String,
-    /// OMP RPC protocol version pinned with the binary.
+    /// Pinned OMP RPC handshake protocol version.
+    ///
+    /// This is the `protocolVersion` the pinned child advertises in its `ready`
+    /// frame before negotiation. Under ADR 0004 the pinned binary must report
+    /// protocol `1` while listing `2` in `supportedProtocolVersions`; the
+    /// adapter then requires `negotiate_protocol { protocolVersion: 2 }`.
+    /// Protocol v2 is mandatory and there is no fallback to v1.
     pub protocol: u32,
     /// Per-target standalone binary download metadata.
     pub targets: BTreeMap<String, OmpTarget>,

@@ -15,9 +15,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
 use tessik_agent::omp::{
-    OMP_MANIFEST_PATH, OmpCapabilities, OmpManifest, OmpManifestError, OmpTarget, SUPPORTED_TARGETS,
+    OMP_MANIFEST_PATH, OmpCapabilities, OmpManifest, OmpManifestError, OmpTarget,
+    SUPPORTED_TARGETS, sha256_file, sha256_hex,
 };
 
 /// Base download URL for pinned OMP standalone release assets.
@@ -72,10 +72,6 @@ pub enum BinaryStatus {
 pub struct TargetReport {
     /// Supported target triple.
     pub target: String,
-    /// Pinned download URL.
-    pub url: String,
-    /// Pinned lowercase hex SHA-256.
-    pub sha256: String,
     /// Staged binary verification status.
     pub binary: BinaryStatus,
 }
@@ -83,8 +79,6 @@ pub struct TargetReport {
 /// Result of verifying the pinned OMP manifest and any staged binaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestReport {
-    /// Path to the verified manifest.
-    pub manifest_path: PathBuf,
     /// Pinned OMP version.
     pub version: String,
     /// Pinned OMP RPC protocol version.
@@ -125,13 +119,6 @@ impl ManifestReport {
 pub enum OmpManifestCheckError {
     /// The shared strict manifest parser rejected the manifest.
     Manifest(OmpManifestError),
-    /// The manifest target map does not cover the supported targets exactly.
-    TargetCoverage {
-        /// Required targets absent from the manifest.
-        missing: Vec<String>,
-        /// Targets in the manifest outside the supported set.
-        unexpected: Vec<String>,
-    },
     /// A filesystem operation failed.
     Io {
         /// Path being read or written.
@@ -167,29 +154,6 @@ impl fmt::Display for OmpManifestCheckError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Manifest(error) => write!(formatter, "{error}"),
-            Self::TargetCoverage {
-                missing,
-                unexpected,
-            } => {
-                if !missing.is_empty() {
-                    write!(
-                        formatter,
-                        "OMP manifest is missing required targets: {}",
-                        missing.join(", ")
-                    )?;
-                    if !unexpected.is_empty() {
-                        write!(formatter, "; ")?;
-                    }
-                }
-                if !unexpected.is_empty() {
-                    write!(
-                        formatter,
-                        "OMP manifest contains unsupported targets: {}",
-                        unexpected.join(", ")
-                    )?;
-                }
-                Ok(())
-            }
             Self::Io {
                 path,
                 operation,
@@ -243,9 +207,7 @@ impl From<OmpManifestError> for OmpManifestCheckError {
 /// staged binaries are reported as [`BinaryStatus::Absent`]; a present binary
 /// whose SHA-256 does not match the manifest is an error.
 pub fn verify_manifest(repo_root: &Path) -> Result<ManifestReport, OmpManifestCheckError> {
-    let manifest_path = repo_root.join(OMP_MANIFEST_PATH);
-    let manifest = OmpManifest::load_from(&manifest_path)?;
-    verify_target_coverage(&manifest)?;
+    let manifest = OmpManifest::load_from(&repo_root.join(OMP_MANIFEST_PATH))?;
 
     let mut targets = Vec::with_capacity(manifest.targets.len());
     for (target, entry) in &manifest.targets {
@@ -253,9 +215,8 @@ pub fn verify_manifest(repo_root: &Path) -> Result<ManifestReport, OmpManifestCh
             .join(OMP_RESOURCE_DIR)
             .join(target)
             .join(staged_binary_name(target));
-        let binary = match fs::read(&path) {
-            Ok(bytes) => {
-                let actual = sha256_hex(&bytes);
+        let binary = match sha256_file(&path) {
+            Ok(actual) => {
                 if actual != entry.sha256 {
                     return Err(OmpManifestCheckError::ChecksumMismatch {
                         target: target.clone(),
@@ -279,41 +240,16 @@ pub fn verify_manifest(repo_root: &Path) -> Result<ManifestReport, OmpManifestCh
         };
         targets.push(TargetReport {
             target: target.clone(),
-            url: entry.url.clone(),
-            sha256: entry.sha256.clone(),
             binary,
         });
     }
 
     Ok(ManifestReport {
-        manifest_path,
         version: manifest.version.clone(),
         protocol: manifest.protocol,
         native_mid_turn_steering: manifest.capabilities.native_mid_turn_steering,
         targets,
     })
-}
-
-fn verify_target_coverage(manifest: &OmpManifest) -> Result<(), OmpManifestCheckError> {
-    let missing = SUPPORTED_TARGETS
-        .iter()
-        .filter(|target| !manifest.targets.contains_key(**target))
-        .map(|target| (*target).to_string())
-        .collect::<Vec<_>>();
-    let unexpected = manifest
-        .targets
-        .keys()
-        .filter(|target| !SUPPORTED_TARGETS.contains(&target.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    if missing.is_empty() && unexpected.is_empty() {
-        Ok(())
-    } else {
-        Err(OmpManifestCheckError::TargetCoverage {
-            missing,
-            unexpected,
-        })
-    }
 }
 
 /// Source of pinned standalone release asset bytes for one target.
@@ -377,11 +313,8 @@ pub fn build_manifest_from_release(
 ) -> Result<String, OmpManifestCheckError> {
     let mut targets = std::collections::BTreeMap::new();
     for target in SUPPORTED_TARGETS {
-        let asset =
-            release_asset_name(target).ok_or_else(|| OmpManifestCheckError::TargetCoverage {
-                missing: vec![target.to_string()],
-                unexpected: Vec::new(),
-            })?;
+        let asset = release_asset_name(target)
+            .expect("every supported target has a standalone release asset name");
         let bytes = source.read_asset(target, asset).map_err(|message| {
             OmpManifestCheckError::ReleaseAsset {
                 target: target.to_string(),
@@ -464,14 +397,4 @@ pub fn update_manifest(
         source,
     })?;
     Ok(manifest)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        write!(&mut hex, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    hex
 }

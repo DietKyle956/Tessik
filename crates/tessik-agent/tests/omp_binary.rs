@@ -730,3 +730,11 @@ fn from_env_requires_tessik_home_without_override() {
         command.env_remove("TESSIK_HOME");
     });
 }
+
+#[test]
+fn shared_sha256_helper_matches_known_vector() {
+    assert_eq!(
+        tessik_agent::omp::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}

@@ -164,6 +164,36 @@ fn check_accepts_valid_manifest_without_mutating_files() {
 }
 
 #[test]
+fn check_accepts_committed_repository_manifest_without_mutating_it() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask crate lives under repository root");
+    let manifest = manifest_path(repo_root);
+    let before = fs::read(&manifest).expect("read committed OMP manifest");
+
+    let output = run_xtask(repo_root, &["omp-manifest", "--check"]);
+    assert!(
+        output.status.success(),
+        "committed OMP manifest failed `omp-manifest --check`: {}",
+        stderr(&output)
+    );
+
+    let report = stdout(&output);
+    assert!(report.contains("version 18.12.6"), "stdout:\n{report}");
+    for (target, _) in TARGET_ASSETS {
+        assert!(
+            report.contains(target),
+            "missing target {target} in real manifest report:\n{report}"
+        );
+    }
+    assert_eq!(
+        fs::read(&manifest).expect("read committed OMP manifest after check"),
+        before,
+        "omp-manifest --check mutated the committed manifest"
+    );
+}
+
+#[test]
 fn check_rejects_missing_manifest() {
     let repo = tempfile::tempdir().expect("create tempdir");
     let output = run_xtask(repo.path(), &["omp-manifest", "--check"]);

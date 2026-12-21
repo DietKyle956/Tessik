@@ -6,14 +6,15 @@
 //! ambient OMP installations, npm, or OMP's self-update (ADR 0004, ADR 0011).
 
 use std::fmt;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-
-use sha2::{Digest, Sha256};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::omp::manifest::{OmpManifest, SUPPORTED_TARGETS};
+use crate::omp::sha256_file;
 
 /// Explicit, hermetic inputs to binary resolution.
 #[derive(Debug, Clone, Copy)]
@@ -212,7 +213,7 @@ impl fmt::Display for OmpBinaryError {
 
 impl std::error::Error for OmpBinaryError {}
 
-/// Resolve, verify, and probe using only `TESSIK_OMP_BIN` and `TESSIK_HOME`.
+/// Resolve and verify using only `TESSIK_OMP_BIN` and `TESSIK_HOME`.
 pub fn resolve_from_env(
     manifest: &OmpManifest,
     hub_exe: &Path,
@@ -329,7 +330,10 @@ fn verify_binary(
 
     verify_platform_metadata(path, &metadata)?;
 
-    let actual = sha256_file(path)?;
+    let actual = sha256_file(path).map_err(|error| OmpBinaryError::Unreadable {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
     if actual != expected_sha256 {
         return Err(OmpBinaryError::ChecksumMismatch {
             expected: expected_sha256.to_string(),
@@ -343,65 +347,158 @@ fn verify_binary(
     })
 }
 
-fn sha256_file(path: &Path) -> Result<String, OmpBinaryError> {
-    let mut file = File::open(path).map_err(|error| OmpBinaryError::Unreadable {
-        path: path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| OmpBinaryError::Unreadable {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            })?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let digest = hasher.finalize();
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        encoded.push(HEX[usize::from(byte >> 4)] as char);
-        encoded.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    Ok(encoded)
-}
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const VERSION_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+type PipeReader = JoinHandle<io::Result<Vec<u8>>>;
 
 fn probe_version(path: &Path, expected_version: &str) -> Result<(), OmpBinaryError> {
-    let output = Command::new(path)
+    probe_version_with_timeout(path, expected_version, VERSION_PROBE_TIMEOUT)
+}
+
+fn probe_version_with_timeout(
+    path: &Path,
+    expected_version: &str,
+    timeout: Duration,
+) -> Result<(), OmpBinaryError> {
+    let mut child = Command::new(path)
         .arg("--version")
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|error| OmpBinaryError::VersionProbeFailed {
             reason: format!("failed to run `{} --version`: {error}", path.display()),
         })?;
-    if !output.status.success() {
+
+    // Drain both pipes concurrently so a chatty child cannot block on a full
+    // pipe while the parent waits for it to exit.
+    let stdout_reader = child.stdout.take().map(spawn_pipe_reader);
+    let stderr_reader = child.stderr.take().map(spawn_pipe_reader);
+
+    let status = match wait_for_child(&mut child, timeout) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Detach instead of joining: a descendant that inherited the pipe
+            // handles could keep them open and defeat the timeout bound.
+            drop(stdout_reader);
+            drop(stderr_reader);
+            return Err(OmpBinaryError::VersionProbeFailed {
+                reason: format!(
+                    "`{} --version` timed out after {} ms",
+                    path.display(),
+                    timeout.as_millis()
+                ),
+            });
+        }
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(stdout_reader);
+            drop(stderr_reader);
+            return Err(OmpBinaryError::VersionProbeFailed {
+                reason: format!("failed to wait for `{} --version`: {error}", path.display()),
+            });
+        }
+    };
+
+    let stdout = join_pipe_reader(path, "stdout", stdout_reader);
+    let stderr = join_pipe_reader(path, "stderr", stderr_reader);
+    let stdout = stdout?;
+    stderr?;
+
+    if !status.success() {
         return Err(OmpBinaryError::VersionProbeFailed {
-            reason: format!(
-                "`{} --version` exited with {}",
-                path.display(),
-                output.status
-            ),
+            reason: format!("`{} --version` exited with {status}", path.display()),
         });
     }
-    let stdout =
-        String::from_utf8(output.stdout).map_err(|_| OmpBinaryError::VersionProbeFailed {
-            reason: format!("`{} --version` produced non-UTF-8 output", path.display()),
-        })?;
+    let stdout = String::from_utf8(stdout).map_err(|_| OmpBinaryError::VersionProbeFailed {
+        reason: format!("`{} --version` produced non-UTF-8 output", path.display()),
+    })?;
     let actual = stdout.trim_end_matches(['\r', '\n']).to_string();
     let expected = format!("omp/{expected_version}");
     if actual != expected {
         return Err(OmpBinaryError::VersionMismatch { expected, actual });
     }
     Ok(())
+}
+
+fn wait_for_child(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(remaining.min(VERSION_PROBE_POLL_INTERVAL));
+    }
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(mut pipe: R) -> PipeReader {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn join_pipe_reader(
+    path: &Path,
+    stream: &str,
+    reader: Option<PipeReader>,
+) -> Result<Vec<u8>, OmpBinaryError> {
+    let Some(reader) = reader else {
+        return Ok(Vec::new());
+    };
+    match reader.join() {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(OmpBinaryError::VersionProbeFailed {
+            reason: format!(
+                "failed to read `{} --version` {stream}: {error}",
+                path.display()
+            ),
+        }),
+        Err(_) => Err(OmpBinaryError::VersionProbeFailed {
+            reason: format!(
+                "`{} --version` {stream} reader thread panicked",
+                path.display()
+            ),
+        }),
+    }
+}
+
+// Windows access mask bits that let a non-owner modify the binary or its
+// security descriptor. Mirrors the Unix `mode & 0o022` check: read/execute
+// ACEs for non-owners are accepted, while any write-capable allow ACE fails.
+#[cfg(any(windows, test))]
+fn ace_mask_grants_write(mask: u32) -> bool {
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_APPEND_DATA: u32 = 0x0000_0004;
+    const FILE_WRITE_EA: u32 = 0x0000_0010;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+    const DELETE: u32 = 0x0001_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const WRITE_RIGHTS_MASK: u32 = FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_ALL
+        | GENERIC_WRITE;
+
+    mask & WRITE_RIGHTS_MASK != 0
 }
 
 #[cfg(unix)]
@@ -488,6 +585,7 @@ mod windows_acl {
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
     const SYSTEM_AUDIT_ACE_TYPE: u8 = 2;
     const SYSTEM_ALARM_ACE_TYPE: u8 = 3;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
     const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 17;
 
     pub(super) fn verify_windows_acl(path: &Path) -> Result<(), OmpBinaryError> {
@@ -624,10 +722,15 @@ mod windows_acl {
                     if sid_length == 0 || sid_offset + sid_length > header.AceSize as usize {
                         return Err(unreadable(path, "malformed file ACL SID"));
                     }
-                    if unsafe { EqualSid(sid_pointer, current_sid) } == 0 {
-                        return Err(OmpBinaryError::WritableByOthers {
-                            path: path.to_path_buf(),
-                        });
+                    if unsafe { EqualSid(sid_pointer, current_sid) } == 0
+                        && (header.AceFlags & INHERIT_ONLY_ACE) == 0
+                    {
+                        let allow_ace = unsafe { &*ace_pointer.cast::<ACCESS_ALLOWED_ACE>() };
+                        if super::ace_mask_grants_write(allow_ace.Mask) {
+                            return Err(OmpBinaryError::WritableByOthers {
+                                path: path.to_path_buf(),
+                            });
+                        }
                     }
                 }
                 ACCESS_DENIED_ACE_TYPE
@@ -652,10 +755,35 @@ mod windows_acl {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn ace_mask_write_predicate_matches_contract() {
+        // Read/execute-only masks for non-owners must be accepted.
+        let read_execute = 0x0000_0001 | 0x0000_0020 | 0x0002_0000 | 0x0010_0000;
+        assert!(!ace_mask_grants_write(0));
+        assert!(!ace_mask_grants_write(read_execute));
+
+        // Any write-capable right for a non-owner must be rejected.
+        for mask in [
+            0x0000_0002, // FILE_WRITE_DATA
+            0x0000_0004, // FILE_APPEND_DATA
+            0x0000_0010, // FILE_WRITE_EA
+            0x0000_0100, // FILE_WRITE_ATTRIBUTES
+            0x0001_0000, // DELETE
+            0x0004_0000, // WRITE_DAC
+            0x0008_0000, // WRITE_OWNER
+            0x1000_0000, // GENERIC_ALL
+            0x4000_0000, // GENERIC_WRITE
+            read_execute | 0x0000_0002,
+        ] {
+            assert!(ace_mask_grants_write(mask), "mask {mask:#010x}");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn unix_permission_checks_match_contract() {
         let path = Path::new("/tmp/omp");
@@ -684,5 +812,28 @@ mod tests {
             })
         );
         assert_eq!(check_unix_permissions(path, 0, 0o700, 0), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_timeout_kills_child_and_fails_typed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow-omp");
+        fs::write(&script, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let started = Instant::now();
+        let error = probe_version_with_timeout(&script, "18.12.6", Duration::from_millis(100))
+            .expect_err("slow probe must time out");
+        assert!(
+            matches!(error, OmpBinaryError::VersionProbeFailed { .. }),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout was not bounded"
+        );
     }
 }
