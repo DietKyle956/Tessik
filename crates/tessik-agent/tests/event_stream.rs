@@ -30,6 +30,7 @@ mod unix {
     };
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
+    use tessik_core::{HostToolCall, HostToolHandler, HostToolRefusal, HostToolScope};
 
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
@@ -67,6 +68,20 @@ mod unix {
 
         fn delete(&self, _account: &str) -> Result<(), KeychainError> {
             Ok(())
+        }
+    }
+
+    struct NoopHandler {
+        scope: HostToolScope,
+    }
+
+    impl HostToolHandler for NoopHandler {
+        fn scope(&self) -> &HostToolScope {
+            &self.scope
+        }
+
+        fn handle(&self, _call: &HostToolCall) -> Result<Value, HostToolRefusal> {
+            Ok(json!({}))
         }
     }
 
@@ -110,6 +125,9 @@ mod unix {
                 },
                 &self.keychain,
                 Vec::new(),
+                Arc::new(NoopHandler {
+                    scope: HostToolScope::Mind,
+                }),
                 RpcLimits::default(),
             )
             .expect("open session")

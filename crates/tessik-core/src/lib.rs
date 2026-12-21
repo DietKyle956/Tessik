@@ -13,6 +13,7 @@ mod card;
 pub mod card_body;
 pub mod egress;
 mod frame;
+mod host_tool;
 pub mod keychain;
 pub mod redaction;
 pub mod secret;
@@ -42,6 +43,10 @@ pub use frame::{
     FRAME_RUNTIME_BRIDGE_URL, FRAME_RUNTIME_CONTENT_TYPE, FramePolicyError, FrameSchemeResource,
     FrameSchemeResponse, assemble_data_document, assemble_scripted_document, csp_sha256_source,
     frame_csp, parent_app_csp, resolve_tessik_frame_request,
+};
+pub use host_tool::{
+    DRONE_HOST_TOOL_NAMES, HOST_TOOL_CALL_TIMEOUT, HostToolCall, HostToolHandler, HostToolRefusal,
+    HostToolScope, MAX_PENDING_HOST_TOOL_CALLS, ToolPolicy, authorize_host_tool_call,
 };
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).

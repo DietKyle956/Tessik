@@ -10,6 +10,7 @@ mod unix {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use serde_json::{Value, json};
@@ -27,6 +28,7 @@ mod unix {
     use tessik_contract::Provider;
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
+    use tessik_core::{HostToolCall, HostToolHandler, HostToolRefusal, HostToolScope};
 
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
@@ -100,12 +102,22 @@ mod unix {
                 "system prompt",
                 (!profile.is_mind()).then_some(worktree.as_path()),
             );
+            let scope = if profile.is_mind() {
+                HostToolScope::Mind
+            } else {
+                HostToolScope::Drone {
+                    task_id: "task-open".to_string(),
+                    drone_id: "drone-open".to_string(),
+                }
+            };
+            let handler: Arc<dyn HostToolHandler> = Arc::new(NoopHandler { scope });
             Session::open(
                 request,
                 host_environment(),
                 binary(),
                 &self.keychain,
                 host_tools,
+                handler,
                 limits,
             )
         }
@@ -125,6 +137,20 @@ mod unix {
         VerifiedOmpBinary {
             path: PathBuf::from(STANDIN_PATH),
             version: OMP_VERSION.to_string(),
+        }
+    }
+
+    struct NoopHandler {
+        scope: HostToolScope,
+    }
+
+    impl HostToolHandler for NoopHandler {
+        fn scope(&self) -> &HostToolScope {
+            &self.scope
+        }
+
+        fn handle(&self, _call: &HostToolCall) -> Result<Value, HostToolRefusal> {
+            Ok(json!({}))
         }
     }
 

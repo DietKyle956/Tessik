@@ -634,6 +634,22 @@ impl Shared {
     }
 }
 
+/// Cheap cloneable handle for sending pre-built frames over one connection.
+///
+/// The handle does not own disposal; the Session's [`RpcConnection`] remains
+/// the sole owner so worker threads can send a host-tool result without
+/// keeping the child lifecycle alive.
+#[derive(Clone)]
+pub(crate) struct RpcConnectionHandle {
+    shared: Arc<Shared>,
+}
+
+impl RpcConnectionHandle {
+    pub(crate) fn send_frame(&self, frame: Value) -> Result<(), RpcFailure> {
+        send_frame_on(&self.shared, frame)
+    }
+}
+
 /// Live RPC v2 connection to one adapter child process.
 pub struct RpcConnection {
     shared: Arc<Shared>,
@@ -832,6 +848,13 @@ impl RpcConnection {
         )
     }
 
+    /// Returns a cheap cloneable frame-sending handle for worker threads.
+    pub(crate) fn handle(&self) -> RpcConnectionHandle {
+        RpcConnectionHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Sends the `abort` control command.
     pub fn abort(&self) -> Result<Value, RpcFailure> {
         self.request(
@@ -865,34 +888,11 @@ impl RpcConnection {
     /// correlate by a string call id, so this never assigns or advances the
     /// monotonic command id counter.
     pub fn send_frame(&self, frame: Value) -> Result<(), RpcFailure> {
-        let object = frame
-            .as_object()
-            .ok_or(RpcFailure::Framing(FramingFailure::MalformedFrame))?;
-        if !object.get("type").is_some_and(Value::is_string) {
-            return Err(RpcFailure::Framing(FramingFailure::MalformedFrame));
-        }
-        let line = encode_command_line(&self.shared.limits, &frame).map_err(RpcFailure::Framing)?;
-        self.enqueue_line(line)
+        send_frame_on(&self.shared, frame)
     }
 
     fn enqueue_line(&self, line: Vec<u8>) -> Result<(), RpcFailure> {
-        let state = self.shared.lock_state();
-        if let Some(failure) = &state.terminal {
-            return Err(failure.clone());
-        }
-        if state.disposed {
-            return Err(RpcFailure::Disposed);
-        }
-        let sender = state.outbound.clone().ok_or(RpcFailure::Disposed)?;
-        match sender.try_send(line) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(RpcFailure::QueueOverflow {
-                direction: QueueDirection::Outbound,
-            }),
-            Err(TrySendError::Disconnected(_)) => {
-                Err(state.terminal.clone().unwrap_or(RpcFailure::Disposed))
-            }
-        }
+        enqueue_line_on(&self.shared, line)
     }
 
     /// Sends a command with a pending response correlation and waits up to
@@ -1195,6 +1195,37 @@ impl RpcConnection {
 impl Drop for RpcConnection {
     fn drop(&mut self) {
         self.dispose();
+    }
+}
+
+fn send_frame_on(shared: &Shared, frame: Value) -> Result<(), RpcFailure> {
+    let object = frame
+        .as_object()
+        .ok_or(RpcFailure::Framing(FramingFailure::MalformedFrame))?;
+    if !object.get("type").is_some_and(Value::is_string) {
+        return Err(RpcFailure::Framing(FramingFailure::MalformedFrame));
+    }
+    let line = encode_command_line(&shared.limits, &frame).map_err(RpcFailure::Framing)?;
+    enqueue_line_on(shared, line)
+}
+
+fn enqueue_line_on(shared: &Shared, line: Vec<u8>) -> Result<(), RpcFailure> {
+    let state = shared.lock_state();
+    if let Some(failure) = &state.terminal {
+        return Err(failure.clone());
+    }
+    if state.disposed {
+        return Err(RpcFailure::Disposed);
+    }
+    let sender = state.outbound.clone().ok_or(RpcFailure::Disposed)?;
+    match sender.try_send(line) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Full(_)) => Err(RpcFailure::QueueOverflow {
+            direction: QueueDirection::Outbound,
+        }),
+        Err(TrySendError::Disconnected(_)) => {
+            Err(state.terminal.clone().unwrap_or(RpcFailure::Disposed))
+        }
     }
 }
 
