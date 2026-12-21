@@ -335,6 +335,42 @@ fn is_safe_jsonl_filename(value: &str) -> bool {
     is_safe_component(value) && value.ends_with(".jsonl") && value.len() > ".jsonl".len()
 }
 
+/// Returns true when an absolute reported path contains an empty path segment
+/// produced by repeated or trailing separators.
+///
+/// Windows accepts both `/` and `\` as separators and allows a leading `\\`
+/// for UNC and verbatim prefixes; any other repeated separator makes the
+/// reported string non-canonical and is rejected. On Unix only `/` separates
+/// components.
+fn has_redundant_separator(reported: &str) -> bool {
+    #[cfg(windows)]
+    let start = {
+        if let Some(rest) = reported.strip_prefix("\\\\") {
+            if rest.starts_with('/') || rest.starts_with('\\') {
+                return true;
+            }
+            2
+        } else {
+            0
+        }
+    };
+    #[cfg(not(windows))]
+    let start = 0;
+    let is_separator = |ch: char| ch == '/' || (cfg!(windows) && ch == '\\');
+    let mut previous_was_separator = false;
+    for ch in reported[start..].chars() {
+        if is_separator(ch) {
+            if previous_was_separator {
+                return true;
+            }
+            previous_was_separator = true;
+        } else {
+            previous_was_separator = false;
+        }
+    }
+    false
+}
+
 /// Resolve a stored native session reference to a path under `tessik_home`.
 ///
 /// The stored reference format is exactly
@@ -372,13 +408,16 @@ pub fn resolve_native_session_file(
 /// Validate the absolute session file path reported by OMP `get_state` and
 /// return its normalized stored reference.
 ///
-/// The reported path must be absolute, have no `.`/`..` components, no
-/// backslashes, NUL, or control characters, and name a direct `.jsonl` child
-/// of `<tessik_home>/sessions/<session_dir>/omp`. Parent directories are
-/// compared after canonicalization so tempdir/macOS symlink prefixes work.
-/// An existing symlink at the reported path is rejected; a file that does not
-/// exist yet is accepted. The returned format is
-/// `sessions/<session_dir>/omp/<filename>`.
+/// The reported path must be absolute, use native path syntax (single
+/// separators outside a leading Windows UNC/verbatim prefix), have no `.`/`..`
+/// components, no NUL or control characters, and name a direct `.jsonl` child
+/// of `<tessik_home>/sessions/<session_dir>/omp`. The final filename must be
+/// a single safe component (no `/` or `\`). Parent directories are compared
+/// after canonicalization so tempdir/macOS symlink prefixes and Windows
+/// canonical `\\?\` prefixes compare consistently. An existing symlink at the
+/// reported path is rejected; a file that does not exist yet is accepted. The
+/// returned format is `sessions/<session_dir>/omp/<filename>` with `/`
+/// separators on every platform.
 pub fn stored_native_file_ref(
     tessik_home: &Path,
     session_dir: &str,
@@ -392,7 +431,8 @@ pub fn stored_native_file_ref(
         || reported_session_file.ends_with('\\')
         || reported_session_file
             .chars()
-            .any(|ch| ch == '\\' || ch == '\0' || ch.is_control())
+            .any(|ch| ch == '\0' || ch.is_control())
+        || has_redundant_separator(reported_session_file)
     {
         return Err(NativeFileRefError::InvalidReportedPath);
     }
