@@ -237,7 +237,7 @@ introduce a second vocabulary.
   with backpressure, command timeouts, process-tree teardown, and fail-closed
   capability, tool-surface, and schema-hash checks before any prompt
   (ADR 0004).
-- Every host tool call runs the Rust `dispatch_host_tool`/`HostToolHandler` gate in `tessik-core`
+- Every host tool call runs the Rust `HostToolHandler` gate in `tessik-core`
   before any handler side effect, inside the same writer transaction as the
   state change and events. Validate schema, bounds, author, effect, scope,
   derived state, and sensitivity; refuse unknown fields, ids, and effects
