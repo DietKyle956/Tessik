@@ -531,6 +531,15 @@ fn ace_mask_grants_write(mask: u32) -> bool {
     mask & WRITE_RIGHTS_MASK != 0
 }
 
+// Default Windows security descriptors inherit write-capable allow ACEs for
+// SYSTEM and BUILTIN\Administrators from the volume/temp directory. Those are
+// trusted OS principals, not "other users", so their write ACEs are accepted;
+// only untrusted non-owner write grants are treated as tampering rights.
+#[cfg(any(windows, test))]
+fn non_owner_allow_ace_is_untrusted_writer(mask: u32, trusted_os_sid: bool) -> bool {
+    !trusted_os_sid && ace_mask_grants_write(mask)
+}
+
 #[cfg(unix)]
 fn verify_platform_metadata(path: &Path, metadata: &fs::Metadata) -> Result<(), OmpBinaryError> {
     use std::os::unix::fs::MetadataExt;
@@ -604,8 +613,9 @@ mod windows_acl {
     use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-        GetLengthSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        TOKEN_QUERY, TOKEN_USER, TokenUser,
+        GetLengthSid, GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -617,6 +627,11 @@ mod windows_acl {
     const SYSTEM_ALARM_ACE_TYPE: u8 = 3;
     const INHERIT_ONLY_ACE: u8 = 0x08;
     const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 17;
+
+    /// Trusted OS principals that Windows grants write access to on default
+    /// file descriptors (for example inherited Full Control on `%TEMP%`).
+    const TRUSTED_OS_SID_TYPES: [WELL_KNOWN_SID_TYPE; 2] =
+        [WinLocalSystemSid, WinBuiltinAdministratorsSid];
 
     pub(super) fn verify_windows_acl(path: &Path) -> Result<(), OmpBinaryError> {
         let wide: Vec<u16> = path
@@ -757,9 +772,17 @@ mod windows_acl {
                     {
                         let allow_ace = unsafe { &*ace_pointer.cast::<ACCESS_ALLOWED_ACE>() };
                         if super::ace_mask_grants_write(allow_ace.Mask) {
-                            return Err(OmpBinaryError::WritableByOthers {
-                                path: path.to_path_buf(),
+                            let trusted_os_sid = TRUSTED_OS_SID_TYPES.iter().any(|sid_type| {
+                                (unsafe { IsWellKnownSid(sid_pointer, *sid_type) }) != 0
                             });
+                            if super::non_owner_allow_ace_is_untrusted_writer(
+                                allow_ace.Mask,
+                                trusted_os_sid,
+                            ) {
+                                return Err(OmpBinaryError::WritableByOthers {
+                                    path: path.to_path_buf(),
+                                });
+                            }
                         }
                     }
                 }
@@ -811,6 +834,27 @@ mod tests {
         ] {
             assert!(ace_mask_grants_write(mask), "mask {mask:#010x}");
         }
+    }
+
+    #[test]
+    fn trusted_os_sid_write_aces_are_accepted_but_other_writers_refused() {
+        let write_mask = 0x0000_0002;
+        let read_execute = 0x0000_0001 | 0x0000_0020;
+
+        // Inherited write ACEs for SYSTEM/Administrators are expected on
+        // default Windows files and must not trigger WritableByOthers.
+        assert!(!non_owner_allow_ace_is_untrusted_writer(write_mask, true));
+        assert!(!non_owner_allow_ace_is_untrusted_writer(0x1000_0000, true));
+
+        // Any other non-owner SID with write rights must still be rejected.
+        assert!(non_owner_allow_ace_is_untrusted_writer(write_mask, false));
+        assert!(non_owner_allow_ace_is_untrusted_writer(0x4000_0000, false));
+
+        // Read/execute-only ACEs remain acceptable for all non-owners.
+        assert!(!non_owner_allow_ace_is_untrusted_writer(
+            read_execute,
+            false
+        ));
     }
 
     #[cfg(unix)]
