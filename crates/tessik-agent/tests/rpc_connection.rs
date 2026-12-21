@@ -1,0 +1,961 @@
+use std::fmt;
+use std::io::{self, Write};
+use std::process::{Command, ExitStatus};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tessik_agent::rpc::connection::{RpcChildHandle, RpcConnection};
+use tessik_agent::rpc::error::{
+    ChunkErrorReason, CommandKind, FramingFailure, QueueDirection, RpcFailure,
+};
+use tessik_agent::rpc::limits::{MAX_FRAME_BYTES, RpcLimits};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
+
+mod common;
+
+use common::{recv_one, scenario_connection};
+
+struct CaptureVisitor {
+    text: String,
+}
+
+impl Visit for CaptureVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.text, "{}={:?} ", field.name(), value);
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        use std::fmt::Write as _;
+        let _ = write!(self.text, "{}={} ", field.name(), value);
+    }
+}
+
+struct CaptureSubscriber;
+
+static CAPTURED: OnceLock<Mutex<String>> = OnceLock::new();
+static CAPTURE_INSTALL: OnceLock<()> = OnceLock::new();
+
+fn captured_log() -> &'static Mutex<String> {
+    CAPTURED.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn install_trace_capture() {
+    CAPTURE_INSTALL.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(CaptureSubscriber);
+    });
+}
+
+impl Subscriber for CaptureSubscriber {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut visitor = CaptureVisitor {
+            text: String::new(),
+        };
+        event.record(&mut visitor);
+        if let Ok(mut captured) = captured_log().lock() {
+            captured.push_str(&visitor.text);
+            captured.push('\n');
+        }
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+#[test]
+fn control_handshake_commands_and_host_tool_flow() {
+    let scenario = json!({
+        "onCommand": {
+            "prompt": [{
+                "op": "emitHostToolCall",
+                "id": "call-1",
+                "toolCallId": "tool-call-1",
+                "toolName": "read_file",
+                "arguments": {"path": "README.md"},
+            }],
+            "host_tool_result": [{
+                "op": "emit",
+                "frame": {"type": "message_update", "data": {"text": "tool result received"}},
+            }],
+        },
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+
+    let ready = recv_one(&connection);
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["protocolVersion"], 1);
+    assert_eq!(ready["supportedProtocolVersions"], json!([1, 2]));
+    assert_eq!(ready["maxFrameBytes"], 1_048_576);
+    assert_eq!(ready["maxReassembledFrameBytes"], 67_108_864);
+
+    let negotiate = connection.negotiate_protocol().expect("negotiate");
+    assert_eq!(negotiate["type"], "negotiate_protocol_result");
+    assert_eq!(negotiate["id"], 1);
+    assert_eq!(negotiate["success"], true);
+    assert_eq!(negotiate["protocolVersion"], 2);
+
+    let state = connection.get_state().expect("get_state");
+    assert_eq!(state["type"], "get_state_result");
+    assert_eq!(state["id"], 2);
+    assert_eq!(state["success"], true);
+
+    let tools = connection
+        .set_host_tools(vec![
+            json!({"name": "read_file"}),
+            json!({"name": "search"}),
+        ])
+        .expect("set_host_tools");
+    assert_eq!(tools["type"], "set_host_tools_result");
+    assert_eq!(tools["id"], 3);
+    assert_eq!(tools["success"], true);
+    assert_eq!(tools["toolNames"], json!(["read_file", "search"]));
+
+    let abort = connection.abort().expect("abort");
+    assert_eq!(abort["type"], "abort_result");
+    assert_eq!(abort["id"], 4);
+    assert_eq!(abort["success"], true);
+
+    let prompt_id = connection
+        .send_command("prompt", json!({"prompt": "read the readme"}))
+        .expect("send prompt");
+    assert_eq!(prompt_id, 5);
+
+    let host_tool_call = recv_one(&connection);
+    assert_eq!(
+        host_tool_call,
+        json!({
+            "type": "host_tool_call",
+            "id": "call-1",
+            "toolCallId": "tool-call-1",
+            "toolName": "read_file",
+            "arguments": {"path": "README.md"},
+        })
+    );
+
+    connection
+        .send_frame(json!({
+            "type": "host_tool_result",
+            "id": "call-1",
+            "toolCallId": "tool-call-1",
+            "content": [{"type": "text", "text": "hello"}],
+        }))
+        .expect("send host_tool_result");
+
+    let follow_up = recv_one(&connection);
+    assert_eq!(
+        follow_up,
+        json!({"type": "message_update", "data": {"text": "tool result received"}})
+    );
+
+    connection.dispose();
+    assert!(connection.is_disposed());
+}
+
+#[test]
+fn unknown_additive_frame_is_skipped_and_logged_without_payload() {
+    install_trace_capture();
+    let sentinel = "SENTINEL_UNKNOWN_FRAME_PAYLOAD_9f3c";
+    let scenario = json!({
+        "readStdin": false,
+        "steps": [
+            {
+                "op": "emit",
+                "frame": {
+                    "type": "future_additive_event",
+                    "payload": {"secret": sentinel},
+                },
+            },
+            {
+                "op": "emit",
+                "frame": {"type": "notice", "message": "after-unknown"},
+            },
+        ],
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+
+    assert_eq!(recv_one(&connection)["type"], "ready");
+    assert_eq!(
+        recv_one(&connection),
+        json!({"type": "notice", "message": "after-unknown"})
+    );
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Ok(None)
+    );
+
+    let captured = captured_log().lock().expect("captured log lock").clone();
+    assert!(
+        captured.contains("future_additive_event"),
+        "expected frame type metadata in trace capture: {captured}"
+    );
+    assert!(
+        !captured.contains(sentinel),
+        "trace capture leaked unknown frame payload: {captured}"
+    );
+}
+
+#[test]
+fn control_command_timeouts_are_typed_and_bounded() {
+    let control_timeout = Duration::from_millis(40);
+    let abort_timeout = Duration::from_millis(25);
+    let limits = RpcLimits {
+        control_command_timeout: control_timeout,
+        abort_command_timeout: abort_timeout,
+        ..Default::default()
+    };
+    let scenario = json!({
+        "negotiate": {"delayMs": 300},
+        "getState": {"delayMs": 300},
+        "setHostTools": {"delayMs": 300},
+        "abort": {"delayMs": 300},
+    });
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    let started = Instant::now();
+    assert_eq!(
+        connection.negotiate_protocol(),
+        Err(RpcFailure::CommandTimeout {
+            command: CommandKind::NegotiateProtocol,
+            timeout: control_timeout,
+        })
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let started = Instant::now();
+    assert_eq!(
+        connection.get_state(),
+        Err(RpcFailure::CommandTimeout {
+            command: CommandKind::GetState,
+            timeout: control_timeout,
+        })
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let started = Instant::now();
+    assert_eq!(
+        connection.set_host_tools(vec![]),
+        Err(RpcFailure::CommandTimeout {
+            command: CommandKind::SetHostTools,
+            timeout: control_timeout,
+        })
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    let started = Instant::now();
+    assert_eq!(
+        connection.abort(),
+        Err(RpcFailure::CommandTimeout {
+            command: CommandKind::Abort,
+            timeout: abort_timeout,
+        })
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn known_event_frame_with_numeric_id_is_queued_not_correlated_to_control_request() {
+    let control_timeout = Duration::from_millis(40);
+    let limits = RpcLimits {
+        control_command_timeout: control_timeout,
+        ..Default::default()
+    };
+    let event = json!({
+        "type": "session_settled",
+        "id": 1,
+        "sessionId": "session-1",
+    });
+    let scenario = json!({
+        "getState": {"reply": "ignore"},
+        "onCommand": {
+            "get_state": [{"op": "emit", "frame": event.clone()}],
+        },
+    });
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    assert_eq!(
+        connection.get_state(),
+        Err(RpcFailure::CommandTimeout {
+            command: CommandKind::GetState,
+            timeout: control_timeout,
+        })
+    );
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(2)),
+        Ok(Some(event))
+    );
+
+    let abort = connection.abort().expect("abort correlation still works");
+    assert_eq!(abort["type"], "abort_result");
+    assert_eq!(abort["id"], 2);
+    assert_eq!(abort["success"], true);
+
+    connection.dispose();
+}
+
+#[test]
+fn late_response_after_timeout_is_ignored_by_request() {
+    let limits = RpcLimits {
+        control_command_timeout: Duration::from_millis(30),
+        abort_command_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    let scenario = json!({
+        "negotiate": {"delayMs": 150},
+    });
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    assert_eq!(
+        connection.negotiate_protocol(),
+        Err(RpcFailure::CommandTimeout {
+            command: CommandKind::NegotiateProtocol,
+            timeout: Duration::from_millis(30),
+        })
+    );
+
+    let abort = connection.abort().expect("abort after late negotiate");
+    assert_eq!(abort["type"], "abort_result");
+    assert_eq!(abort["id"], 2);
+    assert_eq!(abort["success"], true);
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Ok(None)
+    );
+}
+
+#[derive(Clone)]
+enum ExpectedFraming {
+    Exact(FramingFailure),
+    OversizeFrame { limit_bytes: usize },
+}
+
+impl ExpectedFraming {
+    fn matches(&self, failure: &FramingFailure) -> bool {
+        match self {
+            Self::Exact(expected) => expected == failure,
+            Self::OversizeFrame { limit_bytes } => matches!(
+                failure,
+                FramingFailure::OversizeFrame {
+                    limit_bytes: observed_limit,
+                    observed_bytes,
+                } if observed_limit == limit_bytes && observed_bytes > limit_bytes
+            ),
+        }
+    }
+}
+
+#[test]
+fn framing_failures_are_typed_child_disposed_and_no_partial_events() {
+    let cap_limits = RpcLimits {
+        max_reassembled_bytes: 32,
+        ..Default::default()
+    };
+    let large_chunk_payload = json!({
+        "type": "message_end",
+        "data": "x".repeat(64),
+    });
+    let cases = [
+        (
+            "oversize",
+            json!({
+                "steps": [
+                    {"op": "emit", "frame": {"type": "notice", "message": "before-failure"}},
+                    {"op": "emitOversize", "bytes": 1_100_000},
+                ],
+            }),
+            RpcLimits::default(),
+            ExpectedFraming::OversizeFrame {
+                limit_bytes: MAX_FRAME_BYTES,
+            },
+        ),
+        (
+            "malformed_json",
+            json!({
+                "steps": [
+                    {"op": "emit", "frame": {"type": "notice", "message": "before-failure"}},
+                    {"op": "emitLine", "line": "{not valid json"},
+                ],
+            }),
+            RpcLimits::default(),
+            ExpectedFraming::Exact(FramingFailure::MalformedJson),
+        ),
+        (
+            "invalid_chunk_base64",
+            json!({
+                "steps": [
+                    {"op": "emit", "frame": {"type": "notice", "message": "before-failure"}},
+                    {
+                        "op": "emitLine",
+                        "line": "{\"type\":\"rpc_chunk\",\"chunkId\":\"bad\",\"index\":0,\"total\":1,\"data\":\"%%%\"}",
+                    },
+                ],
+            }),
+            RpcLimits::default(),
+            ExpectedFraming::Exact(FramingFailure::InvalidChunk {
+                reason: ChunkErrorReason::InvalidBase64,
+            }),
+        ),
+        (
+            "invalid_chunk_order",
+            json!({
+                "steps": [
+                    {"op": "emit", "frame": {"type": "notice", "message": "before-failure"}},
+                    {
+                        "op": "emitLine",
+                        "line": "{\"type\":\"rpc_chunk\",\"chunkId\":\"ooo\",\"index\":1,\"total\":2,\"data\":\"AA==\"}",
+                    },
+                ],
+            }),
+            RpcLimits::default(),
+            ExpectedFraming::Exact(FramingFailure::InvalidChunk {
+                reason: ChunkErrorReason::UnexpectedIndex,
+            }),
+        ),
+        (
+            "reassembled_cap",
+            json!({
+                "steps": [
+                    {"op": "emit", "frame": {"type": "notice", "message": "before-failure"}},
+                    {
+                        "op": "emitChunks",
+                        "chunkId": "cap-1",
+                        "frame": large_chunk_payload,
+                        "chunkSize": 16,
+                    },
+                ],
+            }),
+            cap_limits,
+            ExpectedFraming::Exact(FramingFailure::ReassembledCapExceeded {
+                limit_bytes: 32,
+                observed_bytes: 48,
+            }),
+        ),
+        (
+            "frame_error",
+            json!({
+                "steps": [
+                    {"op": "emit", "frame": {"type": "notice", "message": "before-failure"}},
+                    {"op": "emitLine", "line": "{\"type\":\"rpc_frame_error\",\"code\":\"bad\"}"},
+                ],
+            }),
+            RpcLimits::default(),
+            ExpectedFraming::Exact(FramingFailure::FrameError),
+        ),
+    ];
+
+    for (name, scenario, limits, expected) in cases {
+        let (connection, _dir) = scenario_connection(&scenario, limits);
+        assert_eq!(recv_one(&connection)["type"], "ready", "case {name}");
+        let event = connection
+            .recv_frame_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|error| panic!("case {name}: recv event failed: {error}"))
+            .unwrap_or_else(|| panic!("case {name}: event not delivered before failure"));
+        assert_eq!(
+            event,
+            json!({"type": "notice", "message": "before-failure"}),
+            "case {name}"
+        );
+
+        let failure = match connection.recv_frame_timeout(Duration::from_secs(2)) {
+            Err(RpcFailure::Framing(failure)) => failure,
+            other => panic!("case {name}: expected framing failure, got {other:?}"),
+        };
+        assert!(
+            expected.matches(&failure),
+            "case {name}: unexpected framing failure {failure:?}"
+        );
+
+        let started = Instant::now();
+        assert!(
+            connection.wait_for_exit(Duration::from_secs(2)).is_some(),
+            "case {name}: child was not reaped"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "case {name}: child reaping took too long"
+        );
+        assert!(connection.is_disposed(), "case {name}: not disposed");
+        assert_eq!(
+            connection.recv_frame_timeout(Duration::from_millis(100)),
+            Err(RpcFailure::Framing(failure)),
+            "case {name}: expected no further frames"
+        );
+    }
+}
+
+#[test]
+fn chunked_frames_reassemble_into_intact_event() {
+    let frame = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": "chunked payload ".repeat(40),
+        },
+    });
+    let scenario = json!({
+        "emitReady": false,
+        "readStdin": false,
+        "steps": [{
+            "op": "emitChunks",
+            "chunkId": "chunk-1",
+            "frame": frame.clone(),
+            "chunkSize": 64,
+        }],
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+
+    assert_eq!(recv_one(&connection), frame);
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Ok(None)
+    );
+}
+
+#[test]
+fn outbound_overflow_is_reported_immediately_when_queue_full() {
+    let limits = RpcLimits {
+        outbound_queue_capacity: 2,
+        ..Default::default()
+    };
+    let scenario = json!({
+        "emitReady": false,
+        "readStdin": false,
+    });
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+    let payload = "x".repeat(256 * 1024);
+
+    let started = Instant::now();
+    let mut overflow = None;
+    for _ in 0..16 {
+        match connection.send_command("prompt", json!({"payload": payload.clone()})) {
+            Ok(_) => {}
+            Err(failure) => {
+                overflow = Some(failure);
+                break;
+            }
+        }
+    }
+    let failure = overflow.expect("outbound queue must overflow");
+    assert_eq!(
+        failure,
+        RpcFailure::QueueOverflow {
+            direction: QueueDirection::Outbound,
+        }
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "outbound overflow took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+fn wait_until(deadline: Duration, mut predicate: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        if predicate() {
+            return true;
+        }
+        if started.elapsed() >= deadline {
+            return false;
+        }
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn inbound_high_water_pauses_reader_and_resumes_in_order() {
+    let limits = RpcLimits {
+        inbound_high_water_frames: 2,
+        inbound_low_water_frames: 1,
+        inbound_max_frames: 3,
+        ..Default::default()
+    };
+    let scenario = json!({
+        "emitReady": false,
+        "readStdin": false,
+        "steps": [
+            {"op": "emit", "frame": {"type": "notice", "n": 1}},
+            {"op": "emit", "frame": {"type": "notice", "n": 2}},
+            {"op": "emit", "frame": {"type": "notice", "n": 3}},
+            {"op": "emit", "frame": {"type": "notice", "n": 4}},
+            {"op": "emit", "frame": {"type": "notice", "n": 5}},
+        ],
+    });
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+
+    assert!(
+        wait_until(Duration::from_secs(2), || connection.is_inbound_paused()),
+        "reader did not pause at the inbound high-water mark"
+    );
+
+    let mut received = Vec::new();
+    for _ in 0..5 {
+        received.push(recv_one(&connection));
+    }
+    let expected: Vec<Value> = (1..=5).map(|n| json!({"type": "notice", "n": n})).collect();
+    assert_eq!(received, expected);
+    assert!(
+        wait_until(Duration::from_secs(2), || !connection.is_inbound_paused()),
+        "reader stayed paused after low-water drain"
+    );
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Ok(None)
+    );
+}
+
+#[test]
+fn inbound_overflow_is_typed_and_disposes_child() {
+    let limits = RpcLimits {
+        inbound_high_water_frames: 2,
+        inbound_low_water_frames: 1,
+        inbound_max_frames: 1,
+        ..Default::default()
+    };
+    let scenario = json!({
+        "emitReady": false,
+        "readStdin": false,
+        "steps": [
+            {"op": "emit", "frame": {"type": "notice", "n": 1}},
+            {"op": "emit", "frame": {"type": "notice", "n": 2}},
+        ],
+    });
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+
+    assert!(
+        wait_until(Duration::from_secs(2), || connection.is_disposed()),
+        "connection did not terminate after inbound overflow"
+    );
+    assert_eq!(recv_one(&connection), json!({"type": "notice", "n": 1}));
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(2)),
+        Err(RpcFailure::QueueOverflow {
+            direction: QueueDirection::Inbound,
+        })
+    );
+
+    let started = Instant::now();
+    assert!(
+        connection.wait_for_exit(Duration::from_secs(2)).is_some(),
+        "child was not disposed after inbound overflow"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(connection.is_disposed());
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Err(RpcFailure::QueueOverflow {
+            direction: QueueDirection::Inbound,
+        })
+    );
+}
+
+#[test]
+fn crash_reports_process_exited_with_code_after_ready() {
+    let scenario = json!({
+        "readStdin": false,
+        "steps": [{"op": "crash", "code": 7}],
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+
+    assert_eq!(recv_one(&connection)["type"], "ready");
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(2)),
+        Err(RpcFailure::ProcessExited { code: Some(7) })
+    );
+    assert_eq!(
+        connection
+            .wait_for_exit(Duration::from_secs(2))
+            .and_then(|status| status.code()),
+        Some(7)
+    );
+}
+
+#[test]
+fn spawn_with_missing_scenario_path_exits_with_code_2_and_drains_stderr() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("missing-scenario.json");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessik-omp-standin"));
+    command
+        .arg(&missing)
+        .env_remove("TESSIK_OMP_STANDIN_SCENARIO");
+    let connection = RpcConnection::spawn(command, RpcLimits::default()).expect("spawn connection");
+
+    let started = Instant::now();
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(2)),
+        Err(RpcFailure::ProcessExited { code: Some(2) }),
+        "startup failure must surface as typed ProcessExited"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "startup failure took too long: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        connection
+            .wait_for_exit(Duration::from_secs(2))
+            .and_then(|status| status.code()),
+        Some(2)
+    );
+
+    connection.dispose();
+    assert!(connection.is_disposed());
+}
+
+struct DummyChild;
+
+impl RpcChildHandle for DummyChild {
+    fn kill(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Ok(None)
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        Err(io::Error::other("dummy child"))
+    }
+}
+
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("capture lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn captured_lines(capture: &Arc<Mutex<Vec<u8>>>) -> Vec<Vec<u8>> {
+    capture
+        .lock()
+        .expect("capture lock")
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+#[test]
+fn send_frame_preserves_explicit_string_id_and_does_not_consume_command_ids() {
+    let capture = Arc::new(Mutex::new(Vec::new()));
+    let connection = RpcConnection::from_parts(
+        CaptureWriter(Arc::clone(&capture)),
+        io::empty(),
+        DummyChild,
+        RpcLimits::default(),
+    )
+    .expect("build connection");
+
+    let frame = json!({
+        "type": "host_tool_result",
+        "id": "call-1",
+        "result": {"content": [{"type": "text", "text": "hello"}]},
+        "isError": false,
+    });
+    connection.send_frame(frame.clone()).expect("send frame");
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            !captured_lines(&capture).is_empty()
+        }),
+        "writer did not flush send_frame line"
+    );
+    let lines = captured_lines(&capture);
+    assert_eq!(lines.len(), 1);
+    let parsed: Value = serde_json::from_slice(&lines[0]).expect("valid JSON line");
+    assert_eq!(parsed, frame);
+    assert_eq!(parsed["id"], json!("call-1"));
+    assert!(parsed["id"].is_string());
+    assert_eq!(
+        lines[0],
+        serde_json::to_vec(&frame).expect("serialize expected frame")
+    );
+    assert!(
+        std::str::from_utf8(&lines[0])
+            .expect("utf8 line")
+            .contains("\"id\":\"call-1\""),
+        "explicit string id was not written verbatim"
+    );
+
+    let command_id = connection
+        .send_command("prompt", json!({"prompt": "after frame"}))
+        .expect("send command");
+    assert_eq!(command_id, 1, "send_frame must not consume command ids");
+
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            captured_lines(&capture).len() >= 2
+        }),
+        "writer did not flush send_command line"
+    );
+    let lines = captured_lines(&capture);
+    assert_eq!(lines.len(), 2);
+    let second: Value = serde_json::from_slice(&lines[1]).expect("valid JSON line");
+    assert_eq!(
+        second,
+        json!({"type": "prompt", "id": 1, "prompt": "after frame"})
+    );
+
+    connection.dispose();
+    assert!(connection.is_disposed());
+}
+
+#[test]
+fn send_frame_outbound_overflow_is_reported_immediately_when_queue_full() {
+    let limits = RpcLimits {
+        outbound_queue_capacity: 2,
+        ..Default::default()
+    };
+    let scenario = json!({
+        "emitReady": false,
+        "readStdin": false,
+    });
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+    let payload = "x".repeat(256 * 1024);
+    let frame = json!({
+        "type": "host_tool_result",
+        "id": "call-overflow",
+        "data": payload,
+    });
+
+    let started = Instant::now();
+    let mut overflow = None;
+    for _ in 0..16 {
+        match connection.send_frame(frame.clone()) {
+            Ok(()) => {}
+            Err(failure) => {
+                overflow = Some(failure);
+                break;
+            }
+        }
+    }
+    let failure = overflow.expect("outbound queue must overflow");
+    assert_eq!(
+        failure,
+        RpcFailure::QueueOverflow {
+            direction: QueueDirection::Outbound,
+        }
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "outbound overflow took too long: {:?}",
+        started.elapsed()
+    );
+    connection.dispose();
+}
+
+#[test]
+fn send_frame_requires_object_with_string_type_and_honors_command_cap() {
+    let capture = Arc::new(Mutex::new(Vec::new()));
+    let connection = RpcConnection::from_parts(
+        CaptureWriter(Arc::clone(&capture)),
+        io::empty(),
+        DummyChild,
+        RpcLimits::default(),
+    )
+    .expect("build connection");
+
+    for invalid in [
+        json!([1, 2, 3]),
+        json!("host_tool_result"),
+        Value::Null,
+        json!({"id": "call-1"}),
+        json!({"type": 7, "id": "call-1"}),
+        json!({"type": null, "id": "call-1"}),
+    ] {
+        assert_eq!(
+            connection.send_frame(invalid.clone()),
+            Err(RpcFailure::Framing(FramingFailure::MalformedFrame)),
+            "invalid frame {invalid}"
+        );
+    }
+
+    let valid = json!({"type": "notice", "message": "valid"});
+    connection.send_frame(valid.clone()).expect("valid frame");
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            !captured_lines(&capture).is_empty()
+        }),
+        "writer did not flush valid frame"
+    );
+    let lines = captured_lines(&capture);
+    assert_eq!(lines.len(), 1, "invalid frames must not be written");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&lines[0]).expect("valid JSON line"),
+        valid
+    );
+    connection.dispose();
+
+    let limits = RpcLimits {
+        max_host_command_bytes: 64,
+        ..Default::default()
+    };
+    let capture = Arc::new(Mutex::new(Vec::new()));
+    let connection = RpcConnection::from_parts(
+        CaptureWriter(Arc::clone(&capture)),
+        io::empty(),
+        DummyChild,
+        limits,
+    )
+    .expect("build capped connection");
+    let oversized = json!({"type": "notice", "message": "x".repeat(100)});
+    match connection.send_frame(oversized) {
+        Err(RpcFailure::Framing(FramingFailure::OversizeCommand {
+            limit_bytes,
+            observed_bytes,
+        })) => {
+            assert_eq!(limit_bytes, 64);
+            assert!(observed_bytes > 64, "observed_bytes={observed_bytes}");
+        }
+        other => panic!("expected OversizeCommand, got {other:?}"),
+    }
+    connection.dispose();
+}
+
+#[test]
+fn command_params_accept_null_and_objects_and_reject_other_values() {
+    let scenario = json!({
+        "emitReady": false,
+        "readStdin": false,
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+
+    assert_eq!(connection.send_command("ping", Value::Null), Ok(1));
+    assert_eq!(
+        connection.send_command("ping", json!({"flag": true})),
+        Ok(2)
+    );
+    assert_eq!(
+        connection.send_command("ping", json!([1, 2])),
+        Err(RpcFailure::Framing(FramingFailure::MalformedFrame))
+    );
+    assert_eq!(
+        connection.request("ping", json!("bad"), Duration::from_millis(10)),
+        Err(RpcFailure::Framing(FramingFailure::MalformedFrame))
+    );
+}

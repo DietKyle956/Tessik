@@ -7,6 +7,12 @@
 //! (ADR 0001, 0004).
 //!
 //! This crate currently implements pinned OMP binary manifest parsing,
-//! resolution, verification, and the startup version probe.
+//! resolution, verification, the startup version probe, and the OMP RPC v2
+//! transport layer: injectable limits, protocol frame types and chunk codec,
+//! typed failures, framed JSONL encoding and chunked reassembly, bounded
+//! inbound/outbound queues with backpressure, the child-pipe connection layer
+//! with pending-request correlation and stderr draining, and the scripted
+//! stand-in binary used by tests.
 
 pub mod omp;
+pub mod rpc;
