@@ -20,16 +20,20 @@ use tessik_contract::{
     CardAuthor, CardAuthoring, CardEvidence, CardRead, CardReplied, CardRepliedWakePayload,
     CardResolution, CardResolutionResult, CardRevisedPayload, CardStatus, CardWithdrawn,
     CardWithdrawnPayload, CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ,
-    EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EventActor,
-    EventPayload, EventRefs, HubNameSet, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
+    EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
+    EVENT_SESSION_RENEWED, EventActor, EventPayload, EventRefs, HubNameSet, SessionRenewedPayload,
+    Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{
     Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
     CardIds, CardReplyView, CardResolutionError, CardRevisionChange, CardRevisionView,
-    CardValidationError, CardWithdrawView, EmittedCard, NewArtifact, emit_card as core_emit_card,
-    new_card_message_id, new_card_resolution_id, new_wake_id, plan_card_answer,
-    plan_card_author_reply, plan_card_withdraw, revise_card as core_revise_card, validate_artifact,
-    validate_artifact_link, validate_card_message_body, validate_resolution_result,
+    CardValidationError, CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord,
+    RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError, SessionRecord,
+    SessionRowStatus, emit_card as core_emit_card, new_card_message_id, new_card_resolution_id,
+    new_wake_id, parse_session_kind, plan_card_answer, plan_card_author_reply, plan_card_withdraw,
+    revise_card as core_revise_card, validate_artifact, validate_artifact_link,
+    validate_card_message_body, validate_open_session_record, validate_renew_session_record,
+    validate_resolution_result, validate_session_id, validate_session_record,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -42,7 +46,7 @@ pub const META_RECORD_ID: &str = "record_id";
 pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
 
 /// Latest schema version understood by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 6;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 7;
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -75,6 +79,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 6,
         sql: include_str!("../migrations/0006_card_threads_read_state.sql"),
+    },
+    Migration {
+        version: 7,
+        sql: include_str!("../migrations/0007_sessions.sql"),
     },
 ];
 
@@ -295,6 +303,7 @@ pub enum StoreError {
     Forbidden,
     NotFound,
     InvalidInput(String),
+    Session(SessionLedgerError),
 }
 
 impl fmt::Display for StoreError {
@@ -317,6 +326,7 @@ impl fmt::Display for StoreError {
             Self::Forbidden => formatter.write_str("forbidden"),
             Self::NotFound => formatter.write_str("not found"),
             Self::InvalidInput(reason) => write!(formatter, "invalid store input: {reason}"),
+            Self::Session(error) => write!(formatter, "session error: {error}"),
         }
     }
 }
@@ -335,7 +345,8 @@ impl std::error::Error for StoreError {
             | Self::CardNotOpen
             | Self::Forbidden
             | Self::NotFound
-            | Self::InvalidInput(_) => None,
+            | Self::InvalidInput(_)
+            | Self::Session(_) => None,
         }
     }
 }
@@ -368,6 +379,33 @@ struct WriterState {
     sender: Sender<WriterCommand>,
     join: Option<JoinHandle<()>>,
     closed: bool,
+}
+
+impl SessionLedger for Store {
+    fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, SessionLedgerError> {
+        Store::get_session(self, id).map_err(session_ledger_error)
+    }
+
+    fn open_session(&self, record: OpenSessionRecord) -> Result<SessionRecord, SessionLedgerError> {
+        Store::open_session(self, record).map_err(session_ledger_error)
+    }
+
+    fn renew_session(
+        &self,
+        renewal: RenewSessionRecord,
+    ) -> Result<RenewSessionOutcome, SessionLedgerError> {
+        Store::renew_session(self, renewal).map_err(session_ledger_error)
+    }
+}
+
+fn session_ledger_error(error: StoreError) -> SessionLedgerError {
+    match error {
+        StoreError::Session(error) => error,
+        StoreError::NotFound => SessionLedgerError::NotFound,
+        StoreError::Conflict => SessionLedgerError::DuplicateId,
+        StoreError::Corrupt => SessionLedgerError::Corrupt,
+        _ => SessionLedgerError::Unavailable,
+    }
 }
 
 enum WriterCommand {
@@ -437,6 +475,14 @@ enum WriterCommand {
     DeleteArtifact {
         id: String,
         reply: Sender<Result<bool, StoreError>>,
+    },
+    OpenSession {
+        record: OpenSessionRecord,
+        reply: Sender<Result<SessionRecord, StoreError>>,
+    },
+    RenewSession {
+        renewal: RenewSessionRecord,
+        reply: Sender<Result<RenewSessionOutcome, StoreError>>,
     },
     Close {
         reply: Sender<Result<(), StoreError>>,
@@ -1208,6 +1254,41 @@ impl Store {
             id: id.to_string(),
             reply,
         })
+    }
+
+    /// Reads one Session row by id through the read-only pool, including
+    /// closed rows.
+    pub fn get_session(&self, id: &str) -> Result<Option<SessionRecord>, StoreError> {
+        validate_session_id(id).map_err(StoreError::Session)?;
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let raw = conn
+            .query_row(
+                "SELECT id, kind, drone_id, session_dir, native_session_file, stamp, \
+                 prompt_hash, tools_hash, cwd, status, created_at, updated_at, closed_at \
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                raw_session_from_row,
+            )
+            .optional()?;
+        raw.map(RawSessionRow::into_record).transpose()
+    }
+
+    /// Validates and inserts one new open Session row through the writer
+    /// thread.
+    pub fn open_session(&self, record: OpenSessionRecord) -> Result<SessionRecord, StoreError> {
+        validate_open_session_record(&record).map_err(StoreError::Session)?;
+        self.roundtrip_writer(|reply| WriterCommand::OpenSession { record, reply })
+    }
+
+    /// Atomically closes the previous open Session, inserts the new open
+    /// Session, and records the durable `session_renewed` event.
+    pub fn renew_session(
+        &self,
+        renewal: RenewSessionRecord,
+    ) -> Result<RenewSessionOutcome, StoreError> {
+        validate_renew_session_record(&renewal).map_err(StoreError::Session)?;
+        self.roundtrip_writer(|reply| WriterCommand::RenewSession { renewal, reply })
     }
 
     fn roundtrip_writer<T>(
@@ -2162,6 +2243,12 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
             }
             Ok(WriterCommand::DeleteArtifact { id, reply }) => {
                 let _ = reply.send(delete_artifact(&mut conn, &id));
+            }
+            Ok(WriterCommand::OpenSession { record, reply }) => {
+                let _ = reply.send(open_session_command(&mut conn, record));
+            }
+            Ok(WriterCommand::RenewSession { renewal, reply }) => {
+                let _ = reply.send(renew_session_command(&mut conn, renewal));
             }
             Ok(WriterCommand::Close { reply }) => {
                 let result = mark_clean_shutdown(&mut conn);
@@ -3269,6 +3356,257 @@ fn set_hub_name_command(
             refs: EventRefs::default(),
             payload,
         }],
+    })
+}
+
+struct RawSessionRow {
+    id: String,
+    kind: String,
+    drone_id: Option<String>,
+    session_dir: String,
+    native_session_file: String,
+    stamp: String,
+    prompt_hash: String,
+    tools_hash: String,
+    cwd: String,
+    status: String,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    closed_at_ms: Option<i64>,
+}
+
+fn raw_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> {
+    Ok(RawSessionRow {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        drone_id: row.get(2)?,
+        session_dir: row.get(3)?,
+        native_session_file: row.get(4)?,
+        stamp: row.get(5)?,
+        prompt_hash: row.get(6)?,
+        tools_hash: row.get(7)?,
+        cwd: row.get(8)?,
+        status: row.get(9)?,
+        created_at_ms: row.get(10)?,
+        updated_at_ms: row.get(11)?,
+        closed_at_ms: row.get(12)?,
+    })
+}
+
+impl RawSessionRow {
+    fn into_record(self) -> Result<SessionRecord, StoreError> {
+        let kind = parse_session_kind(&self.kind).ok_or(StoreError::Corrupt)?;
+        let status = SessionRowStatus::parse(&self.status).ok_or(StoreError::Corrupt)?;
+        let record = SessionRecord {
+            id: self.id,
+            kind,
+            drone_id: self.drone_id,
+            session_dir: self.session_dir,
+            native_session_file: self.native_session_file,
+            stamp: self.stamp,
+            prompt_hash: self.prompt_hash,
+            tools_hash: self.tools_hash,
+            cwd: self.cwd,
+            status,
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+            closed_at_ms: self.closed_at_ms,
+        };
+        validate_session_record(&record).map_err(|_| StoreError::Corrupt)?;
+        Ok(record)
+    }
+}
+
+fn load_session_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> Result<SessionRecord, StoreError> {
+    let raw = tx
+        .query_row(
+            "SELECT id, kind, drone_id, session_dir, native_session_file, stamp, \
+             prompt_hash, tools_hash, cwd, status, created_at, updated_at, closed_at \
+             FROM sessions WHERE id = ?1",
+            params![id],
+            raw_session_from_row,
+        )
+        .optional()?;
+    match raw {
+        Some(raw) => raw.into_record(),
+        None => Err(StoreError::NotFound),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_session_row_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    kind: tessik_contract::SessionKind,
+    drone_id: Option<&str>,
+    session_dir: &str,
+    native_session_file: &str,
+    stamp: &str,
+    prompt_hash: &str,
+    tools_hash: &str,
+    cwd: &str,
+    created_at_ms: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO sessions (id, kind, drone_id, session_dir, native_session_file, stamp, \
+         prompt_hash, tools_hash, cwd, status, created_at, updated_at, closed_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10, ?10, NULL)",
+        params![
+            id,
+            kind.as_str(),
+            drone_id,
+            session_dir,
+            native_session_file,
+            stamp,
+            prompt_hash,
+            tools_hash,
+            cwd,
+            created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    Ok(())
+}
+
+fn open_session_command(
+    conn: &mut Connection,
+    record: OpenSessionRecord,
+) -> Result<SessionRecord, StoreError> {
+    let tx = conn.transaction()?;
+    insert_session_row_in_tx(
+        &tx,
+        &record.id,
+        record.kind,
+        record.drone_id.as_deref(),
+        &record.session_dir,
+        &record.native_session_file,
+        &record.stamp,
+        &record.prompt_hash,
+        &record.tools_hash,
+        &record.cwd,
+        record.created_at_ms,
+    )?;
+    tx.commit()?;
+    Ok(SessionRecord {
+        id: record.id,
+        kind: record.kind,
+        drone_id: record.drone_id,
+        session_dir: record.session_dir,
+        native_session_file: record.native_session_file,
+        stamp: record.stamp,
+        prompt_hash: record.prompt_hash,
+        tools_hash: record.tools_hash,
+        cwd: record.cwd,
+        status: SessionRowStatus::Open,
+        created_at_ms: record.created_at_ms,
+        updated_at_ms: record.created_at_ms,
+        closed_at_ms: None,
+    })
+}
+
+fn renew_session_command(
+    conn: &mut Connection,
+    renewal: RenewSessionRecord,
+) -> Result<RenewSessionOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    let previous = load_session_in_tx(&tx, &renewal.previous_session_id)?;
+    if previous.status != SessionRowStatus::Open {
+        return Err(StoreError::Session(SessionLedgerError::PreviousNotOpen));
+    }
+    if renewal.session_dir != previous.session_dir {
+        return Err(StoreError::Session(SessionLedgerError::SessionDirMismatch));
+    }
+    if renewal.created_at_ms < previous.created_at_ms {
+        return Err(StoreError::Session(SessionLedgerError::InvalidTimestamp));
+    }
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM sessions WHERE id = ?1",
+            params![renewal.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Err(StoreError::Session(SessionLedgerError::DuplicateId));
+    }
+
+    let updated = tx
+        .execute(
+            "UPDATE sessions SET status = 'closed', updated_at = ?2, closed_at = ?3 \
+             WHERE id = ?1 AND status = 'open'",
+            params![previous.id, renewal.created_at_ms, renewal.created_at_ms],
+        )
+        .map_err(constraint_write_error)?;
+    if updated != 1 {
+        return Err(StoreError::Session(SessionLedgerError::PreviousNotOpen));
+    }
+
+    insert_session_row_in_tx(
+        &tx,
+        &renewal.id,
+        renewal.kind,
+        previous.drone_id.as_deref(),
+        &renewal.session_dir,
+        &renewal.native_session_file,
+        &renewal.stamp,
+        &renewal.prompt_hash,
+        &renewal.tools_hash,
+        &renewal.cwd,
+        renewal.created_at_ms,
+    )?;
+
+    let actor = EventActor {
+        kind: ActorKind::Host,
+    };
+    let refs = EventRefs {
+        project_id: None,
+        task_id: None,
+        drone_id: previous.drone_id.clone(),
+        card_id: None,
+        session_id: Some(renewal.id.clone()),
+    };
+    let payload = EventPayload::from_session_renewed(&SessionRenewedPayload {
+        previous_session_id: renewal.previous_session_id.clone(),
+        session_id: renewal.id.clone(),
+        reason: renewal.reason,
+    });
+    insert_event_in_tx(
+        &tx,
+        EVENT_SESSION_RENEWED,
+        &actor,
+        &refs,
+        &payload,
+        renewal.created_at_ms,
+    )?;
+    tx.commit()?;
+
+    let previous_closed = SessionRecord {
+        status: SessionRowStatus::Closed,
+        updated_at_ms: renewal.created_at_ms,
+        closed_at_ms: Some(renewal.created_at_ms),
+        ..previous
+    };
+    let current = SessionRecord {
+        id: renewal.id,
+        kind: renewal.kind,
+        drone_id: previous_closed.drone_id.clone(),
+        session_dir: renewal.session_dir,
+        native_session_file: renewal.native_session_file,
+        stamp: renewal.stamp,
+        prompt_hash: renewal.prompt_hash,
+        tools_hash: renewal.tools_hash,
+        cwd: renewal.cwd,
+        status: SessionRowStatus::Open,
+        created_at_ms: renewal.created_at_ms,
+        updated_at_ms: renewal.created_at_ms,
+        closed_at_ms: None,
+    };
+    Ok(RenewSessionOutcome {
+        previous: previous_closed,
+        current,
     })
 }
 

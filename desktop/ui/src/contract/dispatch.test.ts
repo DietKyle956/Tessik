@@ -14,6 +14,7 @@ import {
   decodeHelloFrame,
   decodeHubNameSetEvent,
   decodeResyncRequiredFrame,
+  decodeSessionRenewedEvent,
   decodeStreamFrame,
   decodeSubscribeStreamFrame,
   decodeUnsubscribeStreamFrame,
@@ -121,6 +122,21 @@ describe("server frame dispatch", () => {
     expect(eventOutcome.event.actor.kind).toBe("host");
     expect(eventOutcome.event.createdAt).toBe("2026-12-16T16:50:20.617Z");
     expect(eventOutcome.event.payload.hubName).toBe("Studio");
+  });
+
+  test("event frame wrapping session_renewed fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("session_renewed_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("session_renewed");
+    expect(eventOutcome.event).toEqual(decodeSessionRenewedEvent(event));
+    expect(eventOutcome.event.seq).toBe(6);
+    expect(eventOutcome.event.type).toBe("session_renewed");
+    expect(eventOutcome.event.payload.reason).toBe("file_missing");
   });
 
   test("event frame wrapping card_created fixture dispatches to typed event", async () => {
@@ -344,6 +360,27 @@ describe("event dispatch", () => {
     expect(outcome.event.payload.hubName).toBe("Studio");
   });
 
+  test("session_renewed_event fixture dispatches as typed session_renewed event", async () => {
+    const raw = await readFixture("session_renewed_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("session_renewed");
+    expect(outcome.event).toEqual(decodeSessionRenewedEvent(raw));
+    expect(outcome.event.seq).toBe(6);
+    expect(outcome.event.type).toBe("session_renewed");
+    expect(outcome.event.actor.kind).toBe("host");
+    expect(outcome.event.createdAt).toBe("2026-12-16T16:53:00.000Z");
+    expect(outcome.event.refs.sessionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000802",
+    );
+    expect(outcome.event.payload.previousSessionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000801",
+    );
+    expect(outcome.event.payload.sessionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000802",
+    );
+    expect(outcome.event.payload.reason).toBe("file_missing");
+  });
+
   test("card_created_event fixture dispatches as typed card_created event", async () => {
     const raw = await readFixture("card_created_event.json");
     const outcome = expectKind(dispatchEvent(raw), "event");
@@ -394,6 +431,20 @@ describe("event dispatch", () => {
   test("card_answered event missing payload field requests snapshot resync", async () => {
     const event = await readFixtureObject("card_answered_event.json");
     delete objectAt(event, "payload").resolutionId;
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("session_renewed event with unknown payload reason requests snapshot resync", async () => {
+    const event = await readFixtureObject("session_renewed_event.json");
+    objectAt(event, "payload").reason = "future_reason";
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("session_renewed event missing payload field requests snapshot resync", async () => {
+    const event = await readFixtureObject("session_renewed_event.json");
+    delete objectAt(event, "payload").previousSessionId;
     const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
     expect(outcome.reason).toContain("event_payload_decode_failed");
   });

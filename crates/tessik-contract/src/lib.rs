@@ -351,6 +351,28 @@ impl EventPayload {
         Self { fields }
     }
 
+    /// Creates the payload for a `session_renewed` event.
+    ///
+    /// The payload carries only the compact `previousSessionId`, `sessionId`,
+    /// and `reason` fields; prompts, worktree paths, and transcripts never
+    /// travel in event payloads.
+    pub fn from_session_renewed(payload: &SessionRenewedPayload) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "previousSessionId".to_string(),
+            serde_json::Value::String(payload.previous_session_id.clone()),
+        );
+        fields.insert(
+            "sessionId".to_string(),
+            serde_json::Value::String(payload.session_id.clone()),
+        );
+        fields.insert(
+            "reason".to_string(),
+            serde_json::Value::String(payload.reason.as_str().to_string()),
+        );
+        Self { fields }
+    }
+
     /// Creates the payload for a `card_created` event.
     ///
     /// The payload carries only the compact `cardId`, `revisionId`, `title`,

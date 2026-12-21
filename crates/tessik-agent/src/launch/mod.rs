@@ -13,6 +13,7 @@ pub mod environment;
 pub mod hook;
 pub mod overlay;
 pub mod profile;
+pub mod resume;
 pub mod session;
 
 pub use command::LaunchPlan;
@@ -23,9 +24,15 @@ pub use profile::{
     CompactionSettings, DRONE_BUILTIN_TOOLS, DRONE_TOOL_ARGS, MIND_TOOL_ARGS, SessionKind,
     SessionModel, SessionProfile,
 };
+pub use resume::{
+    NativeFileRefError, NativeFileStatus, ResumeStamp, ResumeStampError, StoredResumeState,
+    classify_renewal, compute_resume_stamp, inspect_native_session_file,
+    resolve_native_session_file, stored_native_file_ref,
+};
 pub use session::{
     PreparedSession, SessionPaths, SessionRequest, append_transcript_event,
     append_transcript_events, is_persisted_transcript_event, prepare_session,
+    prepare_session_for_dir_key, validate_session_id,
 };
 
 use std::fmt;
@@ -33,6 +40,7 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use tessik_contract::Provider;
+use tessik_core::SessionLedgerError;
 use tessik_core::keychain::KeychainError;
 
 use crate::rpc::error::RpcFailure;
@@ -101,6 +109,16 @@ pub enum LaunchError {
     },
     /// Spawning or wiring the child RPC connection failed.
     Rpc(RpcFailure),
+    /// Computing the Session resume stamp failed.
+    ResumeStamp(ResumeStampError),
+    /// A Session ledger read, open, or renewal failed.
+    SessionLedger(SessionLedgerError),
+    /// A native Session file reference could not be resolved or normalized.
+    NativeFileRef(NativeFileRefError),
+    /// The persisted Session row is closed and cannot be reused.
+    SessionRowClosed,
+    /// A fresh renewal launch did not create a distinct native Session file.
+    NativeFileNotRenewed,
 }
 
 impl fmt::Display for LaunchError {
@@ -194,6 +212,17 @@ impl fmt::Display for LaunchError {
                 SessionModel::provider_cli_id_for(*provider)
             ),
             Self::Rpc(failure) => write!(formatter, "failed to spawn OMP child: {failure}"),
+            Self::ResumeStamp(error) => {
+                write!(formatter, "invalid session resume stamp: {error}")
+            }
+            Self::SessionLedger(error) => write!(formatter, "session ledger failure: {error}"),
+            Self::NativeFileRef(error) => {
+                write!(formatter, "native session file reference failure: {error}")
+            }
+            Self::SessionRowClosed => formatter.write_str("session row is closed"),
+            Self::NativeFileNotRenewed => {
+                formatter.write_str("renewed session did not create a new native session file")
+            }
         }
     }
 }
@@ -203,6 +232,9 @@ impl std::error::Error for LaunchError {
         match self {
             Self::KeychainFailure { error, .. } => Some(error),
             Self::Rpc(failure) => Some(failure),
+            Self::ResumeStamp(error) => Some(error),
+            Self::SessionLedger(error) => Some(error),
+            Self::NativeFileRef(error) => Some(error),
             _ => None,
         }
     }

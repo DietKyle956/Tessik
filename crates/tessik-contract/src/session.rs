@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::{U53, typeshare};
 
-use crate::EntityId;
+use crate::{EntityId, EventActor, EventRefs, Sequence, Timestamp};
 
 /// Maximum byte length of `argumentsJson` before it is replaced with a typed
 /// [`SessionTruncationMarker`] (256 KiB, ADR 0004).
@@ -99,6 +99,89 @@ pub enum SessionStatusState {
     #[serde(rename = "exited")]
     Exited,
 }
+
+/// Kind of Session profile: orchestrator Mind or Task Drone.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// Orchestrator Mind Session.
+    Mind,
+    /// Task Drone Session.
+    Drone,
+}
+
+impl SessionKind {
+    /// Canonical lowercase wire/stamp label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mind => "mind",
+            Self::Drone => "drone",
+        }
+    }
+}
+
+/// Why a Session was renewed under a new session id (ADR 0004).
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRenewedReason {
+    /// The Session prompt changed.
+    PromptChanged,
+    /// The Session tool set changed.
+    ToolsChanged,
+    /// The Session worktree changed.
+    WorktreeChanged,
+    /// The persisted Session file was missing.
+    FileMissing,
+    /// The persisted Session file was corrupt.
+    FileCorrupt,
+}
+
+impl SessionRenewedReason {
+    /// Canonical lowercase wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PromptChanged => "prompt_changed",
+            Self::ToolsChanged => "tools_changed",
+            Self::WorktreeChanged => "worktree_changed",
+            Self::FileMissing => "file_missing",
+            Self::FileCorrupt => "file_corrupt",
+        }
+    }
+}
+
+/// Compact durable facts for a renewed Session.
+///
+/// Prompts, paths, and transcripts never travel in the event payload.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRenewedPayload {
+    /// Session id that was replaced.
+    pub previous_session_id: EntityId,
+    /// New Session id.
+    pub session_id: EntityId,
+    /// Reason the Session was renewed.
+    pub reason: SessionRenewedReason,
+}
+
+/// Durable `session_renewed` domain event envelope.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRenewedEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: SessionRenewedPayload,
+}
+
+/// Wire event type string for the durable `session_renewed` event.
+pub const EVENT_SESSION_RENEWED: &str = "session_renewed";
 
 /// Normalized Session event union used for both live streams and persisted
 /// transcript entries (ADR 0004).

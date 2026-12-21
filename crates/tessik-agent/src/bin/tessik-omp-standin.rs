@@ -69,7 +69,10 @@ struct Scenario {
     steps: Vec<Step>,
     on_command: HashMap<String, Vec<Step>>,
     observation_path: Option<String>,
+    observation_history_path: Option<String>,
     observe_paths: Vec<ObservePathConfig>,
+    fail_resume: bool,
+    omit_session_file: bool,
     spawn_descendant: bool,
     descendant_delay_ms: u64,
     descendant_depth: u32,
@@ -92,7 +95,10 @@ impl Default for Scenario {
             steps: Vec::new(),
             on_command: HashMap::new(),
             observation_path: None,
+            observation_history_path: None,
             observe_paths: Vec::new(),
+            fail_resume: false,
+            omit_session_file: false,
             spawn_descendant: false,
             descendant_delay_ms: 0,
             descendant_depth: 2,
@@ -129,6 +135,7 @@ struct GetStateConfig {
     duplicate_host_tools: Vec<String>,
     omit_host_schema_hash: Vec<String>,
     schema_hash_overrides: BTreeMap<String, String>,
+    omit_session_file: bool,
 }
 
 impl Default for GetStateConfig {
@@ -143,6 +150,7 @@ impl Default for GetStateConfig {
             duplicate_host_tools: Vec::new(),
             omit_host_schema_hash: Vec::new(),
             schema_hash_overrides: BTreeMap::new(),
+            omit_session_file: false,
         }
     }
 }
@@ -264,6 +272,13 @@ fn run(raw_args: &[OsString]) -> Result<(), String> {
 
 fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String> {
     observer.record_started();
+    if scenario.fail_resume && observer.flags.resume.is_some() {
+        observer.record_exited(1);
+        observer.persist()?;
+        observer.append_history()?;
+        std::process::exit(1);
+    }
+    let native_session = prepare_native_session(&observer.flags)?;
     if scenario.spawn_descendant {
         sleep_ms(scenario.descendant_delay_ms);
         let depth = scenario.descendant_depth.max(1);
@@ -314,7 +329,9 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
             }
             observer.persist()?;
         }
-        if let Some(response) = control_response(&scenario, &command, &mut surface) {
+        if let Some(response) =
+            control_response(&scenario, &command, &mut surface, native_session.as_ref())
+        {
             write_frame(&mut stdout, &response)?;
         }
         if let Some(frame_type) = frame_type
@@ -340,6 +357,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
     sleep_ms(scenario.stay_alive_after_stdin_close_ms);
     observer.record_exited(0);
     observer.persist()?;
+    observer.append_history()?;
     Ok(())
 }
 
@@ -392,6 +410,7 @@ fn control_response(
     scenario: &Scenario,
     command: &Value,
     surface: &mut ToolSurface,
+    session: Option<&NativeSession>,
 ) -> Option<Value> {
     let frame_type = command.get("type").and_then(Value::as_str)?;
     let id = command.get("id").filter(|value| value.is_number()).cloned();
@@ -419,11 +438,20 @@ fn control_response(
             let dump_tools = surface.dump_tools(config);
             match config.reply {
                 ReplyMode::Ignore => return None,
-                ReplyMode::Success => json!({
-                    "type": GET_STATE_RESULT_FRAME_TYPE,
-                    "success": true,
-                    "dumpTools": dump_tools,
-                }),
+                ReplyMode::Success => {
+                    let mut response = json!({
+                        "type": GET_STATE_RESULT_FRAME_TYPE,
+                        "success": true,
+                        "dumpTools": dump_tools,
+                    });
+                    if let Some(session) = session {
+                        response["sessionId"] = json!(session.id);
+                        if !(scenario.omit_session_file || config.omit_session_file) {
+                            response["sessionFile"] = json!(session.file);
+                        }
+                    }
+                    response
+                }
                 ReplyMode::Refuse => json!({
                     "type": GET_STATE_RESULT_FRAME_TYPE,
                     "success": false,
@@ -535,6 +563,7 @@ fn execute_steps(
                     .map_err(|error| format!("flush stdout: {error}"))?;
                 observer.record_exited(*code);
                 observer.persist()?;
+                observer.append_history()?;
                 std::process::exit(*code);
             }
         }
@@ -945,6 +974,114 @@ fn resolve_observation_path(home: Option<&Path>, configured: Option<&str>) -> Op
     }
 }
 
+fn resolve_history_path(home: Option<&Path>, configured: Option<&str>) -> Option<PathBuf> {
+    let configured = configured?;
+    let path = Path::new(configured);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else if let Some(home) = home {
+        Some(home.join(path))
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(path))
+    }
+}
+
+struct NativeSession {
+    file: String,
+    id: String,
+}
+
+fn prepare_native_session(flags: &ParsedFlags) -> Result<Option<NativeSession>, String> {
+    let Some(session_dir) = flags.session_dir.as_deref() else {
+        return Ok(None);
+    };
+    if let Some(resume) = flags.resume.as_deref() {
+        let id = resume_session_id(Path::new(resume));
+        return Ok(Some(NativeSession {
+            file: resume.to_string(),
+            id,
+        }));
+    }
+    let dir = Path::new(session_dir);
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("failed to create session dir {}: {error}", dir.display()))?;
+    let cwd = match flags.cwd.as_deref() {
+        Some(cwd) => cwd.to_string(),
+        None => std::env::current_dir()
+            .map(|cwd| cwd.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
+    let mut index: u64 = 1;
+    loop {
+        let filename = format!("native-{index}.jsonl");
+        let path = dir.join(&filename);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                let id = format!("standin-native-{index}");
+                let header = json!({
+                    "type": "session",
+                    "id": id,
+                    "cwd": cwd,
+                });
+                let line = serde_json::to_string(&header)
+                    .map_err(|error| format!("serialize session header: {error}"))?;
+                file.write_all(line.as_bytes())
+                    .and_then(|()| file.write_all(b"\n"))
+                    .and_then(|()| file.flush())
+                    .map_err(|error| {
+                        format!(
+                            "failed to write native session file {}: {error}",
+                            path.display()
+                        )
+                    })?;
+                let absolute = if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(&path))
+                        .unwrap_or(path)
+                };
+                return Ok(Some(NativeSession {
+                    file: absolute.to_string_lossy().into_owned(),
+                    id,
+                }));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => index += 1,
+            Err(error) => {
+                return Err(format!(
+                    "failed to create native session file {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+fn resume_session_id(path: &Path) -> String {
+    if let Ok(bytes) = fs::read(path)
+        && let Some(line) = bytes.split(|byte| *byte == b'\n').next()
+        && let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(line)
+        && let Some(id) = object
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+    {
+        return id.to_string();
+    }
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "resume".to_string())
+}
+
 #[derive(Debug, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Lifecycle {
@@ -1013,6 +1150,7 @@ struct Observation {
 
 struct Observer {
     path: Option<PathBuf>,
+    history_path: Option<PathBuf>,
     observation: Option<Observation>,
     next_seq: u64,
     home: Option<PathBuf>,
@@ -1032,11 +1170,12 @@ impl Observer {
                 std::env::current_dir().ok().map(|cwd| cwd.join(configured))
             }
         });
+        let history_path = resolve_history_path(None, scenario.observation_history_path.as_deref());
         let argv: Vec<String> = raw_args
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let observation = path.as_ref().map(|_| {
+        let observation = (path.is_some() || history_path.is_some()).then(|| {
             let (env_keys, env_values, env_key_hashes) = snapshot_env();
             Observation {
                 pid: std::process::id(),
@@ -1057,6 +1196,7 @@ impl Observer {
         });
         Self {
             path,
+            history_path,
             observation,
             next_seq: 0,
             home: None,
@@ -1067,7 +1207,11 @@ impl Observer {
 
     fn new_omp(parsed: ParsedLaunch, home: Option<PathBuf>, scenario: &Scenario) -> Self {
         let path = resolve_observation_path(home.as_deref(), scenario.observation_path.as_deref());
-        let observation = path.as_ref().map(|_| {
+        let history_path = resolve_history_path(
+            home.as_deref(),
+            scenario.observation_history_path.as_deref(),
+        );
+        let observation = (path.is_some() || history_path.is_some()).then(|| {
             let (env_keys, env_values, env_key_hashes) = snapshot_env();
             Observation {
                 pid: std::process::id(),
@@ -1088,6 +1232,7 @@ impl Observer {
         });
         Self {
             path,
+            history_path,
             observation,
             next_seq: 0,
             home,
@@ -1202,6 +1347,42 @@ impl Observer {
         let bytes = serde_json::to_vec_pretty(observation)
             .map_err(|error| format!("serialize observation: {error}"))?;
         write_observation_file(path, &bytes)
+    }
+
+    fn append_history(&mut self) -> Result<(), String> {
+        let Some(path) = self.history_path.clone() else {
+            return Ok(());
+        };
+        let observed_paths =
+            collect_observed_paths(self.home.as_deref(), &self.flags, &self.observe_configs);
+        let Some(observation) = self.observation.as_mut() else {
+            return Ok(());
+        };
+        observation.observed_paths = observed_paths;
+        let mut bytes = serde_json::to_vec(observation)
+            .map_err(|error| format!("serialize observation history: {error}"))?;
+        bytes.push(b'\n');
+        let mut options = fs::OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).map_err(|error| {
+            format!(
+                "failed to open observation history {}: {error}",
+                path.display()
+            )
+        })?;
+        file.write_all(&bytes)
+            .and_then(|()| file.flush())
+            .map_err(|error| {
+                format!(
+                    "failed to append observation history {}: {error}",
+                    path.display()
+                )
+            })
     }
 }
 

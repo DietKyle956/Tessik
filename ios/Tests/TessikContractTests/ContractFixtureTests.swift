@@ -395,6 +395,48 @@ final class ContractFixtureTests: XCTestCase {
         assertFixtureBytes(try encodeHubNameSetEventJSON(event), equalsFixture: fixtureText)
     }
 
+    func testSessionRenewedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_renewed_event.json")
+        let event = try decodeSessionRenewedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 6)
+        XCTAssertEqual(event.type, "session_renewed")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:53:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.refs.taskId, "0190d8f0-0000-7000-8000-000000000004")
+        XCTAssertEqual(event.refs.droneId, "0190d8f0-0000-7000-8000-000000000005")
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertEqual(event.refs.sessionId, "0190d8f0-0000-7000-8000-000000000802")
+        XCTAssertEqual(event.payload.previousSessionId, "0190d8f0-0000-7000-8000-000000000801")
+        XCTAssertEqual(event.payload.sessionId, "0190d8f0-0000-7000-8000-000000000802")
+        XCTAssertEqual(event.payload.reason.rawValue, "file_missing")
+
+        assertFixtureBytes(try encodeSessionRenewedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testSessionRenewedWireValuesMatchDocumentedValues() throws {
+        XCTAssertEqual(SessionKind.mind.rawValue, "mind")
+        XCTAssertEqual(SessionKind.drone.rawValue, "drone")
+        XCTAssertEqual(
+            try encodeSessionKindJSON(.mind),
+            "\"mind\"\n"
+        )
+        let reasons: [(SessionRenewedReason, String)] = [
+            (.promptChanged, "prompt_changed"),
+            (.toolsChanged, "tools_changed"),
+            (.worktreeChanged, "worktree_changed"),
+            (.fileMissing, "file_missing"),
+            (.fileCorrupt, "file_corrupt"),
+        ]
+        for (reason, wire) in reasons {
+            XCTAssertEqual(reason.rawValue, wire)
+            XCTAssertEqual(try encodeSessionRenewedReasonJSON(reason), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeSessionRenewedReason("\"\(wire)\""), reason)
+        }
+        XCTAssertNil(SessionRenewedReason(rawValue: "future_reason"))
+    }
+
     func testCardResolutionReplyFixtureRoundTrip() throws {
         let fixtureText = try loadFixture("card_resolution_reply.json")
         let resolution = try decodeCardResolution(fixtureText)
@@ -827,6 +869,29 @@ final class ContractFixtureTests: XCTestCase {
 
             var payload = try XCTUnwrap(root["payload"] as? [String: Any])
             payload["futurePayloadField"] = "ignored"
+            root["payload"] = payload
+
+            var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+            refs["futureRefId"] = "0190d8f0-0000-7000-8000-000000000099"
+            root["refs"] = refs
+        }
+    }
+
+    func testSessionRenewedEventUnknownFieldsIgnored() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "session_renewed_event.json",
+            decode: { try decodeSessionRenewedEvent($0) },
+            encode: { try encodeSessionRenewedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+
+            var actor = try XCTUnwrap(root["actor"] as? [String: Any])
+            actor["futureActorField"] = 123
+            root["actor"] = actor
+
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = "ignored"
+            payload["prompt"] = "must not be required"
             root["payload"] = payload
 
             var refs = try XCTUnwrap(root["refs"] as? [String: Any])

@@ -2,6 +2,7 @@
 //! validated Session model selection (ADR 0004, 0005, 0007).
 
 use tessik_contract::Provider;
+pub use tessik_contract::SessionKind;
 
 use crate::launch::LaunchError;
 
@@ -13,25 +14,6 @@ pub const DRONE_BUILTIN_TOOLS: &[&str] = &["read", "bash", "edit", "write"];
 
 /// Built-in tool argument vector for a Drone Session (ADR 0004).
 pub const DRONE_TOOL_ARGS: &[&str] = &["--tools", "read,bash,edit,write"];
-
-/// Which isolated OMP Session profile is being launched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionKind {
-    /// Orchestrator Mind: no built-in tools, neutral scratch cwd.
-    Mind,
-    /// Task Drone: fixed built-in coding tools, worktree cwd.
-    Drone,
-}
-
-impl SessionKind {
-    /// Canonical lowercase wire/stamp label.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mind => "mind",
-            Self::Drone => "drone",
-        }
-    }
-}
 
 /// Shared OMP auto-compaction overlay settings (ADR 0005, 0007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

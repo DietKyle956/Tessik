@@ -264,9 +264,27 @@ where
     R: std::borrow::Borrow<SessionRequest<'a>>,
 {
     let request = request.borrow();
+    prepare_session_for_dir_key(request, request.session_id)
+}
+
+/// Validate and prepare all managed directories and files for a Session using
+/// `session_dir` as the stable on-disk Session directory key.
+///
+/// The request's `session_id` is still validated as a Session identifier, but
+/// the managed paths derive from `session_dir` so a renewed Session generation
+/// keeps the same directory, transcript, and OMP session home.
+pub fn prepare_session_for_dir_key<'a, R>(
+    request: R,
+    session_dir: &str,
+) -> Result<PreparedSession, LaunchError>
+where
+    R: std::borrow::Borrow<SessionRequest<'a>>,
+{
+    let request = request.borrow();
     validate_session_id(request.session_id)?;
+    validate_session_id(session_dir)?;
     request.model.validate()?;
-    let paths = SessionPaths::for_session(request.tessik_home, request.session_id)?;
+    let paths = SessionPaths::for_session(request.tessik_home, session_dir)?;
 
     let cwd = match request.profile.kind() {
         SessionKind::Mind => {

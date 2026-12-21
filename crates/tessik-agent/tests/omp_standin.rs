@@ -1629,3 +1629,166 @@ fn stateful_tool_surface_honors_omissions_and_schema_hash_overrides() {
     standin.close_stdin();
     assert_eq!(standin.wait_exit().code(), Some(0));
 }
+
+#[test]
+fn omp_fresh_launches_materialize_distinct_native_session_files() {
+    let world = OmpWorld::new();
+
+    let mut first = world.spawn();
+    assert_eq!(first.recv_json()["type"], "ready");
+    first.send_json(&json!({"type": "get_state", "id": 1}));
+    let state = first.recv_json();
+    assert_eq!(state["type"], "get_state_result");
+    assert_eq!(state["success"], true);
+    let first_file = state["sessionFile"].as_str().expect("sessionFile string");
+    assert_eq!(state["sessionId"], "standin-native-1");
+    let first_path = PathBuf::from(first_file);
+    assert!(first_path.is_absolute());
+    assert_eq!(
+        first_path,
+        world.session_dir.join("native-1.jsonl"),
+        "first fresh session file"
+    );
+    assert_eq!(
+        fs::canonicalize(first_path.parent().unwrap()).unwrap(),
+        fs::canonicalize(&world.session_dir).unwrap()
+    );
+    let text = fs::read_to_string(&first_path).expect("read native session file");
+    assert_eq!(text.lines().count(), 1);
+    let header: Value = serde_json::from_str(text.trim()).expect("valid header JSON");
+    assert_eq!(header["type"], "session");
+    assert_eq!(header["id"], "standin-native-1");
+    assert_eq!(header["cwd"], world.cwd.to_string_lossy().as_ref());
+    first.close_stdin();
+    assert_eq!(first.wait_exit().code(), Some(0));
+
+    let mut second = world.spawn();
+    assert_eq!(second.recv_json()["type"], "ready");
+    second.send_json(&json!({"type": "get_state", "id": 2}));
+    let state = second.recv_json();
+    let second_file = state["sessionFile"].as_str().expect("sessionFile string");
+    assert_eq!(state["sessionId"], "standin-native-2");
+    let second_path = PathBuf::from(second_file);
+    assert_eq!(second_path, world.session_dir.join("native-2.jsonl"));
+    assert_ne!(first_path, second_path);
+    let header: Value =
+        serde_json::from_str(fs::read_to_string(&second_path).unwrap().trim()).unwrap();
+    assert_eq!(header["type"], "session");
+    assert_eq!(header["id"], "standin-native-2");
+    second.close_stdin();
+    assert_eq!(second.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn omp_resume_launch_reuses_reported_path_without_creating_a_file() {
+    let world = OmpWorld::new();
+    let resume_path = world.session_dir.join("resumed.jsonl");
+    fs::write(
+        &resume_path,
+        "{\"type\":\"session\",\"id\":\"resume-id\",\"cwd\":\"/w\"}\n",
+    )
+    .unwrap();
+    let files_before: Vec<_> = fs::read_dir(&world.session_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+
+    let mut args = world.args();
+    args.push("--resume".to_string());
+    args.push(resume_path.to_string_lossy().into_owned());
+    let mut standin = world.spawn_with_args(&args);
+    assert_eq!(standin.recv_json()["type"], "ready");
+    standin.send_json(&json!({"type": "get_state", "id": 1}));
+    let state = standin.recv_json();
+    assert_eq!(state["success"], true);
+    assert_eq!(state["sessionFile"], resume_path.to_string_lossy().as_ref());
+    assert_eq!(state["sessionId"], "resume-id");
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let files_after: Vec<_> = fs::read_dir(&world.session_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files_before, files_after);
+}
+
+#[test]
+fn omp_get_state_omit_session_file_keeps_session_id_and_dump_tools() {
+    let world = OmpWorld::new();
+    world.write_scenario(&json!({
+        "omitSessionFile": true,
+        "getState": {"dumpTools": [{"name": "kept"}]},
+    }));
+
+    let mut standin = world.spawn();
+    assert_eq!(standin.recv_json()["type"], "ready");
+    standin.send_json(&json!({"type": "get_state", "id": 1}));
+    let state = standin.recv_json();
+    assert_eq!(state["success"], true);
+    assert_eq!(state["dumpTools"], json!([{"name": "kept"}]));
+    assert_eq!(state["sessionId"], "standin-native-1");
+    assert!(state.get("sessionFile").is_none(), "state {state}");
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn omp_failed_resume_writes_observation_history_and_exits_before_ready() {
+    let world = OmpWorld::new();
+    let history = world._dir.path().join("observation-history.jsonl");
+    world.write_scenario(&json!({
+        "failResume": true,
+        "observationHistoryPath": history.to_string_lossy(),
+    }));
+
+    let resume_path = world.session_dir.join("native-1.jsonl");
+    let mut args = world.args();
+    args.push("--resume".to_string());
+    args.push(resume_path.to_string_lossy().into_owned());
+    let mut failed = world.spawn_with_args(&args);
+    match failed.lines.recv_timeout(Duration::from_millis(200)) {
+        Ok(line) => panic!("failed resume emitted unexpected stdout line: {line}"),
+        Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {}
+    }
+    let status = failed.wait_exit();
+    assert_ne!(status.code(), Some(0));
+    assert_eq!(status.code(), Some(1));
+    assert!(
+        !resume_path.exists(),
+        "failed resume must not materialize a native session file"
+    );
+
+    let lines: Vec<String> = fs::read_to_string(&history)
+        .expect("history file")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 1);
+    let attempt: Value = serde_json::from_str(&lines[0]).expect("history line JSON");
+    assert_eq!(
+        attempt["flags"]["resume"],
+        resume_path.to_string_lossy().as_ref()
+    );
+    assert_eq!(attempt["lifecycle"]["exited"]["code"], 1);
+    assert!(attempt["lifecycle"]["ready"].is_null());
+    let observation = world.read_observation();
+    assert_eq!(observation["lifecycle"]["exited"]["code"], 1);
+    assert!(observation["lifecycle"]["ready"].is_null());
+
+    // Fresh launches on the same scenario still succeed and append a second row.
+    let mut fresh = world.spawn();
+    assert_eq!(fresh.recv_json()["type"], "ready");
+    fresh.close_stdin();
+    assert_eq!(fresh.wait_exit().code(), Some(0));
+    assert!(world.session_dir.join("native-1.jsonl").is_file());
+    let lines: Vec<String> = fs::read_to_string(&history)
+        .expect("history file")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2);
+    let success: Value = serde_json::from_str(&lines[1]).expect("second history line JSON");
+    assert_eq!(success["lifecycle"]["exited"]["code"], 0);
+    assert!(success["lifecycle"]["ready"].is_object());
+}
