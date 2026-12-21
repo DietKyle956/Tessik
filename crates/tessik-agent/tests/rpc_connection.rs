@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ use tessik_agent::rpc::error::{
     ChunkErrorReason, CommandKind, FramingFailure, QueueDirection, RpcFailure,
 };
 use tessik_agent::rpc::limits::{MAX_FRAME_BYTES, RpcLimits};
+use tessik_agent::rpc::{DisposeOptions, DisposeOutcome, DisposeTiming};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
@@ -957,5 +959,393 @@ fn command_params_accept_null_and_objects_and_reject_other_values() {
     assert_eq!(
         connection.request("ping", json!("bad"), Duration::from_millis(10)),
         Err(RpcFailure::Framing(FramingFailure::MalformedFrame))
+    );
+}
+
+#[derive(Default)]
+struct FakeStdinState {
+    writes: Vec<Vec<u8>>,
+    events: Vec<&'static str>,
+    closed: bool,
+}
+
+struct FakeStdin {
+    state: Arc<Mutex<FakeStdinState>>,
+}
+
+impl Write for FakeStdin {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut state = self.state.lock().expect("fake stdin lock");
+        state.writes.push(buf.to_vec());
+        state.events.push("write");
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for FakeStdin {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().expect("fake stdin lock");
+        state.closed = true;
+        state.events.push("close");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FakeBehavior {
+    ExitOnStdinClose,
+    ExitAfterKill,
+    NeverExits,
+}
+
+struct FakeChild {
+    behavior: FakeBehavior,
+    stdin: Arc<Mutex<FakeStdinState>>,
+    kills: Arc<AtomicUsize>,
+    status: Option<ExitStatus>,
+}
+
+impl FakeChild {
+    fn new(
+        behavior: FakeBehavior,
+        stdin: Arc<Mutex<FakeStdinState>>,
+        kills: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            behavior,
+            stdin,
+            kills,
+            status: None,
+        }
+    }
+}
+
+fn fake_exit_status(code: i32) -> ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(code << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(code as u32)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        unreachable!("unsupported platform")
+    }
+}
+
+impl RpcChildHandle for FakeChild {
+    fn kill(&mut self) -> io::Result<()> {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+        self.stdin
+            .lock()
+            .expect("fake stdin lock")
+            .events
+            .push("kill");
+        if matches!(self.behavior, FakeBehavior::ExitAfterKill) && self.status.is_none() {
+            self.status = Some(fake_exit_status(3));
+        }
+        Ok(())
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.status {
+            return Ok(Some(status));
+        }
+        if matches!(self.behavior, FakeBehavior::ExitOnStdinClose)
+            && self.stdin.lock().expect("fake stdin lock").closed
+        {
+            let status = fake_exit_status(0);
+            self.status = Some(status);
+            return Ok(Some(status));
+        }
+        Ok(None)
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        match self.try_wait()? {
+            Some(status) => Ok(status),
+            None => Err(io::Error::other("fake child did not exit")),
+        }
+    }
+}
+
+fn fake_written_lines(state: &Arc<Mutex<FakeStdinState>>) -> Vec<String> {
+    let state = state.lock().expect("fake stdin lock");
+    let bytes: Vec<u8> = state.writes.iter().flatten().copied().collect();
+    String::from_utf8(bytes)
+        .expect("fake stdin utf8")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+type FakeConnection = (RpcConnection, Arc<Mutex<FakeStdinState>>, Arc<AtomicUsize>);
+
+fn fake_connection(behavior: FakeBehavior, limits: RpcLimits) -> FakeConnection {
+    let state = Arc::new(Mutex::new(FakeStdinState::default()));
+    let kills = Arc::new(AtomicUsize::new(0));
+    let connection = RpcConnection::from_parts(
+        FakeStdin {
+            state: Arc::clone(&state),
+        },
+        io::empty(),
+        FakeChild::new(behavior, Arc::clone(&state), Arc::clone(&kills)),
+        limits,
+    )
+    .expect("build fake connection");
+    (connection, state, kills)
+}
+
+#[test]
+fn dispose_gracefully_exits_before_kill_when_child_exits_on_stdin_close() {
+    let (connection, state, kills) =
+        fake_connection(FakeBehavior::ExitOnStdinClose, RpcLimits::default());
+    let timing = DisposeTiming {
+        graceful_wait: Duration::from_secs(2),
+        kill_wait: Duration::from_secs(2),
+    };
+
+    let started = Instant::now();
+    let outcome = connection.dispose_gracefully(DisposeOptions {
+        send_abort: false,
+        timing,
+    });
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        outcome,
+        DisposeOutcome {
+            exited_before_kill: true,
+            forced_kill: false,
+            exited: true,
+            leftover_warning: false,
+            status_code: Some(0),
+        }
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "graceful exit took too long: {elapsed:?}"
+    );
+    assert_eq!(kills.load(Ordering::SeqCst), 0);
+    assert!(state.lock().expect("fake stdin lock").closed);
+    assert!(fake_written_lines(&state).is_empty());
+    assert!(connection.is_disposed());
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Err(RpcFailure::Disposed)
+    );
+}
+
+#[test]
+fn dispose_gracefully_waits_then_forces_tree_kill_when_child_ignores_stdin_close() {
+    let (connection, state, kills) =
+        fake_connection(FakeBehavior::ExitAfterKill, RpcLimits::default());
+    let timing = DisposeTiming {
+        graceful_wait: Duration::from_millis(80),
+        kill_wait: Duration::from_secs(1),
+    };
+
+    let started = Instant::now();
+    let outcome = connection.dispose_gracefully(DisposeOptions {
+        send_abort: false,
+        timing,
+    });
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        outcome,
+        DisposeOutcome {
+            exited_before_kill: false,
+            forced_kill: true,
+            exited: true,
+            leftover_warning: false,
+            status_code: Some(3),
+        }
+    );
+    assert!(
+        elapsed >= Duration::from_millis(60),
+        "dispose did not wait for the graceful window: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "forced dispose took too long: {elapsed:?}"
+    );
+    assert_eq!(kills.load(Ordering::SeqCst), 1);
+    assert!(state.lock().expect("fake stdin lock").closed);
+    assert!(connection.is_disposed());
+}
+
+#[test]
+fn dispose_gracefully_warns_without_payload_when_child_never_exits() {
+    install_trace_capture();
+    let sentinel = "SENTINEL_PROCESS_TREE_PROMPT_7c2e";
+    let (connection, state, kills) =
+        fake_connection(FakeBehavior::NeverExits, RpcLimits::default());
+    connection
+        .send_command("prompt", json!({"prompt": sentinel}))
+        .expect("send prompt before dispose");
+    let timing = DisposeTiming {
+        graceful_wait: Duration::from_millis(40),
+        kill_wait: Duration::from_millis(40),
+    };
+
+    let started = Instant::now();
+    let outcome = connection.dispose_gracefully(DisposeOptions {
+        send_abort: false,
+        timing,
+    });
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        outcome,
+        DisposeOutcome {
+            exited_before_kill: false,
+            forced_kill: true,
+            exited: false,
+            leftover_warning: true,
+            status_code: None,
+        }
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "stubborn child dispose was not bounded: {elapsed:?}"
+    );
+    assert_eq!(kills.load(Ordering::SeqCst), 1);
+    assert!(
+        fake_written_lines(&state)
+            .iter()
+            .any(|line| line.contains(sentinel)),
+        "test prompt was not written to fake stdin"
+    );
+    let captured = captured_log().lock().expect("captured log lock").clone();
+    assert!(
+        captured.contains("RPC child process tree did not exit cleanly during dispose"),
+        "missing leftover-process warning in trace capture: {captured}"
+    );
+    assert!(
+        !captured.contains(sentinel),
+        "leftover-process warning leaked connection payload: {captured}"
+    );
+    drop(connection);
+}
+
+#[test]
+fn dispose_gracefully_sends_abort_before_closing_stdin() {
+    let limits = RpcLimits {
+        abort_command_timeout: Duration::from_millis(40),
+        ..Default::default()
+    };
+    let (connection, state, kills) = fake_connection(FakeBehavior::ExitOnStdinClose, limits);
+    let timing = DisposeTiming {
+        graceful_wait: Duration::from_secs(2),
+        kill_wait: Duration::from_secs(1),
+    };
+
+    let outcome = connection.dispose_gracefully(DisposeOptions {
+        send_abort: true,
+        timing,
+    });
+
+    assert!(outcome.exited_before_kill);
+    assert!(!outcome.forced_kill);
+    assert!(outcome.exited);
+    assert_eq!(kills.load(Ordering::SeqCst), 0);
+    let lines = fake_written_lines(&state);
+    assert_eq!(lines.len(), 1, "expected exactly one abort command");
+    let abort: Value = serde_json::from_str(&lines[0]).expect("abort command JSON");
+    assert_eq!(abort["type"], "abort");
+    assert!(abort["id"].is_u64());
+    assert_eq!(
+        state.lock().expect("fake stdin lock").events,
+        vec!["write", "close"]
+    );
+}
+
+#[test]
+fn dispose_defaults_match_adr_0004_timing() {
+    let timing = DisposeTiming::default();
+    assert_eq!(timing.graceful_wait, Duration::from_secs(5));
+    assert_eq!(timing.kill_wait, Duration::from_secs(2));
+    let options = DisposeOptions::default();
+    assert_eq!(options.timing, timing);
+    assert!(options.send_abort);
+}
+
+#[test]
+fn dispose_gracefully_real_child_exits_before_kill_on_stdin_eof() {
+    let scenario = json!({"readStdin": true});
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    let outcome = connection.dispose_gracefully(DisposeOptions {
+        send_abort: false,
+        timing: DisposeTiming {
+            graceful_wait: Duration::from_secs(2),
+            kill_wait: Duration::from_secs(1),
+        },
+    });
+
+    assert_eq!(
+        outcome,
+        DisposeOutcome {
+            exited_before_kill: true,
+            forced_kill: false,
+            exited: true,
+            leftover_warning: false,
+            status_code: Some(0),
+        }
+    );
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Err(RpcFailure::Disposed)
+    );
+}
+
+#[test]
+fn dispose_gracefully_sends_abort_before_close_on_real_child() {
+    let scenario = json!({
+        "readStdin": true,
+        "onCommand": {
+            "abort": [{
+                "op": "emit",
+                "frame": {"type": "notice", "message": "abort-received"},
+            }],
+        },
+    });
+    let limits = RpcLimits {
+        abort_command_timeout: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    let outcome = connection.dispose_gracefully(DisposeOptions {
+        send_abort: true,
+        timing: DisposeTiming {
+            graceful_wait: Duration::from_secs(2),
+            kill_wait: Duration::from_secs(1),
+        },
+    });
+
+    assert!(outcome.exited_before_kill);
+    assert!(!outcome.forced_kill);
+    assert!(outcome.exited);
+    assert!(!outcome.leftover_warning);
+    assert_eq!(outcome.status_code, Some(0));
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(1)),
+        Ok(Some(json!({"type": "notice", "message": "abort-received"})))
+    );
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Err(RpcFailure::Disposed)
     );
 }
