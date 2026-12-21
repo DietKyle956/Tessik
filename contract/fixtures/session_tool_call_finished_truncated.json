@@ -1,0 +1,1 @@
+{"content":{"isError":false,"resultJson":"{\"limitBytes\":262144,\"originalBytes\":1048576,\"truncated\":true}","toolCallId":"0190d8f0-0000-7000-8000-000000000403","toolName":"bash","truncated":true},"type":"tool_call_finished"}

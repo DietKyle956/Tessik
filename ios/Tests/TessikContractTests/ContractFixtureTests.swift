@@ -2393,4 +2393,741 @@ final class ContractFixtureTests: XCTestCase {
             root["payload"] = payload
         }
     }
+
+    // MARK: - Session event fixtures
+
+    private func assertSessionEventRoundTrip(
+        _ event: SessionEvent,
+        equalsFixture fixtureText: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        assertFixtureBytes(
+            try encodeSessionEventJSON(event),
+            equalsFixture: fixtureText,
+            file: file,
+            line: line
+        )
+        let encoded = try encodeSessionEvent(event)
+        let redecoded = try decodeSessionEvent(encoded)
+        assertFixtureBytes(
+            try encodeSessionEventJSON(redecoded),
+            equalsFixture: fixtureText,
+            file: file,
+            line: line
+        )
+    }
+
+    func testSessionUserMessageFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_user_message.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .userMessage(let payload) = event else {
+            XCTFail("expected user_message session event")
+            return
+        }
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000301")
+        XCTAssertEqual(payload.text, "Summarize the current task status.")
+        XCTAssertFalse(payload.steering)
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionAssistantMessageFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_assistant_message.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .assistantMessage(let payload) = event else {
+            XCTFail("expected assistant_message session event")
+            return
+        }
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000302")
+        XCTAssertEqual(payload.stopReason, "stop")
+        XCTAssertEqual(payload.blocks.count, 2)
+        guard case .text(let textBlock) = payload.blocks[0] else {
+            XCTFail("expected first assistant block to be text")
+            return
+        }
+        XCTAssertEqual(textBlock.text, "I reviewed the failing test.")
+        guard case .thinking(let thinkingBlock) = payload.blocks[1] else {
+            XCTFail("expected second assistant block to be thinking")
+            return
+        }
+        XCTAssertEqual(thinkingBlock.thinking, "First check the fixture bytes.")
+
+        let usage = try XCTUnwrap(payload.usage)
+        XCTAssertEqual(usage.inputTokens, 1200)
+        XCTAssertEqual(usage.outputTokens, 340)
+        XCTAssertEqual(usage.cacheReadTokens, 100)
+        XCTAssertEqual(usage.cacheWriteTokens, 50)
+        XCTAssertEqual(usage.totalTokens, 1690)
+        XCTAssertEqual(usage.reasoningTokens, 80)
+        XCTAssertEqual(usage.contextTokens, 2048)
+        XCTAssertEqual(usage.costInputUsd, 0.0012)
+        XCTAssertEqual(usage.costOutputUsd, 0.0034)
+        XCTAssertEqual(usage.costCacheReadUsd, 0.0001)
+        XCTAssertEqual(usage.costCacheWriteUsd, 0.0002)
+        XCTAssertEqual(usage.costTotalUsd, 0.0049)
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionAssistantMessageUsageWithoutCostFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_assistant_message_usage_without_cost.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .assistantMessage(let payload) = event else {
+            XCTFail("expected assistant_message session event")
+            return
+        }
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000303")
+        XCTAssertEqual(payload.stopReason, "stop")
+        XCTAssertEqual(payload.blocks.count, 1)
+        guard case .text(let textBlock) = payload.blocks[0] else {
+            XCTFail("expected assistant block to be text")
+            return
+        }
+        XCTAssertEqual(textBlock.text, "The contract round-trips.")
+
+        let usage = try XCTUnwrap(payload.usage)
+        XCTAssertEqual(usage.inputTokens, 100)
+        XCTAssertEqual(usage.outputTokens, 25)
+        XCTAssertEqual(usage.cacheReadTokens, 0)
+        XCTAssertEqual(usage.cacheWriteTokens, 0)
+        XCTAssertEqual(usage.totalTokens, 125)
+        XCTAssertNil(usage.reasoningTokens)
+        XCTAssertNil(usage.contextTokens)
+        XCTAssertNil(usage.costInputUsd)
+        XCTAssertNil(usage.costOutputUsd)
+        XCTAssertNil(usage.costCacheReadUsd)
+        XCTAssertNil(usage.costCacheWriteUsd)
+        XCTAssertNil(usage.costTotalUsd)
+
+        let encoded = try encodeSessionEventJSON(event)
+        for absent in [
+            "reasoningTokens",
+            "contextTokens",
+            "costInputUsd",
+            "costOutputUsd",
+            "costCacheReadUsd",
+            "costCacheWriteUsd",
+            "costTotalUsd",
+        ] {
+            XCTAssertFalse(encoded.contains(absent), "absent optional field encoded: \(absent)")
+        }
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionAssistantMessageWithoutUsageFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_assistant_message_without_usage.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .assistantMessage(let payload) = event else {
+            XCTFail("expected assistant_message session event")
+            return
+        }
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000304")
+        XCTAssertEqual(payload.stopReason, "stop")
+        XCTAssertEqual(payload.blocks.count, 2)
+        guard case .thinking(let thinkingBlock) = payload.blocks[0] else {
+            XCTFail("expected first assistant block to be thinking")
+            return
+        }
+        XCTAssertEqual(thinkingBlock.thinking, "Drafting the response.")
+        guard case .text(let textBlock) = payload.blocks[1] else {
+            XCTFail("expected second assistant block to be text")
+            return
+        }
+        XCTAssertEqual(textBlock.text, "Done.")
+        XCTAssertNil(payload.usage)
+
+        let encoded = try encodeSessionEventJSON(event)
+        XCTAssertFalse(encoded.contains("\"usage\""))
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionToolCallStartedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_tool_call_started.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .toolCallStarted(let payload) = event else {
+            XCTFail("expected tool_call_started session event")
+            return
+        }
+        XCTAssertEqual(payload.toolCallId, "0190d8f0-0000-7000-8000-000000000401")
+        XCTAssertEqual(payload.toolName, "read")
+        XCTAssertEqual(
+            payload.argumentsJson,
+            #"{"path":"crates/tessik-contract/src/lib.rs"}"#
+        )
+        XCTAssertEqual(payload.origin.rawValue, "built_in")
+
+        let arguments = try XCTUnwrap(
+            try JSONSerialization.jsonObject(
+                with: Data(payload.argumentsJson.utf8)
+            ) as? [String: Any]
+        )
+        XCTAssertEqual(arguments["path"] as? String, "crates/tessik-contract/src/lib.rs")
+        XCTAssertNil(arguments["truncated"])
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionToolCallStartedTruncatedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_tool_call_started_truncated.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .toolCallStarted(let payload) = event else {
+            XCTFail("expected tool_call_started session event")
+            return
+        }
+        XCTAssertEqual(payload.toolCallId, "0190d8f0-0000-7000-8000-000000000402")
+        XCTAssertEqual(payload.toolName, "edit")
+        XCTAssertEqual(payload.origin.rawValue, "built_in")
+        XCTAssertTrue(
+            payload.argumentsJson.contains("\"truncated\":true"),
+            "argumentsJson must carry the typed truncation marker"
+        )
+
+        let marker = try decodeSessionTruncationMarker(payload.argumentsJson)
+        XCTAssertTrue(marker.truncated)
+        XCTAssertEqual(marker.limitBytes, 262_144)
+        XCTAssertEqual(marker.originalBytes, 524_288)
+        XCTAssertGreaterThan(marker.originalBytes, 262_144)
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionToolCallFinishedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_tool_call_finished.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .toolCallFinished(let payload) = event else {
+            XCTFail("expected tool_call_finished session event")
+            return
+        }
+        XCTAssertEqual(payload.toolCallId, "0190d8f0-0000-7000-8000-000000000401")
+        XCTAssertEqual(payload.toolName, "read")
+        XCTAssertFalse(payload.isError)
+        XCTAssertFalse(payload.truncated)
+        XCTAssertEqual(payload.resultJson, #"{"bytes":42,"path":"README.md"}"#)
+
+        let result = try XCTUnwrap(
+            try JSONSerialization.jsonObject(
+                with: Data(payload.resultJson.utf8)
+            ) as? [String: Any]
+        )
+        XCTAssertEqual(result["bytes"] as? Int, 42)
+        XCTAssertEqual(result["path"] as? String, "README.md")
+        XCTAssertNil(result["truncated"])
+        XCTAssertThrowsError(try decodeSessionTruncationMarker(payload.resultJson))
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionToolCallFinishedTruncatedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_tool_call_finished_truncated.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .toolCallFinished(let payload) = event else {
+            XCTFail("expected tool_call_finished session event")
+            return
+        }
+        XCTAssertEqual(payload.toolCallId, "0190d8f0-0000-7000-8000-000000000403")
+        XCTAssertEqual(payload.toolName, "bash")
+        XCTAssertFalse(payload.isError)
+        XCTAssertTrue(payload.truncated)
+        XCTAssertTrue(
+            payload.resultJson.contains("\"truncated\":true"),
+            "resultJson must carry the typed truncation marker"
+        )
+
+        let marker = try decodeSessionTruncationMarker(payload.resultJson)
+        XCTAssertTrue(marker.truncated)
+        XCTAssertEqual(marker.limitBytes, 262_144)
+        XCTAssertEqual(marker.originalBytes, 1_048_576)
+        XCTAssertGreaterThan(marker.originalBytes, 262_144)
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionTurnFailedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_turn_failed.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .turnFailed(let payload) = event else {
+            XCTFail("expected turn_failed session event")
+            return
+        }
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000501")
+        XCTAssertEqual(payload.stopReason, "error")
+        XCTAssertEqual(payload.errorStatus, 429)
+        XCTAssertEqual(payload.errorId, 64)
+        XCTAssertEqual(payload.retryable, true)
+        XCTAssertEqual(payload.errorMessage, "provider rejected request for key [redacted]")
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionTurnFailedMinimalFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_turn_failed_minimal.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .turnFailed(let payload) = event else {
+            XCTFail("expected turn_failed session event")
+            return
+        }
+        XCTAssertNil(payload.messageId)
+        XCTAssertEqual(payload.stopReason, "error")
+        XCTAssertNil(payload.errorStatus)
+        XCTAssertNil(payload.errorId)
+        XCTAssertNil(payload.retryable)
+        XCTAssertNil(payload.errorMessage)
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionContextCompactedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_context_compacted.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .contextCompacted(let payload) = event else {
+            XCTFail("expected context_compacted session event")
+            return
+        }
+        XCTAssertEqual(payload.reason, "context_threshold")
+        XCTAssertEqual(payload.action, "compact")
+        XCTAssertEqual(payload.tokensBefore, 240_000)
+        XCTAssertEqual(payload.tokensAfter, 96_000)
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionContextCompactedMinimalFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_context_compacted_minimal.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .contextCompacted(let payload) = event else {
+            XCTFail("expected context_compacted session event")
+            return
+        }
+        XCTAssertNil(payload.reason)
+        XCTAssertNil(payload.action)
+        XCTAssertNil(payload.tokensBefore)
+        XCTAssertNil(payload.tokensAfter)
+
+        let encoded = try encodeSessionEventJSON(event)
+        XCTAssertEqual(encoded, #"{"content":{},"type":"context_compacted"}"# + "\n")
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionModelChangedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_model_changed.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .modelChanged(let payload) = event else {
+            XCTFail("expected model_changed session event")
+            return
+        }
+        XCTAssertEqual(payload.provider.rawValue, "deepseek")
+        XCTAssertEqual(payload.modelId, "deepseek-v4-flash")
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionNoticeFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_notice.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .notice(let payload) = event else {
+            XCTFail("expected notice session event")
+            return
+        }
+        XCTAssertEqual(payload.level.rawValue, "warning")
+        XCTAssertEqual(payload.message, "Context compaction is approaching.")
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionAssistantDeltaFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_assistant_delta.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .assistantDelta(let payload) = event else {
+            XCTFail("expected assistant_delta session event")
+            return
+        }
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000601")
+        XCTAssertEqual(payload.delta, "The test ")
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionThinkingDeltaFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_thinking_delta.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .thinkingDelta(let payload) = event else {
+            XCTFail("expected thinking_delta session event")
+            return
+        }
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000602")
+        XCTAssertEqual(payload.delta, "Check the contract ")
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionSteeringUpdatedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_steering_updated.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .steeringUpdated(let payload) = event else {
+            XCTFail("expected steering_updated session event")
+            return
+        }
+        XCTAssertEqual(payload.queuedSteering, 0)
+        XCTAssertEqual(payload.queuedFollowUp, 2)
+        XCTAssertEqual(payload.liveSteered, 1)
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionStatusFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_status.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .sessionStatus(let payload) = event else {
+            XCTFail("expected session_status session event")
+            return
+        }
+        XCTAssertEqual(payload.state.rawValue, "busy")
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionSnapshotFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_snapshot.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .sessionSnapshot(let payload) = event else {
+            XCTFail("expected session_snapshot session event")
+            return
+        }
+        XCTAssertEqual(payload.state.rawValue, "busy")
+        let activeMessage = try XCTUnwrap(payload.activeMessage)
+        XCTAssertEqual(activeMessage.messageId, "0190d8f0-0000-7000-8000-000000000701")
+        XCTAssertEqual(activeMessage.blocks.count, 1)
+        guard case .text(let textBlock) = activeMessage.blocks[0] else {
+            XCTFail("expected active message block to be text")
+            return
+        }
+        XCTAssertEqual(textBlock.text, "Working on the task.")
+
+        XCTAssertEqual(payload.pendingTools.count, 1)
+        XCTAssertEqual(payload.pendingTools[0].toolCallId, "0190d8f0-0000-7000-8000-000000000702")
+        XCTAssertEqual(payload.pendingTools[0].toolName, "bash")
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionSnapshotIdleFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_snapshot_idle.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .sessionSnapshot(let payload) = event else {
+            XCTFail("expected session_snapshot session event")
+            return
+        }
+        XCTAssertEqual(payload.state.rawValue, "idle")
+        XCTAssertNil(payload.activeMessage)
+        XCTAssertTrue(payload.pendingTools.isEmpty)
+
+        let encoded = try encodeSessionEventJSON(event)
+        XCTAssertFalse(encoded.contains("activeMessage"))
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionEventWireShapeUsesAdjacentTagsAndCamelCaseFields() throws {
+        let userMessageText = try loadFixture("session_user_message.json")
+        let userMessageObject = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(userMessageText.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(Array(userMessageObject.keys).sorted(), ["content", "type"])
+        XCTAssertEqual(userMessageObject["type"] as? String, "user_message")
+        let userContent = try XCTUnwrap(userMessageObject["content"] as? [String: Any])
+        XCTAssertEqual(
+            Array(userContent.keys).sorted(),
+            ["messageId", "steering", "text"]
+        )
+        XCTAssertNil(userContent["message_id"])
+
+        let assistantText = try loadFixture("session_assistant_message.json")
+        let assistantObject = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(assistantText.utf8)) as? [String: Any]
+        )
+        let assistantContent = try XCTUnwrap(assistantObject["content"] as? [String: Any])
+        XCTAssertNotNil(assistantContent["messageId"])
+        XCTAssertNotNil(assistantContent["stopReason"])
+        XCTAssertNil(assistantContent["message_id"])
+        XCTAssertNil(assistantContent["stop_reason"])
+        let blocks = try XCTUnwrap(assistantContent["blocks"] as? [[String: Any]])
+        for block in blocks {
+            XCTAssertEqual(Array(block.keys).sorted(), ["content", "type"])
+        }
+        let usage = try XCTUnwrap(assistantContent["usage"] as? [String: Any])
+        XCTAssertNotNil(usage["inputTokens"])
+        XCTAssertNotNil(usage["costTotalUsd"])
+        XCTAssertNil(usage["input_tokens"])
+    }
+
+    func testSessionUsageOptionalFieldsAbsentVersusPresent() throws {
+        let withoutCostText = try loadFixture("session_assistant_message_usage_without_cost.json")
+        let withoutCostEvent = try decodeSessionEvent(withoutCostText)
+        guard case .assistantMessage(let withoutCostPayload) = withoutCostEvent else {
+            XCTFail("expected assistant_message")
+            return
+        }
+        let withoutCostUsage = try XCTUnwrap(withoutCostPayload.usage)
+        XCTAssertNil(withoutCostUsage.costTotalUsd)
+        XCTAssertNil(withoutCostUsage.costInputUsd)
+        XCTAssertNil(withoutCostUsage.reasoningTokens)
+        XCTAssertNil(withoutCostUsage.contextTokens)
+        XCTAssertEqual(withoutCostUsage.cacheReadTokens, 0)
+        XCTAssertEqual(withoutCostUsage.cacheWriteTokens, 0)
+
+        let explicitZeroCostJSON = """
+        {"content":{"blocks":[{"content":{"text":"Zero"},"type":"text"}],"messageId":"0190d8f0-0000-7000-8000-000000000305","stopReason":"stop","usage":{"cacheReadTokens":0,"cacheWriteTokens":0,"costCacheReadUsd":0.0,"costCacheWriteUsd":0.0,"costInputUsd":0.0,"costOutputUsd":0.0,"costTotalUsd":0.0,"inputTokens":10,"outputTokens":5,"totalTokens":15}},"type":"assistant_message"}
+        """
+        let explicitZeroEvent = try decodeSessionEvent(explicitZeroCostJSON)
+        guard case .assistantMessage(let explicitZeroPayload) = explicitZeroEvent else {
+            XCTFail("expected assistant_message")
+            return
+        }
+        let explicitZeroUsage = try XCTUnwrap(explicitZeroPayload.usage)
+        XCTAssertNotNil(explicitZeroUsage.costTotalUsd)
+        XCTAssertEqual(explicitZeroUsage.costTotalUsd ?? -1, 0.0)
+        XCTAssertEqual(explicitZeroUsage.costInputUsd ?? -1, 0.0)
+        XCTAssertEqual(explicitZeroUsage.costOutputUsd ?? -1, 0.0)
+        XCTAssertEqual(explicitZeroUsage.costCacheReadUsd ?? -1, 0.0)
+        XCTAssertEqual(explicitZeroUsage.costCacheWriteUsd ?? -1, 0.0)
+
+        let withoutUsageText = try loadFixture("session_assistant_message_without_usage.json")
+        let withoutUsageEvent = try decodeSessionEvent(withoutUsageText)
+        guard case .assistantMessage(let withoutUsagePayload) = withoutUsageEvent else {
+            XCTFail("expected assistant_message")
+            return
+        }
+        XCTAssertNil(withoutUsagePayload.usage)
+
+        let minimalCompactedText = try loadFixture("session_context_compacted_minimal.json")
+        let minimalCompactedEvent = try decodeSessionEvent(minimalCompactedText)
+        guard case .contextCompacted(let minimalCompacted) = minimalCompactedEvent else {
+            XCTFail("expected context_compacted")
+            return
+        }
+        XCTAssertNil(minimalCompacted.tokensBefore)
+        XCTAssertNil(minimalCompacted.tokensAfter)
+    }
+
+    func testSessionTruncationMarkerWireContract() throws {
+        let startedText = try loadFixture("session_tool_call_started_truncated.json")
+        let startedEvent = try decodeSessionEvent(startedText)
+        guard case .toolCallStarted(let started) = startedEvent else {
+            XCTFail("expected tool_call_started")
+            return
+        }
+        let startedObject = try XCTUnwrap(
+            try JSONSerialization.jsonObject(
+                with: Data(started.argumentsJson.utf8)
+            ) as? [String: Any]
+        )
+        XCTAssertEqual(Array(startedObject.keys).sorted(), ["limitBytes", "originalBytes", "truncated"])
+        XCTAssertEqual(startedObject["truncated"] as? Bool, true)
+        XCTAssertEqual(startedObject["limitBytes"] as? Int, 262_144)
+        let startedOriginal = try XCTUnwrap(startedObject["originalBytes"] as? Int)
+        XCTAssertGreaterThan(startedOriginal, 262_144)
+
+        let finishedText = try loadFixture("session_tool_call_finished_truncated.json")
+        let finishedEvent = try decodeSessionEvent(finishedText)
+        guard case .toolCallFinished(let finished) = finishedEvent else {
+            XCTFail("expected tool_call_finished")
+            return
+        }
+        XCTAssertTrue(finished.truncated)
+        let finishedObject = try XCTUnwrap(
+            try JSONSerialization.jsonObject(
+                with: Data(finished.resultJson.utf8)
+            ) as? [String: Any]
+        )
+        XCTAssertEqual(Array(finishedObject.keys).sorted(), ["limitBytes", "originalBytes", "truncated"])
+        XCTAssertEqual(finishedObject["truncated"] as? Bool, true)
+        XCTAssertEqual(finishedObject["limitBytes"] as? Int, 262_144)
+        let finishedOriginal = try XCTUnwrap(finishedObject["originalBytes"] as? Int)
+        XCTAssertGreaterThan(finishedOriginal, 262_144)
+
+        let untruncatedText = try loadFixture("session_tool_call_finished.json")
+        let untruncatedEvent = try decodeSessionEvent(untruncatedText)
+        guard case .toolCallFinished(let untruncated) = untruncatedEvent else {
+            XCTFail("expected tool_call_finished")
+            return
+        }
+        XCTAssertFalse(untruncated.truncated)
+    }
+
+    func testSessionEnumWireRawValuesRoundTrip() throws {
+        let providerCases: [(Provider, String)] = [
+            (.deepseek, "deepseek"),
+            (.zai, "zai"),
+            (.localJev, "local_jev"),
+        ]
+        for (expected, raw) in providerCases {
+            let decoded = try decodeProvider("\"\(raw)\"")
+            XCTAssertEqual(decoded.rawValue, raw)
+            XCTAssertEqual(try encodeProviderJSON(decoded), "\"\(raw)\"\n")
+            XCTAssertEqual(try decodeProvider(try encodeProvider(expected)).rawValue, raw)
+        }
+        XCTAssertThrowsError(try decodeProvider("\"anthropic\""))
+
+        let toolOriginCases: [(ToolOrigin, String)] = [
+            (.builtIn, "built_in"),
+            (.host, "host"),
+        ]
+        for (expected, raw) in toolOriginCases {
+            let decoded = try decodeToolOrigin("\"\(raw)\"")
+            XCTAssertEqual(decoded.rawValue, raw)
+            XCTAssertEqual(try encodeToolOriginJSON(decoded), "\"\(raw)\"\n")
+            XCTAssertEqual(try decodeToolOrigin(try encodeToolOrigin(expected)).rawValue, raw)
+        }
+        XCTAssertThrowsError(try decodeToolOrigin("\"external\""))
+
+        let noticeLevelCases: [(NoticeLevel, String)] = [
+            (.info, "info"),
+            (.warning, "warning"),
+            (.error, "error"),
+        ]
+        for (expected, raw) in noticeLevelCases {
+            let decoded = try decodeNoticeLevel("\"\(raw)\"")
+            XCTAssertEqual(decoded.rawValue, raw)
+            XCTAssertEqual(try encodeNoticeLevelJSON(decoded), "\"\(raw)\"\n")
+            XCTAssertEqual(try decodeNoticeLevel(try encodeNoticeLevel(expected)).rawValue, raw)
+        }
+        XCTAssertThrowsError(try decodeNoticeLevel("\"fatal\""))
+
+        let statusCases: [(SessionStatusState, String)] = [
+            (.idle, "idle"),
+            (.busy, "busy"),
+            (.compacting, "compacting"),
+            (.exited, "exited"),
+        ]
+        for (expected, raw) in statusCases {
+            let decoded = try decodeSessionStatusState("\"\(raw)\"")
+            XCTAssertEqual(decoded.rawValue, raw)
+            XCTAssertEqual(try encodeSessionStatusStateJSON(decoded), "\"\(raw)\"\n")
+            XCTAssertEqual(
+                try decodeSessionStatusState(try encodeSessionStatusState(expected)).rawValue,
+                raw
+            )
+        }
+        XCTAssertThrowsError(try decodeSessionStatusState("\"stopped\""))
+    }
+
+    func testSessionEventUnknownTagRejected() {
+        XCTAssertThrowsError(
+            try decodeSessionEvent(#"{"type":"future_session_event","content":{}}"#)
+        )
+        XCTAssertThrowsError(
+            try decodeSessionEvent(#"{"type":"user_message"}"#)
+        )
+        XCTAssertThrowsError(try decodeSessionEvent("{}"))
+        XCTAssertThrowsError(
+            try decodeSessionEvent(#"{"type":1,"content":{}}"#)
+        )
+        XCTAssertThrowsError(
+            try decodeSessionEvent(#"{"type":"user_message","content":{"messageId":"m","text":"t"}}"#)
+        )
+        XCTAssertThrowsError(
+            try decodeSessionEvent(#"{"type":"assistant_message","content":{"blocks":[{"type":"future_block","content":{}}],"messageId":"m","stopReason":"stop"}}"#)
+        )
+        XCTAssertThrowsError(
+            try decodeSessionEvent(#"{"type":"entry","content":{}}"#)
+        )
+    }
+
+    func testSessionEventUnknownFieldsIgnored() throws {
+        let basicMutate: (inout [String: Any]) throws -> Void = { root in
+            root["futureSessionEventField"] = ["ignored": true]
+            var content = try XCTUnwrap(root["content"] as? [String: Any])
+            content["futureSessionContentField"] = "ignored"
+            root["content"] = content
+        }
+
+        let fixtures = [
+            "session_user_message.json",
+            "session_assistant_message.json",
+            "session_assistant_message_usage_without_cost.json",
+            "session_assistant_message_without_usage.json",
+            "session_tool_call_started.json",
+            "session_tool_call_started_truncated.json",
+            "session_tool_call_finished.json",
+            "session_tool_call_finished_truncated.json",
+            "session_turn_failed.json",
+            "session_turn_failed_minimal.json",
+            "session_context_compacted.json",
+            "session_context_compacted_minimal.json",
+            "session_model_changed.json",
+            "session_notice.json",
+            "session_assistant_delta.json",
+            "session_thinking_delta.json",
+            "session_steering_updated.json",
+            "session_status.json",
+            "session_snapshot.json",
+            "session_snapshot_idle.json",
+        ]
+        for fixture in fixtures {
+            try assertUnknownFieldsIgnored(
+                fixture: fixture,
+                decode: { try decodeSessionEvent($0) },
+                encode: { try encodeSessionEventJSON($0) },
+                mutate: basicMutate
+            )
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "session_assistant_message.json",
+            decode: { try decodeSessionEvent($0) },
+            encode: { try encodeSessionEventJSON($0) }
+        ) { root in
+            var content = try XCTUnwrap(root["content"] as? [String: Any])
+            var blocks = try XCTUnwrap(content["blocks"] as? [[String: Any]])
+            var textBlock = try XCTUnwrap(blocks.first)
+            textBlock["futureBlockField"] = true
+            var blockContent = try XCTUnwrap(textBlock["content"] as? [String: Any])
+            blockContent["futureTextBlockField"] = "ignored"
+            textBlock["content"] = blockContent
+            blocks[0] = textBlock
+            content["blocks"] = blocks
+            var usage = try XCTUnwrap(content["usage"] as? [String: Any])
+            usage["futureUsageField"] = 123
+            content["usage"] = usage
+            root["content"] = content
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "session_snapshot.json",
+            decode: { try decodeSessionEvent($0) },
+            encode: { try encodeSessionEventJSON($0) }
+        ) { root in
+            var content = try XCTUnwrap(root["content"] as? [String: Any])
+            var activeMessage = try XCTUnwrap(content["activeMessage"] as? [String: Any])
+            activeMessage["futureActiveMessageField"] = "ignored"
+            content["activeMessage"] = activeMessage
+            var pendingTools = try XCTUnwrap(content["pendingTools"] as? [[String: Any]])
+            var pendingTool = try XCTUnwrap(pendingTools.first)
+            pendingTool["futurePendingToolField"] = true
+            pendingTools[0] = pendingTool
+            content["pendingTools"] = pendingTools
+            root["content"] = content
+        }
+    }
 }

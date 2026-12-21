@@ -1008,6 +1008,299 @@ export interface HubNameSetEvent {
 	payload: HubNameSet;
 }
 
+/** Persisted `user_message` payload. */
+export interface SessionUserMessage {
+	/** Stable normalized transcript message id. */
+	messageId: EntityId;
+	/** Message text. */
+	text: string;
+	/** Whether this message steered an already-busy turn. */
+	steering: boolean;
+}
+
+/**
+ * One ordered block inside an assistant message.
+ * 
+ * Adjacently tagged as `{type, content}` with snake_case tags `text` and
+ * `thinking`.
+ */
+export type AssistantBlock = 
+	/** Text content block. */
+	| { type: "text", content: SessionTextBlock }
+	/** Thinking content block. */
+	| { type: "thinking", content: SessionThinkingBlock };
+
+/**
+ * Usage reported for one assistant message (ADR 0004, 0005).
+ * 
+ * Required token counts are always present. Optional reasoning/context
+ * tokens and cost fields are omitted when absent and never defaulted to
+ * zero; a measured zero stays zero.
+ */
+export interface SessionUsage {
+	/** Input tokens consumed by the request. */
+	inputTokens: number;
+	/** Output tokens produced by the model. */
+	outputTokens: number;
+	/** Tokens read from the provider prompt cache. */
+	cacheReadTokens: number;
+	/** Tokens written to the provider prompt cache. */
+	cacheWriteTokens: number;
+	/** Total tokens reported by the provider. */
+	totalTokens: number;
+	/** Reasoning tokens when reported; omitted when absent. */
+	reasoningTokens?: number;
+	/** Context window tokens when reported; omitted when absent. */
+	contextTokens?: number;
+	/** Input cost in USD when reported; omitted when absent. */
+	costInputUsd?: number;
+	/** Output cost in USD when reported; omitted when absent. */
+	costOutputUsd?: number;
+	/** Cache-read cost in USD when reported; omitted when absent. */
+	costCacheReadUsd?: number;
+	/** Cache-write cost in USD when reported; omitted when absent. */
+	costCacheWriteUsd?: number;
+	/** Total cost in USD when reported; omitted when absent. */
+	costTotalUsd?: number;
+}
+
+/**
+ * Persisted `assistant_message` payload.
+ * 
+ * `stopReason` is the raw normalized adapter string; prose is never parsed or
+ * classified from it. Usage is omitted when OMP reported none.
+ */
+export interface SessionAssistantMessage {
+	/** Stable normalized transcript message id. */
+	messageId: EntityId;
+	/** Ordered text and thinking blocks in the message. */
+	blocks: AssistantBlock[];
+	/** Raw normalized stop reason from the adapter; never classified from prose. */
+	stopReason: string;
+	/** Usage reported for this message, omitted when absent. */
+	usage?: SessionUsage;
+}
+
+/** Payload of an assistant `text` block. */
+export interface SessionTextBlock {
+	/** Text content. */
+	text: string;
+}
+
+/** Payload of an assistant `thinking` block. */
+export interface SessionThinkingBlock {
+	/** Thinking content. */
+	thinking: string;
+}
+
+/** Origin of a tool call recorded in a normalized Session event. */
+export enum ToolOrigin {
+	/** Built-in tool shipped by the pinned OMP runtime. */
+	BuiltIn = "built_in",
+	/** Host tool dispatched through the Rust `HostToolHandler` gate. */
+	Host = "host",
+}
+
+/**
+ * Persisted `tool_call_started` payload.
+ * 
+ * `argumentsJson` is a JSON string capped at
+ * [`SESSION_ARGUMENTS_JSON_MAX_BYTES`]. Over-cap arguments are replaced with
+ * the typed [`SessionTruncationMarker`] JSON object; this variant has no
+ * separate `truncated` flag because the marker itself signals truncation.
+ */
+export interface SessionToolCallStarted {
+	/** Stable tool call id. */
+	toolCallId: EntityId;
+	/** Tool name. */
+	toolName: string;
+	/** Tool arguments as JSON text, or the typed truncation marker JSON. */
+	argumentsJson: string;
+	/** Whether the tool is built into OMP or dispatched as a host tool. */
+	origin: ToolOrigin;
+}
+
+/**
+ * Persisted `tool_call_finished` payload.
+ * 
+ * `resultJson` is a JSON string capped at [`SESSION_RESULT_JSON_MAX_BYTES`].
+ * Over-cap results are replaced with the typed [`SessionTruncationMarker`]
+ * JSON object and set `truncated: true`.
+ */
+export interface SessionToolCallFinished {
+	/** Stable tool call id. */
+	toolCallId: EntityId;
+	/** Tool name. */
+	toolName: string;
+	/** Whether the tool call failed. */
+	isError: boolean;
+	/** Tool result as JSON text, or the typed truncation marker JSON. */
+	resultJson: string;
+	/** True when `resultJson` was replaced by the truncation marker. */
+	truncated: boolean;
+}
+
+/**
+ * Typed marker serialized into `argumentsJson` or `resultJson` when tool
+ * payload content exceeds its byte cap (ADR 0004).
+ */
+export interface SessionTruncationMarker {
+	/** Always true when the marker replaced the original payload. */
+	truncated: boolean;
+	/** Maximum byte cap that was exceeded. */
+	limitBytes: number;
+	/** Original payload byte length before replacement. */
+	originalBytes: number;
+}
+
+/**
+ * Persisted `turn_failed` payload.
+ * 
+ * Carries only raw typed adapter fields (`stopReason`, `errorStatus`,
+ * `errorId`, `retryable`) plus the optional redacted `errorMessage` capped at
+ * [`SESSION_ERROR_MESSAGE_MAX_BYTES`]. Prose is never parsed or classified;
+ * cut-off classification belongs to `tessik-core` and uses the typed fields.
+ */
+export interface SessionTurnFailed {
+	/** Optional failed user message id in the normalized transcript. */
+	messageId?: EntityId;
+	/** Raw normalized stop reason string. */
+	stopReason: string;
+	/** Raw provider HTTP status when reported. */
+	errorStatus?: number;
+	/** Raw OMP error bitmask when reported. */
+	errorId?: number;
+	/** Whether the adapter marked the failure retryable. */
+	retryable?: boolean;
+	/** Redacted error detail capped at [`SESSION_ERROR_MESSAGE_MAX_BYTES`]. */
+	errorMessage?: string;
+}
+
+/**
+ * Persisted `context_compacted` payload.
+ * 
+ * Every field is optional and omitted when absent; absent token counts stay
+ * absent rather than becoming zero.
+ */
+export interface SessionContextCompacted {
+	/** Compaction reason when reported. */
+	reason?: string;
+	/** Compaction action when reported. */
+	action?: string;
+	/** Token count before compaction when reported. */
+	tokensBefore?: number;
+	/** Token count after compaction when reported. */
+	tokensAfter?: number;
+}
+
+/** Provider that can serve a Session model or Sub-Mind request (ADR 0005). */
+export enum Provider {
+	/** DeepSeek API provider. */
+	Deepseek = "deepseek",
+	/** z.AI API provider. */
+	Zai = "zai",
+	/** Optional local System One/JEV provider for Sub-Mind calls. */
+	LocalJev = "local_jev",
+}
+
+/** Persisted `model_changed` payload. */
+export interface SessionModelChanged {
+	/** Provider selected after the change. */
+	provider: Provider;
+	/** Provider model id selected after the change. */
+	modelId: string;
+}
+
+/** Severity of a user-visible Session notice. */
+export enum NoticeLevel {
+	/** Informational notice. */
+	Info = "info",
+	/** Warning that does not fail the Session. */
+	Warning = "warning",
+	/** Error notice. */
+	Error = "error",
+}
+
+/** Persisted `notice` payload. */
+export interface SessionNotice {
+	/** Notice severity. */
+	level: NoticeLevel;
+	/** Notice text. */
+	message: string;
+}
+
+/** Live-only `assistant_delta` and `thinking_delta` payload. */
+export interface SessionDelta {
+	/** Message the delta belongs to. */
+	messageId: EntityId;
+	/** Incremental text or thinking content. */
+	delta: string;
+}
+
+/**
+ * Live-only `steering_updated` payload.
+ * 
+ * Reports the current queued and live steering counts without encoding
+ * message bodies.
+ */
+export interface SessionSteeringUpdated {
+	/** Messages queued with OMP `steer`. */
+	queuedSteering: number;
+	/** Messages queued with OMP `follow_up`. */
+	queuedFollowUp: number;
+	/** Messages delivered by mid-turn steering. */
+	liveSteered: number;
+}
+
+/** Live Session status states reported over ephemeral streams. */
+export enum SessionStatusState {
+	/** No turn is running. */
+	Idle = "idle",
+	/** A turn is running. */
+	Busy = "busy",
+	/** OMP compaction is running. */
+	Compacting = "compacting",
+	/** The Session child exited. */
+	Exited = "exited",
+}
+
+/** Live-only `session_status` payload. */
+export interface SessionStatusPayload {
+	/** Current Session status state. */
+	state: SessionStatusState;
+}
+
+/** In-flight assistant message carried by a live Session snapshot. */
+export interface SessionActiveMessage {
+	/** Message id of the active assistant message. */
+	messageId: EntityId;
+	/** Blocks completed so far for the active message. */
+	blocks: AssistantBlock[];
+}
+
+/** One pending tool call carried by a live Session snapshot. */
+export interface SessionPendingTool {
+	/** Stable tool call id. */
+	toolCallId: EntityId;
+	/** Tool name. */
+	toolName: string;
+}
+
+/**
+ * Live-only `session_snapshot` payload sent first after stream subscribe.
+ * 
+ * `activeMessage` is omitted when no turn is active; `pendingTools` is empty
+ * when no tool calls are outstanding.
+ */
+export interface SessionSnapshotPayload {
+	/** Current Session status state. */
+	state: SessionStatusState;
+	/** In-flight assistant message when a turn is active. */
+	activeMessage?: SessionActiveMessage;
+	/** Tool calls currently awaiting a result. */
+	pendingTools: SessionPendingTool[];
+}
+
 /**
  * Closed typed bridge envelope union.
  * 
@@ -1031,6 +1324,42 @@ export type BridgeEnvelope =
 	| { type: "find_marks", content: BridgeFindMarks }
 	| { type: "key_offer", content: BridgeKeyOffer }
 	| { type: "opener_request", content: BridgeOpenerRequest };
+
+/**
+ * Normalized Session event union used for both live streams and persisted
+ * transcript entries (ADR 0004).
+ * 
+ * Adjacently tagged as `{type, content}` with snake_case tags and camelCase
+ * payload fields. Unknown tags are rejected; unknown JSON fields inside a
+ * recognized variant are ignored per ADR 0003.
+ */
+export type SessionEvent = 
+	/** Citizen or Mind message delivered to the Session. */
+	| { type: "user_message", content: SessionUserMessage }
+	/** Completed assistant message with ordered text and thinking blocks. */
+	| { type: "assistant_message", content: SessionAssistantMessage }
+	/** Tool call started; over-cap arguments carry a truncation marker. */
+	| { type: "tool_call_started", content: SessionToolCallStarted }
+	/** Tool call finished; over-cap results carry a truncation marker. */
+	| { type: "tool_call_finished", content: SessionToolCallFinished }
+	/** Failed turn with raw typed adapter failure fields. */
+	| { type: "turn_failed", content: SessionTurnFailed }
+	/** Context compaction result and optional token counts. */
+	| { type: "context_compacted", content: SessionContextCompacted }
+	/** Persisted model switch for the Session. */
+	| { type: "model_changed", content: SessionModelChanged }
+	/** Informational or error notice for the Session. */
+	| { type: "notice", content: SessionNotice }
+	/** Live-only assistant text delta. */
+	| { type: "assistant_delta", content: SessionDelta }
+	/** Live-only thinking delta. */
+	| { type: "thinking_delta", content: SessionDelta }
+	/** Live-only steering queue counters. */
+	| { type: "steering_updated", content: SessionSteeringUpdated }
+	/** Live-only Session status transition. */
+	| { type: "session_status", content: SessionStatusPayload }
+	/** First live payload after subscribing to a Session stream. */
+	| { type: "session_snapshot", content: SessionSnapshotPayload };
 
 
 // MARK: - Generated runtime decoders, encoders, and tag dispatch
@@ -1307,6 +1636,42 @@ export function encodeErrorCode(value: ErrorCode): string {
 	return canonicalJson(decodeErrorCodeValue(value, "ErrorCode")) + "\n";
 }
 
+const NOTICE_LEVEL_WIRE_VALUES: ReadonlySet<string> = new Set(["info", "warning", "error"]);
+
+function decodeNoticeLevelValue(input: unknown, path: string): NoticeLevel {
+	const value = expectString(input, path);
+	if (!NOTICE_LEVEL_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown NoticeLevel value ${JSON.stringify(value)}`);
+	}
+	return value as NoticeLevel;
+}
+
+export function decodeNoticeLevel(input: unknown): NoticeLevel {
+	return decodeNoticeLevelValue(parseJsonInput(input), "NoticeLevel");
+}
+
+export function encodeNoticeLevel(value: NoticeLevel): string {
+	return canonicalJson(decodeNoticeLevelValue(value, "NoticeLevel")) + "\n";
+}
+
+const PROVIDER_WIRE_VALUES: ReadonlySet<string> = new Set(["deepseek", "zai", "local_jev"]);
+
+function decodeProviderValue(input: unknown, path: string): Provider {
+	const value = expectString(input, path);
+	if (!PROVIDER_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown Provider value ${JSON.stringify(value)}`);
+	}
+	return value as Provider;
+}
+
+export function decodeProvider(input: unknown): Provider {
+	return decodeProviderValue(parseJsonInput(input), "Provider");
+}
+
+export function encodeProvider(value: Provider): string {
+	return canonicalJson(decodeProviderValue(value, "Provider")) + "\n";
+}
+
 const RESYNC_REASON_WIRE_VALUES: ReadonlySet<string> = new Set(["record_mismatch", "invalid_cursor", "cursor_out_of_range", "gap_detected"]);
 
 function decodeResyncReasonValue(input: unknown, path: string): ResyncReason {
@@ -1343,6 +1708,24 @@ export function encodeServerFrameKind(value: ServerFrameKind): string {
 	return canonicalJson(decodeServerFrameKindValue(value, "ServerFrameKind")) + "\n";
 }
 
+const SESSION_STATUS_STATE_WIRE_VALUES: ReadonlySet<string> = new Set(["idle", "busy", "compacting", "exited"]);
+
+function decodeSessionStatusStateValue(input: unknown, path: string): SessionStatusState {
+	const value = expectString(input, path);
+	if (!SESSION_STATUS_STATE_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown SessionStatusState value ${JSON.stringify(value)}`);
+	}
+	return value as SessionStatusState;
+}
+
+export function decodeSessionStatusState(input: unknown): SessionStatusState {
+	return decodeSessionStatusStateValue(parseJsonInput(input), "SessionStatusState");
+}
+
+export function encodeSessionStatusState(value: SessionStatusState): string {
+	return canonicalJson(decodeSessionStatusStateValue(value, "SessionStatusState")) + "\n";
+}
+
 const STREAM_TOPIC_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["session"]);
 
 function decodeStreamTopicKindValue(input: unknown, path: string): StreamTopicKind {
@@ -1359,6 +1742,24 @@ export function decodeStreamTopicKind(input: unknown): StreamTopicKind {
 
 export function encodeStreamTopicKind(value: StreamTopicKind): string {
 	return canonicalJson(decodeStreamTopicKindValue(value, "StreamTopicKind")) + "\n";
+}
+
+const TOOL_ORIGIN_WIRE_VALUES: ReadonlySet<string> = new Set(["built_in", "host"]);
+
+function decodeToolOriginValue(input: unknown, path: string): ToolOrigin {
+	const value = expectString(input, path);
+	if (!TOOL_ORIGIN_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ToolOrigin value ${JSON.stringify(value)}`);
+	}
+	return value as ToolOrigin;
+}
+
+export function decodeToolOrigin(input: unknown): ToolOrigin {
+	return decodeToolOriginValue(parseJsonInput(input), "ToolOrigin");
+}
+
+export function encodeToolOrigin(value: ToolOrigin): string {
+	return canonicalJson(decodeToolOriginValue(value, "ToolOrigin")) + "\n";
 }
 
 const WAKE_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["drone_report", "drone_failed", "drone_cancelled", "drone_card", "card_answered", "card_replied"]);
@@ -3097,6 +3498,150 @@ function decodeResyncRequiredFrameValue(input: unknown, path: string): ResyncReq
 	return result as unknown as ResyncRequiredFrame;
 }
 
+export function decodeSessionActiveMessage(input: unknown): SessionActiveMessage {
+	return decodeSessionActiveMessageValue(parseJsonInput(input), "SessionActiveMessage");
+}
+
+export function encodeSessionActiveMessage(value: SessionActiveMessage): string {
+	return canonicalJson(decodeSessionActiveMessageValue(value, "SessionActiveMessage")) + "\n";
+}
+
+function decodeSessionActiveMessageValue(input: unknown, path: string): SessionActiveMessage {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["messageId"];
+	result["messageId"] = expectString(raw0, fieldPath(path, "messageId"));
+	const raw1 = value["blocks"];
+	result["blocks"] = expectArray(raw1, fieldPath(path, "blocks")).map((item, index) => decodeAssistantBlockValue(item, indexPath(fieldPath(path, "blocks"), index)));
+	return result as unknown as SessionActiveMessage;
+}
+
+export function decodeSessionAssistantMessage(input: unknown): SessionAssistantMessage {
+	return decodeSessionAssistantMessageValue(parseJsonInput(input), "SessionAssistantMessage");
+}
+
+export function encodeSessionAssistantMessage(value: SessionAssistantMessage): string {
+	return canonicalJson(decodeSessionAssistantMessageValue(value, "SessionAssistantMessage")) + "\n";
+}
+
+function decodeSessionAssistantMessageValue(input: unknown, path: string): SessionAssistantMessage {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["messageId"];
+	result["messageId"] = expectString(raw0, fieldPath(path, "messageId"));
+	const raw1 = value["blocks"];
+	result["blocks"] = expectArray(raw1, fieldPath(path, "blocks")).map((item, index) => decodeAssistantBlockValue(item, indexPath(fieldPath(path, "blocks"), index)));
+	const raw2 = value["stopReason"];
+	result["stopReason"] = expectString(raw2, fieldPath(path, "stopReason"));
+	const raw3 = value["usage"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["usage"] = decodeSessionUsageValue(raw3, fieldPath(path, "usage"));
+	}
+	return result as unknown as SessionAssistantMessage;
+}
+
+export function decodeSessionContextCompacted(input: unknown): SessionContextCompacted {
+	return decodeSessionContextCompactedValue(parseJsonInput(input), "SessionContextCompacted");
+}
+
+export function encodeSessionContextCompacted(value: SessionContextCompacted): string {
+	return canonicalJson(decodeSessionContextCompactedValue(value, "SessionContextCompacted")) + "\n";
+}
+
+function decodeSessionContextCompactedValue(input: unknown, path: string): SessionContextCompacted {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["reason"];
+	if (raw0 !== undefined && raw0 !== null) {
+		result["reason"] = expectString(raw0, fieldPath(path, "reason"));
+	}
+	const raw1 = value["action"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["action"] = expectString(raw1, fieldPath(path, "action"));
+	}
+	const raw2 = value["tokensBefore"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["tokensBefore"] = expectU53(raw2, fieldPath(path, "tokensBefore"));
+	}
+	const raw3 = value["tokensAfter"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["tokensAfter"] = expectU53(raw3, fieldPath(path, "tokensAfter"));
+	}
+	return result as unknown as SessionContextCompacted;
+}
+
+export function decodeSessionDelta(input: unknown): SessionDelta {
+	return decodeSessionDeltaValue(parseJsonInput(input), "SessionDelta");
+}
+
+export function encodeSessionDelta(value: SessionDelta): string {
+	return canonicalJson(decodeSessionDeltaValue(value, "SessionDelta")) + "\n";
+}
+
+function decodeSessionDeltaValue(input: unknown, path: string): SessionDelta {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["messageId"];
+	result["messageId"] = expectString(raw0, fieldPath(path, "messageId"));
+	const raw1 = value["delta"];
+	result["delta"] = expectString(raw1, fieldPath(path, "delta"));
+	return result as unknown as SessionDelta;
+}
+
+export function decodeSessionModelChanged(input: unknown): SessionModelChanged {
+	return decodeSessionModelChangedValue(parseJsonInput(input), "SessionModelChanged");
+}
+
+export function encodeSessionModelChanged(value: SessionModelChanged): string {
+	return canonicalJson(decodeSessionModelChangedValue(value, "SessionModelChanged")) + "\n";
+}
+
+function decodeSessionModelChangedValue(input: unknown, path: string): SessionModelChanged {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	const raw1 = value["modelId"];
+	result["modelId"] = expectString(raw1, fieldPath(path, "modelId"));
+	return result as unknown as SessionModelChanged;
+}
+
+export function decodeSessionNotice(input: unknown): SessionNotice {
+	return decodeSessionNoticeValue(parseJsonInput(input), "SessionNotice");
+}
+
+export function encodeSessionNotice(value: SessionNotice): string {
+	return canonicalJson(decodeSessionNoticeValue(value, "SessionNotice")) + "\n";
+}
+
+function decodeSessionNoticeValue(input: unknown, path: string): SessionNotice {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["level"];
+	result["level"] = decodeNoticeLevelValue(raw0, fieldPath(path, "level"));
+	const raw1 = value["message"];
+	result["message"] = expectString(raw1, fieldPath(path, "message"));
+	return result as unknown as SessionNotice;
+}
+
+export function decodeSessionPendingTool(input: unknown): SessionPendingTool {
+	return decodeSessionPendingToolValue(parseJsonInput(input), "SessionPendingTool");
+}
+
+export function encodeSessionPendingTool(value: SessionPendingTool): string {
+	return canonicalJson(decodeSessionPendingToolValue(value, "SessionPendingTool")) + "\n";
+}
+
+function decodeSessionPendingToolValue(input: unknown, path: string): SessionPendingTool {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["toolCallId"];
+	result["toolCallId"] = expectString(raw0, fieldPath(path, "toolCallId"));
+	const raw1 = value["toolName"];
+	result["toolName"] = expectString(raw1, fieldPath(path, "toolName"));
+	return result as unknown as SessionPendingTool;
+}
+
 export function decodeSessionSnapshot(input: unknown): SessionSnapshot {
 	return decodeSessionSnapshotValue(parseJsonInput(input), "SessionSnapshot");
 }
@@ -3108,6 +3653,270 @@ export function encodeSessionSnapshot(value: SessionSnapshot): string {
 function decodeSessionSnapshotValue(input: unknown, path: string): SessionSnapshot {
 	const value = expectRecord(input, path);
 	return {} as unknown as SessionSnapshot;
+}
+
+export function decodeSessionSnapshotPayload(input: unknown): SessionSnapshotPayload {
+	return decodeSessionSnapshotPayloadValue(parseJsonInput(input), "SessionSnapshotPayload");
+}
+
+export function encodeSessionSnapshotPayload(value: SessionSnapshotPayload): string {
+	return canonicalJson(decodeSessionSnapshotPayloadValue(value, "SessionSnapshotPayload")) + "\n";
+}
+
+function decodeSessionSnapshotPayloadValue(input: unknown, path: string): SessionSnapshotPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["state"];
+	result["state"] = decodeSessionStatusStateValue(raw0, fieldPath(path, "state"));
+	const raw1 = value["activeMessage"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["activeMessage"] = decodeSessionActiveMessageValue(raw1, fieldPath(path, "activeMessage"));
+	}
+	const raw2 = value["pendingTools"];
+	result["pendingTools"] = expectArray(raw2, fieldPath(path, "pendingTools")).map((item, index) => decodeSessionPendingToolValue(item, indexPath(fieldPath(path, "pendingTools"), index)));
+	return result as unknown as SessionSnapshotPayload;
+}
+
+export function decodeSessionStatusPayload(input: unknown): SessionStatusPayload {
+	return decodeSessionStatusPayloadValue(parseJsonInput(input), "SessionStatusPayload");
+}
+
+export function encodeSessionStatusPayload(value: SessionStatusPayload): string {
+	return canonicalJson(decodeSessionStatusPayloadValue(value, "SessionStatusPayload")) + "\n";
+}
+
+function decodeSessionStatusPayloadValue(input: unknown, path: string): SessionStatusPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["state"];
+	result["state"] = decodeSessionStatusStateValue(raw0, fieldPath(path, "state"));
+	return result as unknown as SessionStatusPayload;
+}
+
+export function decodeSessionSteeringUpdated(input: unknown): SessionSteeringUpdated {
+	return decodeSessionSteeringUpdatedValue(parseJsonInput(input), "SessionSteeringUpdated");
+}
+
+export function encodeSessionSteeringUpdated(value: SessionSteeringUpdated): string {
+	return canonicalJson(decodeSessionSteeringUpdatedValue(value, "SessionSteeringUpdated")) + "\n";
+}
+
+function decodeSessionSteeringUpdatedValue(input: unknown, path: string): SessionSteeringUpdated {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["queuedSteering"];
+	result["queuedSteering"] = expectNumber(raw0, fieldPath(path, "queuedSteering"));
+	const raw1 = value["queuedFollowUp"];
+	result["queuedFollowUp"] = expectNumber(raw1, fieldPath(path, "queuedFollowUp"));
+	const raw2 = value["liveSteered"];
+	result["liveSteered"] = expectNumber(raw2, fieldPath(path, "liveSteered"));
+	return result as unknown as SessionSteeringUpdated;
+}
+
+export function decodeSessionTextBlock(input: unknown): SessionTextBlock {
+	return decodeSessionTextBlockValue(parseJsonInput(input), "SessionTextBlock");
+}
+
+export function encodeSessionTextBlock(value: SessionTextBlock): string {
+	return canonicalJson(decodeSessionTextBlockValue(value, "SessionTextBlock")) + "\n";
+}
+
+function decodeSessionTextBlockValue(input: unknown, path: string): SessionTextBlock {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["text"];
+	result["text"] = expectString(raw0, fieldPath(path, "text"));
+	return result as unknown as SessionTextBlock;
+}
+
+export function decodeSessionThinkingBlock(input: unknown): SessionThinkingBlock {
+	return decodeSessionThinkingBlockValue(parseJsonInput(input), "SessionThinkingBlock");
+}
+
+export function encodeSessionThinkingBlock(value: SessionThinkingBlock): string {
+	return canonicalJson(decodeSessionThinkingBlockValue(value, "SessionThinkingBlock")) + "\n";
+}
+
+function decodeSessionThinkingBlockValue(input: unknown, path: string): SessionThinkingBlock {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["thinking"];
+	result["thinking"] = expectString(raw0, fieldPath(path, "thinking"));
+	return result as unknown as SessionThinkingBlock;
+}
+
+export function decodeSessionToolCallFinished(input: unknown): SessionToolCallFinished {
+	return decodeSessionToolCallFinishedValue(parseJsonInput(input), "SessionToolCallFinished");
+}
+
+export function encodeSessionToolCallFinished(value: SessionToolCallFinished): string {
+	return canonicalJson(decodeSessionToolCallFinishedValue(value, "SessionToolCallFinished")) + "\n";
+}
+
+function decodeSessionToolCallFinishedValue(input: unknown, path: string): SessionToolCallFinished {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["toolCallId"];
+	result["toolCallId"] = expectString(raw0, fieldPath(path, "toolCallId"));
+	const raw1 = value["toolName"];
+	result["toolName"] = expectString(raw1, fieldPath(path, "toolName"));
+	const raw2 = value["isError"];
+	result["isError"] = expectBoolean(raw2, fieldPath(path, "isError"));
+	const raw3 = value["resultJson"];
+	result["resultJson"] = expectString(raw3, fieldPath(path, "resultJson"));
+	const raw4 = value["truncated"];
+	result["truncated"] = expectBoolean(raw4, fieldPath(path, "truncated"));
+	return result as unknown as SessionToolCallFinished;
+}
+
+export function decodeSessionToolCallStarted(input: unknown): SessionToolCallStarted {
+	return decodeSessionToolCallStartedValue(parseJsonInput(input), "SessionToolCallStarted");
+}
+
+export function encodeSessionToolCallStarted(value: SessionToolCallStarted): string {
+	return canonicalJson(decodeSessionToolCallStartedValue(value, "SessionToolCallStarted")) + "\n";
+}
+
+function decodeSessionToolCallStartedValue(input: unknown, path: string): SessionToolCallStarted {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["toolCallId"];
+	result["toolCallId"] = expectString(raw0, fieldPath(path, "toolCallId"));
+	const raw1 = value["toolName"];
+	result["toolName"] = expectString(raw1, fieldPath(path, "toolName"));
+	const raw2 = value["argumentsJson"];
+	result["argumentsJson"] = expectString(raw2, fieldPath(path, "argumentsJson"));
+	const raw3 = value["origin"];
+	result["origin"] = decodeToolOriginValue(raw3, fieldPath(path, "origin"));
+	return result as unknown as SessionToolCallStarted;
+}
+
+export function decodeSessionTruncationMarker(input: unknown): SessionTruncationMarker {
+	return decodeSessionTruncationMarkerValue(parseJsonInput(input), "SessionTruncationMarker");
+}
+
+export function encodeSessionTruncationMarker(value: SessionTruncationMarker): string {
+	return canonicalJson(decodeSessionTruncationMarkerValue(value, "SessionTruncationMarker")) + "\n";
+}
+
+function decodeSessionTruncationMarkerValue(input: unknown, path: string): SessionTruncationMarker {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["truncated"];
+	result["truncated"] = expectBoolean(raw0, fieldPath(path, "truncated"));
+	const raw1 = value["limitBytes"];
+	result["limitBytes"] = expectU53(raw1, fieldPath(path, "limitBytes"));
+	const raw2 = value["originalBytes"];
+	result["originalBytes"] = expectU53(raw2, fieldPath(path, "originalBytes"));
+	return result as unknown as SessionTruncationMarker;
+}
+
+export function decodeSessionTurnFailed(input: unknown): SessionTurnFailed {
+	return decodeSessionTurnFailedValue(parseJsonInput(input), "SessionTurnFailed");
+}
+
+export function encodeSessionTurnFailed(value: SessionTurnFailed): string {
+	return canonicalJson(decodeSessionTurnFailedValue(value, "SessionTurnFailed")) + "\n";
+}
+
+function decodeSessionTurnFailedValue(input: unknown, path: string): SessionTurnFailed {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["messageId"];
+	if (raw0 !== undefined && raw0 !== null) {
+		result["messageId"] = expectString(raw0, fieldPath(path, "messageId"));
+	}
+	const raw1 = value["stopReason"];
+	result["stopReason"] = expectString(raw1, fieldPath(path, "stopReason"));
+	const raw2 = value["errorStatus"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["errorStatus"] = expectNumber(raw2, fieldPath(path, "errorStatus"));
+	}
+	const raw3 = value["errorId"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["errorId"] = expectU53(raw3, fieldPath(path, "errorId"));
+	}
+	const raw4 = value["retryable"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["retryable"] = expectBoolean(raw4, fieldPath(path, "retryable"));
+	}
+	const raw5 = value["errorMessage"];
+	if (raw5 !== undefined && raw5 !== null) {
+		result["errorMessage"] = expectString(raw5, fieldPath(path, "errorMessage"));
+	}
+	return result as unknown as SessionTurnFailed;
+}
+
+export function decodeSessionUsage(input: unknown): SessionUsage {
+	return decodeSessionUsageValue(parseJsonInput(input), "SessionUsage");
+}
+
+export function encodeSessionUsage(value: SessionUsage): string {
+	return canonicalJson(decodeSessionUsageValue(value, "SessionUsage")) + "\n";
+}
+
+function decodeSessionUsageValue(input: unknown, path: string): SessionUsage {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["inputTokens"];
+	result["inputTokens"] = expectU53(raw0, fieldPath(path, "inputTokens"));
+	const raw1 = value["outputTokens"];
+	result["outputTokens"] = expectU53(raw1, fieldPath(path, "outputTokens"));
+	const raw2 = value["cacheReadTokens"];
+	result["cacheReadTokens"] = expectU53(raw2, fieldPath(path, "cacheReadTokens"));
+	const raw3 = value["cacheWriteTokens"];
+	result["cacheWriteTokens"] = expectU53(raw3, fieldPath(path, "cacheWriteTokens"));
+	const raw4 = value["totalTokens"];
+	result["totalTokens"] = expectU53(raw4, fieldPath(path, "totalTokens"));
+	const raw5 = value["reasoningTokens"];
+	if (raw5 !== undefined && raw5 !== null) {
+		result["reasoningTokens"] = expectU53(raw5, fieldPath(path, "reasoningTokens"));
+	}
+	const raw6 = value["contextTokens"];
+	if (raw6 !== undefined && raw6 !== null) {
+		result["contextTokens"] = expectU53(raw6, fieldPath(path, "contextTokens"));
+	}
+	const raw7 = value["costInputUsd"];
+	if (raw7 !== undefined && raw7 !== null) {
+		result["costInputUsd"] = expectNumber(raw7, fieldPath(path, "costInputUsd"));
+	}
+	const raw8 = value["costOutputUsd"];
+	if (raw8 !== undefined && raw8 !== null) {
+		result["costOutputUsd"] = expectNumber(raw8, fieldPath(path, "costOutputUsd"));
+	}
+	const raw9 = value["costCacheReadUsd"];
+	if (raw9 !== undefined && raw9 !== null) {
+		result["costCacheReadUsd"] = expectNumber(raw9, fieldPath(path, "costCacheReadUsd"));
+	}
+	const raw10 = value["costCacheWriteUsd"];
+	if (raw10 !== undefined && raw10 !== null) {
+		result["costCacheWriteUsd"] = expectNumber(raw10, fieldPath(path, "costCacheWriteUsd"));
+	}
+	const raw11 = value["costTotalUsd"];
+	if (raw11 !== undefined && raw11 !== null) {
+		result["costTotalUsd"] = expectNumber(raw11, fieldPath(path, "costTotalUsd"));
+	}
+	return result as unknown as SessionUsage;
+}
+
+export function decodeSessionUserMessage(input: unknown): SessionUserMessage {
+	return decodeSessionUserMessageValue(parseJsonInput(input), "SessionUserMessage");
+}
+
+export function encodeSessionUserMessage(value: SessionUserMessage): string {
+	return canonicalJson(decodeSessionUserMessageValue(value, "SessionUserMessage")) + "\n";
+}
+
+function decodeSessionUserMessageValue(input: unknown, path: string): SessionUserMessage {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["messageId"];
+	result["messageId"] = expectString(raw0, fieldPath(path, "messageId"));
+	const raw1 = value["text"];
+	result["text"] = expectString(raw1, fieldPath(path, "text"));
+	const raw2 = value["steering"];
+	result["steering"] = expectBoolean(raw2, fieldPath(path, "steering"));
+	return result as unknown as SessionUserMessage;
 }
 
 export function decodeSettings(input: unknown): Settings {
@@ -3342,6 +4151,31 @@ function decodeWithdrawCardValue(input: unknown, path: string): WithdrawCard {
 	return result as unknown as WithdrawCard;
 }
 
+export function decodeAssistantBlock(input: unknown): AssistantBlock {
+	return decodeAssistantBlockValue(parseJsonInput(input), "AssistantBlock");
+}
+
+export function encodeAssistantBlock(value: AssistantBlock): string {
+	return canonicalJson(decodeAssistantBlockValue(value, "AssistantBlock")) + "\n";
+}
+
+function decodeAssistantBlockValue(input: unknown, path: string): AssistantBlock {
+	const value = expectRecord(input, path);
+	const tag = expectString(value["type"], fieldPath(path, "type"));
+	switch (tag) {
+		case "text": {
+			const content = decodeSessionTextBlockValue(value["content"], fieldPath(path, "content"));
+			return { "type": "text", "content": content } as unknown as AssistantBlock;
+		}
+		case "thinking": {
+			const content = decodeSessionThinkingBlockValue(value["content"], fieldPath(path, "content"));
+			return { "type": "thinking", "content": content } as unknown as AssistantBlock;
+		}
+		default:
+			throw new ContractDecodeError(`${path}: unknown AssistantBlock tag ${JSON.stringify(tag)}`);
+	}
+}
+
 export function decodeBridgeEnvelope(input: unknown): BridgeEnvelope {
 	return decodeBridgeEnvelopeValue(parseJsonInput(input), "BridgeEnvelope");
 }
@@ -3550,6 +4384,75 @@ function decodeCommandResultValue(input: unknown, path: string): CommandResult {
 		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown CommandResult tag ${JSON.stringify(tag)}`);
+	}
+}
+
+export function decodeSessionEvent(input: unknown): SessionEvent {
+	return decodeSessionEventValue(parseJsonInput(input), "SessionEvent");
+}
+
+export function encodeSessionEvent(value: SessionEvent): string {
+	return canonicalJson(decodeSessionEventValue(value, "SessionEvent")) + "\n";
+}
+
+function decodeSessionEventValue(input: unknown, path: string): SessionEvent {
+	const value = expectRecord(input, path);
+	const tag = expectString(value["type"], fieldPath(path, "type"));
+	switch (tag) {
+		case "user_message": {
+			const content = decodeSessionUserMessageValue(value["content"], fieldPath(path, "content"));
+			return { "type": "user_message", "content": content } as unknown as SessionEvent;
+		}
+		case "assistant_message": {
+			const content = decodeSessionAssistantMessageValue(value["content"], fieldPath(path, "content"));
+			return { "type": "assistant_message", "content": content } as unknown as SessionEvent;
+		}
+		case "tool_call_started": {
+			const content = decodeSessionToolCallStartedValue(value["content"], fieldPath(path, "content"));
+			return { "type": "tool_call_started", "content": content } as unknown as SessionEvent;
+		}
+		case "tool_call_finished": {
+			const content = decodeSessionToolCallFinishedValue(value["content"], fieldPath(path, "content"));
+			return { "type": "tool_call_finished", "content": content } as unknown as SessionEvent;
+		}
+		case "turn_failed": {
+			const content = decodeSessionTurnFailedValue(value["content"], fieldPath(path, "content"));
+			return { "type": "turn_failed", "content": content } as unknown as SessionEvent;
+		}
+		case "context_compacted": {
+			const content = decodeSessionContextCompactedValue(value["content"], fieldPath(path, "content"));
+			return { "type": "context_compacted", "content": content } as unknown as SessionEvent;
+		}
+		case "model_changed": {
+			const content = decodeSessionModelChangedValue(value["content"], fieldPath(path, "content"));
+			return { "type": "model_changed", "content": content } as unknown as SessionEvent;
+		}
+		case "notice": {
+			const content = decodeSessionNoticeValue(value["content"], fieldPath(path, "content"));
+			return { "type": "notice", "content": content } as unknown as SessionEvent;
+		}
+		case "assistant_delta": {
+			const content = decodeSessionDeltaValue(value["content"], fieldPath(path, "content"));
+			return { "type": "assistant_delta", "content": content } as unknown as SessionEvent;
+		}
+		case "thinking_delta": {
+			const content = decodeSessionDeltaValue(value["content"], fieldPath(path, "content"));
+			return { "type": "thinking_delta", "content": content } as unknown as SessionEvent;
+		}
+		case "steering_updated": {
+			const content = decodeSessionSteeringUpdatedValue(value["content"], fieldPath(path, "content"));
+			return { "type": "steering_updated", "content": content } as unknown as SessionEvent;
+		}
+		case "session_status": {
+			const content = decodeSessionStatusPayloadValue(value["content"], fieldPath(path, "content"));
+			return { "type": "session_status", "content": content } as unknown as SessionEvent;
+		}
+		case "session_snapshot": {
+			const content = decodeSessionSnapshotPayloadValue(value["content"], fieldPath(path, "content"));
+			return { "type": "session_snapshot", "content": content } as unknown as SessionEvent;
+		}
+		default:
+			throw new ContractDecodeError(`${path}: unknown SessionEvent tag ${JSON.stringify(tag)}`);
 	}
 }
 

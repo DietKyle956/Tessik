@@ -5,21 +5,22 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tessik_contract::{
-    ACTIVITY_VISIBLE_EVENT_TYPES, ActorKind, AnswerCard, BRIDGE_ACTION_ID_MAX_BYTES,
-    BRIDGE_COLLECT_TIMEOUT_MS, BRIDGE_CONTROL_NAME_MAX_BYTES, BRIDGE_DOCUMENT_ID_MAX_BYTES,
-    BRIDGE_DRAFT_MAX_CHARS, BRIDGE_FIND_COUNT_MAX, BRIDGE_FIND_MARKS_MAX, BRIDGE_FIND_OFFSET_MAX,
-    BRIDGE_FIND_PAGE_INDEX_MAX, BRIDGE_FIND_WORD_MAX_BYTES, BRIDGE_FIND_WORDS_MAX,
-    BRIDGE_KEY_MAX_BYTES, BRIDGE_MAX_ACTION_IDS, BRIDGE_MAX_ANSWERS, BRIDGE_MAX_DECLARED_READS,
-    BRIDGE_MAX_DRAFT_ENTRIES, BRIDGE_MAX_EXPAND_PARTS, BRIDGE_MAX_OPENER_ARTIFACTS,
-    BRIDGE_MAX_OPENER_LINKS, BRIDGE_PROTOCOL_VERSION, BRIDGE_REQUEST_ID_MAX_BYTES,
-    BRIDGE_RESIZE_HEIGHT_MAX, BRIDGE_TEXT_SCALE_MAX, BRIDGE_TEXT_SCALE_MIN,
-    BRIDGE_WATCHDOG_MAX_MISSED, BRIDGE_WATCHDOG_PING_INTERVAL_MS, BridgeActionRaise,
-    BridgeActivate, BridgeCollect, BridgeCollected, BridgeControlValue, BridgeDeclaredSurface,
-    BridgeDirection, BridgeEnvelope, BridgeExpandRequest, BridgeFindMarks, BridgeFindPage,
-    BridgeInit, BridgeKeyOffer, BridgeOpenerKind, BridgeOpenerRequest, BridgePing, BridgePong,
-    BridgeReadText, BridgeReadTextResult, BridgeReady, BridgeResize, BridgeTheme,
-    BridgeThemeChange, BridgeValidationError, CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX,
-    CARD_BODY_MAX_BYTES, CARD_BODY_SCRIPTS_MAX, CARD_BRIDGE_VALUE_MAX_BYTES, CARD_CHECKS_MAX,
+    ACTIVITY_VISIBLE_EVENT_TYPES, ActorKind, AnswerCard, AssistantBlock,
+    BRIDGE_ACTION_ID_MAX_BYTES, BRIDGE_COLLECT_TIMEOUT_MS, BRIDGE_CONTROL_NAME_MAX_BYTES,
+    BRIDGE_DOCUMENT_ID_MAX_BYTES, BRIDGE_DRAFT_MAX_CHARS, BRIDGE_FIND_COUNT_MAX,
+    BRIDGE_FIND_MARKS_MAX, BRIDGE_FIND_OFFSET_MAX, BRIDGE_FIND_PAGE_INDEX_MAX,
+    BRIDGE_FIND_WORD_MAX_BYTES, BRIDGE_FIND_WORDS_MAX, BRIDGE_KEY_MAX_BYTES, BRIDGE_MAX_ACTION_IDS,
+    BRIDGE_MAX_ANSWERS, BRIDGE_MAX_DECLARED_READS, BRIDGE_MAX_DRAFT_ENTRIES,
+    BRIDGE_MAX_EXPAND_PARTS, BRIDGE_MAX_OPENER_ARTIFACTS, BRIDGE_MAX_OPENER_LINKS,
+    BRIDGE_PROTOCOL_VERSION, BRIDGE_REQUEST_ID_MAX_BYTES, BRIDGE_RESIZE_HEIGHT_MAX,
+    BRIDGE_TEXT_SCALE_MAX, BRIDGE_TEXT_SCALE_MIN, BRIDGE_WATCHDOG_MAX_MISSED,
+    BRIDGE_WATCHDOG_PING_INTERVAL_MS, BridgeActionRaise, BridgeActivate, BridgeCollect,
+    BridgeCollected, BridgeControlValue, BridgeDeclaredSurface, BridgeDirection, BridgeEnvelope,
+    BridgeExpandRequest, BridgeFindMarks, BridgeFindPage, BridgeInit, BridgeKeyOffer,
+    BridgeOpenerKind, BridgeOpenerRequest, BridgePing, BridgePong, BridgeReadText,
+    BridgeReadTextResult, BridgeReady, BridgeResize, BridgeTheme, BridgeThemeChange,
+    BridgeValidationError, CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX, CARD_BODY_MAX_BYTES,
+    CARD_BODY_SCRIPTS_MAX, CARD_BRIDGE_VALUE_MAX_BYTES, CARD_CHECKS_MAX,
     CARD_EFFECT_ERROR_MAX_BYTES, CARD_EVIDENCE_TEXT_MAX_BYTES, CARD_EXPAND_STATE_MAX_BYTES,
     CARD_MESSAGE_BODY_MAX_BYTES, CARD_MOUNTED_FRAMES_MAX, CARD_PENDING_READS_MAX,
     CARD_PICTURES_MAX, CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS, Card, CardAction,
@@ -38,14 +39,21 @@ use tessik_contract::{
     FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC, FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC,
     FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN, FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES,
     FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX, HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead,
-    MetaResponse, PROTOCOL_VERSION, ReplyToCard, ResyncReason, ResyncRequiredFrame, Sequence,
-    ServerFrame, ServerFrameKind, Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind,
-    SubscribeStreamFrame, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
-    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
-    WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
+    MetaResponse, NoticeLevel, PROTOCOL_VERSION, Provider, ReplyToCard, ResyncReason,
+    ResyncRequiredFrame, SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
+    SESSION_RESULT_JSON_MAX_BYTES, Sequence, ServerFrame, ServerFrameKind, SessionActiveMessage,
+    SessionAssistantMessage, SessionContextCompacted, SessionDelta, SessionEvent,
+    SessionModelChanged, SessionNotice, SessionPendingTool, SessionSnapshotPayload,
+    SessionStatusPayload, SessionStatusState, SessionSteeringUpdated, SessionTextBlock,
+    SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted, SessionTruncationMarker,
+    SessionTurnFailed, SessionUsage, SessionUserMessage, Settings, Snapshot, StreamFrame,
+    StreamTopic, StreamTopicKind, SubscribeStreamFrame, ToolOrigin, UnsubscribeStreamFrame,
+    WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind,
+    WakePayload, WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
     parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
     validate_bridge_envelope,
 };
+use typeshare::U53;
 
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4798,4 +4806,641 @@ fn card_reply_and_read_wire_types_tolerate_unknown_fields_on_decode() {
     let wake: Wake =
         serde_json::from_value(wake_value).expect("unknown wake fields must be ignored");
     assert_eq!(wake, decode_fixture::<Wake>("wake_card_replied.json"));
+}
+
+#[test]
+fn session_user_message_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_user_message.json");
+    assert_eq!(
+        event,
+        SessionEvent::UserMessage(SessionUserMessage {
+            message_id: "0190d8f0-0000-7000-8000-000000000301".to_string(),
+            text: "Summarize the current task status.".to_string(),
+            steering: false,
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "user_message");
+    assert!(value.get("content").is_some());
+    assert!(value.get("payload").is_none());
+}
+
+#[test]
+fn session_model_changed_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_model_changed.json");
+    assert_eq!(
+        event,
+        SessionEvent::ModelChanged(SessionModelChanged {
+            provider: Provider::Deepseek,
+            model_id: "deepseek-v4-flash".to_string(),
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "model_changed");
+    assert_eq!(value["content"]["provider"], "deepseek");
+    assert_eq!(value["content"]["modelId"], "deepseek-v4-flash");
+}
+
+#[test]
+fn session_notice_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_notice.json");
+    assert_eq!(
+        event,
+        SessionEvent::Notice(SessionNotice {
+            level: NoticeLevel::Warning,
+            message: "Context compaction is approaching.".to_string(),
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "notice");
+    assert_eq!(value["content"]["level"], "warning");
+}
+
+#[test]
+fn session_enums_map_between_variant_and_wire_string() {
+    let providers = [
+        (Provider::Deepseek, "deepseek"),
+        (Provider::Zai, "zai"),
+        (Provider::LocalJev, "local_jev"),
+    ];
+    for (variant, wire) in providers {
+        let value = serde_json::to_value(variant).expect("provider must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: Provider = serde_json::from_value(value).expect("provider must deserialize");
+        assert_eq!(decoded, variant);
+    }
+
+    let origins = [
+        (ToolOrigin::BuiltIn, "built_in"),
+        (ToolOrigin::Host, "host"),
+    ];
+    for (variant, wire) in origins {
+        let value = serde_json::to_value(variant).expect("origin must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: ToolOrigin = serde_json::from_value(value).expect("origin must deserialize");
+        assert_eq!(decoded, variant);
+    }
+
+    let levels = [
+        (NoticeLevel::Info, "info"),
+        (NoticeLevel::Warning, "warning"),
+        (NoticeLevel::Error, "error"),
+    ];
+    for (variant, wire) in levels {
+        let value = serde_json::to_value(variant).expect("level must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: NoticeLevel = serde_json::from_value(value).expect("level must deserialize");
+        assert_eq!(decoded, variant);
+    }
+
+    let states = [
+        (SessionStatusState::Idle, "idle"),
+        (SessionStatusState::Busy, "busy"),
+        (SessionStatusState::Compacting, "compacting"),
+        (SessionStatusState::Exited, "exited"),
+    ];
+    for (variant, wire) in states {
+        let value = serde_json::to_value(variant).expect("state must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: SessionStatusState =
+            serde_json::from_value(value).expect("state must deserialize");
+        assert_eq!(decoded, variant);
+    }
+}
+
+#[test]
+fn session_event_ignores_unknown_fields_and_rejects_unknown_tags() {
+    let mut value = fixture_value("session_user_message.json");
+    value["futureEventField"] = serde_json::json!(true);
+    value["content"]["futureContentField"] = serde_json::json!({"ignored": true});
+    let decoded: SessionEvent =
+        serde_json::from_value(value).expect("unknown session event fields must be ignored");
+    assert_eq!(
+        decoded,
+        decode_fixture::<SessionEvent>("session_user_message.json")
+    );
+
+    for invalid in [
+        r#"{"type":"future_event","content":{}}"#,
+        r#"{"type":"message_end","content":{}}"#,
+        r#"{"type":"tool_execution_start","content":{}}"#,
+        r#"{"content":{},"type":"agent_start"}"#,
+        r#"{"type":1,"content":{}}"#,
+        r#"{}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<SessionEvent>(invalid).is_err(),
+            "unknown or malformed session event must fail: {invalid}"
+        );
+    }
+}
+
+fn u53(value: u64) -> U53 {
+    U53::try_from(value).expect("value fits in 53 bits")
+}
+
+#[test]
+fn session_assistant_message_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_assistant_message.json");
+    let expected = SessionEvent::AssistantMessage(SessionAssistantMessage {
+        message_id: "0190d8f0-0000-7000-8000-000000000302".to_string(),
+        blocks: vec![
+            AssistantBlock::Text(SessionTextBlock {
+                text: "I reviewed the failing test.".to_string(),
+            }),
+            AssistantBlock::Thinking(SessionThinkingBlock {
+                thinking: "First check the fixture bytes.".to_string(),
+            }),
+        ],
+        stop_reason: "stop".to_string(),
+        usage: Some(SessionUsage {
+            input_tokens: u53(1200),
+            output_tokens: u53(340),
+            cache_read_tokens: u53(100),
+            cache_write_tokens: u53(50),
+            total_tokens: u53(1690),
+            reasoning_tokens: Some(u53(80)),
+            context_tokens: Some(u53(2048)),
+            cost_input_usd: Some(0.0012),
+            cost_output_usd: Some(0.0034),
+            cost_cache_read_usd: Some(0.0001),
+            cost_cache_write_usd: Some(0.0002),
+            cost_total_usd: Some(0.0049),
+        }),
+    });
+    assert_eq!(event, expected);
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "assistant_message");
+    assert_eq!(
+        value["content"]["messageId"],
+        "0190d8f0-0000-7000-8000-000000000302"
+    );
+    assert_eq!(value["content"]["stopReason"], "stop");
+    assert_eq!(value["content"]["blocks"][0]["type"], "text");
+    assert_eq!(
+        value["content"]["blocks"][0]["content"]["text"],
+        "I reviewed the failing test."
+    );
+    assert_eq!(value["content"]["blocks"][1]["type"], "thinking");
+    assert_eq!(
+        value["content"]["blocks"][1]["content"]["thinking"],
+        "First check the fixture bytes."
+    );
+    assert_eq!(value["content"]["usage"]["costTotalUsd"], 0.0049);
+}
+
+#[test]
+fn session_usage_without_cost_keeps_optional_fields_absent() {
+    let event: SessionEvent =
+        assert_canonical_round_trip("session_assistant_message_usage_without_cost.json");
+    let SessionEvent::AssistantMessage(message) = &event else {
+        panic!("fixture must decode as assistant_message");
+    };
+    let usage = message.usage.as_ref().expect("fixture carries usage");
+    assert_eq!(usage.input_tokens, 100_u64);
+    assert_eq!(usage.output_tokens, 25_u64);
+    assert_eq!(usage.cache_read_tokens, 0_u64);
+    assert_eq!(usage.cache_write_tokens, 0_u64);
+    assert_eq!(usage.total_tokens, 125_u64);
+    assert_eq!(usage.reasoning_tokens, None);
+    assert_eq!(usage.context_tokens, None);
+    assert_eq!(usage.cost_input_usd, None);
+    assert_eq!(usage.cost_output_usd, None);
+    assert_eq!(usage.cost_cache_read_usd, None);
+    assert_eq!(usage.cost_cache_write_usd, None);
+    assert_eq!(usage.cost_total_usd, None);
+
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    let usage_value = &value["content"]["usage"];
+    assert!(usage_value.get("reasoningTokens").is_none());
+    assert!(usage_value.get("contextTokens").is_none());
+    assert!(usage_value.get("costInputUsd").is_none());
+    assert!(usage_value.get("costOutputUsd").is_none());
+    assert!(usage_value.get("costCacheReadUsd").is_none());
+    assert!(usage_value.get("costCacheWriteUsd").is_none());
+    assert!(usage_value.get("costTotalUsd").is_none());
+    assert!(!read_fixture("session_assistant_message_usage_without_cost.json").contains("cost"));
+}
+
+#[test]
+fn session_assistant_message_without_usage_omits_usage_key() {
+    let event: SessionEvent =
+        assert_canonical_round_trip("session_assistant_message_without_usage.json");
+    let SessionEvent::AssistantMessage(message) = &event else {
+        panic!("fixture must decode as assistant_message");
+    };
+    assert_eq!(message.usage, None);
+    assert_eq!(message.blocks.len(), 2);
+    assert_eq!(
+        message.blocks[0],
+        AssistantBlock::Thinking(SessionThinkingBlock {
+            thinking: "Drafting the response.".to_string(),
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert!(value["content"].get("usage").is_none());
+}
+
+#[test]
+fn session_usage_preserves_explicit_zero_cost_and_requires_token_fields() {
+    let wire = r#"{"content":{"blocks":[],"messageId":"0190d8f0-0000-7000-8000-000000000305","stopReason":"stop","usage":{"cacheReadTokens":0,"cacheWriteTokens":0,"costTotalUsd":0,"inputTokens":0,"outputTokens":0,"totalTokens":0}},"type":"assistant_message"}"#;
+    let event: SessionEvent = serde_json::from_str(wire).expect("explicit zero usage must decode");
+    let SessionEvent::AssistantMessage(message) = event else {
+        panic!("must decode as assistant_message");
+    };
+    let usage = message.usage.expect("usage present");
+    assert_eq!(usage.cost_total_usd, Some(0.0));
+    assert_eq!(usage.cost_input_usd, None);
+    let encoded = serde_json::to_string(&usage).expect("usage must serialize");
+    assert!(encoded.contains(r#""costTotalUsd":0.0"#));
+    assert!(!encoded.contains("costInputUsd"));
+
+    let missing_required = r#"{"content":{"blocks":[],"messageId":"0190d8f0-0000-7000-8000-000000000306","stopReason":"stop","usage":{"cacheReadTokens":0,"cacheWriteTokens":0,"inputTokens":0,"outputTokens":0}},"type":"assistant_message"}"#;
+    assert!(
+        serde_json::from_str::<SessionEvent>(missing_required).is_err(),
+        "usage without totalTokens must fail"
+    );
+}
+
+#[test]
+fn session_tool_call_started_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_tool_call_started.json");
+    assert_eq!(
+        event,
+        SessionEvent::ToolCallStarted(SessionToolCallStarted {
+            tool_call_id: "0190d8f0-0000-7000-8000-000000000401".to_string(),
+            tool_name: "read".to_string(),
+            arguments_json: r#"{"path":"crates/tessik-contract/src/lib.rs"}"#.to_string(),
+            origin: ToolOrigin::BuiltIn,
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "tool_call_started");
+    assert_eq!(value["content"]["origin"], "built_in");
+    assert!(value["content"].get("truncated").is_none());
+    let arguments: serde_json::Value =
+        serde_json::from_str(value["content"]["argumentsJson"].as_str().expect("string"))
+            .expect("argumentsJson is JSON");
+    assert_eq!(arguments["path"], "crates/tessik-contract/src/lib.rs");
+}
+
+#[test]
+fn session_tool_call_started_truncated_fixture_uses_typed_marker() {
+    let event: SessionEvent =
+        assert_canonical_round_trip("session_tool_call_started_truncated.json");
+    let SessionEvent::ToolCallStarted(started) = &event else {
+        panic!("fixture must decode as tool_call_started");
+    };
+    assert_eq!(started.tool_call_id, "0190d8f0-0000-7000-8000-000000000402");
+    assert_eq!(started.tool_name, "edit");
+    assert_eq!(started.origin, ToolOrigin::BuiltIn);
+    let marker: SessionTruncationMarker =
+        serde_json::from_str(&started.arguments_json).expect("argumentsJson is a typed marker");
+    assert_eq!(
+        marker,
+        SessionTruncationMarker {
+            truncated: true,
+            limit_bytes: u53(262_144),
+            original_bytes: u53(524_288),
+        }
+    );
+    assert_eq!(started.arguments_json, marker.to_json_string());
+    assert!(
+        marker.original_bytes > u53(262_144),
+        "truncated fixture original bytes must exceed the cap"
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert!(value["content"].get("truncated").is_none());
+}
+
+#[test]
+fn session_tool_call_finished_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_tool_call_finished.json");
+    assert_eq!(
+        event,
+        SessionEvent::ToolCallFinished(SessionToolCallFinished {
+            tool_call_id: "0190d8f0-0000-7000-8000-000000000401".to_string(),
+            tool_name: "read".to_string(),
+            is_error: false,
+            result_json: r#"{"bytes":42,"path":"README.md"}"#.to_string(),
+            truncated: false,
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "tool_call_finished");
+    assert_eq!(value["content"]["truncated"], false);
+    let result: serde_json::Value =
+        serde_json::from_str(value["content"]["resultJson"].as_str().expect("string"))
+            .expect("resultJson is JSON");
+    assert_eq!(result["path"], "README.md");
+    assert!(
+        serde_json::from_str::<SessionTruncationMarker>(
+            value["content"]["resultJson"].as_str().expect("string")
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn session_tool_call_finished_truncated_fixture_uses_typed_marker() {
+    let event: SessionEvent =
+        assert_canonical_round_trip("session_tool_call_finished_truncated.json");
+    assert_eq!(
+        event,
+        SessionEvent::ToolCallFinished(SessionToolCallFinished {
+            tool_call_id: "0190d8f0-0000-7000-8000-000000000403".to_string(),
+            tool_name: "bash".to_string(),
+            is_error: false,
+            result_json: r#"{"limitBytes":262144,"originalBytes":1048576,"truncated":true}"#
+                .to_string(),
+            truncated: true,
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["content"]["truncated"], true);
+    let marker: SessionTruncationMarker =
+        serde_json::from_str(value["content"]["resultJson"].as_str().expect("string"))
+            .expect("resultJson is a typed marker");
+    assert!(marker.truncated);
+    assert_eq!(marker.limit_bytes, 262_144_u64);
+    assert_eq!(marker.original_bytes, 1_048_576_u64);
+}
+
+#[test]
+fn session_truncation_constants_and_marker_shape_match_contract() {
+    assert_eq!(SESSION_ARGUMENTS_JSON_MAX_BYTES, 262_144);
+    assert_eq!(SESSION_RESULT_JSON_MAX_BYTES, 262_144);
+    assert_eq!(SESSION_ERROR_MESSAGE_MAX_BYTES, 4_096);
+
+    let marker = SessionTruncationMarker {
+        truncated: true,
+        limit_bytes: u53(262_144),
+        original_bytes: u53(524_288),
+    };
+    let expected = r#"{"limitBytes":262144,"originalBytes":524288,"truncated":true}"#;
+    assert_eq!(marker.to_json_string(), expected);
+    let value = serde_json::to_value(marker).expect("marker must serialize");
+    assert_eq!(value["limitBytes"], 262_144);
+    assert_eq!(value["originalBytes"], 524_288);
+    assert_eq!(value["truncated"], true);
+    assert!(
+        serde_json::from_value::<SessionTruncationMarker>(value)
+            .expect("marker must deserialize")
+            .truncated
+    );
+}
+
+#[test]
+fn session_turn_failed_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_turn_failed.json");
+    assert_eq!(
+        event,
+        SessionEvent::TurnFailed(SessionTurnFailed {
+            message_id: Some("0190d8f0-0000-7000-8000-000000000501".to_string()),
+            stop_reason: "error".to_string(),
+            error_status: Some(429),
+            error_id: Some(u53(64)),
+            retryable: Some(true),
+            error_message: Some("provider rejected request for key [redacted]".to_string()),
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "turn_failed");
+    assert_eq!(value["content"]["errorStatus"], 429);
+    assert_eq!(value["content"]["errorId"], 64);
+    assert_eq!(value["content"]["retryable"], true);
+    assert!(
+        value["content"]["errorMessage"]
+            .as_str()
+            .expect("errorMessage string")
+            .contains("[redacted]")
+    );
+}
+
+#[test]
+fn session_turn_failed_minimal_fixture_preserves_absent_optionals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_turn_failed_minimal.json");
+    assert_eq!(
+        event,
+        SessionEvent::TurnFailed(SessionTurnFailed {
+            message_id: None,
+            stop_reason: "error".to_string(),
+            error_status: None,
+            error_id: None,
+            retryable: None,
+            error_message: None,
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    let content = value["content"].as_object().expect("content object");
+    assert_eq!(content.len(), 1);
+    assert_eq!(content.get("stopReason"), Some(&serde_json::json!("error")));
+    for absent in [
+        "messageId",
+        "errorStatus",
+        "errorId",
+        "retryable",
+        "errorMessage",
+    ] {
+        assert!(content.get(absent).is_none(), "{absent} must be absent");
+    }
+}
+
+#[test]
+fn session_context_compacted_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_context_compacted.json");
+    assert_eq!(
+        event,
+        SessionEvent::ContextCompacted(SessionContextCompacted {
+            reason: Some("context_threshold".to_string()),
+            action: Some("compact".to_string()),
+            tokens_before: Some(u53(240_000)),
+            tokens_after: Some(u53(96_000)),
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "context_compacted");
+    assert_eq!(value["content"]["action"], "compact");
+    assert_eq!(value["content"]["reason"], "context_threshold");
+    assert_eq!(value["content"]["tokensBefore"], 240_000);
+    assert_eq!(value["content"]["tokensAfter"], 96_000);
+}
+
+#[test]
+fn session_context_compacted_minimal_fixture_preserves_absent_optionals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_context_compacted_minimal.json");
+    assert_eq!(
+        event,
+        SessionEvent::ContextCompacted(SessionContextCompacted {
+            reason: None,
+            action: None,
+            tokens_before: None,
+            tokens_after: None,
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["content"], serde_json::json!({}));
+    for absent in ["reason", "action", "tokensBefore", "tokensAfter"] {
+        assert!(
+            value["content"].get(absent).is_none(),
+            "{absent} must be absent"
+        );
+    }
+}
+
+#[test]
+fn session_delta_fixtures_round_trip_and_match_literals() {
+    let assistant: SessionEvent = assert_canonical_round_trip("session_assistant_delta.json");
+    assert_eq!(
+        assistant,
+        SessionEvent::AssistantDelta(SessionDelta {
+            message_id: "0190d8f0-0000-7000-8000-000000000601".to_string(),
+            delta: "The test ".to_string(),
+        })
+    );
+    let value = serde_json::to_value(&assistant).expect("event must serialize");
+    assert_eq!(value["type"], "assistant_delta");
+    assert_eq!(value["content"]["delta"], "The test ");
+
+    let thinking: SessionEvent = assert_canonical_round_trip("session_thinking_delta.json");
+    assert_eq!(
+        thinking,
+        SessionEvent::ThinkingDelta(SessionDelta {
+            message_id: "0190d8f0-0000-7000-8000-000000000602".to_string(),
+            delta: "Check the contract ".to_string(),
+        })
+    );
+    let value = serde_json::to_value(&thinking).expect("event must serialize");
+    assert_eq!(value["type"], "thinking_delta");
+    assert_eq!(value["content"]["delta"], "Check the contract ");
+}
+
+#[test]
+fn session_steering_updated_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_steering_updated.json");
+    assert_eq!(
+        event,
+        SessionEvent::SteeringUpdated(SessionSteeringUpdated {
+            queued_steering: 0,
+            queued_follow_up: 2,
+            live_steered: 1,
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "steering_updated");
+    assert_eq!(value["content"]["queuedSteering"], 0);
+    assert_eq!(value["content"]["queuedFollowUp"], 2);
+    assert_eq!(value["content"]["liveSteered"], 1);
+}
+
+#[test]
+fn session_status_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_status.json");
+    assert_eq!(
+        event,
+        SessionEvent::SessionStatus(SessionStatusPayload {
+            state: SessionStatusState::Busy,
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "session_status");
+    assert_eq!(value["content"]["state"], "busy");
+}
+
+#[test]
+fn session_snapshot_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_snapshot.json");
+    assert_eq!(
+        event,
+        SessionEvent::SessionSnapshot(SessionSnapshotPayload {
+            state: SessionStatusState::Busy,
+            active_message: Some(SessionActiveMessage {
+                message_id: "0190d8f0-0000-7000-8000-000000000701".to_string(),
+                blocks: vec![AssistantBlock::Text(SessionTextBlock {
+                    text: "Working on the task.".to_string(),
+                })],
+            }),
+            pending_tools: vec![SessionPendingTool {
+                tool_call_id: "0190d8f0-0000-7000-8000-000000000702".to_string(),
+                tool_name: "bash".to_string(),
+            }],
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "session_snapshot");
+    assert_eq!(
+        value["content"]["activeMessage"]["messageId"],
+        "0190d8f0-0000-7000-8000-000000000701"
+    );
+    assert_eq!(value["content"]["pendingTools"][0]["toolName"], "bash");
+    assert_eq!(value["content"]["state"], "busy");
+}
+
+#[test]
+fn session_snapshot_idle_fixture_omits_active_message_and_empty_tools() {
+    let event: SessionEvent = assert_canonical_round_trip("session_snapshot_idle.json");
+    assert_eq!(
+        event,
+        SessionEvent::SessionSnapshot(SessionSnapshotPayload {
+            state: SessionStatusState::Idle,
+            active_message: None,
+            pending_tools: Vec::new(),
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "session_snapshot");
+    assert_eq!(value["content"]["state"], "idle");
+    assert_eq!(value["content"]["pendingTools"], serde_json::json!([]));
+    assert!(value["content"].get("activeMessage").is_none());
+}
+
+const SESSION_FIXTURE_NAMES: [&str; 20] = [
+    "session_user_message.json",
+    "session_assistant_message.json",
+    "session_assistant_message_usage_without_cost.json",
+    "session_assistant_message_without_usage.json",
+    "session_tool_call_started.json",
+    "session_tool_call_started_truncated.json",
+    "session_tool_call_finished.json",
+    "session_tool_call_finished_truncated.json",
+    "session_turn_failed.json",
+    "session_turn_failed_minimal.json",
+    "session_context_compacted.json",
+    "session_context_compacted_minimal.json",
+    "session_model_changed.json",
+    "session_notice.json",
+    "session_assistant_delta.json",
+    "session_thinking_delta.json",
+    "session_steering_updated.json",
+    "session_status.json",
+    "session_snapshot.json",
+    "session_snapshot_idle.json",
+];
+
+#[test]
+fn every_session_fixture_round_trips_and_ignores_unknown_fields() {
+    for name in SESSION_FIXTURE_NAMES {
+        let event: SessionEvent = assert_canonical_round_trip(name);
+        let encoded = serde_json::to_value(&event).expect("event must serialize");
+        let object = encoded.as_object().expect("event is a JSON object");
+        assert_eq!(object.len(), 2, "{name} must carry only type and content");
+        assert!(object.get("type").is_some(), "{name} must carry type");
+        assert!(object.get("content").is_some(), "{name} must carry content");
+        assert!(
+            object.get("payload").is_none(),
+            "{name} must not nest payload"
+        );
+
+        let mut value = fixture_value(name);
+        value["futureEventField"] = serde_json::json!(true);
+        if let Some(content) = value.get_mut("content").and_then(|v| v.as_object_mut()) {
+            content.insert(
+                "futureContentField".to_string(),
+                serde_json::json!({"ignored": true}),
+            );
+        }
+        let decoded: SessionEvent = serde_json::from_value(value)
+            .unwrap_or_else(|error| panic!("{name} must ignore unknown fields: {error}"));
+        assert_eq!(decoded, decode_fixture::<SessionEvent>(name));
+    }
 }
