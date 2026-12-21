@@ -10,7 +10,18 @@ use tessik_agent::omp::{
 };
 
 const VERSION: &str = "18.12.6";
+#[cfg(windows)]
+const TARGET: &str = "x86_64-pc-windows-msvc";
+#[cfg(not(windows))]
 const TARGET: &str = "x86_64-unknown-linux-gnu";
+#[cfg(windows)]
+const OMP_EXECUTABLE: &str = "omp.exe";
+#[cfg(not(windows))]
+const OMP_EXECUTABLE: &str = "omp";
+#[cfg(windows)]
+const EXE_SUFFIX: &str = ".exe";
+#[cfg(not(windows))]
+const EXE_SUFFIX: &str = "";
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -94,7 +105,7 @@ fn resolves_cached_binary_under_tessik_home() {
     let home = dir.path().join("home");
     let content = b"pinned fake omp binary";
     let manifest = manifest_with_hash(&sha256_hex(content));
-    let cached = home.join("omp").join(VERSION).join("omp");
+    let cached = home.join("omp").join(VERSION).join(OMP_EXECUTABLE);
     write_regular(&cached, content, 0o700);
 
     let resolved = resolve(
@@ -114,12 +125,15 @@ fn resolves_cached_binary_under_tessik_home() {
 fn explicit_override_wins_and_is_hash_verified() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let override_path = dir.path().join("dev").join("omp-override");
+    let override_path = dir
+        .path()
+        .join("dev")
+        .join(format!("omp-override{EXE_SUFFIX}"));
     let override_content = b"override omp binary";
     let manifest = manifest_with_hash(&sha256_hex(override_content));
 
     // Cached binary exists but does not match; override must still win.
-    let cached = home.join("omp").join(VERSION).join("omp");
+    let cached = home.join("omp").join(VERSION).join(OMP_EXECUTABLE);
     write_regular(&cached, b"different cached bytes", 0o700);
     write_regular(&override_path, override_content, 0o700);
 
@@ -139,13 +153,16 @@ fn explicit_override_wins_and_is_hash_verified() {
 fn override_checksum_mismatch_refuses_without_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let override_path = dir.path().join("dev").join("omp-override");
+    let override_path = dir
+        .path()
+        .join("dev")
+        .join(format!("omp-override{EXE_SUFFIX}"));
     let expected_content = b"expected omp binary";
     let expected_hash = sha256_hex(expected_content);
     let manifest = manifest_with_hash(&expected_hash);
 
     // A valid cached binary exists; a mismatched override must not fall back to it.
-    let cached = home.join("omp").join(VERSION).join("omp");
+    let cached = home.join("omp").join(VERSION).join(OMP_EXECUTABLE);
     write_regular(&cached, expected_content, 0o700);
     write_regular(&override_path, b"tampered override bytes", 0o700);
 
@@ -172,9 +189,12 @@ fn missing_override_refuses_without_fallback() {
     let home = dir.path().join("home");
     let content = b"cached omp binary";
     let manifest = manifest_with_hash(&sha256_hex(content));
-    let cached = home.join("omp").join(VERSION).join("omp");
+    let cached = home.join("omp").join(VERSION).join(OMP_EXECUTABLE);
     write_regular(&cached, content, 0o700);
-    let missing_override = dir.path().join("dev").join("absent-omp");
+    let missing_override = dir
+        .path()
+        .join("dev")
+        .join(format!("absent-omp{EXE_SUFFIX}"));
 
     let error = resolve(
         &manifest,
@@ -193,13 +213,18 @@ fn missing_override_refuses_without_fallback() {
 }
 
 #[test]
-fn resolves_bundled_binary_sibling_to_hub_on_linux() {
+fn resolves_bundled_binary_sibling_to_hub() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let content = b"bundled linux omp";
+    let content = b"bundled sibling omp";
     let manifest = manifest_with_hash(&sha256_hex(content));
     let hub_exe = dir.path().join("bin").join("tessik-hub");
-    let bundled = dir.path().join("bin").join("omp").join(TARGET).join("omp");
+    let bundled = dir
+        .path()
+        .join("bin")
+        .join("omp")
+        .join(TARGET)
+        .join(OMP_EXECUTABLE);
     write_regular(&bundled, content, 0o700);
 
     let resolved = resolve(&manifest, None, &home, &hub_exe, TARGET).expect("bundled binary");
@@ -222,8 +247,18 @@ fn resolves_bundled_binary_in_macos_resources() {
         .join("omp");
     write_regular(&bundled, content, 0o700);
 
-    let resolved = resolve(&manifest, None, &home, &hub_exe, target).expect("bundled binary");
-    assert_eq!(resolved.path, bundled);
+    let resolved = resolve(&manifest, None, &home, &hub_exe, target);
+    if cfg!(windows) {
+        // Windows host verification requires a Windows executable extension,
+        // so a non-Windows name is located by the macOS layout and rejected.
+        assert_eq!(
+            resolved.expect_err("non-Windows executable rejected on Windows host"),
+            OmpBinaryError::NotExecutable { path: bundled }
+        );
+    } else {
+        let resolved = resolved.expect("bundled binary");
+        assert_eq!(resolved.path, bundled);
+    }
 }
 
 #[test]
@@ -253,7 +288,12 @@ fn cached_missing_falls_back_to_bundled() {
     let content = b"bundled fallback omp";
     let manifest = manifest_with_hash(&sha256_hex(content));
     let hub_exe = dir.path().join("bin").join("tessik-hub");
-    let bundled = dir.path().join("bin").join("omp").join(TARGET).join("omp");
+    let bundled = dir
+        .path()
+        .join("bin")
+        .join("omp")
+        .join(TARGET)
+        .join(OMP_EXECUTABLE);
     write_regular(&bundled, content, 0o700);
 
     let resolved = resolve(&manifest, None, &home, &hub_exe, TARGET).expect("bundled fallback");
@@ -268,9 +308,14 @@ fn cached_checksum_mismatch_refuses_without_bundled_fallback() {
     let expected_hash = sha256_hex(expected_content);
     let manifest = manifest_with_hash(&expected_hash);
     let hub_exe = dir.path().join("bin").join("tessik-hub");
-    let bundled = dir.path().join("bin").join("omp").join(TARGET).join("omp");
+    let bundled = dir
+        .path()
+        .join("bin")
+        .join("omp")
+        .join(TARGET)
+        .join(OMP_EXECUTABLE);
     write_regular(&bundled, expected_content, 0o700);
-    let cached = home.join("omp").join(VERSION).join("omp");
+    let cached = home.join("omp").join(VERSION).join(OMP_EXECUTABLE);
     let cached_content = b"corrupt cached omp";
     write_regular(&cached, cached_content, 0o700);
 
@@ -291,7 +336,12 @@ fn missing_all_candidates_returns_missing_for_bundled_path() {
     let home = dir.path().join("home");
     let manifest = manifest_with_hash(&"a".repeat(64));
     let hub_exe = dir.path().join("bin").join("tessik-hub");
-    let bundled = dir.path().join("bin").join("omp").join(TARGET).join("omp");
+    let bundled = dir
+        .path()
+        .join("bin")
+        .join("omp")
+        .join(TARGET)
+        .join(OMP_EXECUTABLE);
 
     let error = resolve(&manifest, None, &home, &hub_exe, TARGET).expect_err("no binary");
     assert_eq!(error, OmpBinaryError::Missing { path: bundled });
@@ -495,6 +545,7 @@ mod unix_permissions {
     }
 }
 
+#[cfg(unix)]
 fn fake_probe_script(output: &str, log_path: &Path, exit_code: u32) -> Vec<u8> {
     let output = output.replace('\'', "'\\''");
     format!(
@@ -506,6 +557,7 @@ fn fake_probe_script(output: &str, log_path: &Path, exit_code: u32) -> Vec<u8> {
     .into_bytes()
 }
 
+#[cfg(unix)]
 #[test]
 fn prepare_success_probes_only_version_and_trims_line_ending() {
     let dir = tempfile::tempdir().unwrap();
@@ -530,6 +582,7 @@ fn prepare_success_probes_only_version_and_trims_line_ending() {
     assert_eq!(logged, "--version\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn prepare_rejects_version_mismatch_with_typed_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -559,6 +612,7 @@ fn prepare_rejects_version_mismatch_with_typed_error() {
     assert_eq!(logged, "--version\n");
 }
 
+#[cfg(unix)]
 #[test]
 fn prepare_rejects_extra_output_after_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -586,6 +640,7 @@ fn prepare_rejects_extra_output_after_version() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn prepare_reports_probe_failure_on_nonzero_exit() {
     let dir = tempfile::tempdir().unwrap();
