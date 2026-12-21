@@ -12,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
+use tessik_agent::rpc::schema::canonical_schema_hash;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const SENTINEL_KEY: &str = "tessik-standin-sentinel-deepseek-key-0123456789abcdef";
@@ -1479,6 +1480,128 @@ fn on_command_runs_after_control_ack_and_for_unknown_commands() {
     assert_eq!(
         standin.recv_json(),
         json!({"type": "abort_result", "id": 4, "success": true})
+    );
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn stateful_tool_surface_replaces_whole_map_and_observes_full_definitions() {
+    let world = OmpWorld::new();
+    let builtins = json!([
+        {"name": "read"},
+        {"name": "bash"},
+        {"name": "edit"},
+        {"name": "write"},
+    ]);
+    let defs_a = json!([
+        {
+            "name": "read_guidance",
+            "description": "Read standing guidance",
+            "parameters": {"type": "object", "properties": {"section": {"type": "string"}}},
+        },
+        {
+            "name": "create_card",
+            "description": "Create a card",
+            "parameters": {"type": "object", "properties": {"body": {"type": "string"}}},
+        },
+    ]);
+    let defs_b = json!([
+        {
+            "name": "submit_report",
+            "description": "Submit a report",
+            "parameters": {"type": "object", "properties": {"summary": {"type": "string"}}},
+        },
+    ]);
+    world.write_scenario(&json!({
+        "getState": {
+            "statefulTools": true,
+            "builtinTools": builtins,
+        },
+    }));
+
+    let mut standin = world.spawn();
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    standin.send_json(&json!({"type": "get_state", "id": 1}));
+    assert_eq!(standin.recv_json()["dumpTools"], builtins);
+
+    standin.send_json(&json!({"type": "set_host_tools", "id": 2, "tools": defs_a}));
+    assert_eq!(
+        standin.recv_json()["toolNames"],
+        json!(["read_guidance", "create_card"])
+    );
+
+    standin.send_json(&json!({"type": "get_state", "id": 3}));
+    let state_a = standin.recv_json();
+    let dump_a = state_a["dumpTools"].as_array().expect("dumpTools array");
+    assert_eq!(dump_a.len(), 6);
+    assert_eq!(dump_a[4]["name"], "read_guidance");
+    assert_eq!(dump_a[4]["schemaHash"], canonical_schema_hash(&defs_a[0]));
+    assert_eq!(dump_a[5]["name"], "create_card");
+    assert_eq!(dump_a[5]["schemaHash"], canonical_schema_hash(&defs_a[1]));
+
+    standin.send_json(&json!({"type": "set_host_tools", "id": 4, "tools": defs_b}));
+    assert_eq!(standin.recv_json()["toolNames"], json!(["submit_report"]));
+    standin.send_json(&json!({"type": "get_state", "id": 5}));
+    let state_b = standin.recv_json();
+    let dump_b = state_b["dumpTools"].as_array().expect("dumpTools array");
+    assert_eq!(dump_b.len(), 5);
+    assert_eq!(dump_b[4]["name"], "submit_report");
+    assert_eq!(dump_b[4]["schemaHash"], canonical_schema_hash(&defs_b[0]));
+    assert!(
+        dump_b
+            .iter()
+            .all(|entry| entry["name"] != "read_guidance" && entry["name"] != "create_card")
+    );
+
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let observation = world.read_observation();
+    assert!(observation["pid"].as_u64().is_some());
+    let commands = observation["lifecycle"]["controlCommands"]
+        .as_array()
+        .expect("controlCommands array");
+    let set_commands: Vec<&Value> = commands
+        .iter()
+        .filter(|entry| entry["type"] == "set_host_tools")
+        .collect();
+    assert_eq!(set_commands.len(), 2);
+    assert_eq!(set_commands[0]["tools"], defs_a);
+    assert_eq!(set_commands[1]["tools"], defs_b);
+}
+
+#[test]
+fn stateful_tool_surface_honors_omissions_and_schema_hash_overrides() {
+    let world = OmpWorld::new();
+    world.write_scenario(&json!({
+        "getState": {
+            "statefulTools": true,
+            "builtinTools": [],
+            "omitHostTools": ["hidden_tool"],
+            "schemaHashOverrides": {"pinned_tool": "override-hash"},
+        },
+    }));
+
+    let mut standin = world.spawn();
+    assert_eq!(standin.recv_json()["type"], "ready");
+    standin.send_json(&json!({
+        "type": "set_host_tools",
+        "id": 1,
+        "tools": [
+            {"name": "pinned_tool", "description": "Pinned", "parameters": {"type": "object"}},
+            {"name": "hidden_tool", "description": "Hidden", "parameters": {"type": "object"}},
+        ],
+    }));
+    assert_eq!(
+        standin.recv_json()["toolNames"],
+        json!(["pinned_tool", "hidden_tool"])
+    );
+    standin.send_json(&json!({"type": "get_state", "id": 2}));
+    assert_eq!(
+        standin.recv_json()["dumpTools"],
+        json!([{"name": "pinned_tool", "schemaHash": "override-hash"}])
     );
     standin.close_stdin();
     assert_eq!(standin.wait_exit().code(), Some(0));

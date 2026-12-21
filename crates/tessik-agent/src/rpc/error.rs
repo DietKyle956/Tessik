@@ -170,6 +170,161 @@ impl fmt::Display for CommandKind {
     }
 }
 
+/// Stage of the mandatory RPC v2 open handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeStage {
+    Ready,
+    NegotiateProtocol,
+    GetState,
+    SetHostTools,
+}
+
+impl fmt::Display for HandshakeStage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ready => formatter.write_str("ready"),
+            Self::NegotiateProtocol => formatter.write_str("negotiate_protocol"),
+            Self::GetState => formatter.write_str("get_state"),
+            Self::SetHostTools => formatter.write_str("set_host_tools"),
+        }
+    }
+}
+
+/// Typed reason a host tool definition failed wire-shape validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidToolDefinitionReason {
+    NotObject,
+    MissingName,
+    NameNotString,
+    EmptyName,
+    DuplicateName { name: String },
+    MissingDescription,
+    DescriptionNotString,
+    MissingParameters,
+    ParametersNotObject,
+}
+
+impl fmt::Display for InvalidToolDefinitionReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotObject => formatter.write_str("definition is not a JSON object"),
+            Self::MissingName => formatter.write_str("missing name"),
+            Self::NameNotString => formatter.write_str("name is not a string"),
+            Self::EmptyName => formatter.write_str("name is empty"),
+            Self::DuplicateName { name } => write!(formatter, "duplicate name `{name}`"),
+            Self::MissingDescription => formatter.write_str("missing description"),
+            Self::DescriptionNotString => formatter.write_str("description is not a string"),
+            Self::MissingParameters => formatter.write_str("missing parameters"),
+            Self::ParametersNotObject => formatter.write_str("parameters is not a JSON object"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidToolDefinitionReason {}
+
+/// Typed detail for an open-handshake capability or tool-surface mismatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapabilityMismatchDetail {
+    MissingTool {
+        name: String,
+    },
+    UnexpectedBuiltin {
+        name: String,
+    },
+    DuplicateTool {
+        name: String,
+    },
+    ToolNamesMismatch {
+        expected: Vec<String>,
+        actual: Vec<String>,
+    },
+    SchemaHashMismatch {
+        tool: String,
+        expected: String,
+        actual: Option<String>,
+    },
+    InvalidSurface {
+        reason: &'static str,
+    },
+    InvalidToolDefinition {
+        reason: InvalidToolDefinitionReason,
+    },
+}
+
+impl fmt::Display for CapabilityMismatchDetail {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingTool { name } => write!(formatter, "missing tool `{name}`"),
+            Self::UnexpectedBuiltin { name } => {
+                write!(formatter, "unexpected built-in tool `{name}`")
+            }
+            Self::DuplicateTool { name } => write!(formatter, "duplicate tool `{name}`"),
+            Self::ToolNamesMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "tool names mismatch: expected {expected:?}, got {actual:?}"
+                )
+            }
+            Self::SchemaHashMismatch {
+                tool,
+                expected,
+                actual,
+            } => match actual {
+                Some(actual) => write!(
+                    formatter,
+                    "schema hash mismatch for tool `{tool}`: expected {expected}, got {actual}"
+                ),
+                None => write!(
+                    formatter,
+                    "schema hash mismatch for tool `{tool}`: expected {expected}, got none"
+                ),
+            },
+            Self::InvalidSurface { reason } => write!(formatter, "invalid tool surface: {reason}"),
+            Self::InvalidToolDefinition { reason } => {
+                write!(formatter, "invalid host tool definition: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CapabilityMismatchDetail {}
+
+/// Typed protocol handshake failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolFailure {
+    ReadyProtocolVersion { expected: u32, actual: Option<u32> },
+    ReadySupportedVersions { required: u32 },
+    NegotiationRefused,
+    ControlRefused { command: &'static str },
+}
+
+impl fmt::Display for ProtocolFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadyProtocolVersion { expected, actual } => match actual {
+                Some(actual) => write!(
+                    formatter,
+                    "ready protocol version {actual} does not match required {expected}"
+                ),
+                None => write!(
+                    formatter,
+                    "ready frame is missing required protocol version {expected}"
+                ),
+            },
+            Self::ReadySupportedVersions { required } => write!(
+                formatter,
+                "ready frame does not advertise required protocol version {required}"
+            ),
+            Self::NegotiationRefused => formatter.write_str("protocol negotiation refused"),
+            Self::ControlRefused { command } => {
+                write!(formatter, "control command {command} refused")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProtocolFailure {}
+
 /// Typed RPC failure surfaced to callers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RpcFailure {
@@ -188,6 +343,16 @@ pub enum RpcFailure {
         kind: ErrorKind,
     },
     Disposed,
+    CapabilityMismatch {
+        detail: CapabilityMismatchDetail,
+    },
+    Protocol {
+        failure: ProtocolFailure,
+    },
+    HandshakeTimeout {
+        stage: HandshakeStage,
+        timeout: Duration,
+    },
 }
 
 impl fmt::Display for RpcFailure {
@@ -206,6 +371,16 @@ impl fmt::Display for RpcFailure {
             Self::ProcessExited { code: None } => formatter.write_str("process exited"),
             Self::Io { kind } => write!(formatter, "io error: {kind}"),
             Self::Disposed => formatter.write_str("RPC session disposed"),
+            Self::CapabilityMismatch { detail } => {
+                write!(formatter, "capability mismatch: {detail}")
+            }
+            Self::Protocol { failure } => write!(formatter, "protocol failure: {failure}"),
+            Self::HandshakeTimeout { stage, timeout } => {
+                write!(
+                    formatter,
+                    "handshake stage {stage} timed out after {timeout:?}"
+                )
+            }
         }
     }
 }
@@ -214,7 +389,110 @@ impl std::error::Error for RpcFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Framing(failure) => Some(failure),
+            Self::CapabilityMismatch { detail } => Some(detail),
+            Self::Protocol { failure } => Some(failure),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn handshake_failure_variants_display_without_payload_secrets_and_expose_sources() {
+        let capability = RpcFailure::CapabilityMismatch {
+            detail: CapabilityMismatchDetail::SchemaHashMismatch {
+                tool: "search".to_string(),
+                expected: "expected-hash".to_string(),
+                actual: Some("actual-hash".to_string()),
+            },
+        };
+        assert!(capability.to_string().contains("search"));
+        assert!(capability.to_string().contains("expected-hash"));
+        assert!(capability.source().is_some());
+
+        let protocol = RpcFailure::Protocol {
+            failure: ProtocolFailure::NegotiationRefused,
+        };
+        assert_eq!(
+            protocol.to_string(),
+            "protocol failure: protocol negotiation refused"
+        );
+        assert!(protocol.source().is_some());
+
+        let timeout = RpcFailure::HandshakeTimeout {
+            stage: HandshakeStage::NegotiateProtocol,
+            timeout: Duration::from_secs(10),
+        };
+        assert!(timeout.to_string().contains("negotiate_protocol"));
+        assert!(timeout.to_string().contains("10s"));
+
+        assert_eq!(
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::MissingTool {
+                    name: "submit_report".to_string(),
+                },
+            }
+            .to_string(),
+            "capability mismatch: missing tool `submit_report`"
+        );
+        assert_eq!(
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::UnexpectedBuiltin {
+                    name: "bash".to_string(),
+                },
+            }
+            .to_string(),
+            "capability mismatch: unexpected built-in tool `bash`"
+        );
+        assert_eq!(
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::DuplicateTool {
+                    name: "create_card".to_string(),
+                },
+            }
+            .to_string(),
+            "capability mismatch: duplicate tool `create_card`"
+        );
+        assert_eq!(
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::SchemaHashMismatch {
+                    tool: "create_card".to_string(),
+                    expected: "expected-hash".to_string(),
+                    actual: None,
+                },
+            }
+            .to_string(),
+            "capability mismatch: schema hash mismatch for tool `create_card`: expected expected-hash, got none"
+        );
+        assert_eq!(
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::InvalidToolDefinition {
+                    reason: InvalidToolDefinitionReason::ParametersNotObject,
+                },
+            }
+            .to_string(),
+            "capability mismatch: invalid host tool definition: parameters is not a JSON object"
+        );
+        assert_eq!(
+            RpcFailure::Protocol {
+                failure: ProtocolFailure::ReadySupportedVersions { required: 2 },
+            }
+            .to_string(),
+            "protocol failure: ready frame does not advertise required protocol version 2"
+        );
+        assert_eq!(
+            RpcFailure::Protocol {
+                failure: ProtocolFailure::ReadyProtocolVersion {
+                    expected: 1,
+                    actual: Some(2),
+                },
+            }
+            .to_string(),
+            "protocol failure: ready protocol version 2 does not match required 1"
+        );
     }
 }
