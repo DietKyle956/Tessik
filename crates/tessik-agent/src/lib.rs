@@ -6,4 +6,7 @@
 //! `SessionEvent` union. The OMP adapter boundary belongs to TES-24
 //! (ADR 0001, 0004).
 //!
-//! Reserved for later specs; this crate intentionally defines no behavior yet.
+//! This crate currently implements pinned OMP binary manifest parsing,
+//! resolution, verification, and the startup version probe.
+
+pub mod omp;
