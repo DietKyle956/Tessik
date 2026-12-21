@@ -14,5 +14,6 @@
 //! with pending-request correlation and stderr draining, and the scripted
 //! stand-in binary used by tests.
 
+pub mod launch;
 pub mod omp;
 pub mod rpc;
