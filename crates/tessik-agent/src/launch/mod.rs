@@ -23,7 +23,10 @@ pub use profile::{
     CompactionSettings, DRONE_BUILTIN_TOOLS, DRONE_TOOL_ARGS, MIND_TOOL_ARGS, SessionKind,
     SessionModel, SessionProfile,
 };
-pub use session::{PreparedSession, SessionPaths, SessionRequest, prepare_session};
+pub use session::{
+    PreparedSession, SessionPaths, SessionRequest, append_transcript_event,
+    is_persisted_transcript_event, prepare_session,
+};
 
 use std::fmt;
 use std::io::ErrorKind;
@@ -61,6 +64,8 @@ pub enum LaunchError {
     UnsafePath { path: PathBuf, reason: &'static str },
     /// A managed file or directory could not be enforced to its owner-only mode.
     InsecureMode { path: PathBuf, mode: u32 },
+    /// A normalized Session event could not be serialized as transcript JSON.
+    TranscriptSerialization,
     /// Owner-only file permissions cannot be enforced on this platform.
     OwnerOnlyUnsupported,
     /// A managed filesystem operation failed.
@@ -133,6 +138,9 @@ impl fmt::Display for LaunchError {
                 "path {} has insecure mode {mode:04o}",
                 path.display()
             ),
+            Self::TranscriptSerialization => {
+                formatter.write_str("failed to serialize transcript event")
+            }
             Self::OwnerOnlyUnsupported => {
                 formatter.write_str("owner-only file permissions are unsupported on this platform")
             }

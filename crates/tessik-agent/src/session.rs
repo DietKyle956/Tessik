@@ -7,16 +7,20 @@
 //! surface, host tool installation, exact `toolNames`, and canonical schema
 //! hash verification. Any failure disposes the child before returning.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tessik_contract::{SessionEvent, SessionStatusState};
 use tessik_core::keychain::Keychain;
+use tessik_core::redaction::Redactor;
 
 use crate::launch::{
     HostEnvironment, LaunchError, LaunchPlan, PreparedSession, SessionProfile, SessionRequest,
-    prepare_session,
+    append_transcript_event, prepare_session,
 };
+use crate::normalize::{SessionNormalizer, UsageFact};
 use crate::omp::VerifiedOmpBinary;
 use crate::rpc::connection::RpcConnection;
 use crate::rpc::error::{
@@ -39,6 +43,72 @@ pub enum SessionState {
     Started,
 }
 
+/// Sink for normalized usage facts emitted by a Session stream.
+///
+/// The Session calls [`UsageRecorder::record_usage`] at most once per new
+/// assistant message id reported by the normalizer. Returning an error
+/// propagates through [`SessionEventError::UsageRecorder`].
+pub trait UsageRecorder: Send {
+    /// Record one normalized usage fact.
+    fn record_usage(
+        &mut self,
+        usage: UsageFact,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+}
+
+/// Typed failure from the normalized Session event stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEventError {
+    /// The Session has no live child connection and cannot start one.
+    NotStarted,
+    /// No normalized event arrived within the requested wait.
+    Timeout { timeout: Duration },
+    /// The child transport failed or exited.
+    Rpc(RpcFailure),
+    /// Transcript persistence, usage buffering, or lazy startup failed.
+    Launch(LaunchError),
+    /// The configured [`UsageRecorder`] rejected a usage fact.
+    UsageRecorder(String),
+}
+
+impl fmt::Display for SessionEventError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotStarted => formatter.write_str("session is not started"),
+            Self::Timeout { timeout } => {
+                write!(formatter, "session event timed out after {timeout:?}")
+            }
+            Self::Rpc(failure) => write!(formatter, "session RPC failure: {failure}"),
+            Self::Launch(error) => write!(formatter, "session launch failure: {error}"),
+            Self::UsageRecorder(message) => {
+                write!(formatter, "usage recorder failed: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionEventError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rpc(failure) => Some(failure),
+            Self::Launch(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<RpcFailure> for SessionEventError {
+    fn from(failure: RpcFailure) -> Self {
+        Self::Rpc(failure)
+    }
+}
+
+impl From<LaunchError> for SessionEventError {
+    fn from(error: LaunchError) -> Self {
+        Self::Launch(error)
+    }
+}
+
 /// An open OMP Session whose child spawns lazily on the first prompt or
 /// dispatch.
 ///
@@ -56,6 +126,10 @@ pub struct Session<'a> {
     host_tools: Vec<Value>,
     host_tool_names: Vec<String>,
     connection: Option<RpcConnection>,
+    normalizer: SessionNormalizer,
+    pending_events: VecDeque<SessionEvent>,
+    usage_recorder: Option<Box<dyn UsageRecorder>>,
+    terminal: Option<SessionEventError>,
 }
 
 impl<'a> Session<'a> {
@@ -74,6 +148,16 @@ impl<'a> Session<'a> {
     ) -> Result<Self, LaunchError> {
         let host_tool_names = validate_host_tools(&host_tools).map_err(LaunchError::Rpc)?;
         let prepared = prepare_session(request)?;
+        let mut redactor = Redactor::default();
+        let account = prepared.model().provider_account();
+        if !account.is_empty() {
+            // Register the loaded provider secret so it can never reappear in
+            // redacted error text. Missing keys stay unregistered and fail
+            // later at spawn with the existing typed LaunchError.
+            if let Ok(secret) = keychain.load(account) {
+                redactor.register_secret(secret);
+            }
+        }
         Ok(Self {
             prepared,
             host,
@@ -83,6 +167,10 @@ impl<'a> Session<'a> {
             host_tools,
             host_tool_names,
             connection: None,
+            normalizer: SessionNormalizer::new(redactor),
+            pending_events: VecDeque::new(),
+            usage_recorder: None,
+            terminal: None,
         })
     }
 
@@ -177,11 +265,105 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
+    /// Install the usage recorder called once per new assistant message id
+    /// reporting usage.
+    pub fn set_usage_recorder(&mut self, recorder: Box<dyn UsageRecorder>) {
+        self.usage_recorder = Some(recorder);
+    }
+
+    /// Return the next normalized Session event, consuming raw frames
+    /// internally and appending persisted events to the Session transcript.
+    ///
+    /// Live-only events are returned without touching the transcript. Raw
+    /// frames that normalize to nothing are skipped while the overall timeout
+    /// deadline is honored. When the child exits or the connection reaches a
+    /// terminal error, a live-only `session_status{exited}` event is queued
+    /// before the terminal error is propagated.
+    pub fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, SessionEventError> {
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(event);
+        }
+        if let Some(error) = &self.terminal {
+            return Err(error.clone());
+        }
+        if self.connection.is_none() {
+            self.ensure_started().map_err(SessionEventError::Launch)?;
+        }
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            if let Some(event) = self.pending_events.pop_front() {
+                return Ok(event);
+            }
+            if let Some(error) = &self.terminal {
+                return Err(error.clone());
+            }
+            let remaining = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(SessionEventError::Timeout { timeout });
+                    }
+                    deadline.saturating_duration_since(now)
+                }
+                None => timeout,
+            };
+            let Some(connection) = self.connection.as_ref() else {
+                return Err(SessionEventError::NotStarted);
+            };
+            match connection.recv_frame_timeout(remaining) {
+                Ok(Some(frame)) => {
+                    let batch = self.normalizer.normalize(&frame);
+                    let paths = self.prepared.paths();
+                    for event in batch.events {
+                        append_transcript_event(paths, &event)?;
+                        self.pending_events.push_back(event);
+                    }
+                    if let Some(usage) = batch.usage
+                        && let Some(recorder) = self.usage_recorder.as_mut()
+                    {
+                        recorder
+                            .record_usage(usage)
+                            .map_err(|error| SessionEventError::UsageRecorder(error.to_string()))?;
+                    }
+                }
+                Ok(None) => return Err(SessionEventError::Timeout { timeout }),
+                Err(failure) => {
+                    self.handle_terminal(SessionEventError::Rpc(failure));
+                }
+            }
+        }
+    }
+
+    /// First-payload snapshot helper for a mid-turn resubscribe.
+    pub fn snapshot_event(&self) -> SessionEvent {
+        self.normalizer.snapshot_event()
+    }
+
+    /// Current normalized lifecycle status of the Session stream.
+    pub fn status(&self) -> SessionStatusState {
+        self.normalizer.status()
+    }
+
     /// Immediately dispose the child process tree, if any.
     pub fn dispose(&mut self) {
         if let Some(connection) = self.connection.take() {
             connection.dispose();
+            self.handle_terminal(SessionEventError::Rpc(RpcFailure::Disposed));
         }
+    }
+
+    fn handle_terminal(&mut self, error: SessionEventError) {
+        if self.terminal.is_some() {
+            return;
+        }
+        let events = self.normalizer.mark_exited();
+        let paths = self.prepared.paths();
+        for event in events {
+            let _ = append_transcript_event(paths, &event);
+            self.pending_events.push_back(event);
+        }
+        self.terminal = Some(error);
+        self.connection = None;
     }
 }
 

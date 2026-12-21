@@ -15,8 +15,9 @@
 //! stand-in binary used by tests.
 
 pub mod launch;
+pub mod normalize;
 pub mod omp;
 pub mod rpc;
 pub mod session;
 
-pub use session::{Session, SessionState};
+pub use session::{Session, SessionEventError, SessionState, UsageRecorder};

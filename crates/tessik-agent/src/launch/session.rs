@@ -9,6 +9,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use tessik_contract::SessionEvent;
+
 use crate::launch::LaunchError;
 use crate::launch::overlay::SessionOverlay;
 use crate::launch::profile::{SessionKind, SessionModel, SessionProfile};
@@ -75,6 +77,53 @@ impl SessionPaths {
             overlay_path,
             scratch_cwd,
         })
+    }
+}
+
+/// Whether a normalized Session event belongs in the persisted app-owned
+/// transcript rather than only in the ephemeral live stream (ADR 0004).
+pub fn is_persisted_transcript_event(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::UserMessage(_)
+            | SessionEvent::AssistantMessage(_)
+            | SessionEvent::ToolCallStarted(_)
+            | SessionEvent::ToolCallFinished(_)
+            | SessionEvent::TurnFailed(_)
+            | SessionEvent::ContextCompacted(_)
+            | SessionEvent::ModelChanged(_)
+            | SessionEvent::Notice(_)
+    )
+}
+
+/// Append one persisted normalized Session event to the Session transcript as
+/// a compact single-line JSONL record.
+///
+/// Live-only events return `Ok(false)` and touch nothing. Persisted events are
+/// appended with `O_NOFOLLOW` and no truncation after ensuring the Session root
+/// directory is `0700` and the transcript file is `0600` (ADR 0004, 0011).
+pub fn append_transcript_event(
+    paths: &SessionPaths,
+    event: &SessionEvent,
+) -> Result<bool, LaunchError> {
+    if !is_persisted_transcript_event(event) {
+        return Ok(false);
+    }
+
+    let mut line =
+        serde_json::to_string(event).map_err(|_| LaunchError::TranscriptSerialization)?;
+    line.push('\n');
+
+    #[cfg(unix)]
+    {
+        ensure_transcript_root(&paths.session_root)?;
+        append_managed_file(&paths.transcript_path, line.as_bytes())?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (paths, line);
+        Err(LaunchError::OwnerOnlyUnsupported)
     }
 }
 
@@ -361,6 +410,17 @@ fn preflight_existing(path: &Path, kind: EntryKind) -> Result<(), LaunchError> {
 }
 
 #[cfg(unix)]
+fn ensure_transcript_root(session_root: &Path) -> Result<(), LaunchError> {
+    if let Some(sessions_dir) = session_root.parent() {
+        if let Some(tessik_home) = sessions_dir.parent() {
+            ensure_owned_dir(tessik_home)?;
+        }
+        ensure_owned_dir(sessions_dir)?;
+    }
+    ensure_owned_dir(session_root)
+}
+
+#[cfg(unix)]
 fn ensure_owned_dir(path: &Path) -> Result<(), LaunchError> {
     use std::os::unix::fs::DirBuilderExt;
 
@@ -511,6 +571,19 @@ fn write_managed_file(path: &Path, contents: &[u8]) -> Result<(), LaunchError> {
 fn ensure_append_only_file(path: &Path) -> Result<(), LaunchError> {
     let file = open_managed_file(path, false)?;
     enforce_file_mode(path, &file)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn append_managed_file(path: &Path, contents: &[u8]) -> Result<(), LaunchError> {
+    use std::io::Write as _;
+
+    let mut file = open_managed_file(path, false)?;
+    enforce_file_mode(path, &file)?;
+    file.write_all(contents)
+        .map_err(|error| io_error("append transcript", path, error))?;
+    file.flush()
+        .map_err(|error| io_error("flush transcript", path, error))?;
     Ok(())
 }
 
