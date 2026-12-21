@@ -23,6 +23,7 @@ use typeshare_core::parser::{self, ParsedData};
 
 pub mod card_harness;
 mod codegen;
+pub mod omp_manifest;
 
 /// Source directory for `tessik-contract`, relative to the repository root.
 pub const CONTRACT_SOURCE_DIR: &str = "crates/tessik-contract/src";

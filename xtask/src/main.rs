@@ -1,6 +1,7 @@
 //! Command-line entry point for `cargo xtask`.
 //!
-//! Supported commands: `gen`, `check-gen`, and `card-harness --check`.
+//! Supported commands: `gen`, `check-gen`, `card-harness --check`, and
+//! `omp-manifest --check|--update`.
 
 use std::env;
 use std::io::Write;
@@ -8,8 +9,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use xtask::GeneratorRegistry;
+use xtask::omp_manifest::{DirectoryAssetSource, ManifestUpdate};
 
-const USAGE: &str = "usage: xtask <gen|check-gen|card-harness --check>";
+const USAGE: &str = "usage: xtask <gen|check-gen|card-harness --check|omp-manifest --check|omp-manifest --update --version <version> --assets-dir <dir>>";
 
 fn usage_error() -> ExitCode {
     eprintln!("{USAGE}");
@@ -50,6 +52,7 @@ fn main() -> ExitCode {
             }
             card_harness_check_command()
         }
+        "omp-manifest" => omp_manifest_command(args),
         _ => usage_error(),
     }
 }
@@ -116,5 +119,95 @@ fn card_harness_check_command() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+fn omp_manifest_command(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let Some(mode) = args.next() else {
+        return usage_error();
+    };
+    match mode.as_str() {
+        "--check" => {
+            if args.next().is_some() {
+                return usage_error();
+            }
+            omp_manifest_check_command()
+        }
+        "--update" => {
+            let mut version = None;
+            let mut assets_dir = None;
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--version" => {
+                        if version.is_some() {
+                            return usage_error();
+                        }
+                        let Some(value) = args.next() else {
+                            return usage_error();
+                        };
+                        version = Some(value);
+                    }
+                    "--assets-dir" => {
+                        if assets_dir.is_some() {
+                            return usage_error();
+                        }
+                        let Some(value) = args.next() else {
+                            return usage_error();
+                        };
+                        assets_dir = Some(PathBuf::from(value));
+                    }
+                    _ => return usage_error(),
+                }
+            }
+            let (Some(version), Some(assets_dir)) = (version, assets_dir) else {
+                return usage_error();
+            };
+            omp_manifest_update_command(&version, &assets_dir)
+        }
+        _ => usage_error(),
+    }
+}
+
+fn omp_manifest_check_command() -> ExitCode {
+    let root = match current_repo_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match xtask::omp_manifest::verify_manifest(&root) {
+        Ok(report) => {
+            if let Err(error) = std::io::stdout().write_all(report.render().as_bytes()) {
+                eprintln!("xtask: failed to write OMP manifest report: {error}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("xtask: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn omp_manifest_update_command(version: &str, assets_dir: &PathBuf) -> ExitCode {
+    let root = match current_repo_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let update = ManifestUpdate {
+        version: version.to_string(),
+        assets_source: Box::new(DirectoryAssetSource::new(assets_dir)),
+    };
+    match xtask::omp_manifest::update_manifest(&root, &update) {
+        Ok(manifest) => {
+            println!(
+                "omp-manifest: updated resources/omp/manifest.json to version {} (protocol {})",
+                manifest.version, manifest.protocol
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("xtask: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
