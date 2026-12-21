@@ -60,34 +60,22 @@ mod tests {
     use super::*;
     use crate::launch::SessionProfile;
     use crate::launch::environment::HostEnvironment;
-    use crate::launch::session::{PreparedSession, SessionPaths, SessionRequest, prepare_session};
+    use crate::launch::session::SessionPaths;
     use tessik_contract::Provider;
-
-    fn prepared(dir: &tempfile::TempDir) -> PreparedSession {
-        let tessik_home = dir.path().join("state");
-        let model = SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").unwrap();
-        let request = SessionRequest::new(
-            &tessik_home,
-            "hook-session",
-            SessionProfile::mind(),
-            model,
-            "prompt",
-            None,
-        );
-        prepare_session(&request).unwrap()
-    }
 
     #[test]
     fn no_extra_extension_hook_returns_no_args() {
         let dir = tempfile::tempdir().unwrap();
-        let prepared = prepared(&dir);
-        let paths: &SessionPaths = prepared.paths();
+        let tessik_home = dir.path().join("state");
+        let paths = SessionPaths::for_session(&tessik_home, "hook-session").unwrap();
+        let model = SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").unwrap();
+        let profile = SessionProfile::mind();
         let host = HostEnvironment::default();
         let context = LaunchContext {
-            paths,
-            cwd: prepared.cwd(),
-            profile: prepared.profile(),
-            model: prepared.model(),
+            paths: &paths,
+            cwd: paths.scratch_cwd.as_path(),
+            profile: &profile,
+            model: &model,
             resume: None,
             host: &host,
         };

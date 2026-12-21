@@ -415,6 +415,21 @@ mod unix {
             .collect()
     }
 
+    /// Runtime-injected internal variables that can appear in a child's raw
+    /// environment despite env_clear: the LLVM profile runtime adds
+    /// `__LLVM_PROFILE_RT_INIT_ONCE` under cargo llvm-cov, and macOS adds
+    /// `__CF_USER_TEXT_ENCODING`. Neither is launcher-controlled.
+    const RUNTIME_INJECTED_ENV_KEYS: &[&str] =
+        &["__LLVM_PROFILE_RT_INIT_ONCE", "__CF_USER_TEXT_ENCODING"];
+
+    fn assert_observed_env_matches_expected(observation: &Value, provider_env_var: &str) {
+        let observed: Vec<String> = observation_env_keys(observation)
+            .into_iter()
+            .filter(|key| !RUNTIME_INJECTED_ENV_KEYS.contains(&key.as_str()))
+            .collect();
+        assert_eq!(observed, expected_env_keys(provider_env_var));
+    }
+
     fn expected_args(
         cwd: &Path,
         paths: &SessionPaths,
@@ -1202,10 +1217,7 @@ mod unix {
             vec!["deepseek".to_string()],
             "only the active provider account may be loaded"
         );
-        assert_eq!(
-            observation_env_keys(&mind_observation),
-            expected_env_keys("DEEPSEEK_API_KEY")
-        );
+        assert_observed_env_matches_expected(&mind_observation, "DEEPSEEK_API_KEY");
         for forbidden in ALWAYS_FORBIDDEN_AMBIENT_KEYS {
             assert!(
                 !observation_env_keys(&mind_observation)
@@ -1322,10 +1334,7 @@ mod unix {
             vec!["zai".to_string()],
             "only the active provider account may be loaded"
         );
-        assert_eq!(
-            observation_env_keys(&drone_observation),
-            expected_env_keys("ZAI_API_KEY")
-        );
+        assert_observed_env_matches_expected(&drone_observation, "ZAI_API_KEY");
         let drone_values = &drone_observation["envValues"];
         assert_eq!(
             drone_values["HOME"].as_str(),

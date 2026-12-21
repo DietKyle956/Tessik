@@ -561,147 +561,143 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn prepare_session_creates_managed_tree_with_owner_only_modes() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::PermissionsExt;
 
-            let dir = tempfile::tempdir().unwrap();
-            let tessik_home = dir.path().join("tessik-home");
-            let model = SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").unwrap();
-            let request = SessionRequest::new(
-                &tessik_home,
-                "sess-1",
-                SessionProfile::mind(),
-                &model,
-                "system prompt body",
-                None,
-            );
-            let prepared = prepare_session(&request).unwrap();
-            let paths = prepared.paths();
+        let dir = tempfile::tempdir().unwrap();
+        let tessik_home = dir.path().join("tessik-home");
+        let model = SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").unwrap();
+        let request = SessionRequest::new(
+            &tessik_home,
+            "sess-1",
+            SessionProfile::mind(),
+            &model,
+            "system prompt body",
+            None,
+        );
+        let prepared = prepare_session(&request).unwrap();
+        let paths = prepared.paths();
 
-            for directory in [
-                tessik_home.as_path(),
-                &tessik_home.join("sessions"),
-                &paths.session_root,
-                &paths.native_session_dir,
-                &tessik_home.join("omp"),
-                &tessik_home.join("omp").join("sessions"),
-                &paths.omp_session_dir,
-                &paths.home,
-                &paths.home.join(".omp"),
-                &paths.coding_agent_dir,
-                &paths.scratch_cwd,
-            ] {
-                let metadata = std::fs::symlink_metadata(directory).unwrap();
-                assert!(metadata.is_dir(), "{} not dir", directory.display());
-                assert_eq!(
-                    metadata.permissions().mode() & 0o777,
-                    0o700,
-                    "{} mode",
-                    directory.display()
-                );
-            }
-            for file in [
-                &paths.prompt_path,
-                &paths.overlay_path,
-                &paths.transcript_path,
-            ] {
-                let metadata = std::fs::symlink_metadata(file).unwrap();
-                assert!(metadata.is_file(), "{} not file", file.display());
-                assert_eq!(
-                    metadata.permissions().mode() & 0o777,
-                    0o600,
-                    "{} mode",
-                    file.display()
-                );
-            }
+        for directory in [
+            tessik_home.as_path(),
+            &tessik_home.join("sessions"),
+            &paths.session_root,
+            &paths.native_session_dir,
+            &tessik_home.join("omp"),
+            &tessik_home.join("omp").join("sessions"),
+            &paths.omp_session_dir,
+            &paths.home,
+            &paths.home.join(".omp"),
+            &paths.coding_agent_dir,
+            &paths.scratch_cwd,
+        ] {
+            let metadata = std::fs::symlink_metadata(directory).unwrap();
+            assert!(metadata.is_dir(), "{} not dir", directory.display());
             assert_eq!(
-                std::fs::read_to_string(&paths.prompt_path).unwrap(),
-                "system prompt body"
+                metadata.permissions().mode() & 0o777,
+                0o700,
+                "{} mode",
+                directory.display()
             );
-            assert_eq!(
-                std::fs::read_to_string(&paths.overlay_path).unwrap(),
-                prepared.overlay_yaml()
-            );
-            assert_eq!(std::fs::read(&paths.transcript_path).unwrap(), b"");
-            assert_eq!(prepared.cwd(), paths.scratch_cwd.as_path());
         }
+        for file in [
+            &paths.prompt_path,
+            &paths.overlay_path,
+            &paths.transcript_path,
+        ] {
+            let metadata = std::fs::symlink_metadata(file).unwrap();
+            assert!(metadata.is_file(), "{} not file", file.display());
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o600,
+                "{} mode",
+                file.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&paths.prompt_path).unwrap(),
+            "system prompt body"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.overlay_path).unwrap(),
+            prepared.overlay_yaml()
+        );
+        assert_eq!(std::fs::read(&paths.transcript_path).unwrap(), b"");
+        assert_eq!(prepared.cwd(), paths.scratch_cwd.as_path());
     }
 
+    #[cfg(unix)]
     #[test]
     fn prepare_session_preserves_existing_transcript_and_refuses_symlinks() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::{PermissionsExt, symlink};
 
-            let dir = tempfile::tempdir().unwrap();
-            let tessik_home = dir.path().join("tessik-home");
-            let model = SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").unwrap();
-            let request = SessionRequest::new(
-                &tessik_home,
-                "sess-transcript",
-                SessionProfile::mind(),
-                &model,
-                "prompt",
-                None,
-            );
-            let prepared = prepare_session(&request).unwrap();
-            let paths = prepared.paths().clone();
-            std::fs::write(&paths.transcript_path, "existing-line\n").unwrap();
-            let _ = std::fs::set_permissions(
-                &paths.transcript_path,
-                std::fs::Permissions::from_mode(0o644),
-            );
+        let dir = tempfile::tempdir().unwrap();
+        let tessik_home = dir.path().join("tessik-home");
+        let model = SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").unwrap();
+        let request = SessionRequest::new(
+            &tessik_home,
+            "sess-transcript",
+            SessionProfile::mind(),
+            &model,
+            "prompt",
+            None,
+        );
+        let prepared = prepare_session(&request).unwrap();
+        let paths = prepared.paths().clone();
+        std::fs::write(&paths.transcript_path, "existing-line\n").unwrap();
+        let _ = std::fs::set_permissions(
+            &paths.transcript_path,
+            std::fs::Permissions::from_mode(0o644),
+        );
 
-            let prepared_again = prepare_session(&request).unwrap();
-            assert_eq!(
-                std::fs::read_to_string(&paths.transcript_path).unwrap(),
-                "existing-line\n"
-            );
-            assert_eq!(prepared_again.paths(), &paths);
-            assert_eq!(
-                std::fs::symlink_metadata(&paths.transcript_path)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
+        let prepared_again = prepare_session(&request).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths.transcript_path).unwrap(),
+            "existing-line\n"
+        );
+        assert_eq!(prepared_again.paths(), &paths);
+        assert_eq!(
+            std::fs::symlink_metadata(&paths.transcript_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
 
-            // File symlink at prompt path is refused and the target is untouched.
-            let victim = dir.path().join("victim.txt");
-            std::fs::write(&victim, "victim").unwrap();
-            std::fs::remove_file(&paths.prompt_path).unwrap();
-            symlink(&victim, &paths.prompt_path).unwrap();
-            assert!(matches!(
-                prepare_session(&request),
-                Err(LaunchError::UnsafePath { .. })
-            ));
-            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
+        // File symlink at prompt path is refused and the target is untouched.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "victim").unwrap();
+        std::fs::remove_file(&paths.prompt_path).unwrap();
+        symlink(&victim, &paths.prompt_path).unwrap();
+        assert!(matches!(
+            prepare_session(&request),
+            Err(LaunchError::UnsafePath { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
 
-            // Directory symlink at the session root is refused.
-            let fresh_home = dir.path().join("fresh-home");
-            let sessions = fresh_home.join("sessions");
-            std::fs::create_dir_all(&sessions).unwrap();
-            let other = dir.path().join("elsewhere");
-            std::fs::create_dir_all(&other).unwrap();
-            symlink(&other, sessions.join("sess-link")).unwrap();
-            let fresh_request = SessionRequest::new(
-                &fresh_home,
-                "sess-link",
-                SessionProfile::mind(),
-                &model,
-                "prompt",
-                None,
-            );
-            assert!(matches!(
-                prepare_session(&fresh_request),
-                Err(LaunchError::UnsafePath { .. })
-            ));
-            assert!(!other.join("omp").exists());
-        }
+        // Directory symlink at the session root is refused.
+        let fresh_home = dir.path().join("fresh-home");
+        let sessions = fresh_home.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let other = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        symlink(&other, sessions.join("sess-link")).unwrap();
+        let fresh_request = SessionRequest::new(
+            &fresh_home,
+            "sess-link",
+            SessionProfile::mind(),
+            &model,
+            "prompt",
+            None,
+        );
+        assert!(matches!(
+            prepare_session(&fresh_request),
+            Err(LaunchError::UnsafePath { .. })
+        ));
+        assert!(!other.join("omp").exists());
     }
 
     #[test]
@@ -793,9 +789,17 @@ mod tests {
             "prompt",
             Some(&worktree),
         );
-        let prepared = prepare_session(&drone_ok).unwrap();
-        assert_eq!(prepared.cwd(), worktree.as_path());
-        assert_eq!(prepared.profile().kind(), crate::launch::SessionKind::Drone);
+        #[cfg(unix)]
+        {
+            let prepared = prepare_session(&drone_ok).unwrap();
+            assert_eq!(prepared.cwd(), worktree.as_path());
+            assert_eq!(prepared.profile().kind(), crate::launch::SessionKind::Drone);
+        }
+        #[cfg(not(unix))]
+        assert!(matches!(
+            prepare_session(&drone_ok),
+            Err(LaunchError::OwnerOnlyUnsupported)
+        ));
 
         // Invalid model constructed through public fields still fails closed.
         let invalid_model = SessionModel {

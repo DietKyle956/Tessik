@@ -553,9 +553,15 @@ mod tests {
             paths.transcript_path,
             paths.session_root.join("transcript.jsonl")
         );
-        assert_eq!(paths.omp_session_dir, home.join("omp/sessions/sess-42"));
+        assert_eq!(
+            paths.omp_session_dir,
+            home.join("omp").join("sessions").join("sess-42")
+        );
         assert_eq!(paths.home, paths.omp_session_dir.join("home"));
-        assert_eq!(paths.coding_agent_dir, paths.home.join(".omp/agent"));
+        assert_eq!(
+            paths.coding_agent_dir,
+            paths.home.join(".omp").join("agent")
+        );
         assert_eq!(paths.prompt_path, paths.home.join("system-prompt.md"));
         assert_eq!(paths.overlay_path, paths.home.join("config-overlay.yaml"));
         assert_eq!(paths.scratch_cwd, paths.home.join("cwd"));
@@ -609,8 +615,29 @@ mod tests {
             let prepared = prepare_session(owned_request).unwrap();
             assert_eq!(
                 prepared.paths().session_root,
-                tessik_home.join("sessions/sess-owned")
+                tessik_home.join("sessions").join("sess-owned")
             );
         }
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn prepare_session_fails_closed_without_owner_only_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let tessik_home = dir.path().join("tessik-state");
+        let model = SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").unwrap();
+        let request = SessionRequest::new(
+            &tessik_home,
+            "sess-fail-closed",
+            SessionProfile::mind(),
+            &model,
+            "prompt",
+            None,
+        );
+        assert!(matches!(
+            prepare_session(&request),
+            Err(LaunchError::OwnerOnlyUnsupported)
+        ));
+        assert!(!tessik_home.exists());
     }
 }

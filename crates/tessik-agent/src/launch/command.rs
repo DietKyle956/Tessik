@@ -229,7 +229,7 @@ fn reject_secret_in_args(args: &[OsString], provider_key: &Secret) -> Result<(),
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::launch::profile::{SessionModel, SessionProfile};
