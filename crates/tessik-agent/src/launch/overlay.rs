@@ -13,24 +13,8 @@ use crate::launch::profile::SessionProfile;
 
 /// OMP `marketplace.autoUpdate` value that disables plugin update checks.
 pub const MARKETPLACE_AUTO_UPDATE_OFF: &str = "off";
-/// OMP auto-compaction stays enabled (ADR 0005, 0007).
-pub const COMPACTION_ENABLED: bool = true;
-/// Fixed OMP auto-compaction token trigger shared by Mind and Drone (ADR 0007).
-pub const COMPACTION_THRESHOLD_TOKENS: u64 = 250_000;
-/// Percentage threshold left at the OMP default `-1` (ADR 0007).
-pub const COMPACTION_THRESHOLD_PERCENT: i64 = -1;
 
-/// OMP chat model role IDs pinned to the Session's explicit model (ADR 0005).
-pub const PINNED_CHAT_MODEL_ROLES: &[&str] = &[
-    "default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor",
-    "widget",
-];
-
-/// OMP non-chat kind role IDs also pinned so no other model/provider can be
-/// selected.
-pub const PINNED_KIND_MODEL_ROLES: &[&str] = &["image", "web", "speech", "dictation", "judge"];
-
-/// Every OMP model role pinned in the Session overlay.
+/// Every OMP chat and non-chat model role pinned in the Session overlay.
 pub const PINNED_MODEL_ROLES: &[&str] = &[
     "default",
     "smol",

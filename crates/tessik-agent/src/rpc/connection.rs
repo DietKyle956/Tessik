@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 
 use crate::rpc::error::{CommandKind, FramingFailure, QueueDirection, RpcFailure};
 use crate::rpc::frame::{FrameDecoder, encode_command_line};
-use crate::rpc::limits::RpcLimits;
+use crate::rpc::limits::{DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT, RpcLimits};
 use crate::rpc::process_tree::ProcessTreeChild;
 use crate::rpc::protocol::{
     ABORT_FRAME_TYPE, GET_STATE_FRAME_TYPE, NEGOTIATE_PROTOCOL_FRAME_TYPE,
@@ -42,8 +42,8 @@ pub struct DisposeTiming {
 impl Default for DisposeTiming {
     fn default() -> Self {
         Self {
-            graceful_wait: Duration::from_secs(5),
-            kill_wait: Duration::from_secs(2),
+            graceful_wait: DISPOSE_GRACEFUL_WAIT,
+            kill_wait: DISPOSE_KILL_WAIT,
         }
     }
 }
@@ -76,8 +76,8 @@ pub struct DisposeOutcome {
     pub forced_kill: bool,
     /// The direct child's exit was confirmed.
     pub exited: bool,
-    /// Exit was not confirmed within the bounded waits; a payload-free warning
-    /// was logged.
+    /// Direct child exit could not be confirmed, or the process tree did not
+    /// exit within the bounded waits; a payload-free warning was logged.
     pub leftover_warning: bool,
     /// Direct child exit code, when the platform reported one.
     pub status_code: Option<i32>,
@@ -999,13 +999,16 @@ impl RpcConnection {
                 leftover_warning: false,
                 status_code: status.code(),
             },
-            ExitObservation::ReapedWithoutStatus => DisposeOutcome {
-                exited_before_kill: false,
-                forced_kill: false,
-                exited: false,
-                leftover_warning: true,
-                status_code: None,
-            },
+            ExitObservation::ReapedWithoutStatus => {
+                tracing::warn!("RPC child process tree did not exit cleanly during dispose");
+                DisposeOutcome {
+                    exited_before_kill: false,
+                    forced_kill: false,
+                    exited: false,
+                    leftover_warning: true,
+                    status_code: None,
+                }
+            }
             ExitObservation::StillRunning => DisposeOutcome {
                 exited_before_kill: false,
                 forced_kill: false,
@@ -1179,4 +1182,20 @@ fn handle_frame(shared: &Shared, frame: Value) -> bool {
         "skipping unknown additive RPC frame type"
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DisposeTiming;
+    use crate::rpc::limits::{DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT};
+    use std::time::Duration;
+
+    #[test]
+    fn dispose_timing_defaults_match_named_constants_and_adr_0004() {
+        let timing = DisposeTiming::default();
+        assert_eq!(timing.graceful_wait, DISPOSE_GRACEFUL_WAIT);
+        assert_eq!(timing.kill_wait, DISPOSE_KILL_WAIT);
+        assert_eq!(timing.graceful_wait, Duration::from_secs(5));
+        assert_eq!(timing.kill_wait, Duration::from_secs(2));
+    }
 }

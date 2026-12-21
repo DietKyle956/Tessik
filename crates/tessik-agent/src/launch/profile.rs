@@ -104,21 +104,6 @@ impl SessionProfile {
     pub const fn compaction(self) -> CompactionSettings {
         CompactionSettings::DEFAULT
     }
-
-    /// Whether OMP auto-compaction is enabled (always true in V1).
-    pub const fn compaction_enabled(self) -> bool {
-        CompactionSettings::DEFAULT.enabled
-    }
-
-    /// Fixed OMP compaction token threshold (250,000).
-    pub const fn compaction_threshold_tokens(self) -> u64 {
-        CompactionSettings::DEFAULT.threshold_tokens
-    }
-
-    /// OMP compaction percentage threshold (left at `-1`).
-    pub const fn compaction_threshold_percent(self) -> i64 {
-        CompactionSettings::DEFAULT.threshold_percent
-    }
 }
 
 impl Default for SessionProfile {
@@ -199,13 +184,18 @@ impl SessionModel {
         }
     }
 
-    /// Provider id used by the OMP CLI `--model` argument.
-    pub fn provider_cli_id(&self) -> &'static str {
-        match self.provider {
+    /// Canonical provider id shared by OMP CLI arguments and safe diagnostics.
+    pub(crate) const fn provider_cli_id_for(provider: Provider) -> &'static str {
+        match provider {
             Provider::Deepseek => "deepseek",
             Provider::Zai => "zai",
             Provider::LocalJev => "local_jev",
         }
+    }
+
+    /// Provider id used by the OMP CLI `--model` argument.
+    pub fn provider_cli_id(&self) -> &'static str {
+        Self::provider_cli_id_for(self.provider)
     }
 
     /// OMP `--model` argument value: `<provider>/<model_id>`.

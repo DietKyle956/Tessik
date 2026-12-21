@@ -18,10 +18,7 @@ pub mod session;
 pub use command::LaunchPlan;
 pub use environment::{ALLOWED_AMBIENT_ENV_KEYS, HostEnvironment, build_child_environment};
 pub use hook::{ExtraExtensionHook, LaunchContext, NO_EXTRA_EXTENSION_HOOK, NoExtraExtensionHook};
-pub use overlay::{
-    COMPACTION_ENABLED, COMPACTION_THRESHOLD_PERCENT, COMPACTION_THRESHOLD_TOKENS,
-    MARKETPLACE_AUTO_UPDATE_OFF, SessionOverlay,
-};
+pub use overlay::{MARKETPLACE_AUTO_UPDATE_OFF, SessionOverlay};
 pub use profile::{
     CompactionSettings, DRONE_BUILTIN_TOOLS, DRONE_TOOL_ARGS, MIND_TOOL_ARGS, SessionKind,
     SessionModel, SessionProfile,
@@ -101,15 +98,6 @@ pub enum LaunchError {
     Rpc(RpcFailure),
 }
 
-/// Safe provider label for diagnostics (never a secret).
-pub(crate) fn provider_label(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Deepseek => "deepseek",
-        Provider::Zai => "zai",
-        Provider::LocalJev => "local_jev",
-    }
-}
-
 impl fmt::Display for LaunchError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -117,7 +105,7 @@ impl fmt::Display for LaunchError {
             Self::UnsupportedProvider(provider) => write!(
                 formatter,
                 "provider `{}` cannot launch an OMP session",
-                provider_label(*provider)
+                SessionModel::provider_cli_id_for(*provider)
             ),
             Self::InvalidModel => formatter.write_str("invalid session model id"),
             Self::InvalidThinkingLevel => formatter.write_str("invalid session thinking level"),
@@ -185,17 +173,17 @@ impl fmt::Display for LaunchError {
             Self::MissingProviderKey { provider } => write!(
                 formatter,
                 "missing keychain key for provider `{}`",
-                provider_label(*provider)
+                SessionModel::provider_cli_id_for(*provider)
             ),
             Self::KeychainUnavailable { provider } => write!(
                 formatter,
                 "keychain unavailable for provider `{}`",
-                provider_label(*provider)
+                SessionModel::provider_cli_id_for(*provider)
             ),
             Self::KeychainFailure { provider, error } => write!(
                 formatter,
                 "keychain error for provider `{}`: {error}",
-                provider_label(*provider)
+                SessionModel::provider_cli_id_for(*provider)
             ),
             Self::Rpc(failure) => write!(formatter, "failed to spawn OMP child: {failure}"),
         }

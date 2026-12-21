@@ -31,6 +31,12 @@ pub const INBOUND_MAX_FRAMES: usize = INBOUND_HIGH_WATER_FRAMES + 1;
 pub const CONTROL_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for `abort` acknowledgement.
 pub const ABORT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Graceful dispose wait for the direct child to exit before killing the
+/// process tree (ADR-0004).
+pub const DISPOSE_GRACEFUL_WAIT: Duration = Duration::from_secs(5);
+/// Graceful dispose wait for the process tree to exit after a forced kill
+/// (ADR-0004).
+pub const DISPOSE_KILL_WAIT: Duration = Duration::from_secs(2);
 
 /// Injectable RPC limits. Production uses [`RpcLimits::default`]; tests
 /// override individual fields to keep framing and backpressure tests fast and
