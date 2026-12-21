@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -350,7 +351,10 @@ fn verify_binary(
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const VERSION_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-type PipeReader = JoinHandle<io::Result<Vec<u8>>>;
+struct PipeReader {
+    receiver: Receiver<io::Result<Vec<u8>>>,
+    handle: JoinHandle<()>,
+}
 
 fn probe_version(path: &Path, expected_version: &str) -> Result<(), OmpBinaryError> {
     probe_version_with_timeout(path, expected_version, VERSION_PROBE_TIMEOUT)
@@ -371,13 +375,14 @@ fn probe_version_with_timeout(
         .map_err(|error| OmpBinaryError::VersionProbeFailed {
             reason: format!("failed to run `{} --version`: {error}", path.display()),
         })?;
+    let deadline = Instant::now() + timeout;
 
     // Drain both pipes concurrently so a chatty child cannot block on a full
     // pipe while the parent waits for it to exit.
     let stdout_reader = child.stdout.take().map(spawn_pipe_reader);
     let stderr_reader = child.stderr.take().map(spawn_pipe_reader);
 
-    let status = match wait_for_child(&mut child, timeout) {
+    let status = match wait_for_child(&mut child, deadline) {
         Ok(Some(status)) => status,
         Ok(None) => {
             let _ = child.kill();
@@ -405,10 +410,10 @@ fn probe_version_with_timeout(
         }
     };
 
-    let stdout = join_pipe_reader(path, "stdout", stdout_reader);
-    let stderr = join_pipe_reader(path, "stderr", stderr_reader);
-    let stdout = stdout?;
-    stderr?;
+    // The child exiting does not close pipes inherited by its descendants, so
+    // pipe collection shares the same deadline and detaches readers on timeout.
+    let stdout = collect_pipe_reader(path, "stdout", stdout_reader, deadline, timeout)?;
+    let _ = collect_pipe_reader(path, "stderr", stderr_reader, deadline, timeout)?;
 
     if !status.success() {
         return Err(OmpBinaryError::VersionProbeFailed {
@@ -426,8 +431,7 @@ fn probe_version_with_timeout(
     Ok(())
 }
 
-fn wait_for_child(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
-    let deadline = Instant::now() + timeout;
+fn wait_for_child(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
@@ -442,22 +446,27 @@ fn wait_for_child(child: &mut Child, timeout: Duration) -> io::Result<Option<Exi
 }
 
 fn spawn_pipe_reader<R: Read + Send + 'static>(mut pipe: R) -> PipeReader {
-    thread::spawn(move || {
+    let (sender, receiver) = mpsc::channel();
+    let handle = thread::spawn(move || {
         let mut bytes = Vec::new();
-        pipe.read_to_end(&mut bytes)?;
-        Ok(bytes)
-    })
+        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = sender.send(result);
+    });
+    PipeReader { receiver, handle }
 }
 
-fn join_pipe_reader(
+fn collect_pipe_reader(
     path: &Path,
     stream: &str,
     reader: Option<PipeReader>,
+    deadline: Instant,
+    timeout: Duration,
 ) -> Result<Vec<u8>, OmpBinaryError> {
-    let Some(reader) = reader else {
+    let Some(PipeReader { receiver, handle }) = reader else {
         return Ok(Vec::new());
     };
-    match reader.join() {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match receiver.recv_timeout(remaining) {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(error)) => Err(OmpBinaryError::VersionProbeFailed {
             reason: format!(
@@ -465,12 +474,33 @@ fn join_pipe_reader(
                 path.display()
             ),
         }),
-        Err(_) => Err(OmpBinaryError::VersionProbeFailed {
-            reason: format!(
-                "`{} --version` {stream} reader thread panicked",
-                path.display()
-            ),
-        }),
+        Err(RecvTimeoutError::Timeout) => {
+            // Dropping `handle` detaches the blocked reader thread instead of
+            // letting an inherited pipe handle extend the probe deadline.
+            drop(handle);
+            Err(OmpBinaryError::VersionProbeFailed {
+                reason: format!(
+                    "`{} --version` timed out after {} ms waiting for {stream}",
+                    path.display(),
+                    timeout.as_millis()
+                ),
+            })
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            let panicked = handle.join().is_err();
+            let reason = if panicked {
+                format!(
+                    "`{} --version` {stream} reader thread panicked",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "`{} --version` {stream} reader thread exited without producing output",
+                    path.display()
+                )
+            };
+            Err(OmpBinaryError::VersionProbeFailed { reason })
+        }
     }
 }
 
@@ -834,6 +864,45 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "timeout was not bounded"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_times_out_when_descendant_holds_pipes_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("pipe-leaking-omp");
+        let pid_path = dir.path().join("descendant.pid");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n/bin/sleep 30 &\necho $! > '{}'\nprintf 'omp/18.12.6\\n'\nexit 0\n",
+                pid_path.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let started = Instant::now();
+        let error = probe_version_with_timeout(&script, "18.12.6", Duration::from_millis(150))
+            .expect_err("probe must not wait forever on inherited pipe handles");
+
+        // Clean up the descendant that kept the pipe handles open.
+        if let Ok(text) = fs::read_to_string(&pid_path)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        }
+
+        assert!(
+            matches!(error, OmpBinaryError::VersionProbeFailed { .. }),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "probe was not bounded by the timeout"
         );
     }
 }

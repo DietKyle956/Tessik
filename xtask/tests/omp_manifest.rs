@@ -630,7 +630,7 @@ fn update_seam_accepts_injected_release_content_source() {
     }
 
     impl ReleaseAssetSource for MemorySource {
-        fn read_asset(&self, _target: &str, asset_name: &str) -> Result<Vec<u8>, String> {
+        fn read_asset(&self, asset_name: &str) -> Result<Vec<u8>, String> {
             self.assets
                 .get(asset_name)
                 .cloned()

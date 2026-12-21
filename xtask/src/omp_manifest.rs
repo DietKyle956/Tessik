@@ -257,8 +257,8 @@ pub fn verify_manifest(repo_root: &Path) -> Result<ManifestReport, OmpManifestCh
 /// Tests inject an in-memory source; the CLI reads a local release-assets
 /// directory via [`DirectoryAssetSource`].
 pub trait ReleaseAssetSource {
-    /// Read the named asset for `target`.
-    fn read_asset(&self, target: &str, asset_name: &str) -> Result<Vec<u8>, String>;
+    /// Read the named asset.
+    fn read_asset(&self, asset_name: &str) -> Result<Vec<u8>, String>;
 }
 
 /// Local directory of standalone release assets named by [`release_asset_name`].
@@ -277,7 +277,7 @@ impl DirectoryAssetSource {
 }
 
 impl ReleaseAssetSource for DirectoryAssetSource {
-    fn read_asset(&self, _target: &str, asset_name: &str) -> Result<Vec<u8>, String> {
+    fn read_asset(&self, asset_name: &str) -> Result<Vec<u8>, String> {
         let path = self.directory.join(asset_name);
         fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))
     }
@@ -315,13 +315,14 @@ pub fn build_manifest_from_release(
     for target in SUPPORTED_TARGETS {
         let asset = release_asset_name(target)
             .expect("every supported target has a standalone release asset name");
-        let bytes = source.read_asset(target, asset).map_err(|message| {
-            OmpManifestCheckError::ReleaseAsset {
-                target: target.to_string(),
-                asset: asset.to_string(),
-                message,
-            }
-        })?;
+        let bytes =
+            source
+                .read_asset(asset)
+                .map_err(|message| OmpManifestCheckError::ReleaseAsset {
+                    target: target.to_string(),
+                    asset: asset.to_string(),
+                    message,
+                })?;
         targets.insert(
             target.to_string(),
             OmpTarget {
