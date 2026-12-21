@@ -22,6 +22,20 @@ pub const SESSION_RESULT_JSON_MAX_BYTES: usize = 262_144;
 /// Maximum byte length of `errorMessage` (4 KiB, ADR 0004).
 pub const SESSION_ERROR_MESSAGE_MAX_BYTES: usize = 4_096;
 
+/// Closed Drone host tool set (ADR 0008).
+///
+/// Task writes, settlement, links, dispatch, steering, `finish_drone`,
+/// `cancel_drone`, settings, transcript reads, and other-Task tools are
+/// deliberately absent: Drone authority is closed to its own Task.
+pub const DRONE_HOST_TOOL_NAMES: &[&str] = &[
+    "read_guidance",
+    "emit_card",
+    "revise_card",
+    "withdraw_card",
+    "reply_to_card",
+    "submit_report",
+];
+
 /// Provider that can serve a Session model or Sub-Mind request (ADR 0005).
 #[typeshare]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

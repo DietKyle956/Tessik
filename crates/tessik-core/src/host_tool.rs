@@ -1,9 +1,10 @@
 //! Host tool bridge seam and pure core gate (ADR 0004, 0007, 0008, 0011).
 //!
 //! This module is pure: no filesystem, network, process, keychain, ambient
-//! clock, or ambient-ID I/O. Every host tool call passes through the core gate
-//! before any handler side effect; the optional [`ToolPolicy`] seam runs after
-//! the gate and is unused in the V1 launch configuration.
+//! clock, or ambient-ID I/O. Every host tool call passes through
+//! [`dispatch_host_tool`], which runs [`authorize_host_tool_call`] before any
+//! handler side effect; the optional [`ToolPolicy`] seam runs after the gate
+//! and is unused in the V1 launch configuration.
 
 use std::fmt;
 use std::time::Duration;
@@ -14,19 +15,51 @@ use serde_json::Value;
 pub const MAX_PENDING_HOST_TOOL_CALLS: usize = 32;
 /// Per-call timeout for a pending host tool call.
 pub const HOST_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Closed Drone host tool set (ADR 0008).
-///
-/// Task writes, settlement, links, dispatch, steering, `finish_drone`,
-/// `cancel_drone`, settings, transcript reads, and other-Task tools are
-/// deliberately absent: Drone authority is closed to its own Task.
-pub const DRONE_HOST_TOOL_NAMES: &[&str] = &[
-    "read_guidance",
-    "emit_card",
-    "revise_card",
-    "withdraw_card",
-    "reply_to_card",
-    "submit_report",
-];
+/// Closed Drone host tool set (ADR 0008), re-exported from the contract.
+pub use tessik_contract::DRONE_HOST_TOOL_NAMES;
+
+/// Stable machine-readable refusal codes produced by the core host-tool gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostToolRefusalCode {
+    /// The host tool call id is missing or blank.
+    InvalidCallId,
+    /// The host tool name is missing or blank.
+    InvalidToolName,
+    /// The host-stamped scope ids are missing or blank.
+    InvalidScope,
+    /// The tool is not authorized for the stamped scope.
+    UnauthorizedTool,
+    /// A scope argument does not match the stamped scope.
+    ScopeMismatch,
+    /// A Drone scope argument uses a forbidden snake_case field name.
+    UnknownField,
+    /// The optional pre-call policy refused the call.
+    PolicyDenied,
+    /// A handler refused the call with a catalog-specific refusal.
+    HandlerRefused,
+}
+
+impl HostToolRefusalCode {
+    /// Stable snake_case wire code.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidCallId => "invalid_call_id",
+            Self::InvalidToolName => "invalid_tool_name",
+            Self::InvalidScope => "invalid_scope",
+            Self::UnauthorizedTool => "unauthorized_tool",
+            Self::ScopeMismatch => "scope_mismatch",
+            Self::UnknownField => "unknown_field",
+            Self::PolicyDenied => "policy_denied",
+            Self::HandlerRefused => "handler_refused",
+        }
+    }
+}
+
+impl fmt::Display for HostToolRefusalCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
 
 /// Host-stamped authority scope for a host tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,16 +89,16 @@ pub struct HostToolCall {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostToolRefusal {
     /// Stable machine-readable refusal code.
-    pub code: String,
+    pub code: HostToolRefusalCode,
     /// Human-readable sanitized refusal message.
     pub message: String,
 }
 
 impl HostToolRefusal {
     /// Construct a refusal from a stable code and sanitized message.
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn new(code: HostToolRefusalCode, message: impl Into<String>) -> Self {
         Self {
-            code: code.into(),
+            code,
             message: message.into(),
         }
     }
@@ -73,7 +106,7 @@ impl HostToolRefusal {
 
 impl fmt::Display for HostToolRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
+        write!(formatter, "{}: {}", self.code.as_str(), self.message)
     }
 }
 
@@ -91,22 +124,26 @@ pub trait ToolPolicy: Send + Sync {
 /// Pure core gate for one host tool call.
 ///
 /// Validates call identity, tool name, Drone scope and closed tool set, and
-/// recursive Drone scope arguments. Mind calls get structural checks only;
-/// the Mind catalog is owned elsewhere. Refusal messages never echo argument
-/// values or secrets.
+/// recursive Drone scope arguments. Mind calls get structural and scope
+/// checks only: the Mind host tool catalog and tool-specific schema/argument
+/// validation live in handlers/catalogs (TES-24 Mind orchestrator spec), while
+/// the Drone closed-set closure is enforced here. Drone scope arguments use
+/// only the camelCase contract keys `taskId` and `droneId`; snake_case aliases
+/// are refused as [`HostToolRefusalCode::UnknownField`]. Refusal messages never
+/// echo argument values or secrets.
 pub fn authorize_host_tool_call(
     scope: &HostToolScope,
     call: &HostToolCall,
 ) -> Result<(), HostToolRefusal> {
     if call.id.trim().is_empty() {
         return Err(HostToolRefusal::new(
-            "invalid_call_id",
+            HostToolRefusalCode::InvalidCallId,
             "host tool call id is required",
         ));
     }
     if call.tool_name.trim().is_empty() {
         return Err(HostToolRefusal::new(
-            "invalid_tool_name",
+            HostToolRefusalCode::InvalidToolName,
             "host tool name is required",
         ));
     }
@@ -115,13 +152,13 @@ pub fn authorize_host_tool_call(
     };
     if task_id.trim().is_empty() || drone_id.trim().is_empty() {
         return Err(HostToolRefusal::new(
-            "invalid_scope",
+            HostToolRefusalCode::InvalidScope,
             "host tool Drone scope ids are required",
         ));
     }
     if !DRONE_HOST_TOOL_NAMES.contains(&call.tool_name.as_str()) {
         return Err(HostToolRefusal::new(
-            "unauthorized_tool",
+            HostToolRefusalCode::UnauthorizedTool,
             "host tool is not authorized for Drone scope",
         ));
     }
@@ -136,20 +173,27 @@ fn validate_drone_arguments(
     match arguments {
         Value::Object(map) => {
             for (key, value) in map {
-                if !value.is_null() {
-                    let expected = match key.as_str() {
-                        "taskId" | "task_id" => Some(task_id),
-                        "droneId" | "drone_id" => Some(drone_id),
-                        _ => None,
-                    };
-                    if let Some(expected) = expected
-                        && value.as_str() != Some(expected)
-                    {
+                match key.as_str() {
+                    "task_id" | "drone_id" => {
                         return Err(HostToolRefusal::new(
-                            "scope_mismatch",
+                            HostToolRefusalCode::UnknownField,
+                            "host tool arguments must use camelCase scope fields",
+                        ));
+                    }
+                    "taskId" if value.as_str() != Some(task_id) => {
+                        return Err(HostToolRefusal::new(
+                            HostToolRefusalCode::ScopeMismatch,
                             "host tool arguments must match the Drone scope",
                         ));
                     }
+                    "droneId" if value.as_str() != Some(drone_id) => {
+                        return Err(HostToolRefusal::new(
+                            HostToolRefusalCode::ScopeMismatch,
+                            "host tool arguments must match the Drone scope",
+                        ));
+                    }
+                    "taskId" | "droneId" => {}
+                    _ => {}
                 }
                 validate_drone_arguments(value, task_id, drone_id)?;
             }
@@ -165,32 +209,37 @@ fn validate_drone_arguments(
     }
 }
 
-/// Host tool dispatch seam.
+/// Host tool handler seam.
 ///
-/// Implementations supply their stamped [`Self::scope`] and the side-effecting
-/// [`Self::handle`]. Callers must invoke [`Self::dispatch`], which always runs
-/// the core gate first, then the optional policy, then the handler. Do not
-/// override `dispatch` to bypass or reorder the gate.
+/// Implementations supply only their stamped [`Self::scope`] and the
+/// side-effecting [`Self::handle`]. Callers must invoke [`dispatch_host_tool`],
+/// which always runs the core gate first, then the optional policy, then the
+/// handler; the trait has no overridable dispatch method, so a handler cannot
+/// bypass or reorder the gate.
 pub trait HostToolHandler: Send + Sync {
     /// Host-stamped scope for this handler's Session.
     fn scope(&self) -> &HostToolScope;
 
     /// Perform the validated host tool call.
     fn handle(&self, call: &HostToolCall) -> Result<Value, HostToolRefusal>;
+}
 
-    /// Run the core gate, then optional policy, then the handler.
-    fn dispatch(
-        &self,
-        call: &HostToolCall,
-        policy: Option<&dyn ToolPolicy>,
-    ) -> Result<Value, HostToolRefusal> {
-        let scope = self.scope();
-        authorize_host_tool_call(scope, call)?;
-        if let Some(policy) = policy {
-            policy.check(scope, call)?;
-        }
-        self.handle(call)
+/// Dispatch one host tool call through the core gate.
+///
+/// Always runs [`authorize_host_tool_call`] on the handler's stamped scope
+/// before the optional [`ToolPolicy`] and before [`HostToolHandler::handle`].
+/// Handlers cannot bypass this gate.
+pub fn dispatch_host_tool(
+    handler: &dyn HostToolHandler,
+    call: &HostToolCall,
+    policy: Option<&dyn ToolPolicy>,
+) -> Result<Value, HostToolRefusal> {
+    let scope = handler.scope();
+    authorize_host_tool_call(scope, call)?;
+    if let Some(policy) = policy {
+        policy.check(scope, call)?;
     }
+    handler.handle(call)
 }
 
 #[cfg(test)]
@@ -309,7 +358,10 @@ mod tests {
             if self.allow {
                 Ok(())
             } else {
-                Err(HostToolRefusal::new("policy_denied", "policy refused call"))
+                Err(HostToolRefusal::new(
+                    HostToolRefusalCode::PolicyDenied,
+                    "policy refused call",
+                ))
             }
         }
     }
@@ -335,31 +387,40 @@ mod tests {
     fn gate_refuses_invalid_call_id_and_tool_name_before_side_effects() {
         let handler = RecordingHandler::new(HostToolScope::Mind);
         for invalid_id in ["", "   ", "\t\n"] {
-            let result = handler.dispatch(&call(invalid_id, "read_guidance", json!({})), None);
+            let result = dispatch_host_tool(
+                &handler,
+                &call(invalid_id, "read_guidance", json!({})),
+                None,
+            );
             assert_eq!(
                 result,
                 Err(HostToolRefusal::new(
-                    "invalid_call_id",
+                    HostToolRefusalCode::InvalidCallId,
                     "host tool call id is required"
                 ))
             );
         }
         for invalid_tool in ["", "   "] {
-            let result = handler.dispatch(&call("call-1", invalid_tool, json!({})), None);
+            let result =
+                dispatch_host_tool(&handler, &call("call-1", invalid_tool, json!({})), None);
             assert_eq!(
                 result,
                 Err(HostToolRefusal::new(
-                    "invalid_tool_name",
+                    HostToolRefusalCode::InvalidToolName,
                     "host tool name is required"
                 ))
             );
         }
 
         let policy = RecordingPolicy::allow();
-        let result = handler.dispatch(&call("", "read_guidance", json!({})), Some(&policy));
+        let result = dispatch_host_tool(
+            &handler,
+            &call("", "read_guidance", json!({})),
+            Some(&policy),
+        );
         assert_eq!(
             result.map_err(|refusal| refusal.code),
-            Err("invalid_call_id".to_string())
+            Err(HostToolRefusalCode::InvalidCallId)
         );
         assert_eq!(handler.handled(), 0);
         assert_eq!(policy.calls(), 0);
@@ -382,11 +443,15 @@ mod tests {
             "unknown_tool",
         ];
         for tool_name in forbidden {
-            let result = handler.dispatch(&call("call-1", tool_name, json!({})), Some(&policy));
+            let result = dispatch_host_tool(
+                &handler,
+                &call("call-1", tool_name, json!({})),
+                Some(&policy),
+            );
             assert_eq!(
                 result,
                 Err(HostToolRefusal::new(
-                    "unauthorized_tool",
+                    HostToolRefusalCode::UnauthorizedTool,
                     "host tool is not authorized for Drone scope"
                 )),
                 "tool {tool_name} must be refused"
@@ -405,38 +470,60 @@ mod tests {
             "emit_card",
             json!({
                 "taskId": "task-123",
-                "drone_id": "drone-456",
+                "droneId": "drone-456",
                 "body": {
-                    "task_id": "task-123",
-                    "nested": [{ "droneId": "drone-456", "task_id": null }],
+                    "taskId": "task-123",
+                    "nested": [{ "droneId": "drone-456", "taskId": "task-123" }],
                 },
             }),
         );
-        let result = handler
-            .dispatch(&accepted, Some(&policy))
+        let result = dispatch_host_tool(&handler, &accepted, Some(&policy))
             .expect("own-scope arguments pass");
         assert_eq!(result, json!({ "handled": "call-1" }));
         assert_eq!(handler.handled(), 1);
         assert_eq!(policy.calls(), 1);
 
-        let refused_arguments = [
+        let scope_mismatches = [
             json!({ "taskId": "other-task" }),
-            json!({ "task_id": "other-task" }),
             json!({ "droneId": "other-drone" }),
-            json!({ "drone_id": "other-drone" }),
-            json!({ "nested": { "task_id": "other-task" } }),
             json!({ "nested": [{ "droneId": "other-drone" }] }),
             json!({ "taskId": 42 }),
-            json!({ "drone_id": false }),
+            json!({ "droneId": false }),
             json!({ "nested": { "taskId": ["task-123"] } }),
+            json!({ "taskId": null }),
         ];
-        for arguments in refused_arguments {
-            let result = handler.dispatch(&call("call-2", "emit_card", arguments), Some(&policy));
+        for arguments in scope_mismatches {
+            let result = dispatch_host_tool(
+                &handler,
+                &call("call-2", "emit_card", arguments),
+                Some(&policy),
+            );
             assert_eq!(
                 result,
                 Err(HostToolRefusal::new(
-                    "scope_mismatch",
+                    HostToolRefusalCode::ScopeMismatch,
                     "host tool arguments must match the Drone scope"
+                ))
+            );
+        }
+
+        let unknown_fields = [
+            json!({ "task_id": "task-123" }),
+            json!({ "drone_id": "drone-456" }),
+            json!({ "nested": { "task_id": "task-123" } }),
+            json!({ "nested": [{ "drone_id": null }] }),
+        ];
+        for arguments in unknown_fields {
+            let result = dispatch_host_tool(
+                &handler,
+                &call("call-2", "emit_card", arguments),
+                Some(&policy),
+            );
+            assert_eq!(
+                result,
+                Err(HostToolRefusal::new(
+                    HostToolRefusalCode::UnknownField,
+                    "host tool arguments must use camelCase scope fields"
                 ))
             );
         }
@@ -467,7 +554,7 @@ mod tests {
             assert_eq!(
                 authorize_host_tool_call(&scope, &call("call-1", "read_guidance", json!({}))),
                 Err(HostToolRefusal::new(
-                    "invalid_scope",
+                    HostToolRefusalCode::InvalidScope,
                     "host tool Drone scope ids are required"
                 ))
             );
@@ -483,7 +570,7 @@ mod tests {
             json!({ "taskId": "another-task", "droneId": 7 }),
         );
         assert_eq!(
-            handler.dispatch(&anywhere, None),
+            dispatch_host_tool(&handler, &anywhere, None),
             Ok(json!({ "handled": "call-1" }))
         );
         assert_eq!(handler.handled(), 1);
@@ -492,13 +579,13 @@ mod tests {
         assert_eq!(
             authorize_host_tool_call(&HostToolScope::Mind, &invalid)
                 .map_err(|refusal| refusal.code),
-            Err("invalid_call_id".to_string())
+            Err(HostToolRefusalCode::InvalidCallId)
         );
         let invalid_tool = call("call-2", " ", json!({}));
         assert_eq!(
             authorize_host_tool_call(&HostToolScope::Mind, &invalid_tool)
                 .map_err(|refusal| refusal.code),
-            Err("invalid_tool_name".to_string())
+            Err(HostToolRefusalCode::InvalidToolName)
         );
     }
 
@@ -508,7 +595,7 @@ mod tests {
         let policy = RecordingPolicy::observing(handler.order.clone());
         let accepted = call("call-1", "submit_report", json!({ "taskId": "task-123" }));
         assert_eq!(
-            handler.dispatch(&accepted, Some(&policy)),
+            dispatch_host_tool(&handler, &accepted, Some(&policy)),
             Ok(json!({ "handled": "call-1" }))
         );
         let seen = policy.seen();
@@ -523,19 +610,26 @@ mod tests {
     fn policy_refusal_prevents_handler_and_gate_refusal_prevents_policy() {
         let handler = RecordingHandler::new(HostToolScope::Mind);
         let deny = RecordingPolicy::deny();
-        let result = handler.dispatch(&call("call-1", "get_hub_context", json!({})), Some(&deny));
+        let result = dispatch_host_tool(
+            &handler,
+            &call("call-1", "get_hub_context", json!({})),
+            Some(&deny),
+        );
         assert_eq!(
             result,
-            Err(HostToolRefusal::new("policy_denied", "policy refused call"))
+            Err(HostToolRefusal::new(
+                HostToolRefusalCode::PolicyDenied,
+                "policy refused call"
+            ))
         );
         assert_eq!(deny.calls(), 1);
         assert_eq!(handler.handled(), 0);
 
         let allow = RecordingPolicy::allow();
-        let refused = handler.dispatch(&call("call-2", "", json!({})), Some(&allow));
+        let refused = dispatch_host_tool(&handler, &call("call-2", "", json!({})), Some(&allow));
         assert_eq!(
             refused.map_err(|refusal| refusal.code),
-            Err("invalid_tool_name".to_string())
+            Err(HostToolRefusalCode::InvalidToolName)
         );
         assert_eq!(allow.calls(), 0);
         assert_eq!(handler.handled(), 0);
@@ -560,9 +654,31 @@ mod tests {
         )
         .expect_err("foreign task id refused");
         assert_eq!(first, second);
-        assert_eq!(first.code, "scope_mismatch");
+        assert_eq!(first.code, HostToolRefusalCode::ScopeMismatch);
+        assert_eq!(first.code.as_str(), "scope_mismatch");
         assert!(!first.message.contains(secret));
-        assert_eq!(first.to_string(), first.message);
+        assert_eq!(
+            first.to_string(),
+            "scope_mismatch: host tool arguments must match the Drone scope"
+        );
         assert!(!format!("{first:?}").contains(secret));
+    }
+
+    #[test]
+    fn refusal_codes_have_stable_wire_strings() {
+        let cases = [
+            (HostToolRefusalCode::InvalidCallId, "invalid_call_id"),
+            (HostToolRefusalCode::InvalidToolName, "invalid_tool_name"),
+            (HostToolRefusalCode::InvalidScope, "invalid_scope"),
+            (HostToolRefusalCode::UnauthorizedTool, "unauthorized_tool"),
+            (HostToolRefusalCode::ScopeMismatch, "scope_mismatch"),
+            (HostToolRefusalCode::UnknownField, "unknown_field"),
+            (HostToolRefusalCode::PolicyDenied, "policy_denied"),
+            (HostToolRefusalCode::HandlerRefused, "handler_refused"),
+        ];
+        for (code, wire) in cases {
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(code.to_string(), wire);
+        }
     }
 }

@@ -14,7 +14,7 @@ mod unix {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use crate::common::{CONTRACT_EVENT_TYPES, RAW_ONLY_FRAME_TYPES};
+    use crate::common::{CONTRACT_EVENT_TYPES, NoopHandler, RAW_ONLY_FRAME_TYPES};
     use serde_json::{Value, json};
     use tessik_agent::SessionEventError;
     use tessik_agent::launch::{HostEnvironment, SessionModel, SessionProfile, SessionRequest};
@@ -28,9 +28,9 @@ mod unix {
         Provider, SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
         SESSION_RESULT_JSON_MAX_BYTES, SessionEvent, SessionStatusState, SessionUsage,
     };
+    use tessik_core::HostToolScope;
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
-    use tessik_core::{HostToolCall, HostToolHandler, HostToolRefusal, HostToolScope};
 
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
@@ -68,20 +68,6 @@ mod unix {
 
         fn delete(&self, _account: &str) -> Result<(), KeychainError> {
             Ok(())
-        }
-    }
-
-    struct NoopHandler {
-        scope: HostToolScope,
-    }
-
-    impl HostToolHandler for NoopHandler {
-        fn scope(&self) -> &HostToolScope {
-            &self.scope
-        }
-
-        fn handle(&self, _call: &HostToolCall) -> Result<Value, HostToolRefusal> {
-            Ok(json!({}))
         }
     }
 

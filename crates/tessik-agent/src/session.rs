@@ -18,7 +18,7 @@ use tessik_core::HostToolHandler;
 use tessik_core::keychain::Keychain;
 use tessik_core::redaction::Redactor;
 
-use crate::host_tool::{HostToolBridge, HostToolCancel, HostToolFailure};
+use crate::host_tool::{HostToolBridge, HostToolCancelReason, HostToolFailure};
 use crate::launch::{
     HostEnvironment, LaunchError, LaunchPlan, PreparedSession, SessionProfile, SessionRequest,
     append_transcript_events, prepare_session,
@@ -516,11 +516,12 @@ impl<'a> Session<'a> {
 
     /// Cancel pending host tool calls for a turn abort and send `abort`.
     ///
-    /// Pending calls are dropped with [`HostToolCancel::TurnAbort`] before the
-    /// connection's abort command is sent; no host tool result is sent for a
-    /// dropped call.
+    /// Pending calls are dropped with [`HostToolCancelReason::TurnAbort`]
+    /// before the connection's abort command is sent; no host tool result is
+    /// sent for a dropped call.
     pub fn abort(&mut self) -> Result<(), RpcFailure> {
-        self.host_tool_bridge.cancel_all(HostToolCancel::TurnAbort);
+        self.host_tool_bridge
+            .cancel_all(HostToolCancelReason::TurnAbort);
         if let Some(connection) = self.connection.as_ref() {
             connection.abort().map(|_| ())
         } else {
@@ -531,7 +532,8 @@ impl<'a> Session<'a> {
     /// Immediately dispose the child process tree, if any.
     pub fn dispose(&mut self) {
         if self.connection.is_some() {
-            self.host_tool_bridge.cancel_all(HostToolCancel::Disposed);
+            self.host_tool_bridge
+                .cancel_all(HostToolCancelReason::Disposed);
             if let Some(connection) = self.connection.take() {
                 connection.dispose();
                 self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
@@ -541,8 +543,8 @@ impl<'a> Session<'a> {
 
     fn handle_terminal(&mut self, failure: TerminalFailure) {
         let cancel_reason = match &failure {
-            TerminalFailure::Rpc(RpcFailure::Disposed) => HostToolCancel::Disposed,
-            _ => HostToolCancel::ChildExited,
+            TerminalFailure::Rpc(RpcFailure::Disposed) => HostToolCancelReason::Disposed,
+            _ => HostToolCancelReason::ChildExited,
         };
         self.host_tool_bridge.cancel_all(cancel_reason);
         if self.terminal.is_some() {

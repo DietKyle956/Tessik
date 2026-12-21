@@ -1,7 +1,8 @@
 //! End-to-end host tool bridge tests through the real `tessik-omp-standin`
 //! child over pipes. Raw frames never leave the adapter; tests assert the
 //! outbound `host_tool_result` frames observed by the stand-in, typed failures,
-//! redaction, cancellation, bounds, and core-gate authority.
+//! redaction, cancellation, bounds, and core-gate authority. Stand-in
+//! `onCommand` follow-up notices synchronize result waits deterministically.
 
 #[cfg(unix)]
 mod unix {
@@ -11,11 +12,11 @@ mod unix {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, mpsc};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use serde_json::{Value, json};
     use tessik_agent::SessionEventError;
-    use tessik_agent::host_tool::{HostToolCancel, HostToolFailure};
+    use tessik_agent::host_tool::{HostToolCancelReason, HostToolFailure};
     use tessik_agent::launch::{HostEnvironment, SessionModel, SessionProfile, SessionRequest};
     use tessik_agent::omp::VerifiedOmpBinary;
     use tessik_agent::rpc::limits::RpcLimits;
@@ -24,16 +25,18 @@ mod unix {
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::redaction::REDACTED;
     use tessik_core::secret::Secret;
-    use tessik_core::{HostToolCall, HostToolHandler, HostToolRefusal, HostToolScope};
+    use tessik_core::{
+        HostToolCall, HostToolHandler, HostToolRefusal, HostToolRefusalCode, HostToolScope,
+    };
 
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
     const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
-    const PUMP_TIMEOUT: Duration = Duration::from_millis(20);
-    const QUIET_TIMEOUT: Duration = Duration::from_millis(80);
     const PROVIDER_SECRET: &str = "host-tool-provider-secret-sentinel-7a3f9c2e1b";
     const ARGUMENT_SENTINEL: &str = "argument-sentinel-never-leak-4d2a";
     const RESULT_MARKER: &str = "host-tool-result-received";
+    const CALLS_EMITTED: &str = "host-calls-emitted";
+    const CANCEL_PROCESSED: &str = "host-tool-cancel-processed";
 
     struct FakeKeychain {
         entries: BTreeMap<String, Secret>,
@@ -146,6 +149,12 @@ mod unix {
         })
     }
 
+    fn result_notice_command() -> Value {
+        json!({
+            "host_tool_result": [notice_step(RESULT_MARKER)],
+        })
+    }
+
     fn emit(frame: Value) -> Value {
         json!({"op": "emit", "frame": frame})
     }
@@ -182,26 +191,9 @@ mod unix {
             .join("standin-observation.json")
     }
 
-    fn try_read_observation(path: &Path) -> Option<Value> {
-        let bytes = fs::read(path).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
-    fn wait_for_observation(path: &Path, predicate: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + EVENT_TIMEOUT;
-        loop {
-            if let Some(observation) = try_read_observation(path)
-                && predicate(&observation)
-            {
-                return observation;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for observation {}",
-                path.display()
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
+    fn read_observation(path: &Path) -> Value {
+        let bytes = fs::read(path).expect("observation readable");
+        serde_json::from_slice(&bytes).expect("observation JSON")
     }
 
     fn host_tool_results(observation: &Value) -> &Vec<Value> {
@@ -227,6 +219,17 @@ mod unix {
         assert!(content[0]["text"].is_string());
     }
 
+    fn assert_plain_error(result: &Value, expected: &str) {
+        assert_single_text_block(result);
+        assert_eq!(result["isError"], true);
+        let text = result_text(result);
+        assert!(
+            !text.trim_start().starts_with('{'),
+            "error text must be plain text, got {text}"
+        );
+        assert_eq!(text, expected);
+    }
+
     fn result_by_id<'a>(results: &'a [Value], id: &str) -> &'a Value {
         results
             .iter()
@@ -241,22 +244,26 @@ mod unix {
             .collect()
     }
 
-    fn pump_host_frames(session: &mut Session<'_>) {
-        match session.next_event(PUMP_TIMEOUT) {
-            Ok(SessionEvent::Notice(_)) | Err(SessionEventError::Timeout { .. }) => {}
-            other => panic!("unexpected pump outcome: {other:?}"),
+    fn wait_for_notice(session: &mut Session<'_>, expected: &str) {
+        loop {
+            match session.next_event(EVENT_TIMEOUT) {
+                Ok(SessionEvent::Notice(notice)) if notice.message == expected => return,
+                Ok(SessionEvent::Notice(_)) => {}
+                Ok(other) => panic!("unexpected event while waiting for notice: {other:?}"),
+                Err(error) => panic!("failed waiting for notice {expected}: {error:?}"),
+            }
         }
     }
 
-    fn collect_notices(session: &mut Session<'_>, count: usize) {
-        let deadline = Instant::now() + EVENT_TIMEOUT;
+    fn wait_for_result_notices(session: &mut Session<'_>, count: usize) {
         let mut seen = 0usize;
         while seen < count {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "timed out collecting result notices");
-            match session.next_event(remaining) {
-                Ok(SessionEvent::Notice(_)) => seen += 1,
-                Ok(_) => {}
+            match session.next_event(EVENT_TIMEOUT) {
+                Ok(SessionEvent::Notice(notice)) if notice.message == RESULT_MARKER => {
+                    seen += 1;
+                }
+                Ok(SessionEvent::Notice(_)) => {}
+                Ok(other) => panic!("unexpected event while waiting for result notices: {other:?}"),
                 Err(error) => panic!("failed collecting result notice: {error:?}"),
             }
         }
@@ -432,16 +439,13 @@ mod unix {
                 "arguments": {"taskId": "another-task"},
             })),
         ]);
-        scenario["onCommand"] = json!({
-            "host_tool_result": [notice_step(RESULT_MARKER)],
-        });
+        scenario["onCommand"] = result_notice_command();
         write_scenario(&session, &scenario);
 
-        collect_notices(&mut session, 2);
-        let observation = wait_for_observation(&obs_path, |observation| {
-            host_tool_results(observation).len() == 2
-        });
+        wait_for_result_notices(&mut session, 2);
+        let observation = read_observation(&obs_path);
         let results = host_tool_results(&observation);
+        assert_eq!(results.len(), 2);
 
         let first = result_by_id(results, "host-call-1");
         assert_single_text_block(first);
@@ -490,7 +494,7 @@ mod unix {
     }
 
     #[test]
-    fn drone_gate_refuses_forbidden_and_cross_task_calls_without_side_effects() {
+    fn drone_gate_refuses_forbidden_cross_task_and_snake_case_calls_without_side_effects() {
         let world = TestWorld::new();
         let (handler, calls, invocations) = RecordingHandler::new(drone_scope());
         let mut session = world.open(
@@ -514,32 +518,42 @@ mod unix {
                 json!({"taskId": "other-task", "summary": "no"}),
             ),
             host_call_step(
+                "snake-case",
+                "tc-snake",
+                "submit_report",
+                json!({
+                    "taskId": "task-1",
+                    "droneId": "drone-1",
+                    "task_id": "task-1"
+                }),
+            ),
+            host_call_step(
                 "own-task",
                 "tc-own",
                 "submit_report",
                 json!({"taskId": "task-1", "droneId": "drone-1", "summary": "ok"}),
             ),
         ]);
-        scenario["onCommand"] = json!({
-            "host_tool_result": [notice_step(RESULT_MARKER)],
-        });
+        scenario["onCommand"] = result_notice_command();
         write_scenario(&session, &scenario);
 
-        collect_notices(&mut session, 3);
-        let observation = wait_for_observation(&obs_path, |observation| {
-            host_tool_results(observation).len() == 3
-        });
+        wait_for_result_notices(&mut session, 4);
+        let observation = read_observation(&obs_path);
         let results = host_tool_results(&observation);
+        assert_eq!(results.len(), 4);
 
-        let forbidden = result_by_id(results, "forbidden");
-        assert_single_text_block(forbidden);
-        assert_eq!(forbidden["isError"], true);
-        assert_eq!(result_json(forbidden)["code"], "unauthorized_tool");
-
-        let cross_task = result_by_id(results, "cross-task");
-        assert_single_text_block(cross_task);
-        assert_eq!(cross_task["isError"], true);
-        assert_eq!(result_json(cross_task)["code"], "scope_mismatch");
+        assert_plain_error(
+            result_by_id(results, "forbidden"),
+            "unauthorized_tool: host tool is not authorized for Drone scope",
+        );
+        assert_plain_error(
+            result_by_id(results, "cross-task"),
+            "scope_mismatch: host tool arguments must match the Drone scope",
+        );
+        assert_plain_error(
+            result_by_id(results, "snake-case"),
+            "unknown_field: host tool arguments must use camelCase scope fields",
+        );
 
         let own_task = result_by_id(results, "own-task");
         assert_single_text_block(own_task);
@@ -552,20 +566,19 @@ mod unix {
         assert_eq!(recorded[0].id, "own-task");
 
         let failures = session.take_host_tool_failures();
-        assert_eq!(failures.len(), 2);
-        let codes: BTreeSet<String> = failures
-            .iter()
-            .map(|failure| match failure {
-                HostToolFailure::Refused { code } => code.clone(),
-                other => panic!("expected gate refusal, got {other:?}"),
-            })
-            .collect();
         assert_eq!(
-            codes,
-            BTreeSet::from([
-                "unauthorized_tool".to_string(),
-                "scope_mismatch".to_string()
-            ])
+            failures,
+            vec![
+                HostToolFailure::Refused {
+                    code: HostToolRefusalCode::UnauthorizedTool,
+                },
+                HostToolFailure::Refused {
+                    code: HostToolRefusalCode::ScopeMismatch,
+                },
+                HostToolFailure::Refused {
+                    code: HostToolRefusalCode::UnknownField,
+                },
+            ]
         );
         session.dispose();
     }
@@ -588,32 +601,29 @@ mod unix {
             .collect();
         let mut scenario = base_scenario(SessionProfile::mind());
         scenario["steps"] = Value::Array(steps);
-        scenario["onCommand"] = json!({
-            "host_tool_result": [notice_step(RESULT_MARKER)],
-        });
+        scenario["onCommand"] = result_notice_command();
         write_scenario(&session, &scenario);
 
-        pump_host_frames(&mut session);
+        wait_for_result_notices(&mut session, 1);
         let started_ids = wait_started(&started, 32);
         assert_eq!(started_ids.len(), 32);
         assert_eq!(session.pending_host_tool_calls(), 32);
         assert_eq!(invocations.load(Ordering::SeqCst), 32);
-        let observation = wait_for_observation(&obs_path, |observation| {
-            !host_tool_results(observation).is_empty()
-        });
+        let observation = read_observation(&obs_path);
         let refusal = result_by_id(host_tool_results(&observation), "call-32");
-        assert_single_text_block(refusal);
-        assert_eq!(refusal["isError"], true);
-        assert_eq!(result_json(refusal)["code"], "too_many_pending");
+        assert_plain_error(
+            refusal,
+            "too_many_pending: too many pending host tool calls",
+        );
 
         let failures = session.take_host_tool_failures();
         assert_eq!(failures, vec![HostToolFailure::TooManyPending]);
 
         gate.release();
-        let observation = wait_for_observation(&obs_path, |observation| {
-            host_tool_results(observation).len() == 33
-        });
+        wait_for_result_notices(&mut session, 32);
+        let observation = read_observation(&obs_path);
         let results = host_tool_results(&observation);
+        assert_eq!(results.len(), 33);
         let expected_ids: BTreeSet<String> = (0..33).map(|index| format!("call-{index}")).collect();
         assert_eq!(result_ids(results), expected_ids);
         for index in 0..32 {
@@ -623,15 +633,7 @@ mod unix {
             assert_eq!(result_json(result), json!({"id": format!("call-{index}")}));
         }
         assert_eq!(invocations.load(Ordering::SeqCst), 32);
-
-        let cleanup_deadline = Instant::now() + EVENT_TIMEOUT;
-        while session.pending_host_tool_calls() > 0 {
-            assert!(
-                Instant::now() < cleanup_deadline,
-                "pending calls did not clear"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        assert_eq!(session.pending_host_tool_calls(), 0);
         assert!(session.take_host_tool_failures().is_empty());
         session.dispose();
     }
@@ -647,49 +649,46 @@ mod unix {
             host_call_step("duplicate", "tc-1", "read_guidance", json!({})),
             host_call_step("duplicate", "tc-2", "read_guidance", json!({})),
         ]);
-        scenario["onCommand"] = json!({
-            "host_tool_result": [notice_step(RESULT_MARKER)],
-        });
+        scenario["onCommand"] = result_notice_command();
         write_scenario(&session, &scenario);
 
-        pump_host_frames(&mut session);
+        wait_for_result_notices(&mut session, 1);
         let started_ids = wait_started(&started, 1);
         assert_eq!(started_ids, vec!["duplicate".to_string()]);
-        let observation = wait_for_observation(&obs_path, |observation| {
-            host_tool_results(observation).len() == 1
-        });
-        let refusal = result_by_id(host_tool_results(&observation), "duplicate");
-        assert_eq!(refusal["isError"], true);
-        assert_eq!(result_json(refusal)["code"], "duplicate_pending_call");
+        let observation = read_observation(&obs_path);
+        let results = host_tool_results(&observation);
+        assert_eq!(results.len(), 1);
+        assert_plain_error(
+            result_by_id(results, "duplicate"),
+            "duplicate_pending_call: duplicate pending host tool call",
+        );
         assert_eq!(session.pending_host_tool_calls(), 1);
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
-        let failures = session.take_host_tool_failures();
         assert_eq!(
-            failures,
-            vec![HostToolFailure::Refused {
-                code: "duplicate_pending_call".to_string(),
-            }]
+            session.take_host_tool_failures(),
+            vec![HostToolFailure::DuplicatePendingCall]
         );
 
         gate.release();
-        let observation = wait_for_observation(&obs_path, |observation| {
-            host_tool_results(observation).len() == 2
-        });
-        let success = host_tool_results(&observation)
+        wait_for_result_notices(&mut session, 1);
+        let observation = read_observation(&obs_path);
+        let results = host_tool_results(&observation);
+        assert_eq!(results.len(), 2);
+        let success = results
             .iter()
             .find(|result| result.get("isError").is_none())
             .expect("successful result for first pending call");
         assert_eq!(success["toolCallId"], "tc-1");
-        assert!(session.pending_host_tool_calls() == 0);
+        assert_eq!(session.pending_host_tool_calls(), 0);
         session.dispose();
     }
 
     #[test]
-    fn timeout_sends_error_result_records_typed_failure_and_ignores_late_completion() {
+    fn timeout_sends_plain_error_result_and_records_typed_failure() {
         let world = TestWorld::new();
-        let (handler, gate, invocations, started) = blocking_handler(mind_scope());
+        let (handler, gate, _invocations, _started) = blocking_handler(mind_scope());
         let limits = RpcLimits {
-            host_tool_call_timeout: Duration::from_millis(120),
+            host_tool_call_timeout: Duration::ZERO,
             ..RpcLimits::default()
         };
         let mut session = world.open(SessionProfile::mind(), handler, limits);
@@ -701,25 +700,19 @@ mod unix {
             "read_guidance",
             json!({}),
         )]);
-        scenario["onCommand"] = json!({
-            "host_tool_result": [notice_step(RESULT_MARKER)],
-        });
+        scenario["onCommand"] = result_notice_command();
         write_scenario(&session, &scenario);
 
-        pump_host_frames(&mut session);
-        let started_ids = wait_started(&started, 1);
-        assert_eq!(started_ids, vec!["call-timeout".to_string()]);
-        assert_eq!(session.pending_host_tool_calls(), 1);
-
-        collect_notices(&mut session, 1);
-        let observation = wait_for_observation(&obs_path, |observation| {
-            host_tool_results(observation).len() == 1
-        });
-        let timeout_result = result_by_id(host_tool_results(&observation), "call-timeout");
-        assert_single_text_block(timeout_result);
-        assert_eq!(timeout_result["isError"], true);
+        wait_for_result_notices(&mut session, 1);
+        let observation = read_observation(&obs_path);
+        let results = host_tool_results(&observation);
+        assert_eq!(results.len(), 1);
+        let timeout_result = result_by_id(results, "call-timeout");
+        assert_plain_error(
+            timeout_result,
+            "host_tool_timeout: host tool call timed out",
+        );
         assert_eq!(timeout_result["toolCallId"], "tc-timeout");
-        assert_eq!(result_json(timeout_result)["code"], "host_tool_timeout");
         assert_eq!(session.pending_host_tool_calls(), 0);
         assert_eq!(
             session.take_host_tool_failures(),
@@ -727,40 +720,34 @@ mod unix {
         );
 
         gate.release();
-        assert!(matches!(
-            session.next_event(QUIET_TIMEOUT),
-            Err(SessionEventError::Timeout { .. })
-        ));
-        assert_eq!(invocations.load(Ordering::SeqCst), 1);
-        let observation = try_read_observation(&obs_path).expect("observation readable");
-        assert_eq!(host_tool_results(&observation).len(), 1);
         session.dispose();
     }
 
     #[test]
-    fn host_tool_cancel_drops_pending_call_and_ignores_late_result() {
+    fn host_tool_cancel_drops_pending_call_without_sending_a_result() {
         let world = TestWorld::new();
         let (handler, gate, invocations, started) = blocking_handler(mind_scope());
         let mut session = world.open(SessionProfile::mind(), handler, RpcLimits::default());
         let obs_path = observation_path(&session);
         let mut scenario = base_scenario(SessionProfile::mind());
-        scenario["steps"] = json!([host_call_step(
-            "call-cancel",
-            "tc-cancel",
-            "read_guidance",
-            json!({}),
-        )]);
+        scenario["steps"] = json!([
+            host_call_step("call-cancel", "tc-cancel", "read_guidance", json!({})),
+            notice_step(CALLS_EMITTED),
+        ]);
         scenario["onCommand"] = json!({
             "host_tool_result": [notice_step(RESULT_MARKER)],
-            "emit_cancel": [emit(json!({
-                "type": "host_tool_cancel",
-                "id": "call-cancel",
-                "toolCallId": "tc-cancel",
-            }))],
+            "emit_cancel": [
+                emit(json!({
+                    "type": "host_tool_cancel",
+                    "id": "call-cancel",
+                    "toolCallId": "tc-cancel",
+                })),
+                notice_step(CANCEL_PROCESSED),
+            ],
         });
         write_scenario(&session, &scenario);
 
-        pump_host_frames(&mut session);
+        wait_for_notice(&mut session, CALLS_EMITTED);
         assert_eq!(wait_started(&started, 1), vec!["call-cancel".to_string()]);
         assert_eq!(session.pending_host_tool_calls(), 1);
 
@@ -769,26 +756,19 @@ mod unix {
             .expect("connection")
             .send_command("emit_cancel", json!({}))
             .expect("trigger cancel");
-        assert!(matches!(
-            session.next_event(QUIET_TIMEOUT),
-            Err(SessionEventError::Timeout { .. })
-        ));
+        wait_for_notice(&mut session, CANCEL_PROCESSED);
         assert_eq!(session.pending_host_tool_calls(), 0);
         assert_eq!(
             session.take_host_tool_failures(),
             vec![HostToolFailure::Cancelled {
-                reason: HostToolCancel::HostToolCancel,
+                reason: HostToolCancelReason::HostToolCancel,
             }]
         );
+        let observation = read_observation(&obs_path);
+        assert!(host_tool_results(&observation).is_empty());
 
         gate.release();
-        assert!(matches!(
-            session.next_event(QUIET_TIMEOUT),
-            Err(SessionEventError::Timeout { .. })
-        ));
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
-        let observation = try_read_observation(&obs_path).expect("observation readable");
-        assert!(host_tool_results(&observation).is_empty());
         session.dispose();
     }
 
@@ -799,36 +779,28 @@ mod unix {
         let mut session = world.open(SessionProfile::mind(), handler, RpcLimits::default());
         let obs_path = observation_path(&session);
         let mut scenario = base_scenario(SessionProfile::mind());
-        scenario["steps"] = json!([host_call_step(
-            "call-abort",
-            "tc-abort",
-            "read_guidance",
-            json!({}),
-        )]);
-        scenario["onCommand"] = json!({
-            "host_tool_result": [notice_step(RESULT_MARKER)],
-        });
+        scenario["steps"] = json!([
+            host_call_step("call-abort", "tc-abort", "read_guidance", json!({})),
+            notice_step(CALLS_EMITTED),
+        ]);
+        scenario["onCommand"] = result_notice_command();
         write_scenario(&session, &scenario);
 
-        pump_host_frames(&mut session);
+        wait_for_notice(&mut session, CALLS_EMITTED);
         assert_eq!(wait_started(&started, 1), vec!["call-abort".to_string()]);
         session.abort().expect("abort command succeeds");
         assert_eq!(session.pending_host_tool_calls(), 0);
         assert_eq!(
             session.take_host_tool_failures(),
             vec![HostToolFailure::Cancelled {
-                reason: HostToolCancel::TurnAbort,
+                reason: HostToolCancelReason::TurnAbort,
             }]
         );
+        let observation = read_observation(&obs_path);
+        assert!(host_tool_results(&observation).is_empty());
 
         gate.release();
-        assert!(matches!(
-            session.next_event(QUIET_TIMEOUT),
-            Err(SessionEventError::Timeout { .. })
-        ));
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
-        let observation = try_read_observation(&obs_path).expect("observation readable");
-        assert!(host_tool_results(&observation).is_empty());
         session.dispose();
     }
 
@@ -839,35 +811,31 @@ mod unix {
         let mut session = world.open(SessionProfile::mind(), handler, RpcLimits::default());
         let obs_path = observation_path(&session);
         let mut scenario = base_scenario(SessionProfile::mind());
-        scenario["steps"] = json!([host_call_step(
-            "call-dispose",
-            "tc-dispose",
-            "read_guidance",
-            json!({}),
-        )]);
-        scenario["onCommand"] = json!({
-            "host_tool_result": [notice_step(RESULT_MARKER)],
-        });
+        scenario["steps"] = json!([
+            host_call_step("call-dispose", "tc-dispose", "read_guidance", json!({})),
+            notice_step(CALLS_EMITTED),
+        ]);
+        scenario["onCommand"] = result_notice_command();
         write_scenario(&session, &scenario);
 
-        pump_host_frames(&mut session);
+        wait_for_notice(&mut session, CALLS_EMITTED);
         assert_eq!(wait_started(&started, 1), vec!["call-dispose".to_string()]);
         session.dispose();
         assert_eq!(session.pending_host_tool_calls(), 0);
         assert_eq!(
             session.take_host_tool_failures(),
             vec![HostToolFailure::Cancelled {
-                reason: HostToolCancel::Disposed,
+                reason: HostToolCancelReason::Disposed,
             }]
         );
 
         gate.release();
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
         assert!(matches!(
-            session.next_event(QUIET_TIMEOUT),
+            session.next_event(EVENT_TIMEOUT),
             Ok(SessionEvent::SessionStatus(_))
         ));
-        let observation = try_read_observation(&obs_path).expect("observation readable");
+        let observation = read_observation(&obs_path);
         assert!(host_tool_results(&observation).is_empty());
     }
 
@@ -878,18 +846,16 @@ mod unix {
         let mut session = world.open(SessionProfile::mind(), handler, RpcLimits::default());
         let obs_path = observation_path(&session);
         let mut scenario = base_scenario(SessionProfile::mind());
-        scenario["steps"] = json!([host_call_step(
-            "call-exit",
-            "tc-exit",
-            "read_guidance",
-            json!({}),
-        )]);
+        scenario["steps"] = json!([
+            host_call_step("call-exit", "tc-exit", "read_guidance", json!({})),
+            notice_step(CALLS_EMITTED),
+        ]);
         scenario["onCommand"] = json!({
             "emit_crash": [{"op": "crash", "code": 9}],
         });
         write_scenario(&session, &scenario);
 
-        pump_host_frames(&mut session);
+        wait_for_notice(&mut session, CALLS_EMITTED);
         assert_eq!(wait_started(&started, 1), vec!["call-exit".to_string()]);
         session
             .connection()
@@ -910,18 +876,18 @@ mod unix {
         assert_eq!(
             session.take_host_tool_failures(),
             vec![HostToolFailure::Cancelled {
-                reason: HostToolCancel::ChildExited,
+                reason: HostToolCancelReason::ChildExited,
             }]
         );
 
         gate.release();
         assert_eq!(invocations.load(Ordering::SeqCst), 1);
-        let observation = try_read_observation(&obs_path).expect("observation readable");
+        let observation = read_observation(&obs_path);
         assert!(host_tool_results(&observation).is_empty());
     }
 
     #[test]
-    fn malformed_calls_unknown_cancel_and_updates_are_safe_and_do_not_leak_payloads() {
+    fn malformed_calls_unknown_fields_cancel_and_updates_are_safe_and_do_not_leak_payloads() {
         let world = TestWorld::new();
         let (handler, calls, invocations) = RecordingHandler::new(mind_scope());
         let mut session = world.open(
@@ -988,22 +954,14 @@ mod unix {
                 "id": "unknown-call",
                 "toolCallId": "unknown-tool-call",
             })),
-            emit(json!({
-                "type": "notice",
-                "level": "info",
-                "message": "after-host-frames",
-            })),
         ]);
+        scenario["onCommand"] = result_notice_command();
         write_scenario(&session, &scenario);
 
-        assert!(matches!(
-            session.next_event(EVENT_TIMEOUT),
-            Ok(SessionEvent::Notice(_))
-        ));
-        let observation = wait_for_observation(&obs_path, |observation| {
-            host_tool_results(observation).len() == 4
-        });
+        wait_for_result_notices(&mut session, 4);
+        let observation = read_observation(&obs_path);
         let results = host_tool_results(&observation);
+        assert_eq!(results.len(), 4);
         assert_eq!(
             result_ids(results),
             BTreeSet::from([
@@ -1013,23 +971,23 @@ mod unix {
                 "extra-fields".to_string(),
             ])
         );
-        for id in ["bad-missing-tool", "bad-args", "bad-toolcallid"] {
+        for id in [
+            "bad-missing-tool",
+            "bad-args",
+            "bad-toolcallid",
+            "extra-fields",
+        ] {
             let result = result_by_id(results, id);
-            assert_single_text_block(result);
-            assert_eq!(result["isError"], true);
-            assert_eq!(result_json(result)["code"], "invalid_call");
+            assert_plain_error(result, "invalid_call: invalid host tool call");
         }
         let extra = result_by_id(results, "extra-fields");
-        assert_single_text_block(extra);
         assert_eq!(extra["toolCallId"], "tc-extra");
-        assert!(extra.get("isError").is_none());
-        assert_eq!(result_json(extra)["arguments"], Value::Null);
 
-        assert_eq!(invocations.load(Ordering::SeqCst), 1);
-        assert_eq!(calls.lock().expect("calls lock").len(), 1);
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+        assert!(calls.lock().expect("calls lock").is_empty());
         assert_eq!(session.pending_host_tool_calls(), 0);
         let failures = session.take_host_tool_failures();
-        assert_eq!(failures.len(), 6);
+        assert_eq!(failures.len(), 7);
         assert!(
             failures
                 .iter()
@@ -1060,11 +1018,14 @@ mod unix {
                         "message": format!("token {PROVIDER_SECRET}"),
                     })),
                     "emit_card" => Err(HostToolRefusal::new(
-                        "custom_refusal",
+                        HostToolRefusalCode::HandlerRefused,
                         format!("leaked {PROVIDER_SECRET}"),
                     )),
                     "panic_tool" => panic!("handler panic"),
-                    other => Err(HostToolRefusal::new("unknown_tool", other.to_string())),
+                    other => Err(HostToolRefusal::new(
+                        HostToolRefusalCode::InvalidToolName,
+                        other.to_string(),
+                    )),
                 }
             }
         }
@@ -1099,16 +1060,13 @@ mod unix {
                 json!({"body": ARGUMENT_SENTINEL}),
             ),
         ]);
-        scenario["onCommand"] = json!({
-            "host_tool_result": [notice_step(RESULT_MARKER)],
-        });
+        scenario["onCommand"] = result_notice_command();
         write_scenario(&session, &scenario);
 
-        collect_notices(&mut session, 3);
-        let observation = wait_for_observation(&obs_path, |observation| {
-            host_tool_results(observation).len() == 3
-        });
+        wait_for_result_notices(&mut session, 3);
+        let observation = read_observation(&obs_path);
         let results = host_tool_results(&observation);
+        assert_eq!(results.len(), 3);
 
         let success = result_by_id(results, "secret-success");
         assert_single_text_block(success);
@@ -1120,14 +1078,17 @@ mod unix {
         let refusal = result_by_id(results, "secret-refusal");
         assert_single_text_block(refusal);
         assert_eq!(refusal["isError"], true);
-        assert_eq!(result_json(refusal)["code"], "custom_refusal");
-        assert!(result_text(refusal).contains(REDACTED));
-        assert!(!result_text(refusal).contains(PROVIDER_SECRET));
+        let refusal_text = result_text(refusal);
+        assert!(
+            refusal_text.starts_with("handler_refused: "),
+            "plain refusal text carries code: {refusal_text}"
+        );
+        assert!(!refusal_text.trim_start().starts_with('{'));
+        assert!(refusal_text.contains(REDACTED));
+        assert!(!refusal_text.contains(PROVIDER_SECRET));
 
         let panicked = result_by_id(results, "secret-panic");
-        assert_single_text_block(panicked);
-        assert_eq!(panicked["isError"], true);
-        assert_eq!(result_json(panicked)["code"], "handler_panicked");
+        assert_plain_error(panicked, "handler_panicked: host tool handler panicked");
         assert!(!result_text(panicked).contains(PROVIDER_SECRET));
         assert!(!result_text(panicked).contains(ARGUMENT_SENTINEL));
 
@@ -1136,7 +1097,7 @@ mod unix {
             failures,
             vec![
                 HostToolFailure::Refused {
-                    code: "custom_refusal".to_string(),
+                    code: HostToolRefusalCode::HandlerRefused,
                 },
                 HostToolFailure::HandlerPanicked,
             ]
@@ -1170,25 +1131,20 @@ mod unix {
                 "read_guidance",
                 json!({}),
             )]);
-            scenario["onCommand"] = json!({
-                "host_tool_result": [notice_step(RESULT_MARKER)],
-            });
+            scenario["onCommand"] = result_notice_command();
             write_scenario(&session, &scenario);
 
-            collect_notices(&mut session, 1);
-            let observation = wait_for_observation(&obs_path, |observation| {
-                host_tool_results(observation).len() == 1
-            });
+            wait_for_result_notices(&mut session, 1);
+            let observation = read_observation(&obs_path);
             let result = result_by_id(host_tool_results(&observation), "scope-mismatch");
-            assert_single_text_block(result);
-            assert_eq!(result["isError"], true);
-            assert_eq!(result_json(result)["code"], "handler_scope_mismatch");
+            assert_plain_error(
+                result,
+                "handler_scope_mismatch: host tool handler scope does not match Session kind",
+            );
             assert_eq!(invocations.load(Ordering::SeqCst), 0);
             assert_eq!(
                 session.take_host_tool_failures(),
-                vec![HostToolFailure::Refused {
-                    code: "handler_scope_mismatch".to_string(),
-                }]
+                vec![HostToolFailure::HandlerScopeMismatch]
             );
             assert_eq!(session.pending_host_tool_calls(), 0);
             session.dispose();

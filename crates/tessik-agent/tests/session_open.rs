@@ -4,6 +4,8 @@
 //! These tests drive the public `Session` handle against the real
 //! `tessik-omp-standin` child over pipes and never spawn OMP.
 
+mod common;
+
 #[cfg(unix)]
 mod unix {
     use std::collections::BTreeMap;
@@ -13,6 +15,7 @@ mod unix {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::common::NoopHandler;
     use serde_json::{Value, json};
     use tessik_agent::launch::{
         HostEnvironment, LaunchError, SessionModel, SessionProfile, SessionRequest,
@@ -28,7 +31,7 @@ mod unix {
     use tessik_contract::Provider;
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
-    use tessik_core::{HostToolCall, HostToolHandler, HostToolRefusal, HostToolScope};
+    use tessik_core::{HostToolHandler, HostToolScope};
 
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
@@ -137,20 +140,6 @@ mod unix {
         VerifiedOmpBinary {
             path: PathBuf::from(STANDIN_PATH),
             version: OMP_VERSION.to_string(),
-        }
-    }
-
-    struct NoopHandler {
-        scope: HostToolScope,
-    }
-
-    impl HostToolHandler for NoopHandler {
-        fn scope(&self) -> &HostToolScope {
-            &self.scope
-        }
-
-        fn handle(&self, _call: &HostToolCall) -> Result<Value, HostToolRefusal> {
-            Ok(json!({}))
         }
     }
 

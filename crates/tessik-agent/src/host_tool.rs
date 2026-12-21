@@ -1,12 +1,15 @@
 //! Adapter host-tool bridge over the core gate (ADR 0004, 0007, 0008, 0011).
 //!
 //! Inbound `host_tool_call` frames are correlated strictly by their string
-//! `id` (never `toolCallId`), bounded by pending count and per-call timeout,
-//! and dispatched through [`HostToolHandler::dispatch`] on a worker thread so
-//! a blocking handler never stalls the Session event loop. Results are sent
-//! with [`RpcConnection::send_frame`](crate::rpc::connection::RpcConnection::send_frame)
+//! `id` (never `toolCallId`), bounded by pending count, active worker count,
+//! and per-call timeout, and dispatched through the free
+//! [`tessik_core::dispatch_host_tool`] gate function on a worker thread so a
+//! blocking handler never stalls the Session event loop. Results are sent with
+//! [`RpcConnection::send_frame`](crate::rpc::connection::RpcConnection::send_frame)
 //! to preserve the string correlation id and are redacted before leaving the
-//! adapter. Arguments, results, and raw frames are never logged.
+//! adapter. Success results carry serialized JSON text; refusals and failures
+//! carry one plain `<code>: <message>` text block with `isError: true`.
+//! Arguments, results, and raw frames are never logged.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,18 +18,27 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use std::sync::Condvar;
+
 use serde_json::{Map, Value, json};
 use tessik_core::redaction::Redactor;
-use tessik_core::{HostToolCall, HostToolHandler, HostToolRefusal, HostToolScope};
+use tessik_core::{
+    HostToolCall, HostToolHandler, HostToolRefusal, HostToolRefusalCode, HostToolScope,
+    dispatch_host_tool,
+};
 
 use crate::launch::SessionKind;
 use crate::rpc::connection::RpcConnectionHandle;
+use crate::rpc::error::RpcFailure;
 use crate::rpc::limits::RpcLimits;
-use crate::rpc::protocol::{HOST_TOOL_CANCEL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE};
+use crate::rpc::protocol::{
+    HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_CANCEL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE,
+};
 
 /// Reason a pending host tool call was cancelled or dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostToolCancel {
+pub enum HostToolCancelReason {
     /// OMP sent `host_tool_cancel`.
     HostToolCancel,
     /// The active turn was aborted.
@@ -37,10 +49,7 @@ pub enum HostToolCancel {
     ChildExited,
 }
 
-/// Alias spelling out that [`HostToolCancel`] is a cancellation reason.
-pub type HostToolCancelReason = HostToolCancel;
-
-impl fmt::Display for HostToolCancel {
+impl fmt::Display for HostToolCancelReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HostToolCancel => formatter.write_str("host tool cancel"),
@@ -51,36 +60,98 @@ impl fmt::Display for HostToolCancel {
     }
 }
 
-/// Typed, payload-free adapter failure for one host tool call.
-///
-/// Variants carry only stable codes and cancellation reasons; arguments,
-/// results, raw frames, and secrets never enter this type, its `Debug`, or its
-/// `Display`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostToolFailure {
-    /// The pending-call bound was reached before this call could be tracked.
+/// Stable machine-readable adapter error codes for one host tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostToolErrorCode {
+    /// A call with the same correlation id is already pending.
+    DuplicatePendingCall,
+    /// The handler's stamped scope does not match the Session kind.
+    HandlerScopeMismatch,
+    /// The inbound `host_tool_call` frame failed strict validation.
+    InvalidCall,
+    /// The pending-call or active-worker bound was reached.
     TooManyPending,
     /// The per-call deadline expired before the handler completed.
     Timeout,
     /// The pending call was cancelled or dropped before completion.
-    Cancelled { reason: HostToolCancel },
-    /// The inbound frame was malformed.
-    InvalidCall,
-    /// The core gate, policy, or profile scope refused the call.
-    Refused { code: String },
+    Cancelled,
     /// The handler panicked while executing the call.
     HandlerPanicked,
+    /// The worker thread could not be spawned.
+    WorkerSpawnFailed,
+    /// The result frame could not be delivered to the connection.
+    DeliveryFailed,
+}
+
+impl HostToolErrorCode {
+    /// Stable snake_case wire code.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DuplicatePendingCall => "duplicate_pending_call",
+            Self::HandlerScopeMismatch => "handler_scope_mismatch",
+            Self::InvalidCall => "invalid_call",
+            Self::TooManyPending => "too_many_pending",
+            Self::Timeout => "host_tool_timeout",
+            Self::Cancelled => "cancelled",
+            Self::HandlerPanicked => "handler_panicked",
+            Self::WorkerSpawnFailed => "worker_spawn_failed",
+            Self::DeliveryFailed => "delivery_failed",
+        }
+    }
+}
+
+impl fmt::Display for HostToolErrorCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Typed, payload-free adapter failure for one host tool call.
+///
+/// Variants carry only stable codes, correlation ids, cancellation reasons,
+/// and typed RPC failures; arguments, results, raw frames, and secrets never
+/// enter this type, its `Debug`, or its `Display`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostToolFailure {
+    /// The pending-call or active-worker bound was reached.
+    TooManyPending,
+    /// The per-call deadline expired before the handler completed.
+    Timeout,
+    /// The pending call was cancelled or dropped before completion.
+    Cancelled { reason: HostToolCancelReason },
+    /// The inbound frame was malformed or carried unknown fields.
+    InvalidCall,
+    /// A call with the same correlation id was already pending.
+    DuplicatePendingCall,
+    /// The handler's stamped scope did not match the Session kind.
+    HandlerScopeMismatch,
+    /// The core gate, policy, or catalog refused the call.
+    Refused { code: HostToolRefusalCode },
+    /// The handler panicked while executing the call.
+    HandlerPanicked,
+    /// The worker thread could not be spawned.
+    WorkerSpawnFailed { call_id: String },
+    /// Sending the result frame to the connection failed.
+    DeliveryFailed {
+        call_id: String,
+        failure: RpcFailure,
+    },
 }
 
 impl HostToolFailure {
-    fn code(&self) -> &str {
+    /// Stable snake_case wire code for this failure.
+    pub fn code(&self) -> &'static str {
         match self {
-            Self::TooManyPending => "too_many_pending",
-            Self::Timeout => "host_tool_timeout",
-            Self::Cancelled { .. } => "cancelled",
-            Self::InvalidCall => "invalid_call",
+            Self::TooManyPending => HostToolErrorCode::TooManyPending.as_str(),
+            Self::Timeout => HostToolErrorCode::Timeout.as_str(),
+            Self::Cancelled { .. } => HostToolErrorCode::Cancelled.as_str(),
+            Self::InvalidCall => HostToolErrorCode::InvalidCall.as_str(),
+            Self::DuplicatePendingCall => HostToolErrorCode::DuplicatePendingCall.as_str(),
+            Self::HandlerScopeMismatch => HostToolErrorCode::HandlerScopeMismatch.as_str(),
             Self::Refused { code } => code.as_str(),
-            Self::HandlerPanicked => "handler_panicked",
+            Self::HandlerPanicked => HostToolErrorCode::HandlerPanicked.as_str(),
+            Self::WorkerSpawnFailed { .. } => HostToolErrorCode::WorkerSpawnFailed.as_str(),
+            Self::DeliveryFailed { .. } => HostToolErrorCode::DeliveryFailed.as_str(),
         }
     }
 
@@ -90,8 +161,16 @@ impl HostToolFailure {
             Self::Timeout => "host tool call timed out".to_string(),
             Self::Cancelled { reason } => format!("host tool call cancelled: {reason}"),
             Self::InvalidCall => "invalid host tool call".to_string(),
+            Self::DuplicatePendingCall => "duplicate pending host tool call".to_string(),
+            Self::HandlerScopeMismatch => {
+                "host tool handler scope does not match Session kind".to_string()
+            }
             Self::Refused { .. } => "host tool call refused".to_string(),
             Self::HandlerPanicked => "host tool handler panicked".to_string(),
+            Self::WorkerSpawnFailed { .. } => "host tool worker failed to spawn".to_string(),
+            Self::DeliveryFailed { failure, .. } => {
+                format!("host tool result delivery failed: {failure}")
+            }
         }
     }
 }
@@ -104,6 +183,18 @@ impl fmt::Display for HostToolFailure {
 
 impl std::error::Error for HostToolFailure {}
 
+/// Frame sink used by the bridge to send `host_tool_result` frames.
+pub(crate) trait HostToolResultSink: Send + Sync {
+    /// Send one pre-built result frame.
+    fn send_frame(&self, frame: Value) -> Result<(), RpcFailure>;
+}
+
+impl HostToolResultSink for RpcConnectionHandle {
+    fn send_frame(&self, frame: Value) -> Result<(), RpcFailure> {
+        RpcConnectionHandle::send_frame(self, frame)
+    }
+}
+
 struct PendingCall {
     tool_call_id: Option<String>,
     deadline: Instant,
@@ -111,6 +202,7 @@ struct PendingCall {
 
 struct BridgeState {
     pending: BTreeMap<String, PendingCall>,
+    active_workers: usize,
     failures: Vec<HostToolFailure>,
 }
 
@@ -122,6 +214,18 @@ pub(crate) struct HostToolBridge {
     max_pending: usize,
     call_timeout: Duration,
     state: Mutex<BridgeState>,
+    #[cfg(test)]
+    worker_changed: Condvar,
+}
+
+struct WorkerGuard<'a> {
+    bridge: &'a HostToolBridge,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        self.bridge.release_worker_slot();
+    }
 }
 
 impl HostToolBridge {
@@ -139,8 +243,11 @@ impl HostToolBridge {
             call_timeout: limits.host_tool_call_timeout,
             state: Mutex::new(BridgeState {
                 pending: BTreeMap::new(),
+                active_workers: 0,
                 failures: Vec::new(),
             }),
+            #[cfg(test)]
+            worker_changed: Condvar::new(),
         }
     }
 
@@ -156,6 +263,22 @@ impl HostToolBridge {
 
     pub(crate) fn pending_count(&self) -> usize {
         self.lock_state().pending.len()
+    }
+
+    #[cfg(test)]
+    fn active_worker_count(&self) -> usize {
+        self.lock_state().active_workers
+    }
+
+    #[cfg(test)]
+    fn wait_for_active_workers(&self, expected: usize) {
+        let mut state = self.lock_state();
+        while state.active_workers != expected {
+            state = self
+                .worker_changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 
     pub(crate) fn take_failures(&self) -> Vec<HostToolFailure> {
@@ -180,13 +303,11 @@ impl HostToolBridge {
 
     fn reserve(&self, call: &HostToolCall, deadline: Instant) -> Result<(), HostToolFailure> {
         let mut state = self.lock_state();
-        if state.pending.len() >= self.max_pending {
+        if state.pending.len() >= self.max_pending || state.active_workers >= self.max_pending {
             return Err(HostToolFailure::TooManyPending);
         }
         if state.pending.contains_key(&call.id) {
-            return Err(HostToolFailure::Refused {
-                code: "duplicate_pending_call".to_string(),
-            });
+            return Err(HostToolFailure::DuplicatePendingCall);
         }
         state.pending.insert(
             call.id.clone(),
@@ -195,7 +316,15 @@ impl HostToolBridge {
                 deadline,
             },
         );
+        state.active_workers += 1;
         Ok(())
+    }
+
+    fn release_worker_slot(&self) {
+        let mut state = self.lock_state();
+        state.active_workers = state.active_workers.saturating_sub(1);
+        #[cfg(test)]
+        self.worker_changed.notify_all();
     }
 
     fn take_pending(&self, id: &str) -> Option<PendingCall> {
@@ -215,37 +344,36 @@ impl HostToolBridge {
         self.lock_state().pending.contains_key(id)
     }
 
-    pub(crate) fn submit_frame(self: &Arc<Self>, frame: &Value, connection: &RpcConnectionHandle) {
+    pub(crate) fn submit_frame<S>(self: &Arc<Self>, frame: &Value, connection: &S)
+    where
+        S: HostToolResultSink + Clone + 'static,
+    {
         let parsed = parse_host_tool_call_frame(frame);
         let call = match parsed.result {
             Ok(call) => call,
             Err(failure) => {
                 self.push_failure(failure.clone());
                 if let Some(id) = parsed.usable_id {
-                    let result = build_failure_result_frame(
+                    self.send_result_frame(
                         &id,
                         parsed.tool_call_id.as_deref(),
-                        &failure,
-                        &self.redactor,
+                        ResultBody::Failure(&failure),
+                        connection,
                     );
-                    let _ = connection.send_frame(result);
                 }
                 return;
             }
         };
 
         if !self.scope_matches_profile() {
-            let failure = HostToolFailure::Refused {
-                code: "handler_scope_mismatch".to_string(),
-            };
+            let failure = HostToolFailure::HandlerScopeMismatch;
             self.push_failure(failure.clone());
-            let result = build_failure_result_frame(
+            self.send_result_frame(
                 &call.id,
                 call.tool_call_id.as_deref(),
-                &failure,
-                &self.redactor,
+                ResultBody::Failure(&failure),
+                connection,
             );
-            let _ = connection.send_frame(result);
             return;
         }
 
@@ -253,13 +381,12 @@ impl HostToolBridge {
         let deadline = now.checked_add(self.call_timeout).unwrap_or(now);
         if let Err(failure) = self.reserve(&call, deadline) {
             self.push_failure(failure.clone());
-            let result = build_failure_result_frame(
+            self.send_result_frame(
                 &call.id,
                 call.tool_call_id.as_deref(),
-                &failure,
-                &self.redactor,
+                ResultBody::Failure(&failure),
+                connection,
             );
-            let _ = connection.send_frame(result);
             return;
         }
 
@@ -269,73 +396,74 @@ impl HostToolBridge {
         let spawned = thread::Builder::new()
             .name("tessik-host-tool".to_string())
             .spawn(move || {
-                bridge.run_worker(worker_call, worker_connection);
+                let _guard = WorkerGuard { bridge: &bridge };
+                bridge.run_worker(worker_call, &worker_connection);
             });
-        if spawned.is_err()
-            && let Some(entry) = self.take_pending(&call.id)
-        {
-            let failure = HostToolFailure::HandlerPanicked;
+        if spawned.is_err() {
+            let failure = HostToolFailure::WorkerSpawnFailed {
+                call_id: call.id.clone(),
+            };
+            let entry = self.take_pending(&call.id);
+            self.release_worker_slot();
             self.push_failure(failure.clone());
-            let result = build_failure_result_frame(
-                &call.id,
-                entry.tool_call_id.as_deref(),
-                &failure,
-                &self.redactor,
-            );
-            let _ = connection.send_frame(result);
+            if let Some(entry) = entry {
+                self.send_result_frame(
+                    &call.id,
+                    entry.tool_call_id.as_deref(),
+                    ResultBody::Failure(&failure),
+                    connection,
+                );
+            }
         }
     }
 
-    fn run_worker(&self, call: HostToolCall, connection: RpcConnectionHandle) {
+    fn run_worker<S: HostToolResultSink>(&self, call: HostToolCall, connection: &S) {
         if !self.is_pending(&call.id) {
             return;
         }
-        let outcome = catch_unwind(AssertUnwindSafe(|| self.handler.dispatch(&call, None)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            dispatch_host_tool(self.handler.as_ref(), &call, None)
+        }));
         match outcome {
             Ok(Ok(value)) => {
                 let Some(entry) = self.complete_pending(&call.id, None) else {
                     return;
                 };
-                let result = build_success_result_frame(
+                self.send_result_frame(
                     &call.id,
                     entry.tool_call_id.as_deref(),
-                    &value,
-                    &self.redactor,
+                    ResultBody::Success(&value),
+                    connection,
                 );
-                let _ = connection.send_frame(result);
             }
             Ok(Err(refusal)) => {
-                let failure = HostToolFailure::Refused {
-                    code: refusal.code.clone(),
-                };
+                let failure = HostToolFailure::Refused { code: refusal.code };
                 let Some(entry) = self.complete_pending(&call.id, Some(failure)) else {
                     return;
                 };
-                let result = build_refusal_result_frame(
+                self.send_result_frame(
                     &call.id,
                     entry.tool_call_id.as_deref(),
-                    &refusal,
-                    &self.redactor,
+                    ResultBody::Refusal(&refusal),
+                    connection,
                 );
-                let _ = connection.send_frame(result);
             }
             Err(_) => {
                 let failure = HostToolFailure::HandlerPanicked;
                 let Some(entry) = self.complete_pending(&call.id, Some(failure.clone())) else {
                     return;
                 };
-                let result = build_failure_result_frame(
+                self.send_result_frame(
                     &call.id,
                     entry.tool_call_id.as_deref(),
-                    &failure,
-                    &self.redactor,
+                    ResultBody::Failure(&failure),
+                    connection,
                 );
-                let _ = connection.send_frame(result);
             }
         }
     }
 
-    pub(crate) fn expire_due(&self, now: Instant, connection: &RpcConnectionHandle) -> usize {
+    pub(crate) fn expire_due<S: HostToolResultSink>(&self, now: Instant, connection: &S) -> usize {
         let due = {
             let mut state = self.lock_state();
             let due_ids: Vec<String> = state
@@ -356,13 +484,12 @@ impl HostToolBridge {
         let count = due.len();
         for (id, entry) in due {
             let failure = HostToolFailure::Timeout;
-            let result = build_failure_result_frame(
+            self.send_result_frame(
                 &id,
                 entry.tool_call_id.as_deref(),
-                &failure,
-                &self.redactor,
+                ResultBody::Failure(&failure),
+                connection,
             );
-            let _ = connection.send_frame(result);
         }
         count
     }
@@ -382,12 +509,12 @@ impl HostToolBridge {
         let mut state = self.lock_state();
         if state.pending.remove(id).is_some() {
             state.failures.push(HostToolFailure::Cancelled {
-                reason: HostToolCancel::HostToolCancel,
+                reason: HostToolCancelReason::HostToolCancel,
             });
         }
     }
 
-    pub(crate) fn cancel_all(&self, reason: HostToolCancel) -> usize {
+    pub(crate) fn cancel_all(&self, reason: HostToolCancelReason) -> usize {
         let mut state = self.lock_state();
         let count = state.pending.len();
         if count > 0 {
@@ -398,6 +525,22 @@ impl HostToolBridge {
         }
         count
     }
+
+    fn send_result_frame<S: HostToolResultSink + ?Sized>(
+        &self,
+        call_id: &str,
+        tool_call_id: Option<&str>,
+        body: ResultBody<'_>,
+        connection: &S,
+    ) {
+        let frame = build_result_frame(call_id, tool_call_id, body, &self.redactor);
+        if let Err(failure) = connection.send_frame(frame) {
+            self.push_failure(HostToolFailure::DeliveryFailed {
+                call_id: call_id.to_string(),
+                failure,
+            });
+        }
+    }
 }
 
 struct ParsedHostToolCall {
@@ -405,6 +548,8 @@ struct ParsedHostToolCall {
     tool_call_id: Option<String>,
     result: Result<HostToolCall, HostToolFailure>,
 }
+
+const ALLOWED_CALL_FIELDS: &[&str] = &["type", "id", "toolCallId", "toolName", "arguments"];
 
 fn parse_host_tool_call_frame(frame: &Value) -> ParsedHostToolCall {
     let Some(object) = frame.as_object() else {
@@ -430,6 +575,17 @@ fn parse_host_tool_call_frame(frame: &Value) -> ParsedHostToolCall {
             };
         }
     };
+    if object
+        .keys()
+        .any(|key| !ALLOWED_CALL_FIELDS.contains(&key.as_str()))
+        || object.get("type").and_then(Value::as_str) != Some(HOST_TOOL_CALL_FRAME_TYPE)
+    {
+        return ParsedHostToolCall {
+            usable_id,
+            tool_call_id,
+            result: Err(HostToolFailure::InvalidCall),
+        };
+    }
     let result = parse_call_fields(object, tool_call_id.clone());
     ParsedHostToolCall {
         usable_id,
@@ -467,6 +623,35 @@ fn parse_call_fields(
     })
 }
 
+enum ResultBody<'a> {
+    Success(&'a Value),
+    Refusal(&'a HostToolRefusal),
+    Failure(&'a HostToolFailure),
+}
+
+fn build_result_frame(
+    call_id: &str,
+    tool_call_id: Option<&str>,
+    body: ResultBody<'_>,
+    redactor: &Redactor,
+) -> Value {
+    let (text, is_error) = match body {
+        ResultBody::Success(value) => {
+            let raw = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+            (redactor.redact(&raw), false)
+        }
+        ResultBody::Refusal(refusal) => (
+            redactor.redact(&format!("{}: {}", refusal.code.as_str(), refusal.message)),
+            true,
+        ),
+        ResultBody::Failure(failure) => (
+            redactor.redact(&format!("{}: {}", failure.code(), failure.message())),
+            true,
+        ),
+    };
+    result_frame(call_id, tool_call_id, text, is_error)
+}
+
 fn result_frame(call_id: &str, tool_call_id: Option<&str>, text: String, is_error: bool) -> Value {
     let mut frame = Map::new();
     frame.insert(
@@ -490,56 +675,12 @@ fn result_frame(call_id: &str, tool_call_id: Option<&str>, text: String, is_erro
     Value::Object(frame)
 }
 
-fn build_success_result_frame(
-    call_id: &str,
-    tool_call_id: Option<&str>,
-    value: &Value,
-    redactor: &Redactor,
-) -> Value {
-    let raw = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
-    let text = redactor.redact(&raw);
-    result_frame(call_id, tool_call_id, text, false)
-}
-
-fn build_refusal_result_frame(
-    call_id: &str,
-    tool_call_id: Option<&str>,
-    refusal: &HostToolRefusal,
-    redactor: &Redactor,
-) -> Value {
-    let raw = serde_json::to_string(&json!({
-        "code": refusal.code,
-        "message": refusal.message,
-    }))
-    .unwrap_or_else(|_| {
-        "{\"code\":\"refused\",\"message\":\"host tool call refused\"}".to_string()
-    });
-    let text = redactor.redact(&raw);
-    result_frame(call_id, tool_call_id, text, true)
-}
-
-fn build_failure_result_frame(
-    call_id: &str,
-    tool_call_id: Option<&str>,
-    failure: &HostToolFailure,
-    redactor: &Redactor,
-) -> Value {
-    let raw = serde_json::to_string(&json!({
-        "code": failure.code(),
-        "message": failure.message(),
-    }))
-    .unwrap_or_else(|_| {
-        "{\"code\":\"refused\",\"message\":\"host tool call refused\"}".to_string()
-    });
-    let text = redactor.redact(&raw);
-    result_frame(call_id, tool_call_id, text, true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     struct CountingHandler {
         scope: HostToolScope,
@@ -557,6 +698,104 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct RecordingSink {
+        frames: Arc<Mutex<Vec<Value>>>,
+        failure: Option<RpcFailure>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                frames: Arc::new(Mutex::new(Vec::new())),
+                failure: None,
+            }
+        }
+
+        fn failing(failure: RpcFailure) -> Self {
+            Self {
+                frames: Arc::new(Mutex::new(Vec::new())),
+                failure: Some(failure),
+            }
+        }
+
+        fn frames(&self) -> Vec<Value> {
+            self.frames.lock().expect("frames lock").clone()
+        }
+    }
+
+    impl HostToolResultSink for RecordingSink {
+        fn send_frame(&self, frame: Value) -> Result<(), RpcFailure> {
+            self.frames.lock().expect("frames lock").push(frame);
+            match &self.failure {
+                Some(failure) => Err(failure.clone()),
+                None => Ok(()),
+            }
+        }
+    }
+
+    struct Gate {
+        open: Mutex<bool>,
+        condvar: Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Self {
+            Self {
+                open: Mutex::new(false),
+                condvar: Condvar::new(),
+            }
+        }
+
+        fn release(&self) {
+            let mut open = self.open.lock().expect("gate lock");
+            *open = true;
+            drop(open);
+            self.condvar.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut open = self.open.lock().expect("gate lock");
+            while !*open {
+                open = self.condvar.wait(open).expect("gate wait");
+            }
+        }
+    }
+
+    struct BlockingHandler {
+        scope: HostToolScope,
+        gate: Arc<Gate>,
+        calls: Arc<AtomicUsize>,
+        started: mpsc::Sender<String>,
+    }
+
+    impl HostToolHandler for BlockingHandler {
+        fn scope(&self) -> &HostToolScope {
+            &self.scope
+        }
+
+        fn handle(&self, call: &HostToolCall) -> Result<Value, HostToolRefusal> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.started.send(call.id.clone());
+            self.gate.wait();
+            Ok(json!({"id": call.id}))
+        }
+    }
+
+    struct PanickingHandler {
+        scope: HostToolScope,
+    }
+
+    impl HostToolHandler for PanickingHandler {
+        fn scope(&self) -> &HostToolScope {
+            &self.scope
+        }
+
+        fn handle(&self, _call: &HostToolCall) -> Result<Value, HostToolRefusal> {
+            panic!("handler panic")
+        }
+    }
+
     fn bridge(kind: SessionKind, handler: Arc<dyn HostToolHandler>) -> HostToolBridge {
         HostToolBridge::new(
             handler,
@@ -570,18 +809,41 @@ mod tests {
         )
     }
 
+    fn limits_with_max(max: usize) -> RpcLimits {
+        RpcLimits {
+            max_pending_host_tool_calls: max,
+            host_tool_call_timeout: Duration::from_secs(30),
+            ..RpcLimits::default()
+        }
+    }
+
+    fn call_frame(id: &str) -> Value {
+        json!({
+            "type": "host_tool_call",
+            "id": id,
+            "toolCallId": format!("tc-{id}"),
+            "toolName": "read_guidance",
+            "arguments": {},
+        })
+    }
+
+    fn result_text(result: &Value) -> &str {
+        result["content"][0]["text"].as_str().expect("result text")
+    }
+
     #[test]
     fn parse_requires_correlation_id_tool_name_and_arguments() {
         let valid = parse_host_tool_call_frame(&json!({
             "type": "host_tool_call",
             "id": "call-1",
+            "toolCallId": "tc-1",
             "toolName": "read_guidance",
             "arguments": null,
-            "extra": {"ignored": true},
         }));
         assert!(valid.usable_id.as_deref() == Some("call-1"));
         let call = valid.result.expect("valid call");
         assert_eq!(call.id, "call-1");
+        assert_eq!(call.tool_call_id.as_deref(), Some("tc-1"));
         assert_eq!(call.tool_name, "read_guidance");
         assert_eq!(call.arguments, Value::Null);
 
@@ -589,6 +851,9 @@ mod tests {
             json!({"type": "host_tool_call", "id": "call-1", "arguments": {}}),
             json!({"type": "host_tool_call", "id": "call-1", "toolName": "", "arguments": {}}),
             json!({"type": "host_tool_call", "id": "call-1", "toolName": "t"}),
+            json!({"type": "host_tool_call", "id": "call-1", "toolName": "t", "arguments": null, "extra": true}),
+            json!({"type": "host_tool_call", "id": "call-1", "toolName": "t", "arguments": null, "futureField": {"ignored": true}}),
+            json!({"type": "other", "id": "call-1", "toolName": "t", "arguments": null}),
         ] {
             let parsed = parse_host_tool_call_frame(&frame);
             assert_eq!(parsed.usable_id.as_deref(), Some("call-1"));
@@ -610,19 +875,98 @@ mod tests {
             HostToolFailure::TooManyPending,
             HostToolFailure::Timeout,
             HostToolFailure::Cancelled {
-                reason: HostToolCancel::TurnAbort,
+                reason: HostToolCancelReason::TurnAbort,
             },
             HostToolFailure::InvalidCall,
+            HostToolFailure::DuplicatePendingCall,
+            HostToolFailure::HandlerScopeMismatch,
             HostToolFailure::Refused {
-                code: "unauthorized_tool".to_string(),
+                code: HostToolRefusalCode::UnauthorizedTool,
             },
             HostToolFailure::HandlerPanicked,
+            HostToolFailure::WorkerSpawnFailed {
+                call_id: "call-1".to_string(),
+            },
+            HostToolFailure::DeliveryFailed {
+                call_id: "call-1".to_string(),
+                failure: RpcFailure::Disposed,
+            },
         ];
         for failure in failures {
             let rendered = format!("{failure} {failure:?}");
             assert!(!rendered.contains("secret"));
             assert!(!rendered.contains("argument"));
         }
+    }
+
+    #[test]
+    fn adapter_error_codes_have_stable_wire_strings() {
+        let cases = [
+            (
+                HostToolErrorCode::DuplicatePendingCall,
+                "duplicate_pending_call",
+            ),
+            (
+                HostToolErrorCode::HandlerScopeMismatch,
+                "handler_scope_mismatch",
+            ),
+            (HostToolErrorCode::InvalidCall, "invalid_call"),
+            (HostToolErrorCode::TooManyPending, "too_many_pending"),
+            (HostToolErrorCode::Timeout, "host_tool_timeout"),
+            (HostToolErrorCode::Cancelled, "cancelled"),
+            (HostToolErrorCode::HandlerPanicked, "handler_panicked"),
+            (HostToolErrorCode::WorkerSpawnFailed, "worker_spawn_failed"),
+            (HostToolErrorCode::DeliveryFailed, "delivery_failed"),
+        ];
+        for (code, wire) in cases {
+            assert_eq!(code.as_str(), wire);
+            assert_eq!(code.to_string(), wire);
+        }
+    }
+
+    #[test]
+    fn result_frames_use_single_text_block_and_plain_error_text() {
+        let redactor = Redactor::default();
+        let success = build_result_frame(
+            "call-1",
+            Some("tc-1"),
+            ResultBody::Success(&json!({"ok": true})),
+            &redactor,
+        );
+        assert_eq!(success["type"], "host_tool_result");
+        assert_eq!(success["id"], "call-1");
+        assert_eq!(success["toolCallId"], "tc-1");
+        assert!(success.get("isError").is_none());
+        assert_eq!(success["content"].as_array().expect("content").len(), 1);
+        assert_eq!(success["content"][0]["type"], "text");
+        assert_eq!(result_text(&success), "{\"ok\":true}");
+
+        let refusal = HostToolRefusal::new(HostToolRefusalCode::UnauthorizedTool, "denied");
+        let refused = build_result_frame("call-2", None, ResultBody::Refusal(&refusal), &redactor);
+        assert_eq!(refused["isError"], true);
+        assert!(refused.get("toolCallId").is_none());
+        assert_eq!(refused["content"].as_array().expect("content").len(), 1);
+        assert_eq!(result_text(&refused), "unauthorized_tool: denied");
+
+        let timeout = HostToolFailure::Timeout;
+        let failed = build_result_frame(
+            "call-3",
+            Some("tc-3"),
+            ResultBody::Failure(&timeout),
+            &redactor,
+        );
+        assert_eq!(failed["isError"], true);
+        assert_eq!(
+            result_text(&failed),
+            "host_tool_timeout: host tool call timed out"
+        );
+
+        let panic = HostToolFailure::HandlerPanicked;
+        let failed = build_result_frame("call-4", None, ResultBody::Failure(&panic), &redactor);
+        assert_eq!(
+            result_text(&failed),
+            "handler_panicked: host tool handler panicked"
+        );
     }
 
     #[test]
@@ -636,5 +980,155 @@ mod tests {
         });
         let bridge = bridge(SessionKind::Mind, handler);
         assert!(!bridge.scope_matches_profile());
+    }
+
+    #[test]
+    fn handler_panic_is_classified_and_plain_text() {
+        let handler: Arc<dyn HostToolHandler> = Arc::new(PanickingHandler {
+            scope: HostToolScope::Mind,
+        });
+        let bridge = Arc::new(HostToolBridge::new(
+            handler,
+            Redactor::default(),
+            SessionKind::Mind,
+            &limits_with_max(1),
+        ));
+        let sink = RecordingSink::new();
+        bridge.submit_frame(&call_frame("call-panic"), &sink);
+        bridge.wait_for_active_workers(0);
+        assert_eq!(
+            bridge.take_failures(),
+            vec![HostToolFailure::HandlerPanicked]
+        );
+        let frames = sink.frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["isError"], true);
+        assert_eq!(
+            result_text(&frames[0]),
+            "handler_panicked: host tool handler panicked"
+        );
+    }
+
+    #[test]
+    fn delivery_failure_is_recorded_with_typed_call_id_and_rpc_failure() {
+        let handler: Arc<dyn HostToolHandler> = Arc::new(CountingHandler {
+            scope: HostToolScope::Mind,
+            calls: AtomicUsize::new(0),
+        });
+        let bridge = Arc::new(HostToolBridge::new(
+            handler,
+            Redactor::default(),
+            SessionKind::Mind,
+            &limits_with_max(1),
+        ));
+        let sink = RecordingSink::failing(RpcFailure::Disposed);
+        bridge.submit_frame(&call_frame("call-delivery"), &sink);
+        bridge.wait_for_active_workers(0);
+        assert_eq!(
+            bridge.take_failures(),
+            vec![HostToolFailure::DeliveryFailed {
+                call_id: "call-delivery".to_string(),
+                failure: RpcFailure::Disposed,
+            }]
+        );
+    }
+
+    fn assert_slot_held_until_worker_finishes(expire: bool) {
+        let gate = Arc::new(Gate::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let handler: Arc<dyn HostToolHandler> = Arc::new(BlockingHandler {
+            scope: HostToolScope::Mind,
+            gate: Arc::clone(&gate),
+            calls: Arc::clone(&calls),
+            started: started_tx,
+        });
+        let bridge = Arc::new(HostToolBridge::new(
+            handler,
+            Redactor::default(),
+            SessionKind::Mind,
+            &limits_with_max(1),
+        ));
+        let sink = RecordingSink::new();
+
+        bridge.submit_frame(&call_frame("call-1"), &sink);
+        assert_eq!(
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("handler started"),
+            "call-1"
+        );
+        assert_eq!(bridge.pending_count(), 1);
+        assert_eq!(bridge.active_worker_count(), 1);
+
+        if expire {
+            let now = Instant::now() + Duration::from_secs(31);
+            assert_eq!(bridge.expire_due(now, &sink), 1);
+        } else {
+            bridge.handle_cancel_frame(&json!({
+                "type": "host_tool_cancel",
+                "id": "call-1",
+                "toolCallId": "tc-call-1",
+            }));
+        }
+        assert_eq!(bridge.pending_count(), 0);
+        assert_eq!(bridge.active_worker_count(), 1);
+        let result_frames_after_signal = sink.frames().len();
+        assert_eq!(result_frames_after_signal, usize::from(expire));
+
+        bridge.submit_frame(&call_frame("call-2"), &sink);
+        assert_eq!(bridge.pending_count(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let frames = sink.frames();
+        let refused = frames
+            .iter()
+            .find(|frame| frame["id"] == "call-2")
+            .expect("too_many_pending result");
+        assert_eq!(refused["isError"], true);
+        assert_eq!(
+            result_text(refused),
+            "too_many_pending: too many pending host tool calls"
+        );
+
+        let failures = bridge.take_failures();
+        let expected_signal = if expire {
+            HostToolFailure::Timeout
+        } else {
+            HostToolFailure::Cancelled {
+                reason: HostToolCancelReason::HostToolCancel,
+            }
+        };
+        assert!(failures.contains(&expected_signal));
+        assert!(failures.contains(&HostToolFailure::TooManyPending));
+
+        gate.release();
+        bridge.wait_for_active_workers(0);
+        assert_eq!(bridge.pending_count(), 0);
+        assert_eq!(
+            sink.frames().len(),
+            result_frames_after_signal + 1,
+            "late completion must not send a result"
+        );
+
+        bridge.submit_frame(&call_frame("call-3"), &sink);
+        bridge.wait_for_active_workers(0);
+        let frames = sink.frames();
+        let accepted = frames
+            .iter()
+            .find(|frame| frame["id"] == "call-3")
+            .expect("accepted result after slot release");
+        assert!(accepted.get("isError").is_none());
+        assert_eq!(result_text(accepted), "{\"id\":\"call-3\"}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn timed_out_still_running_worker_keeps_a_slot_until_it_finishes() {
+        assert_slot_held_until_worker_finishes(true);
+    }
+
+    #[test]
+    fn cancelled_still_running_worker_keeps_a_slot_until_it_finishes() {
+        assert_slot_held_until_worker_finishes(false);
     }
 }

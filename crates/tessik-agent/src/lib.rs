@@ -21,5 +21,5 @@ pub mod omp;
 pub mod rpc;
 pub mod session;
 
-pub use host_tool::{HostToolCancel, HostToolCancelReason, HostToolFailure};
+pub use host_tool::{HostToolCancelReason, HostToolErrorCode, HostToolFailure};
 pub use session::{Session, SessionEventError, SessionState, SessionSubscription, UsageRecorder};

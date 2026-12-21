@@ -46,7 +46,8 @@ pub use frame::{
 };
 pub use host_tool::{
     DRONE_HOST_TOOL_NAMES, HOST_TOOL_CALL_TIMEOUT, HostToolCall, HostToolHandler, HostToolRefusal,
-    HostToolScope, MAX_PENDING_HOST_TOOL_CALLS, ToolPolicy, authorize_host_tool_call,
+    HostToolRefusalCode, HostToolScope, MAX_PENDING_HOST_TOOL_CALLS, ToolPolicy,
+    authorize_host_tool_call, dispatch_host_tool,
 };
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).
