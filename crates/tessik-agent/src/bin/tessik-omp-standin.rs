@@ -22,6 +22,7 @@ use tessik_agent::rpc::protocol::{
     NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE, READY_PROTOCOL_VERSION,
     SET_HOST_TOOLS_FRAME_TYPE, SET_HOST_TOOLS_RESULT_FRAME_TYPE, chunk_frames,
 };
+use tessik_agent::rpc::schema::canonical_schema_hash;
 
 const SCENARIO_ENV: &str = "TESSIK_OMP_STANDIN_SCENARIO";
 const OMP_SCENARIO_FILE: &str = "standin-scenario.json";
@@ -121,6 +122,12 @@ struct GetStateConfig {
     dump_tools: Value,
     reply: ReplyMode,
     delay_ms: u64,
+    stateful_tools: bool,
+    builtin_tools: Vec<Value>,
+    omit_host_tools: Vec<String>,
+    duplicate_host_tools: Vec<String>,
+    omit_host_schema_hash: Vec<String>,
+    schema_hash_overrides: BTreeMap<String, String>,
 }
 
 impl Default for GetStateConfig {
@@ -129,6 +136,12 @@ impl Default for GetStateConfig {
             dump_tools: empty_array(),
             reply: ReplyMode::Success,
             delay_ms: 0,
+            stateful_tools: false,
+            builtin_tools: Vec::new(),
+            omit_host_tools: Vec::new(),
+            duplicate_host_tools: Vec::new(),
+            omit_host_schema_hash: Vec::new(),
+            schema_hash_overrides: BTreeMap::new(),
         }
     }
 }
@@ -146,6 +159,56 @@ struct SetHostToolsConfig {
 struct AbortConfig {
     reply: ReplyMode,
     delay_ms: u64,
+}
+
+/// Stateful installed host tool map used by `statefulTools` get_state mode.
+#[derive(Default)]
+struct ToolSurface {
+    installed: Vec<Value>,
+}
+
+impl ToolSurface {
+    fn install(&mut self, tools: Vec<Value>) {
+        self.installed = tools;
+    }
+
+    fn dump_tools(&self, config: &GetStateConfig) -> Value {
+        if !config.stateful_tools {
+            return config.dump_tools.clone();
+        }
+        let mut entries = config.builtin_tools.clone();
+        for definition in &self.installed {
+            let Some(name) = definition.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if config.omit_host_tools.iter().any(|omitted| omitted == name) {
+                continue;
+            }
+            let entry = if config
+                .omit_host_schema_hash
+                .iter()
+                .any(|omitted| omitted == name)
+            {
+                json!({"name": name})
+            } else {
+                let schema_hash = config
+                    .schema_hash_overrides
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| canonical_schema_hash(definition));
+                json!({"name": name, "schemaHash": schema_hash})
+            };
+            entries.push(entry.clone());
+            if config
+                .duplicate_host_tools
+                .iter()
+                .any(|duplicate| duplicate == name)
+            {
+                entries.push(entry);
+            }
+        }
+        Value::Array(entries)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,6 +272,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
     observer.persist()?;
 
     let mut stdout = io::stdout().lock();
+    let mut surface = ToolSurface::default();
 
     sleep_ms(scenario.ready_delay_ms);
     if scenario.emit_ready {
@@ -216,7 +280,9 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
             .ready_frame
             .clone()
             .unwrap_or_else(default_ready_frame);
+        observer.record_ready();
         write_frame(&mut stdout, &ready)?;
+        observer.persist()?;
     }
     execute_steps(&mut stdout, &scenario.steps, &mut observer)?;
 
@@ -236,10 +302,15 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
         let frame_type = command.get("type").and_then(Value::as_str);
         if let Some(frame_type) = frame_type {
             let id = command.get("id").filter(|value| value.is_number()).cloned();
-            observer.record_control_command(frame_type, id);
+            let tools = if frame_type == SET_HOST_TOOLS_FRAME_TYPE {
+                command.get("tools").cloned()
+            } else {
+                None
+            };
+            observer.record_control_command(frame_type, id, tools);
             observer.persist()?;
         }
-        if let Some(response) = control_response(&scenario, &command) {
+        if let Some(response) = control_response(&scenario, &command, &mut surface) {
             write_frame(&mut stdout, &response)?;
         }
         if let Some(frame_type) = frame_type
@@ -313,7 +384,11 @@ fn default_ready_frame() -> Value {
     })
 }
 
-fn control_response(scenario: &Scenario, command: &Value) -> Option<Value> {
+fn control_response(
+    scenario: &Scenario,
+    command: &Value,
+    surface: &mut ToolSurface,
+) -> Option<Value> {
     let frame_type = command.get("type").and_then(Value::as_str)?;
     let id = command.get("id").filter(|value| value.is_number()).cloned();
     let mut response = match frame_type {
@@ -337,18 +412,19 @@ fn control_response(scenario: &Scenario, command: &Value) -> Option<Value> {
         GET_STATE_FRAME_TYPE => {
             let config = &scenario.get_state;
             sleep_ms(config.delay_ms);
+            let dump_tools = surface.dump_tools(config);
             match config.reply {
                 ReplyMode::Ignore => return None,
                 ReplyMode::Success => json!({
                     "type": GET_STATE_RESULT_FRAME_TYPE,
                     "success": true,
-                    "dumpTools": config.dump_tools.clone(),
+                    "dumpTools": dump_tools,
                 }),
                 ReplyMode::Refuse => json!({
                     "type": GET_STATE_RESULT_FRAME_TYPE,
                     "success": false,
                     "error": "get_state refused",
-                    "dumpTools": config.dump_tools.clone(),
+                    "dumpTools": dump_tools,
                 }),
             }
         }
@@ -361,11 +437,19 @@ fn control_response(scenario: &Scenario, command: &Value) -> Option<Value> {
                 .unwrap_or_else(|| tool_names_from_command(command));
             match config.reply {
                 ReplyMode::Ignore => return None,
-                ReplyMode::Success => json!({
-                    "type": SET_HOST_TOOLS_RESULT_FRAME_TYPE,
-                    "success": true,
-                    "toolNames": tool_names,
-                }),
+                ReplyMode::Success => {
+                    let tools = command
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    surface.install(tools);
+                    json!({
+                        "type": SET_HOST_TOOLS_RESULT_FRAME_TYPE,
+                        "success": true,
+                        "toolNames": tool_names,
+                    })
+                }
                 ReplyMode::Refuse => json!({
                     "type": SET_HOST_TOOLS_RESULT_FRAME_TYPE,
                     "success": false,
@@ -861,6 +945,7 @@ fn resolve_observation_path(home: Option<&Path>, configured: Option<&str>) -> Op
 #[serde(rename_all = "camelCase")]
 struct Lifecycle {
     started: Option<TimedEvent>,
+    ready: Option<TimedEvent>,
     control_commands: Vec<ControlCommandEvent>,
     stdin_closed: Option<TimedEvent>,
     exited: Option<ExitEvent>,
@@ -881,6 +966,8 @@ struct ControlCommandEvent {
     #[serde(rename = "type")]
     command_type: String,
     id: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -905,6 +992,7 @@ struct ObservedPath {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Observation {
+    pid: u32,
     argv: Vec<String>,
     cwd: Option<String>,
     env_keys: Vec<String>,
@@ -946,6 +1034,7 @@ impl Observer {
         let observation = path.as_ref().map(|_| {
             let (env_keys, env_values, env_key_hashes) = snapshot_env();
             Observation {
+                pid: std::process::id(),
                 argv,
                 cwd: std::env::current_dir()
                     .ok()
@@ -976,6 +1065,7 @@ impl Observer {
         let observation = path.as_ref().map(|_| {
             let (env_keys, env_values, env_key_hashes) = snapshot_env();
             Observation {
+                pid: std::process::id(),
                 argv: parsed.argv.clone(),
                 cwd: std::env::current_dir()
                     .ok()
@@ -1022,7 +1112,24 @@ impl Observer {
         }
     }
 
-    fn record_control_command(&mut self, command_type: &str, id: Option<Value>) {
+    fn record_ready(&mut self) {
+        let Some(seq) = self.alloc_seq() else {
+            return;
+        };
+        if let Some(observation) = self.observation.as_mut() {
+            observation.lifecycle.ready = Some(TimedEvent {
+                seq,
+                at_ms: now_ms(),
+            });
+        }
+    }
+
+    fn record_control_command(
+        &mut self,
+        command_type: &str,
+        id: Option<Value>,
+        tools: Option<Value>,
+    ) {
         let Some(seq) = self.alloc_seq() else {
             return;
         };
@@ -1035,6 +1142,7 @@ impl Observer {
                     at_ms: now_ms(),
                     command_type: command_type.to_string(),
                     id,
+                    tools,
                 });
         }
     }

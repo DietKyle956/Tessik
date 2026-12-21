@@ -29,6 +29,8 @@ pub const INBOUND_MAX_BYTES: usize = INBOUND_HIGH_WATER_BYTES + MAX_FRAME_BYTES;
 pub const INBOUND_MAX_FRAMES: usize = INBOUND_HIGH_WATER_FRAMES + 1;
 /// Timeout for control command acknowledgements.
 pub const CONTROL_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout for the child's initial `ready` frame on Session open (ADR-0004).
+pub const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for `abort` acknowledgement.
 pub const ABORT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Graceful dispose wait for the direct child to exit before killing the
@@ -60,6 +62,7 @@ pub struct RpcLimits {
     pub inbound_max_bytes: usize,
     pub inbound_max_frames: usize,
     pub control_command_timeout: Duration,
+    pub ready_timeout: Duration,
     pub abort_command_timeout: Duration,
 }
 
@@ -79,6 +82,7 @@ impl Default for RpcLimits {
             inbound_max_bytes: INBOUND_MAX_BYTES,
             inbound_max_frames: INBOUND_MAX_FRAMES,
             control_command_timeout: CONTROL_COMMAND_TIMEOUT,
+            ready_timeout: READY_TIMEOUT,
             abort_command_timeout: ABORT_COMMAND_TIMEOUT,
         }
     }

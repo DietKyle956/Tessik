@@ -5,7 +5,7 @@ use tessik_agent::rpc::limits::{
     INBOUND_HIGH_WATER_FRAMES, INBOUND_LOW_WATER_BYTES, INBOUND_LOW_WATER_FRAMES,
     INBOUND_MAX_BYTES, INBOUND_MAX_FRAMES, MAX_CHUNK_BYTES, MAX_FRAME_BYTES,
     MAX_HOST_COMMAND_BYTES, MAX_IN_FLIGHT_REASSEMBLIES, MAX_REASSEMBLED_BYTES,
-    OUTBOUND_QUEUE_CAPACITY, RpcLimits,
+    OUTBOUND_QUEUE_CAPACITY, READY_TIMEOUT, RpcLimits,
 };
 use tessik_agent::rpc::protocol::{
     ABORT_FRAME_TYPE, ABORT_RESULT_FRAME_TYPE, CHUNK_DATA_FIELD, CHUNK_ID_FIELD, CHUNK_INDEX_FIELD,
@@ -38,6 +38,7 @@ fn limits_constants_match_adr_0004() {
     );
     assert_eq!(INBOUND_MAX_FRAMES, INBOUND_HIGH_WATER_FRAMES + 1);
     assert_eq!(CONTROL_COMMAND_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(READY_TIMEOUT, Duration::from_secs(10));
     assert_eq!(ABORT_COMMAND_TIMEOUT, Duration::from_secs(5));
     const { assert!(INBOUND_LOW_WATER_BYTES < INBOUND_HIGH_WATER_BYTES) };
     const { assert!(INBOUND_HIGH_WATER_BYTES < INBOUND_MAX_BYTES) };
@@ -383,6 +384,7 @@ fn rpc_limits_default_mirrors_constants() {
             inbound_max_bytes: INBOUND_MAX_BYTES,
             inbound_max_frames: INBOUND_MAX_FRAMES,
             control_command_timeout: CONTROL_COMMAND_TIMEOUT,
+            ready_timeout: READY_TIMEOUT,
             abort_command_timeout: ABORT_COMMAND_TIMEOUT,
         }
     );

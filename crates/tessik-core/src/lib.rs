@@ -14,7 +14,11 @@ pub mod card_body;
 pub mod egress;
 mod frame;
 pub mod keychain;
+pub mod redaction;
 pub mod secret;
+
+pub use redaction::{REDACTED, Redactor, redact_and_cap, redact_patterns};
+pub use secret::Secret;
 
 pub use artifact::{
     Artifact, ArtifactLink, ArtifactValidationError, NewArtifact, new_artifact_id,

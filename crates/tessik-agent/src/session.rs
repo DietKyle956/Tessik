@@ -1,0 +1,826 @@
+//! Lazy OMP Session handle and mandatory RPC v2 open handshake (ADR 0004).
+//!
+//! Opening a [`Session`] prepares its isolated files and stores the complete
+//! core-supplied host tool definitions without spawning a child. The first
+//! prompt or dispatch calls [`Session::ensure_started`], which spawns one
+//! child lazily and runs the mandatory ready, v2 negotiation, built-in tool
+//! surface, host tool installation, exact `toolNames`, and canonical schema
+//! hash verification. Any failure disposes the child before returning.
+
+use std::collections::{HashSet, VecDeque};
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tessik_contract::{SessionEvent, SessionStatusState};
+use tessik_core::keychain::Keychain;
+use tessik_core::redaction::Redactor;
+
+use crate::launch::{
+    HostEnvironment, LaunchError, LaunchPlan, PreparedSession, SessionProfile, SessionRequest,
+    append_transcript_events, prepare_session,
+};
+use crate::normalize::{SessionNormalizer, ToolAuditEntry, UsageFact};
+use crate::omp::VerifiedOmpBinary;
+use crate::rpc::connection::RpcConnection;
+use crate::rpc::error::{
+    CapabilityMismatchDetail, HandshakeStage, InvalidToolDefinitionReason, ProtocolFailure,
+    RpcFailure,
+};
+use crate::rpc::limits::RpcLimits;
+use crate::rpc::protocol::{
+    GET_STATE_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE, READY_PROTOCOL_VERSION,
+    SET_HOST_TOOLS_FRAME_TYPE,
+};
+use crate::rpc::schema::canonical_schema_hash;
+
+/// Observable lifecycle state of an open [`Session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    /// Files are prepared and no child has been spawned.
+    Prepared,
+    /// The child is live and has passed the complete open handshake.
+    Started,
+}
+
+/// Sink for normalized usage facts emitted by a Session stream.
+///
+/// The Session calls [`UsageRecorder::record_usage`] at most once per
+/// `(session_id, message_id)` after a successful recording. A failed call
+/// leaves the key unrecorded so a replayed frame can retry; the error
+/// propagates through [`SessionEventError::UsageRecorder`].
+pub trait UsageRecorder: Send {
+    /// Record one normalized usage fact.
+    fn record_usage(
+        &mut self,
+        usage: UsageFact,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+}
+
+/// Typed failure from the normalized Session event stream.
+#[derive(Debug)]
+pub enum SessionEventError {
+    /// The Session has no live child connection and cannot start one.
+    NotStarted,
+    /// No normalized event arrived within the requested wait.
+    Timeout { timeout: Duration },
+    /// The child transport failed or exited.
+    Rpc(RpcFailure),
+    /// Transcript persistence, usage buffering, or lazy startup failed.
+    Launch(LaunchError),
+    /// The configured [`UsageRecorder`] rejected a usage fact.
+    UsageRecorder(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl PartialEq for SessionEventError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NotStarted, Self::NotStarted) => true,
+            (Self::Timeout { timeout: left }, Self::Timeout { timeout: right }) => left == right,
+            (Self::Rpc(left), Self::Rpc(right)) => left == right,
+            (Self::Launch(left), Self::Launch(right)) => left == right,
+            (Self::UsageRecorder(left), Self::UsageRecorder(right)) => {
+                left.to_string() == right.to_string()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SessionEventError {}
+
+impl fmt::Display for SessionEventError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotStarted => formatter.write_str("session is not started"),
+            Self::Timeout { timeout } => {
+                write!(formatter, "session event timed out after {timeout:?}")
+            }
+            Self::Rpc(failure) => write!(formatter, "session RPC failure: {failure}"),
+            Self::Launch(error) => write!(formatter, "session launch failure: {error}"),
+            Self::UsageRecorder(error) => {
+                write!(formatter, "usage recorder failed: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionEventError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Rpc(failure) => Some(failure),
+            Self::Launch(error) => Some(error),
+            Self::UsageRecorder(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TerminalFailure {
+    Rpc(RpcFailure),
+    Launch(LaunchError),
+}
+
+impl TerminalFailure {
+    fn to_error(&self) -> SessionEventError {
+        match self {
+            Self::Rpc(failure) => SessionEventError::Rpc(failure.clone()),
+            Self::Launch(error) => SessionEventError::Launch(error.clone()),
+        }
+    }
+}
+
+trait SubscriptionSession {
+    fn snapshot_event(&self) -> SessionEvent;
+    fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, SessionEventError>;
+}
+
+impl SubscriptionSession for Session<'_> {
+    fn snapshot_event(&self) -> SessionEvent {
+        Session::snapshot_event(self)
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, SessionEventError> {
+        Session::next_event(self, timeout)
+    }
+}
+
+/// Subscribed view of a Session event stream.
+///
+/// The first [`SessionSubscription::next_event`] call always returns the
+/// current mid-turn `session_snapshot`; subsequent calls delegate to
+/// [`Session::next_event`].
+pub struct SessionSubscription<'a> {
+    session: &'a mut dyn SubscriptionSession,
+    snapshot_sent: bool,
+}
+
+impl SessionSubscription<'_> {
+    /// Return the current session snapshot on the first call, then delegate to
+    /// [`Session::next_event`] for live events.
+    pub fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, SessionEventError> {
+        if !self.snapshot_sent {
+            self.snapshot_sent = true;
+            return Ok(self.session.snapshot_event());
+        }
+        self.session.next_event(timeout)
+    }
+}
+
+impl From<RpcFailure> for SessionEventError {
+    fn from(failure: RpcFailure) -> Self {
+        Self::Rpc(failure)
+    }
+}
+
+impl From<LaunchError> for SessionEventError {
+    fn from(error: LaunchError) -> Self {
+        Self::Launch(error)
+    }
+}
+
+/// An open OMP Session whose child spawns lazily on the first prompt or
+/// dispatch.
+///
+/// Construction via [`Session::open`] prepares isolated `0700`/`0600` files
+/// and validates the supplied host tool definitions without spawning. The
+/// adapter never owns a Mind or Drone host tool catalog; callers supply the
+/// complete definition set from core, and [`Session::set_host_tools`] replaces
+/// the whole map on every call.
+pub struct Session<'a> {
+    prepared: PreparedSession,
+    host: HostEnvironment,
+    binary: VerifiedOmpBinary,
+    keychain: &'a dyn Keychain,
+    limits: RpcLimits,
+    host_tools: Vec<Value>,
+    host_tool_names: Vec<String>,
+    connection: Option<RpcConnection>,
+    normalizer: SessionNormalizer,
+    pending_events: VecDeque<SessionEvent>,
+    pending_usage: Vec<UsageFact>,
+    recorded_usage_keys: HashSet<(String, String)>,
+    usage_recorder: Option<Box<dyn UsageRecorder>>,
+    terminal: Option<TerminalFailure>,
+}
+
+impl<'a> Session<'a> {
+    /// Prepare a Session's files and construct an open, unspawned Session.
+    ///
+    /// This validates the complete core-supplied host tool definitions before
+    /// touching disk, stores their validated names, calls [`prepare_session`],
+    /// and performs no child spawn.
+    pub fn open(
+        request: SessionRequest<'_>,
+        host: HostEnvironment,
+        binary: VerifiedOmpBinary,
+        keychain: &'a dyn Keychain,
+        host_tools: Vec<Value>,
+        limits: RpcLimits,
+    ) -> Result<Self, LaunchError> {
+        let host_tool_names = validate_host_tools(&host_tools).map_err(LaunchError::Rpc)?;
+        let session_id = request.session_id.to_owned();
+        let prepared = prepare_session(request)?;
+        let mut redactor = Redactor::default();
+        let account = prepared.model().provider_account();
+        if !account.is_empty() {
+            // Register the loaded provider secret so it can never reappear in
+            // redacted error text. Missing keys stay unregistered and fail
+            // later at spawn with the existing typed LaunchError.
+            if let Ok(secret) = keychain.load(account) {
+                redactor.register_secret(secret);
+            }
+        }
+        Ok(Self {
+            prepared,
+            host,
+            binary,
+            keychain,
+            limits,
+            host_tools,
+            host_tool_names,
+            connection: None,
+            normalizer: SessionNormalizer::new(session_id, redactor),
+            pending_events: VecDeque::new(),
+            pending_usage: Vec::new(),
+            recorded_usage_keys: HashSet::new(),
+            usage_recorder: None,
+            terminal: None,
+        })
+    }
+
+    /// Prepared isolated Session files and metadata.
+    pub fn prepared(&self) -> &PreparedSession {
+        &self.prepared
+    }
+
+    /// Complete host tool definitions currently supplied by core.
+    pub fn host_tools(&self) -> &[Value] {
+        &self.host_tools
+    }
+
+    /// Current observable lifecycle state without spawning or mutating.
+    pub fn state(&self) -> SessionState {
+        if self.connection.is_some() {
+            SessionState::Started
+        } else {
+            SessionState::Prepared
+        }
+    }
+
+    /// Whether a live child connection is currently held.
+    ///
+    /// Consulting this never spawns a child.
+    pub fn is_spawned(&self) -> bool {
+        self.connection.is_some()
+    }
+
+    /// The live verified connection, when the Session has started.
+    pub fn connection(&self) -> Option<&RpcConnection> {
+        self.connection.as_ref()
+    }
+
+    /// Single lazy-spawn gate called before the first prompt or dispatch sends
+    /// any command.
+    ///
+    /// The first call spawns one child and runs the complete mandatory open
+    /// handshake against the stored complete host tool definitions. Later
+    /// calls reuse the verified live connection and never respawn. Any spawn
+    /// or handshake failure disposes the child before returning.
+    ///
+    /// This is only the gate; prompt and dispatch command surfaces belong to
+    /// their own issue and call this method before sending anything.
+    pub fn ensure_started(&mut self) -> Result<(), LaunchError> {
+        if self.connection.is_some() {
+            return Ok(());
+        }
+        let plan = LaunchPlan::with_defaults(&self.prepared, &self.host);
+        let connection = plan.spawn(&self.binary, self.keychain, self.limits.clone())?;
+        if let Err(failure) = perform_open_handshake(
+            &connection,
+            *self.prepared.profile(),
+            &self.host_tools,
+            &self.host_tool_names,
+            &self.limits,
+        ) {
+            connection.dispose();
+            return Err(LaunchError::Rpc(failure));
+        }
+        self.connection = Some(connection);
+        Ok(())
+    }
+
+    /// Replace the complete host tool definition set.
+    ///
+    /// Validation runs once before any state change or wire traffic. A
+    /// rejected definition never spawns, never mutates the stored set, and is
+    /// never sent to the child. Before the child starts this stores the
+    /// validated complete set and never spawns. When already started it sends
+    /// the complete new set (the adapter never merges or caches a partial
+    /// map), re-verifies the exact returned `toolNames` and every canonical
+    /// schema hash in `dumpTools`, and disposes the child fail-closed on any
+    /// mismatch.
+    pub fn set_host_tools(&mut self, host_tools: Vec<Value>) -> Result<(), LaunchError> {
+        let host_tool_names = validate_host_tools(&host_tools).map_err(LaunchError::Rpc)?;
+        let result = match self.connection.as_ref() {
+            Some(connection) => install_and_verify_host_tools(
+                connection,
+                *self.prepared.profile(),
+                &host_tools,
+                &host_tool_names,
+            ),
+            None => Ok(()),
+        };
+        if let Err(failure) = result {
+            self.dispose();
+            return Err(LaunchError::Rpc(failure));
+        }
+        self.host_tools = host_tools;
+        self.host_tool_names = host_tool_names;
+        Ok(())
+    }
+
+    /// Install the usage recorder called once per new assistant message id
+    /// reporting usage.
+    pub fn set_usage_recorder(&mut self, recorder: Box<dyn UsageRecorder>) {
+        self.usage_recorder = Some(recorder);
+    }
+
+    /// Drain buffered usage facts accumulated while no recorder was configured.
+    pub fn take_usage_facts(&mut self) -> Vec<UsageFact> {
+        std::mem::take(&mut self.pending_usage)
+    }
+
+    /// Typed audit entries recorded for built-in tool execution frames.
+    pub fn tool_audits(&self) -> &[ToolAuditEntry] {
+        self.normalizer.tool_audits()
+    }
+
+    /// Subscribe to the normalized Session event stream.
+    ///
+    /// The returned subscription always yields the current session snapshot
+    /// as its first payload, then delegates to [`Session::next_event`].
+    pub fn subscribe(&mut self) -> SessionSubscription<'_> {
+        SessionSubscription {
+            session: self,
+            snapshot_sent: false,
+        }
+    }
+
+    /// Return the next normalized Session event, consuming raw frames
+    /// internally and appending persisted events to the Session transcript.
+    ///
+    /// Live-only events are returned without touching the transcript. Raw
+    /// frames that normalize to nothing are skipped while the overall timeout
+    /// deadline is honored. When the child exits or the connection reaches a
+    /// terminal error, a live-only `session_status{exited}` event is queued
+    /// before the terminal error is propagated.
+    pub fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, SessionEventError> {
+        if let Some(event) = self.pending_events.pop_front() {
+            return Ok(event);
+        }
+        if let Some(error) = &self.terminal {
+            return Err(error.to_error());
+        }
+        if self.connection.is_none() {
+            self.ensure_started().map_err(SessionEventError::Launch)?;
+        }
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            if let Some(event) = self.pending_events.pop_front() {
+                return Ok(event);
+            }
+            if let Some(error) = &self.terminal {
+                return Err(error.to_error());
+            }
+            let remaining = match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(SessionEventError::Timeout { timeout });
+                    }
+                    deadline.saturating_duration_since(now)
+                }
+                None => timeout,
+            };
+            let Some(connection) = self.connection.as_ref() else {
+                return Err(SessionEventError::NotStarted);
+            };
+            match connection.recv_frame_timeout(remaining) {
+                Ok(Some(frame)) => {
+                    let batch = self.normalizer.normalize(&frame);
+                    if !batch.events.is_empty() {
+                        append_transcript_events(self.prepared.paths(), &batch.events)?;
+                        self.pending_events.extend(batch.events);
+                    }
+                    if let Some(usage) = batch.usage {
+                        self.record_usage(usage)?;
+                    }
+                }
+                Ok(None) => return Err(SessionEventError::Timeout { timeout }),
+                Err(failure) => {
+                    self.handle_terminal(TerminalFailure::Rpc(failure));
+                }
+            }
+        }
+    }
+
+    fn record_usage(&mut self, usage: UsageFact) -> Result<(), SessionEventError> {
+        let key = (usage.session_id.clone(), usage.message_id.clone());
+        if self.recorded_usage_keys.contains(&key) {
+            return Ok(());
+        }
+        if let Some(recorder) = self.usage_recorder.as_mut() {
+            recorder
+                .record_usage(usage)
+                .map_err(SessionEventError::UsageRecorder)?;
+            self.recorded_usage_keys.insert(key);
+        } else {
+            self.recorded_usage_keys.insert(key);
+            self.pending_usage.push(usage);
+        }
+        Ok(())
+    }
+
+    /// First-payload snapshot helper for a mid-turn resubscribe.
+    pub fn snapshot_event(&self) -> SessionEvent {
+        self.normalizer.snapshot_event()
+    }
+
+    /// Current normalized lifecycle status of the Session stream.
+    pub fn status(&self) -> SessionStatusState {
+        self.normalizer.status()
+    }
+
+    /// Immediately dispose the child process tree, if any.
+    pub fn dispose(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            connection.dispose();
+            self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
+        }
+    }
+
+    fn handle_terminal(&mut self, failure: TerminalFailure) {
+        if self.terminal.is_some() {
+            return;
+        }
+        let events = self.normalizer.mark_exited();
+        let append_result = append_transcript_events(self.prepared.paths(), &events);
+        self.pending_events.extend(events);
+        self.connection = None;
+        match append_result {
+            Ok(_) => self.terminal = Some(failure),
+            Err(error) => {
+                // Never discard a transcript append failure. It supersedes the
+                // triggering terminal failure so the next_event caller
+                // observes it, while the exited status remains queued.
+                self.terminal = Some(TerminalFailure::Launch(error));
+            }
+        }
+    }
+}
+
+fn validate_host_tools(host_tools: &[Value]) -> Result<Vec<String>, RpcFailure> {
+    let mut names = Vec::with_capacity(host_tools.len());
+    let mut seen = HashSet::new();
+    for definition in host_tools {
+        let Some(object) = definition.as_object() else {
+            return Err(invalid_definition(InvalidToolDefinitionReason::NotObject));
+        };
+        let name = match object.get("name") {
+            Some(Value::String(name)) if name.is_empty() => {
+                return Err(invalid_definition(InvalidToolDefinitionReason::EmptyName));
+            }
+            Some(Value::String(name)) => name,
+            Some(_) => {
+                return Err(invalid_definition(
+                    InvalidToolDefinitionReason::NameNotString,
+                ));
+            }
+            None => {
+                return Err(invalid_definition(InvalidToolDefinitionReason::MissingName));
+            }
+        };
+        if !seen.insert(name.to_string()) {
+            return Err(invalid_definition(
+                InvalidToolDefinitionReason::DuplicateName {
+                    name: name.to_string(),
+                },
+            ));
+        }
+        match object.get("description") {
+            Some(Value::String(_)) => {}
+            Some(_) => {
+                return Err(invalid_definition(
+                    InvalidToolDefinitionReason::DescriptionNotString,
+                ));
+            }
+            None => {
+                return Err(invalid_definition(
+                    InvalidToolDefinitionReason::MissingDescription,
+                ));
+            }
+        }
+        match object.get("parameters") {
+            Some(Value::Object(_)) => {}
+            Some(_) => {
+                return Err(invalid_definition(
+                    InvalidToolDefinitionReason::ParametersNotObject,
+                ));
+            }
+            None => {
+                return Err(invalid_definition(
+                    InvalidToolDefinitionReason::MissingParameters,
+                ));
+            }
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+fn invalid_definition(reason: InvalidToolDefinitionReason) -> RpcFailure {
+    RpcFailure::CapabilityMismatch {
+        detail: CapabilityMismatchDetail::InvalidToolDefinition { reason },
+    }
+}
+
+fn invalid_surface(reason: &'static str) -> RpcFailure {
+    RpcFailure::CapabilityMismatch {
+        detail: CapabilityMismatchDetail::InvalidSurface { reason },
+    }
+}
+
+fn map_control_failure(failure: RpcFailure, stage: HandshakeStage) -> RpcFailure {
+    match failure {
+        RpcFailure::CommandTimeout { timeout, .. } => {
+            RpcFailure::HandshakeTimeout { stage, timeout }
+        }
+        other => other,
+    }
+}
+
+fn perform_open_handshake(
+    connection: &RpcConnection,
+    profile: SessionProfile,
+    host_tools: &[Value],
+    host_tool_names: &[String],
+    limits: &RpcLimits,
+) -> Result<(), RpcFailure> {
+    let ready = wait_for_ready(connection, limits.ready_timeout)?;
+    verify_ready(&ready)?;
+    verify_negotiation(connection)?;
+    let state = get_state_success(connection)?;
+    let surface = parse_dump_tools(&state)?;
+    verify_builtin_surface(&surface, profile, &[])?;
+    install_and_verify_host_tools(connection, profile, host_tools, host_tool_names)?;
+    Ok(())
+}
+
+fn wait_for_ready(connection: &RpcConnection, timeout: Duration) -> Result<Value, RpcFailure> {
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        let remaining = match deadline {
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(RpcFailure::HandshakeTimeout {
+                        stage: HandshakeStage::Ready,
+                        timeout,
+                    });
+                }
+                deadline.saturating_duration_since(now)
+            }
+            None => timeout,
+        };
+        match connection.recv_frame_timeout(remaining) {
+            Ok(Some(frame)) => {
+                if frame.get("type").and_then(Value::as_str) == Some(READY_FRAME_TYPE) {
+                    return Ok(frame);
+                }
+                // Ignore unrelated frames that arrive before ready; the ready
+                // frame must still arrive within the bounded wait.
+            }
+            Ok(None) => {
+                return Err(RpcFailure::HandshakeTimeout {
+                    stage: HandshakeStage::Ready,
+                    timeout,
+                });
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
+}
+
+fn verify_ready(ready: &Value) -> Result<(), RpcFailure> {
+    let protocol_version = ready
+        .get("protocolVersion")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok());
+    if protocol_version != Some(READY_PROTOCOL_VERSION) {
+        return Err(RpcFailure::Protocol {
+            failure: ProtocolFailure::ReadyProtocolVersion {
+                expected: READY_PROTOCOL_VERSION,
+                actual: protocol_version,
+            },
+        });
+    }
+    let supports_v2 = ready
+        .get("supportedProtocolVersions")
+        .and_then(Value::as_array)
+        .is_some_and(|versions| {
+            versions
+                .iter()
+                .any(|version| version.as_u64() == Some(u64::from(NEGOTIATED_PROTOCOL_VERSION)))
+        });
+    if !supports_v2 {
+        return Err(RpcFailure::Protocol {
+            failure: ProtocolFailure::ReadySupportedVersions {
+                required: NEGOTIATED_PROTOCOL_VERSION,
+            },
+        });
+    }
+    Ok(())
+}
+
+fn verify_negotiation(connection: &RpcConnection) -> Result<(), RpcFailure> {
+    let result = connection
+        .negotiate_protocol()
+        .map_err(|failure| map_control_failure(failure, HandshakeStage::NegotiateProtocol))?;
+    if result.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err(RpcFailure::Protocol {
+            failure: ProtocolFailure::NegotiationRefused,
+        });
+    }
+    Ok(())
+}
+
+fn get_state_success(connection: &RpcConnection) -> Result<Value, RpcFailure> {
+    let result = connection
+        .get_state()
+        .map_err(|failure| map_control_failure(failure, HandshakeStage::GetState))?;
+    if result.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err(RpcFailure::Protocol {
+            failure: ProtocolFailure::ControlRefused {
+                command: GET_STATE_FRAME_TYPE,
+            },
+        });
+    }
+    Ok(result)
+}
+
+fn install_and_verify_host_tools(
+    connection: &RpcConnection,
+    profile: SessionProfile,
+    host_tools: &[Value],
+    expected_names: &[String],
+) -> Result<(), RpcFailure> {
+    let result = connection
+        .set_host_tools(host_tools.to_vec())
+        .map_err(|failure| map_control_failure(failure, HandshakeStage::SetHostTools))?;
+    if result.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err(RpcFailure::Protocol {
+            failure: ProtocolFailure::ControlRefused {
+                command: SET_HOST_TOOLS_FRAME_TYPE,
+            },
+        });
+    }
+    let actual_names = parse_tool_names(&result, expected_names)?;
+    if actual_names.as_slice() != expected_names {
+        return Err(RpcFailure::CapabilityMismatch {
+            detail: CapabilityMismatchDetail::ToolNamesMismatch {
+                expected: expected_names.to_vec(),
+                actual: actual_names,
+            },
+        });
+    }
+    let state = get_state_success(connection)?;
+    let surface = parse_dump_tools(&state)?;
+    verify_builtin_surface(&surface, profile, expected_names)?;
+    verify_host_tool_schemas(&surface, host_tools, expected_names)?;
+    Ok(())
+}
+
+fn parse_tool_names(result: &Value, expected: &[String]) -> Result<Vec<String>, RpcFailure> {
+    let Some(value) = result.get("toolNames") else {
+        return Err(RpcFailure::CapabilityMismatch {
+            detail: CapabilityMismatchDetail::ToolNamesMismatch {
+                expected: expected.to_vec(),
+                actual: Vec::new(),
+            },
+        });
+    };
+    let array = value
+        .as_array()
+        .ok_or_else(|| invalid_surface("set_host_tools result toolNames is not an array"))?;
+    let mut names = Vec::with_capacity(array.len());
+    for item in array {
+        let name = item
+            .as_str()
+            .ok_or_else(|| invalid_surface("toolNames contains a non-string entry"))?;
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+struct DumpTool {
+    name: String,
+    schema_hash: Option<String>,
+}
+
+fn parse_dump_tools(state_result: &Value) -> Result<Vec<DumpTool>, RpcFailure> {
+    let tools = state_result
+        .get("dumpTools")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid_surface("get_state result dumpTools is not an array"))?;
+    let mut parsed = Vec::with_capacity(tools.len());
+    let mut seen_names = HashSet::new();
+    for entry in tools {
+        let object = entry
+            .as_object()
+            .ok_or_else(|| invalid_surface("dumpTools entry is not an object"))?;
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| invalid_surface("dumpTools entry is missing a string name"))?;
+        if !seen_names.insert(name.to_string()) {
+            return Err(RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::DuplicateTool {
+                    name: name.to_string(),
+                },
+            });
+        }
+        let schema_hash = match object.get("schemaHash") {
+            None => None,
+            Some(Value::String(hash)) => Some(hash.clone()),
+            Some(_) => {
+                return Err(invalid_surface(
+                    "dumpTools entry schemaHash is not a string",
+                ));
+            }
+        };
+        parsed.push(DumpTool {
+            name: name.to_string(),
+            schema_hash,
+        });
+    }
+    Ok(parsed)
+}
+
+fn verify_builtin_surface(
+    surface: &[DumpTool],
+    profile: SessionProfile,
+    allowed_extra: &[String],
+) -> Result<(), RpcFailure> {
+    let expected = profile.builtin_tools();
+    let actual_names: Vec<&str> = surface.iter().map(|tool| tool.name.as_str()).collect();
+    let actual_set: HashSet<&str> = actual_names.iter().copied().collect();
+    for builtin in expected {
+        if !actual_set.contains(*builtin) {
+            return Err(RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::MissingTool {
+                    name: (*builtin).to_string(),
+                },
+            });
+        }
+    }
+    let allowed: HashSet<&str> = allowed_extra.iter().map(String::as_str).collect();
+    for actual in &actual_names {
+        if !expected.contains(actual) && !allowed.contains(actual) {
+            return Err(RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::UnexpectedBuiltin {
+                    name: (*actual).to_string(),
+                },
+            });
+        }
+    }
+    Ok(())
+}
+
+fn verify_host_tool_schemas(
+    surface: &[DumpTool],
+    host_tools: &[Value],
+    names: &[String],
+) -> Result<(), RpcFailure> {
+    for (definition, name) in host_tools.iter().zip(names.iter()) {
+        let entry = surface
+            .iter()
+            .find(|tool| &tool.name == name)
+            .ok_or_else(|| RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::MissingTool { name: name.clone() },
+            })?;
+        let expected = canonical_schema_hash(definition);
+        if entry.schema_hash.as_deref() != Some(expected.as_str()) {
+            return Err(RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::SchemaHashMismatch {
+                    tool: name.clone(),
+                    expected,
+                    actual: entry.schema_hash.clone(),
+                },
+            });
+        }
+    }
+    Ok(())
+}
