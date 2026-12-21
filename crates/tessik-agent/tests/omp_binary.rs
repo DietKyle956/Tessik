@@ -4,9 +4,11 @@ use std::process::Command;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use tessik_agent::omp::OmpLaunch;
 use tessik_agent::omp::{
-    OmpBinary, OmpBinaryError, OmpLaunch, OmpManifest, ResolutionInputs, SUPPORTED_TARGETS,
-    prepare_from_env, resolve_from_env,
+    OmpBinary, OmpBinaryError, OmpManifest, ResolutionInputs, SUPPORTED_TARGETS, prepare_from_env,
+    resolve_from_env,
 };
 
 const VERSION: &str = "18.12.6";
@@ -83,6 +85,7 @@ fn resolve(
     })
 }
 
+#[cfg(unix)]
 fn prepare<'a>(
     manifest: &'a OmpManifest,
     override_path: Option<&'a Path>,
