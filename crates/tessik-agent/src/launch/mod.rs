@@ -94,7 +94,7 @@ pub enum LaunchError {
         provider: Provider,
         error: KeychainError,
     },
-    /// Spawning or wiring the child RPC connection failed.
+    /// Spawning, wiring, or opening the child RPC connection failed.
     Rpc(RpcFailure),
 }
 
@@ -185,7 +185,7 @@ impl fmt::Display for LaunchError {
                 "keychain error for provider `{}`: {error}",
                 SessionModel::provider_cli_id_for(*provider)
             ),
-            Self::Rpc(failure) => write!(formatter, "failed to spawn OMP child: {failure}"),
+            Self::Rpc(failure) => write!(formatter, "OMP child RPC failure: {failure}"),
         }
     }
 }
