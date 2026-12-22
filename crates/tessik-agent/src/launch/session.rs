@@ -243,6 +243,37 @@ impl PreparedSession {
     pub fn overlay_yaml(&self) -> &str {
         &self.overlay_yaml
     }
+
+    /// Replace the prepared model selection and rewrite the strict overlay
+    /// when the rendered overlay changes.
+    ///
+    /// Validation runs before any filesystem mutation or state change. On
+    /// Unix the overlay file is rewritten through the same owner-only
+    /// fail-closed file boundary used by Session preparation after
+    /// re-validating the Session home directory. Non-Unix platforms fail
+    /// closed with [`LaunchError::OwnerOnlyUnsupported`] when the overlay
+    /// must be rewritten.
+    pub fn update_model(&mut self, model: SessionModel) -> Result<(), LaunchError> {
+        model.validate()?;
+        let overlay = SessionOverlay::for_session(&self.profile, &model);
+        let overlay_yaml = overlay.render_yaml();
+        if overlay != self.overlay {
+            #[cfg(unix)]
+            {
+                ensure_owned_dir(&self.paths.home)?;
+                write_managed_file(&self.paths.overlay_path, overlay_yaml.as_bytes())?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = overlay_yaml;
+                return Err(LaunchError::OwnerOnlyUnsupported);
+            }
+            self.overlay = overlay;
+            self.overlay_yaml = overlay_yaml;
+        }
+        self.model = model;
+        Ok(())
+    }
 }
 
 /// Validate one Session id as a single safe path component.
@@ -742,6 +773,45 @@ mod tests {
                 tessik_home.join("sessions").join("sess-owned")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_model_validates_rewrites_overlay_and_keeps_prepared_state_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let tessik_home = dir.path().join("tessik-state");
+        let model = SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").unwrap();
+        let request = SessionRequest::new(
+            &tessik_home,
+            "sess-update-model",
+            SessionProfile::mind(),
+            &model,
+            "prompt",
+            None,
+        );
+        let mut prepared = prepare_session(&request).unwrap();
+        let updated = SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "low").unwrap();
+
+        prepared.update_model(updated.clone()).unwrap();
+        assert_eq!(prepared.model(), &updated);
+        assert!(prepared.overlay_yaml().contains("deepseek/deepseek-v4-pro"));
+        let on_disk = fs::read_to_string(&prepared.paths().overlay_path).unwrap();
+        assert_eq!(on_disk, prepared.overlay_yaml());
+
+        let invalid = SessionModel {
+            provider: Provider::Deepseek,
+            model_id: "deepseek v4".to_string(),
+            thinking_level: "low".to_string(),
+        };
+        assert_eq!(
+            prepared.update_model(invalid),
+            Err(LaunchError::InvalidModel)
+        );
+        assert_eq!(prepared.model(), &updated);
+        assert_eq!(
+            fs::read_to_string(&prepared.paths().overlay_path).unwrap(),
+            on_disk
+        );
     }
 
     #[cfg(not(unix))]

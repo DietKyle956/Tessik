@@ -19,7 +19,7 @@ mod unix {
     use crate::common::{CONTRACT_EVENT_TYPES, NoopHandler, RAW_ONLY_FRAME_TYPES};
     use serde_json::{Value, json};
     use tessik_agent::launch::{
-        HostEnvironment, LaunchError, SessionModel, SessionProfile, SessionRequest,
+        HostEnvironment, LaunchError, LaunchPlan, SessionModel, SessionProfile, SessionRequest,
     };
     use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::connection::{DisposeOptions, DisposeTiming};
@@ -492,6 +492,186 @@ mod unix {
     }
 
     #[test]
+    fn capability_false_steer_and_follow_up_emit_steering_updated_without_queue_update() {
+        let world = TestWorld::new();
+        let mut session = world.open(false);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["followUp"] = json!({"reply": "success"});
+        write_scenario(&session, &scenario);
+
+        assert_eq!(
+            session.steer("queued steer message"),
+            Ok(SteerOutcome::QueuedFollowUp {
+                undelivered: "queued steer message".to_string(),
+            })
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "steering_updated",
+                "content": {
+                    "queuedSteering": 0,
+                    "queuedFollowUp": 1,
+                    "liveSteered": 0,
+                },
+            }))
+        );
+
+        session
+            .follow_up("second queued message")
+            .expect("follow_up is accepted");
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "steering_updated",
+                "content": {
+                    "queuedSteering": 0,
+                    "queuedFollowUp": 2,
+                    "liveSteered": 0,
+                },
+            }))
+        );
+
+        let observation = read_observation(&obs_path);
+        let commands = control_commands(&observation);
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command["type"] == "follow_up")
+                .count(),
+            2
+        );
+        assert!(
+            commands.iter().all(|command| command["type"] != "steer"),
+            "native steer must never be sent when capability is false"
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn queue_update_deduplicates_identical_steering_snapshot_but_surfaces_changes() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["steps"] = json!([
+            emit(json!({
+                "type": "queue_update",
+                "steering": [{"text": "one"}],
+                "followUp": [],
+                "liveSteered": 1,
+            })),
+            emit(json!({"type": "notice", "level": "info", "message": "after-first"})),
+            emit(json!({
+                "type": "queue_update",
+                "steering": [{"text": "one"}],
+                "followUp": [],
+                "liveSteered": 1,
+            })),
+            emit(json!({"type": "notice", "level": "info", "message": "after-duplicate"})),
+            emit(json!({
+                "type": "queue_update",
+                "steering": [{"text": "one"}],
+                "followUp": [],
+                "liveSteered": 2,
+            })),
+            emit(json!({"type": "notice", "level": "info", "message": "after-changed"})),
+        ]);
+        write_scenario(&session, &scenario);
+
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "steering_updated",
+                "content": {
+                    "queuedSteering": 1,
+                    "queuedFollowUp": 0,
+                    "liveSteered": 1,
+                },
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "notice",
+                "content": {"level": "info", "message": "after-first"},
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "notice",
+                "content": {"level": "info", "message": "after-duplicate"},
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "steering_updated",
+                "content": {
+                    "queuedSteering": 1,
+                    "queuedFollowUp": 0,
+                    "liveSteered": 2,
+                },
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "notice",
+                "content": {"level": "info", "message": "after-changed"},
+            }))
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn follow_up_does_not_duplicate_identical_queue_update_snapshot() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["followUp"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "follow_up": [
+                emit(json!({
+                    "type": "queue_update",
+                    "steering": [],
+                    "followUp": [{"text": "explicit follow up"}],
+                    "liveSteered": 0,
+                })),
+                emit(json!({"type": "notice", "level": "info", "message": "after-queue-update"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        session
+            .follow_up("explicit follow up")
+            .expect("follow_up is accepted");
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "steering_updated",
+                "content": {
+                    "queuedSteering": 0,
+                    "queuedFollowUp": 1,
+                    "liveSteered": 0,
+                },
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "notice",
+                "content": {"level": "info", "message": "after-queue-update"},
+            }))
+        );
+
+        session.dispose();
+    }
+
+    #[test]
     fn steer_and_follow_up_refusals_are_typed_command_refusals() {
         let world = TestWorld::new();
         let mut session = world.open(true);
@@ -566,6 +746,7 @@ mod unix {
         let obs_path = observation_path(&session);
         let mut scenario = base_scenario();
         scenario["abort"] = json!({"reply": "success"});
+        scenario["setModel"] = json!({"reply": "success"});
         scenario["onCommand"] = json!({
             "prompt": [emit(json!({"type": "turn_start"}))],
             "abort": [emit(json!({"type": "prompt_result", "sessionSettled": true}))],
@@ -579,6 +760,9 @@ mod unix {
         session.abort().expect("abort succeeds");
         assert_eq!(next_checked(&mut session), idle_event());
         assert_eq!(session.status(), SessionStatusState::Idle);
+        session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect("abort idle event clears the in-flight prompt");
 
         let observation = read_observation(&obs_path);
         assert_eq!(
@@ -588,6 +772,33 @@ mod unix {
                 .count(),
             1
         );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn successful_abort_clears_prompt_in_flight_guard() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["abort"] = json!({"reply": "success"});
+        scenario["setModel"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "prompt": [emit(json!({"type": "turn_start"}))],
+        });
+        write_scenario(&session, &scenario);
+
+        session.prompt("start a turn").expect("prompt accepted");
+        assert_eq!(
+            session.set_model(Provider::Deepseek, "deepseek-v4-pro"),
+            Err(SessionCommandError::NotIdle {
+                status: SessionStatusState::Busy
+            })
+        );
+        session.abort().expect("abort succeeds");
+        session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect("successful abort clears the in-flight prompt guard");
 
         session.dispose();
     }
@@ -763,14 +974,25 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.ensure_started().expect("started");
 
         session
             .set_model(Provider::Deepseek, "deepseek-v4-pro")
             .expect("same-provider model change applies");
+        let updated_model = SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "high")
+            .expect("updated model");
+        assert_eq!(session.model(), &updated_model);
+        assert_eq!(session.prepared().model(), &updated_model);
+        let overlay_path = session.prepared().paths().overlay_path.clone();
         assert_eq!(
-            session.model(),
-            &SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "high")
-                .expect("updated model")
+            fs::read_to_string(&overlay_path).expect("overlay readable"),
+            session.prepared().overlay_yaml()
+        );
+        assert!(
+            session
+                .prepared()
+                .overlay_yaml()
+                .contains("deepseek/deepseek-v4-pro")
         );
 
         let observation = read_observation(&obs_path);
@@ -793,11 +1015,10 @@ mod unix {
         session
             .set_thinking_level("low")
             .expect("same-provider thinking change applies");
-        assert_eq!(
-            session.model(),
-            &SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "low")
-                .expect("updated thinking model")
-        );
+        let updated_thinking = SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "low")
+            .expect("updated thinking model");
+        assert_eq!(session.model(), &updated_thinking);
+        assert_eq!(session.prepared().model(), &updated_thinking);
 
         let observation = read_observation(&obs_path);
         let thinking: Vec<&Value> = control_commands(&observation)
@@ -806,6 +1027,118 @@ mod unix {
             .collect();
         assert_eq!(thinking.len(), 1);
         assert_eq!(thinking[0]["level"], "low");
+
+        let host = HostEnvironment::new(
+            "Command Author",
+            "command@example.test",
+            "Command Committer",
+        );
+        let binary = VerifiedOmpBinary {
+            path: PathBuf::from(STANDIN_PATH),
+            version: OMP_VERSION.to_string(),
+            capabilities: OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
+        };
+        let command = LaunchPlan::with_defaults(session.prepared(), &host)
+            .command(&binary, &Secret::new(SENTINEL_KEY))
+            .expect("launch command builds from prepared state");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let flag_value = |name: &str| {
+            let index = args
+                .iter()
+                .position(|arg| arg == name)
+                .unwrap_or_else(|| panic!("missing {name} in launch args"));
+            args[index + 1].clone()
+        };
+        assert_eq!(flag_value("--model"), "deepseek/deepseek-v4-pro");
+        assert_eq!(flag_value("--thinking"), "low");
+
+        session.dispose();
+    }
+
+    #[test]
+    fn unstarted_model_and_thinking_changes_update_prepared_without_spawning_or_wire_commands() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+
+        session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect("pre-start model update applies");
+        session
+            .set_thinking_level("low")
+            .expect("pre-start thinking update applies");
+
+        assert!(!session.is_spawned());
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert!(!obs_path.exists());
+        let expected =
+            SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "low").expect("updated model");
+        assert_eq!(session.model(), &expected);
+        assert_eq!(session.prepared().model(), &expected);
+        let overlay_path = session.prepared().paths().overlay_path.clone();
+        let overlay_on_disk = fs::read_to_string(&overlay_path).expect("overlay readable");
+        assert_eq!(overlay_on_disk, session.prepared().overlay_yaml());
+        assert!(overlay_on_disk.contains("deepseek/deepseek-v4-pro"));
+
+        let mut scenario = base_scenario();
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        session
+            .prompt("launch with updated model")
+            .expect("prompt accepted");
+        assert!(session.is_spawned());
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+        assert_eq!(session.model(), session.prepared().model());
+
+        let observation = read_observation(&obs_path);
+        assert_eq!(
+            observation["flags"]["model"].as_str(),
+            Some("deepseek/deepseek-v4-pro")
+        );
+        assert_eq!(observation["flags"]["thinking"].as_str(), Some("low"));
+        let argv: Vec<&str> = observation["argv"]
+            .as_array()
+            .expect("argv array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let model_index = argv
+            .iter()
+            .position(|arg| *arg == "--model")
+            .expect("--model in argv");
+        assert_eq!(argv[model_index + 1], "deepseek/deepseek-v4-pro");
+        let thinking_index = argv
+            .iter()
+            .position(|arg| *arg == "--thinking")
+            .expect("--thinking in argv");
+        assert_eq!(argv[thinking_index + 1], "low");
+
+        let types = command_types(&observation);
+        assert!(
+            types
+                .iter()
+                .all(|kind| kind != "set_model" && kind != "set_thinking_level"),
+            "pre-start changes must not send model or thinking control commands"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "prompt")
+                .count(),
+            1
+        );
 
         session.dispose();
     }
@@ -860,6 +1193,179 @@ mod unix {
             types.iter().all(|kind| kind != "set_thinking_level"),
             "busy refusal must not send set_thinking_level"
         );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn prompt_in_flight_blocks_idle_commands_before_turn_events_are_drained() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial = session.model().clone();
+        let mut scenario = base_scenario();
+        scenario["setModel"] = json!({"reply": "success"});
+        scenario["setThinkingLevel"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        session
+            .prompt("hold the turn open")
+            .expect("prompt accepted");
+        assert_eq!(session.status(), SessionStatusState::Idle);
+
+        let error = session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect_err("model change is refused while a prompt is in flight");
+        assert_eq!(
+            error,
+            SessionCommandError::NotIdle {
+                status: SessionStatusState::Busy
+            }
+        );
+        let error = session
+            .set_thinking_level("low")
+            .expect_err("thinking change is refused while a prompt is in flight");
+        assert_eq!(
+            error,
+            SessionCommandError::NotIdle {
+                status: SessionStatusState::Busy
+            }
+        );
+        assert_eq!(session.model(), &initial);
+
+        assert_eq!(next_checked(&mut session), busy_event());
+        let error = session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect_err("model change is still refused after turn_start");
+        assert_eq!(
+            error,
+            SessionCommandError::NotIdle {
+                status: SessionStatusState::Busy
+            }
+        );
+
+        assert_eq!(next_checked(&mut session), idle_event());
+        session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect("model change applies after turn_end/idle is drained");
+        session
+            .set_thinking_level("low")
+            .expect("thinking change applies after turn_end/idle is drained");
+        assert_eq!(
+            session.model(),
+            &SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "low")
+                .expect("updated model")
+        );
+
+        let observation = read_observation(&obs_path);
+        let types = command_types(&observation);
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "set_model")
+                .count(),
+            1,
+            "refused idle commands must not send set_model"
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "set_thinking_level")
+                .count(),
+            1,
+            "refused idle commands must not send set_thinking_level"
+        );
+        let prompt_index = types
+            .iter()
+            .position(|kind| kind == "prompt")
+            .expect("prompt command recorded");
+        let set_model_index = types
+            .iter()
+            .position(|kind| kind == "set_model")
+            .expect("set_model command recorded");
+        assert!(prompt_index < set_model_index);
+
+        session.dispose();
+    }
+
+    #[test]
+    fn prompt_result_error_clears_prompt_in_flight_guard() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["setModel"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({
+                    "type": "prompt_result",
+                    "status": "error",
+                    "error": {"stopReason": "error", "errorMessage": "prompt failed"},
+                })),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        session.prompt("fails").expect("prompt accepted");
+        assert_eq!(
+            session.set_model(Provider::Deepseek, "deepseek-v4-pro"),
+            Err(SessionCommandError::NotIdle {
+                status: SessionStatusState::Busy
+            })
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "turn_failed",
+                "content": {
+                    "stopReason": "error",
+                    "errorMessage": "prompt failed",
+                },
+            }))
+        );
+        session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect("prompt_result error clears the in-flight prompt");
+
+        session.dispose();
+    }
+
+    #[test]
+    fn terminal_lifecycle_frame_clears_prompt_in_flight_even_without_status_change() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["setModel"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_end"})),
+                emit(json!({"type": "notice", "level": "info", "message": "settled"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        session.prompt("settled").expect("prompt accepted");
+        assert_eq!(
+            session.set_model(Provider::Deepseek, "deepseek-v4-pro"),
+            Err(SessionCommandError::NotIdle {
+                status: SessionStatusState::Busy
+            })
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "notice",
+                "content": {"level": "info", "message": "settled"},
+            }))
+        );
+        session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect("terminal lifecycle frame clears the in-flight prompt");
 
         session.dispose();
     }
