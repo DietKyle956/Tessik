@@ -1820,6 +1820,7 @@ describe("error contract coverage", () => {
       [ErrorCode.SubscriptionLimit, "subscription_limit"],
       [ErrorCode.RangeNotSatisfiable, "range_not_satisfiable"],
       [ErrorCode.Internal, "internal"],
+      [ErrorCode.RuntimeUnavailable, "runtime_unavailable"],
     ];
     for (const [value, wire] of cases) {
       expect(decodeErrorCode(JSON.stringify(wire))).toBe(value);

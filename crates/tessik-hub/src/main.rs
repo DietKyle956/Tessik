@@ -11,6 +11,7 @@ use tessik_hub::effects::UnavailableHostEffectHandler;
 use tessik_hub::error::HubError;
 use tessik_hub::home;
 use tessik_hub::logging::HubLogger;
+use tessik_hub::runtime::{self, RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 use tessik_hub::server;
 use tessik_hub::token;
 
@@ -55,6 +56,8 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
     artifacts.cleanup_orphan_temp_files()?;
     artifacts.collect_garbage(now_epoch_ms())?;
 
+    let runtime = initialize_hub_runtime(home);
+
     let (listener, actual_port) = server::bind_loopback(boot.port)
         .await
         .map_err(|err| HubError::io("binding loopback listener", err))?;
@@ -75,6 +78,7 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
             artifacts,
             logger,
             effect_handler: Arc::new(UnavailableHostEffectHandler),
+            runtime,
         },
         shutdown_signal(),
     )
@@ -92,6 +96,16 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
             Ok(())
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Resolve the OMP runtime state without ever failing Hub startup.
+fn initialize_hub_runtime(home: &std::path::Path) -> RuntimeState {
+    match std::env::current_exe() {
+        Ok(hub_exe) => runtime::initialize_runtime(home, &hub_exe),
+        Err(_) => RuntimeState::Unavailable(RuntimeUnavailable {
+            reason: RuntimeUnavailableReason::HubExecutableUnavailable,
+        }),
     }
 }
 

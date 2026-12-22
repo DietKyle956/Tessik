@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 
 use tessik_core::secret::Secret;
 
@@ -108,17 +109,7 @@ pub fn build_child_environment(
     model: &SessionModel,
     provider_key: &Secret,
 ) -> Result<BTreeMap<OsString, OsString>, LaunchError> {
-    model.validate()?;
-    let mut env = BTreeMap::new();
-
-    for (key, value) in ambient {
-        let Some(name) = key.to_str() else {
-            continue;
-        };
-        if ALLOWED_AMBIENT_ENV_KEYS.contains(&name) && !os_contains_nul(value.as_os_str()) {
-            env.insert(key.clone(), value.clone());
-        }
-    }
+    let mut env = build_base_environment(ambient, &paths.home, &paths.coding_agent_dir, model)?;
 
     // Insert validated host delivery variables before host git identity and
     // launcher-owned values so those authoritative entries cannot be
@@ -157,23 +148,54 @@ pub fn build_child_environment(
         host.git_committer_email.as_deref(),
     )?;
 
-    env.insert(
-        OsString::from(HOME_ENV),
-        paths.home.as_os_str().to_os_string(),
-    );
-    env.insert(
-        OsString::from(PI_CODING_AGENT_DIR_ENV),
-        paths.coding_agent_dir.as_os_str().to_os_string(),
-    );
-    env.insert(
-        OsString::from(PI_CONFIG_DIR_ENV),
-        OsString::from(PI_CONFIG_DIR_VALUE),
-    );
-
     // Exactly one provider key variable, selected by the Session model.
     env.insert(
         OsString::from(model.provider_env_var()),
         OsString::from(provider_key.expose_secret()),
+    );
+
+    Ok(env)
+}
+
+/// Build the sanitized child environment for the credential-free startup
+/// probe: the same ambient allowlist plus launcher-owned `HOME`,
+/// `PI_CODING_AGENT_DIR`, and `PI_CONFIG_DIR`, with no host delivery
+/// variables and no provider key variable of any kind.
+pub(crate) fn build_probe_environment(
+    ambient: &BTreeMap<OsString, OsString>,
+    home: &Path,
+    coding_agent_dir: &Path,
+    model: &SessionModel,
+) -> Result<BTreeMap<OsString, OsString>, LaunchError> {
+    build_base_environment(ambient, home, coding_agent_dir, model)
+}
+
+fn build_base_environment(
+    ambient: &BTreeMap<OsString, OsString>,
+    home: &Path,
+    coding_agent_dir: &Path,
+    model: &SessionModel,
+) -> Result<BTreeMap<OsString, OsString>, LaunchError> {
+    model.validate()?;
+    let mut env = BTreeMap::new();
+
+    for (key, value) in ambient {
+        let Some(name) = key.to_str() else {
+            continue;
+        };
+        if ALLOWED_AMBIENT_ENV_KEYS.contains(&name) && !os_contains_nul(value.as_os_str()) {
+            env.insert(key.clone(), value.clone());
+        }
+    }
+
+    env.insert(OsString::from(HOME_ENV), home.as_os_str().to_os_string());
+    env.insert(
+        OsString::from(PI_CODING_AGENT_DIR_ENV),
+        coding_agent_dir.as_os_str().to_os_string(),
+    );
+    env.insert(
+        OsString::from(PI_CONFIG_DIR_ENV),
+        OsString::from(PI_CONFIG_DIR_VALUE),
     );
 
     Ok(env)

@@ -13,10 +13,66 @@ use tessik_core::secret::Secret;
 use crate::launch::LaunchError;
 use crate::launch::environment::{HostEnvironment, build_child_environment};
 use crate::launch::hook::{ExtraExtensionHook, LaunchContext, NO_EXTRA_EXTENSION_HOOK};
+use crate::launch::profile::{SessionModel, SessionProfile};
 use crate::launch::session::PreparedSession;
 use crate::omp::VerifiedOmpBinary;
 use crate::rpc::connection::RpcConnection;
 use crate::rpc::limits::RpcLimits;
+
+/// Fixed ADR-0004 launch path and model inputs shared by Session launch and
+/// the startup capability probe.
+pub(crate) struct LaunchArgPaths<'a> {
+    pub cwd: &'a Path,
+    pub native_session_dir: &'a Path,
+    pub prompt_path: &'a Path,
+    pub overlay_path: &'a Path,
+    pub model: &'a SessionModel,
+    pub profile: SessionProfile,
+}
+
+/// Build the fixed ADR-0004 argument vector for one OMP launch, including the
+/// profile's built-in tool arguments and optional resume path.
+pub(crate) fn build_launch_args(
+    paths: &LaunchArgPaths<'_>,
+    resume: Option<&Path>,
+) -> Result<Vec<OsString>, LaunchError> {
+    paths.model.validate()?;
+    let mut args: Vec<OsString> = vec![
+        OsString::from("--mode"),
+        OsString::from("rpc"),
+        OsString::from("--no-ui"),
+        OsString::from("--cwd"),
+        paths.cwd.as_os_str().to_os_string(),
+        OsString::from("--session-dir"),
+        paths.native_session_dir.as_os_str().to_os_string(),
+        OsString::from("--system-prompt"),
+        paths.prompt_path.as_os_str().to_os_string(),
+        OsString::from("--model"),
+        OsString::from(paths.model.cli_model_arg()),
+        OsString::from("--thinking"),
+        OsString::from(paths.model.thinking_level.as_str()),
+        OsString::from("--approval-mode"),
+        OsString::from("yolo"),
+        OsString::from("--no-extensions"),
+        OsString::from("--no-skills"),
+        OsString::from("--no-rules"),
+        OsString::from("--no-lsp"),
+        OsString::from("--no-pty"),
+        OsString::from("--config"),
+        paths.overlay_path.as_os_str().to_os_string(),
+    ];
+
+    for tool_arg in paths.profile.tool_args() {
+        args.push(OsString::from(tool_arg));
+    }
+
+    if let Some(resume) = resume {
+        args.push(OsString::from("--resume"));
+        args.push(resume.as_os_str().to_os_string());
+    }
+
+    Ok(args)
+}
 
 /// Plan that turns a prepared Session into a sanitized child command and
 /// spawns its RPC connection with the selected provider key.
@@ -103,39 +159,17 @@ impl<'a> LaunchPlan<'a> {
         prepared.model().validate()?;
         let paths = prepared.paths();
 
-        let mut args: Vec<OsString> = vec![
-            OsString::from("--mode"),
-            OsString::from("rpc"),
-            OsString::from("--no-ui"),
-            OsString::from("--cwd"),
-            prepared.cwd().as_os_str().to_os_string(),
-            OsString::from("--session-dir"),
-            paths.native_session_dir.as_os_str().to_os_string(),
-            OsString::from("--system-prompt"),
-            paths.prompt_path.as_os_str().to_os_string(),
-            OsString::from("--model"),
-            OsString::from(prepared.model().cli_model_arg()),
-            OsString::from("--thinking"),
-            OsString::from(prepared.model().thinking_level.as_str()),
-            OsString::from("--approval-mode"),
-            OsString::from("yolo"),
-            OsString::from("--no-extensions"),
-            OsString::from("--no-skills"),
-            OsString::from("--no-rules"),
-            OsString::from("--no-lsp"),
-            OsString::from("--no-pty"),
-            OsString::from("--config"),
-            paths.overlay_path.as_os_str().to_os_string(),
-        ];
-
-        for tool_arg in prepared.profile().tool_args() {
-            args.push(OsString::from(tool_arg));
-        }
-
-        if let Some(resume) = self.resume {
-            args.push(OsString::from("--resume"));
-            args.push(resume.as_os_str().to_os_string());
-        }
+        let mut args = build_launch_args(
+            &LaunchArgPaths {
+                cwd: prepared.cwd(),
+                native_session_dir: &paths.native_session_dir,
+                prompt_path: &paths.prompt_path,
+                overlay_path: &paths.overlay_path,
+                model: prepared.model(),
+                profile: *prepared.profile(),
+            },
+            self.resume,
+        )?;
 
         let context = LaunchContext {
             paths,

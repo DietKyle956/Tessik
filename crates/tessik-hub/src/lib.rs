@@ -17,6 +17,7 @@ pub mod home;
 pub mod keychain;
 pub mod logging;
 pub mod publisher;
+pub mod runtime;
 pub mod server;
 pub mod token;
 pub mod ws;

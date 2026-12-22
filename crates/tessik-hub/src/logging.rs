@@ -25,6 +25,7 @@ use time::format_description::{self, OwnedFormatItem};
 
 use crate::error::HubError;
 use crate::home;
+use crate::runtime::RuntimeState;
 
 /// Rotate before a write that would exceed this size.
 pub const LOG_ROTATION_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
@@ -174,6 +175,34 @@ impl HubLogger {
         if let Some(outcome) = outcome {
             value["outcome"] = Value::String(outcome.to_string());
         }
+        self.write_value(value)
+    }
+
+    /// Log the sanitized OMP runtime startup probe outcome.
+    ///
+    /// Only the typed outcome, reason, and verified manifest facts are
+    /// recorded; no filesystem paths, raw errors, prompts, framing, or secrets
+    /// are accepted here. The line still passes through the normal redactor
+    /// and rotation path.
+    pub fn log_runtime_probe(&self, runtime: &RuntimeState) -> Result<(), HubError> {
+        let value = match runtime {
+            RuntimeState::Available(info) => json!({
+                "timestamp": timestamp_now(),
+                "level": "info",
+                "event": "omp_runtime_probe",
+                "outcome": "available",
+                "manifestSha256": info.manifest_sha256.as_str(),
+                "ompVersion": info.omp_version.as_str(),
+                "cached": info.cached,
+            }),
+            RuntimeState::Unavailable(unavailable) => json!({
+                "timestamp": timestamp_now(),
+                "level": "warn",
+                "event": "omp_runtime_probe",
+                "outcome": "unavailable",
+                "reason": unavailable.reason.as_str(),
+            }),
+        };
         self.write_value(value)
     }
 
@@ -369,6 +398,69 @@ mod tests {
             assert!(!text.contains(marker), "leaked {marker} in {text}");
         }
         assert!(text.contains(REDACTED), "log was {text}");
+    }
+
+    #[test]
+    fn runtime_probe_event_is_structured_and_sanitized() {
+        use crate::runtime::{
+            RuntimeInfo, RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason,
+        };
+
+        let dir = tempdir().expect("tempdir");
+        let logger = HubLogger::open(dir.path()).expect("open logger");
+        let info = RuntimeInfo {
+            manifest_sha256: "a".repeat(64),
+            omp_version: "18.12.6".to_string(),
+            capabilities: tessik_agent::omp::OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
+            cached: true,
+        };
+        logger
+            .log_runtime_probe(&RuntimeState::Available(info.clone()))
+            .expect("log available runtime");
+        logger
+            .log_runtime_probe(&RuntimeState::Unavailable(RuntimeUnavailable {
+                reason: RuntimeUnavailableReason::from(
+                    tessik_agent::omp::ProbeErrorKind::ToolNames,
+                ),
+            }))
+            .expect("log unavailable runtime");
+
+        let text =
+            fs::read_to_string(dir.path().join("logs").join(ACTIVE_LOG_NAME)).expect("read log");
+        let events: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("structured log line"))
+            .filter(|value| value["event"] == json!("omp_runtime_probe"))
+            .collect();
+        assert_eq!(events.len(), 2, "log was {text}");
+
+        let available = &events[0];
+        assert_eq!(available["level"], json!("info"));
+        assert_eq!(available["outcome"], json!("available"));
+        assert_eq!(available["manifestSha256"], json!(info.manifest_sha256));
+        assert_eq!(available["ompVersion"], json!("18.12.6"));
+        assert_eq!(available["cached"], json!(true));
+        assert!(available.get("reason").is_none());
+        for key in ["path", "error", "message", "secret", "token"] {
+            assert!(available.get(key).is_none(), "unexpected field {key}");
+        }
+
+        let unavailable = &events[1];
+        assert_eq!(unavailable["level"], json!("warn"));
+        assert_eq!(unavailable["outcome"], json!("unavailable"));
+        assert_eq!(unavailable["reason"], json!("tool_names"));
+        assert!(unavailable.get("manifestSha256").is_none());
+        assert!(unavailable.get("ompVersion").is_none());
+        assert!(unavailable.get("cached").is_none());
+        let keys: Vec<&str> = unavailable
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys.len(), 5, "unexpected fields: {keys:?}");
     }
 
     #[test]

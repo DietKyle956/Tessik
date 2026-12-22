@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tessik-agent = { path = "../tessik-agent" }
 tessik-contract = { path = "../tessik-contract" }
 tessik-core = { path = "../tessik-core" }
 tessik-store = { path = "../tessik-store" }
