@@ -1769,7 +1769,7 @@ struct StateSuccess {
     reported_session_file: ReportedSessionFile,
 }
 
-fn get_state_success(connection: &RpcConnection) -> Result<StateSuccess, RpcFailure> {
+fn get_state_payload(connection: &RpcConnection) -> Result<Value, RpcFailure> {
     let result = connection
         .get_state()
         .map_err(|failure| map_control_failure(failure, HandshakeStage::GetState))?;
@@ -1780,9 +1780,14 @@ fn get_state_success(connection: &RpcConnection) -> Result<StateSuccess, RpcFail
             },
         });
     }
-    let reported_session_file = ReportedSessionFile::parse(&result)?;
+    Ok(result)
+}
+
+fn get_state_success(connection: &RpcConnection) -> Result<StateSuccess, RpcFailure> {
+    let state = get_state_payload(connection)?;
+    let reported_session_file = ReportedSessionFile::parse(&state)?;
     Ok(StateSuccess {
-        state: result,
+        state,
         reported_session_file,
     })
 }
@@ -1792,6 +1797,22 @@ fn install_and_verify_host_tools(
     profile: SessionProfile,
     host_tools: &[Value],
     expected_names: &[String],
+) -> Result<(), RpcFailure> {
+    install_and_verify_host_tools_with_session_file(
+        connection,
+        profile,
+        host_tools,
+        expected_names,
+        true,
+    )
+}
+
+fn install_and_verify_host_tools_with_session_file(
+    connection: &RpcConnection,
+    profile: SessionProfile,
+    host_tools: &[Value],
+    expected_names: &[String],
+    require_session_file: bool,
 ) -> Result<(), RpcFailure> {
     let result = connection
         .set_host_tools(host_tools.to_vec())
@@ -1812,11 +1833,46 @@ fn install_and_verify_host_tools(
             },
         });
     }
-    let StateSuccess { state, .. } = get_state_success(connection)?;
+    let state = if require_session_file {
+        get_state_success(connection)?.state
+    } else {
+        get_state_payload(connection)?
+    };
     let surface = parse_dump_tools(&state)?;
     verify_builtin_surface(&surface, profile, expected_names)?;
     verify_host_tool_schemas(&surface, host_tools, expected_names)?;
     Ok(())
+}
+
+/// Run the shared mandatory RPC v2 handshake for the startup capability probe.
+///
+/// Verifies `ready`, v2 negotiation, the empty built-in surface under
+/// `--no-tools`, `set_host_tools` with one probe host tool, exact `toolNames`
+/// acknowledgement, and the second `get_state` `dumpTools` visibility and
+/// canonical schema hash. Unlike a Session open, the probe accepts a
+/// `get_state` response without `sessionFile` because it never persists or
+/// resumes a native Session file.
+pub(crate) fn perform_probe_handshake(
+    connection: &RpcConnection,
+    limits: &RpcLimits,
+    host_tool: &Value,
+) -> Result<(), RpcFailure> {
+    let ready = wait_for_ready(connection, limits.ready_timeout)?;
+    verify_ready(&ready)?;
+    verify_negotiation(connection)?;
+    let state = get_state_payload(connection)?;
+    let surface = parse_dump_tools(&state)?;
+    let profile = SessionProfile::mind();
+    verify_builtin_surface(&surface, profile, &[])?;
+    let host_tools = [host_tool.clone()];
+    let expected_names = validate_host_tools(&host_tools)?;
+    install_and_verify_host_tools_with_session_file(
+        connection,
+        profile,
+        &host_tools,
+        &expected_names,
+        false,
+    )
 }
 
 fn parse_tool_names(result: &Value, expected: &[String]) -> Result<Vec<String>, RpcFailure> {

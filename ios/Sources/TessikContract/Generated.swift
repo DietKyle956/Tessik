@@ -1472,6 +1472,7 @@ public enum ErrorCode: String, Codable {
 	case subscriptionLimit = "subscription_limit"
 	case rangeNotSatisfiable = "range_not_satisfiable"
 	case `internal`
+	case runtimeUnavailable = "runtime_unavailable"
 }
 
 /// Error detail carried inside [`ErrorEnvelope`].

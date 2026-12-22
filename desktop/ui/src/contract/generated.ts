@@ -762,6 +762,7 @@ export enum ErrorCode {
 	SubscriptionLimit = "subscription_limit",
 	RangeNotSatisfiable = "range_not_satisfiable",
 	Internal = "internal",
+	RuntimeUnavailable = "runtime_unavailable",
 }
 
 /** Error detail carried inside [`ErrorEnvelope`]. */
@@ -1747,7 +1748,7 @@ export function encodeClientFrameKind(value: ClientFrameKind): string {
 	return canonicalJson(decodeClientFrameKindValue(value, "ClientFrameKind")) + "\n";
 }
 
-const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal"]);
+const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable"]);
 
 function decodeErrorCodeValue(input: unknown, path: string): ErrorCode {
 	const value = expectString(input, path);

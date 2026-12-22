@@ -223,6 +223,7 @@ fn every_error_code_maps_between_variant_and_wire_string() {
         (ErrorCode::SubscriptionLimit, "subscription_limit"),
         (ErrorCode::RangeNotSatisfiable, "range_not_satisfiable"),
         (ErrorCode::Internal, "internal"),
+        (ErrorCode::RuntimeUnavailable, "runtime_unavailable"),
     ];
 
     for (code, wire) in table {

@@ -128,6 +128,7 @@ final class ContractFixtureTests: XCTestCase {
             "subscription_limit",
             "range_not_satisfiable",
             "internal",
+            "runtime_unavailable",
         ]
 
         for rawValue in rawValues {

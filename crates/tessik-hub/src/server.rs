@@ -50,6 +50,7 @@ use crate::effects::{HostEffectContext, HostEffectError, HostEffectHandler};
 use crate::error::HubError;
 use crate::logging::{HubLogger, RequestId};
 use crate::publisher::EventPublisher;
+use crate::runtime::RuntimeState;
 
 /// Exact production Tauri origins accepted in addition to a configured dev
 /// origin.
@@ -65,7 +66,7 @@ static TIMESTAMP_FORMAT: LazyLock<Option<OwnedFormatItem>> = LazyLock::new(|| {
 });
 
 #[derive(Clone)]
-pub(crate) struct AppState {
+pub struct AppState {
     pub(crate) boot_hub_name: String,
     pub(crate) token: String,
     pub(crate) dev_origin: Option<String>,
@@ -75,9 +76,17 @@ pub(crate) struct AppState {
     pub(crate) publisher: EventPublisher,
     pub(crate) logger: Arc<HubLogger>,
     pub(crate) effect_handler: Arc<dyn HostEffectHandler>,
+    pub(crate) runtime: RuntimeState,
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AppState {
+    /// Borrow the Hub-owned OMP runtime availability initialized at startup.
+    pub fn runtime(&self) -> &RuntimeState {
+        &self.runtime
+    }
 }
 
 /// Bind a loopback TCP listener on `127.0.0.1:<port>` and return it together
@@ -100,6 +109,8 @@ pub struct ServeParams {
     pub artifacts: ArtifactStore,
     pub logger: Arc<HubLogger>,
     pub effect_handler: Arc<dyn HostEffectHandler>,
+    /// OMP runtime availability resolved once from the cached startup probe.
+    pub runtime: RuntimeState,
 }
 
 /// Serve the Hub HTTP API on `listener` until `shutdown` resolves.
@@ -118,6 +129,7 @@ pub async fn serve(
         publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
         logger: params.logger,
         effect_handler: params.effect_handler,
+        runtime: params.runtime,
         command_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
@@ -1492,6 +1504,7 @@ fn status_for_code(code: &ErrorCode) -> StatusCode {
         ErrorCode::SubscriptionLimit => StatusCode::BAD_REQUEST,
         ErrorCode::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        ErrorCode::RuntimeUnavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -1539,9 +1552,28 @@ mod tests {
             publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
             logger,
             effect_handler,
+            runtime: test_runtime(),
             command_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         (state, store)
+    }
+
+    fn test_runtime() -> RuntimeState {
+        RuntimeState::Available(crate::runtime::RuntimeInfo {
+            manifest_sha256: "a".repeat(64),
+            omp_version: "18.12.6".to_string(),
+            capabilities: tessik_agent::omp::OmpCapabilities {
+                native_mid_turn_steering: false,
+            },
+            cached: true,
+        })
+    }
+
+    #[test]
+    fn app_state_exposes_the_initialized_runtime_state() {
+        let dir = tempdir().expect("create tempdir");
+        let (state, _store) = test_state(&dir);
+        assert_eq!(state.runtime(), &test_runtime());
     }
 
     fn entity(n: u128) -> String {

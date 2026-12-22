@@ -1656,6 +1656,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
+ "tessik-agent",
  "tessik-contract",
  "tessik-core",
  "tessik-store",
