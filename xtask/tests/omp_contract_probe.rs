@@ -12,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use tessik_agent::omp::{
     CONTRACT_PROBE_DEFAULT_MODEL_IDS, CONTRACT_PROBE_PROMPT, CONTRACT_PROBE_STEER_MESSAGE,
@@ -41,6 +42,7 @@ fn hash(fill: char) -> String {
     std::iter::repeat_n(fill, 64).collect()
 }
 
+#[cfg(unix)]
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
@@ -681,6 +683,42 @@ mod unix {
         manifest
     }
 
+    const FOREIGN_OWNED_SCAN_DIRS: &[&str] = &[
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/opt/homebrew/bin",
+    ];
+
+    fn find_foreign_owned_executable(euid: u32) -> Option<(PathBuf, String)> {
+        for directory in FOREIGN_OWNED_SCAN_DIRS {
+            let Ok(entries) = fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(metadata) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !metadata.file_type().is_file()
+                    || metadata.uid() == euid
+                    || metadata.mode() & 0o022 != 0
+                    || metadata.mode() & 0o100 == 0
+                {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                return Some((path, sha256_hex(&bytes)));
+            }
+        }
+        None
+    }
+
     fn write_wrapper(dir: &Path, marker: &Path, version: &str) -> PathBuf {
         let wrapper = dir.join("omp-wrapper");
         let script = format!(
@@ -842,45 +880,29 @@ mod unix {
         let repo = tempfile::tempdir().expect("tempdir");
         let root = repo.path();
         let marker = root.join("spawn-marker");
-        let (binary, wrapper_marker) = if euid == 0 {
+        let fixture = if euid == 0 {
             let wrapper = write_wrapper(root, &marker, SCRIPT_VERSION);
             let foreign_uid = if euid == 65534 { 65533 } else { 65534 };
-            std::os::unix::fs::chown(&wrapper, Some(foreign_uid), None)
-                .expect("chown fixture to non-root uid");
-            (wrapper, Some(marker))
+            if std::os::unix::fs::chown(&wrapper, Some(foreign_uid), None).is_ok() {
+                let hash = sha256_hex(&fs::read(&wrapper).expect("read foreign-owned fixture"));
+                Some((wrapper, Some(marker), hash))
+            } else {
+                let _ = fs::remove_file(&wrapper);
+                find_foreign_owned_executable(euid).map(|(binary, hash)| (binary, None, hash))
+            }
         } else {
-            let candidates = [
-                "/usr/bin/env",
-                "/bin/env",
-                "/usr/bin/true",
-                "/bin/true",
-                "/usr/bin/sh",
-                "/bin/sh",
-                "/usr/bin/cat",
-                "/bin/cat",
-            ];
-            let binary = candidates
-                .iter()
-                .map(Path::new)
-                .find(|candidate| {
-                    let Ok(meta) = fs::symlink_metadata(candidate) else {
-                        return false;
-                    };
-                    meta.file_type().is_file()
-                        && meta.uid() != euid
-                        && meta.mode() & 0o022 == 0
-                        && meta.mode() & 0o100 != 0
-                })
-                .unwrap_or_else(|| {
-                    panic!(
-                        "non-root test requires a foreign-owned regular executable with safe mode"
-                    )
-                })
-                .to_path_buf();
-            (binary, None)
+            find_foreign_owned_executable(euid).map(|(binary, hash)| (binary, None, hash))
         };
-        let bytes = fs::read(&binary).expect("read foreign-owned binary");
-        write_manifest(root, &manifest_with_hash(&sha256_hex(&bytes)));
+        let Some((binary, wrapper_marker, binary_hash)) = fixture else {
+            eprintln!(
+                "skipping omp_probe_refuses_wrong_owner_override: environment exposes no \
+                 foreign-owned regular executable with safe mode; deterministic WrongOwner \
+                 coverage lives in tessik-agent unit test \
+                 omp::binary::tests::unix_permission_checks_match_contract"
+            );
+            return;
+        };
+        write_manifest(root, &manifest_with_hash(&binary_hash));
 
         let state = root.join("state");
         let hub_exe = root.join("hub-exe");
