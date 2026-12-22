@@ -694,6 +694,49 @@ fn crash_reports_process_exited_with_code_after_ready() {
     );
 }
 
+struct BrokenPipeWriter;
+
+impl Write for BrokenPipeWriter {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "child exited"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn child_exit_racing_with_host_write_reports_process_exited_not_io() {
+    let gate = new_gate();
+    let stdin_state = Arc::new(Mutex::new(FakeStdinState::default()));
+    let kills = Arc::new(AtomicUsize::new(0));
+    let connection = RpcConnection::from_parts(
+        BrokenPipeWriter,
+        BlockingReader {
+            gate: Arc::clone(&gate),
+        },
+        FakeChild::new(
+            FakeBehavior::Exited(7),
+            Arc::clone(&stdin_state),
+            Arc::clone(&kills),
+        ),
+        RpcLimits::default(),
+    )
+    .expect("build connection");
+
+    connection
+        .send_command("prompt", json!({"prompt": "write fails after child exit"}))
+        .expect("enqueue command");
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(2)),
+        Err(RpcFailure::ProcessExited { code: Some(7) }),
+        "a host write racing a real child exit must surface ProcessExited"
+    );
+    assert!(connection.is_disposed());
+    release_gate(&gate);
+}
+
 #[test]
 fn spawn_with_missing_scenario_path_exits_with_code_2_and_drains_stderr() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1002,6 +1045,7 @@ enum FakeBehavior {
     ExitOnStdinClose,
     ExitAfterKill,
     NeverExits,
+    Exited(i32),
 }
 
 struct FakeChild {
@@ -1059,6 +1103,11 @@ impl RpcChildHandle for FakeChild {
     }
 
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let FakeBehavior::Exited(code) = self.behavior {
+            let status = fake_exit_status(code);
+            self.status = Some(status);
+            return Ok(Some(status));
+        }
         if let Some(status) = self.status {
             return Ok(Some(status));
         }

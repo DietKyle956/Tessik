@@ -518,6 +518,78 @@ mod unix {
     }
 
     #[test]
+    fn terminal_state_disposes_mind_while_non_terminal_states_persist() {
+        let world = TestWorld::new();
+        let mind = world.open("mind-terminal", SessionProfile::mind(), None, None);
+        let obs_path = world.observation_path(&mind);
+        world.write_scenario(&mind, json!({}));
+
+        let mut registry = LifecycleRegistry::new();
+        registry.register_mind("mind", mind).expect("register mind");
+        registry.prompt("mind", "stay alive").expect("mind prompt");
+        let mind_pid = observation_pid(&world.read_observation(&obs_path));
+        assert!(pid_alive(mind_pid));
+
+        for state in [
+            LifecycleState::Running,
+            LifecycleState::Idle,
+            LifecycleState::Interrupted,
+        ] {
+            let outcome = registry
+                .apply_state("mind", state)
+                .expect("mind transition succeeds");
+            assert!(
+                outcome.is_none(),
+                "{state:?} must not dispose the Mind child"
+            );
+            assert!(registry.is_spawned("mind"));
+            assert!(pid_alive(mind_pid));
+        }
+
+        let outcome = registry
+            .apply_state("mind", LifecycleState::Terminal)
+            .expect("Mind terminal transition succeeds")
+            .expect("terminal disposes a live Mind child");
+        assert!(
+            outcome.exited,
+            "Mind child should exit cleanly on terminal: {outcome:?}"
+        );
+        assert!(!outcome.leftover_warning);
+        assert!(!registry.is_spawned("mind"));
+        assert!(
+            wait_for_dead(mind_pid, Duration::from_secs(5)),
+            "Mind child {mind_pid} must be gone after terminal"
+        );
+        assert_eq!(
+            registry.prompt("mind", "after terminal"),
+            Err(LifecycleError::SessionEnded)
+        );
+        assert!(!registry.is_spawned("mind"));
+    }
+
+    #[test]
+    fn drone_registration_rejects_invalid_task_id_with_typed_error() {
+        let world = TestWorld::new();
+        let mut registry = LifecycleRegistry::new();
+        for (index, task_id) in ["", "bad\ntask", "bad\0task"].into_iter().enumerate() {
+            let session_id = format!("drone-invalid-task-{index}");
+            let worktree = world.worktree(&session_id);
+            let drone = world.open(
+                &session_id,
+                SessionProfile::drone(),
+                Some(&worktree),
+                Some(&session_id),
+            );
+            assert_eq!(
+                registry.register_drone("drone", task_id, drone),
+                Err(LifecycleError::InvalidTaskId),
+                "task id {task_id:?} must be a typed InvalidTaskId"
+            );
+            assert!(!registry.is_spawned("drone"));
+        }
+    }
+
+    #[test]
     fn task_end_disposes_only_that_tasks_drones() {
         let world = TestWorld::new();
         let mind = world.open("mind-task-end", SessionProfile::mind(), None, None);

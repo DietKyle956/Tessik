@@ -351,6 +351,7 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         assert_eq!(
             session.steer("live steer message"),
@@ -411,6 +412,7 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         assert_eq!(
             session.steer("queued steer message"),
@@ -465,6 +467,7 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         session
             .follow_up("explicit follow up")
@@ -501,6 +504,7 @@ mod unix {
         let mut scenario = base_scenario();
         scenario["followUp"] = json!({"reply": "success"});
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         assert_eq!(
             session.steer("queued steer message"),
@@ -581,7 +585,7 @@ mod unix {
             emit(json!({"type": "notice", "level": "info", "message": "after-changed"})),
         ]);
         write_scenario(&session, &scenario);
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         assert_eq!(
             next_checked(&mut session),
@@ -648,6 +652,7 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         session
             .follow_up("explicit follow up")
@@ -682,6 +687,7 @@ mod unix {
         scenario["steer"] = json!({"reply": "refuse"});
         scenario["followUp"] = json!({"reply": "refuse"});
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         let error = session
             .steer("secret-steer-body-never-display")
@@ -723,6 +729,7 @@ mod unix {
         let mut scenario = base_scenario();
         scenario["followUp"] = json!({"reply": "refuse"});
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         let error = session
             .steer("secret-queued-body-never-display")
@@ -854,7 +861,7 @@ mod unix {
         scenario["abort"] = json!({"reply": "refuse"});
         write_scenario(&session, &scenario);
 
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
         let error = session.abort().expect_err("abort refusal is typed");
         assert_eq!(
             error,
@@ -897,6 +904,7 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         session.compact(None).expect("compact accepted");
         assert_eq!(next_checked(&mut session), status_event("compacting"));
@@ -964,6 +972,7 @@ mod unix {
         let mut scenario = base_scenario();
         scenario["compact"] = json!({"reply": "refuse"});
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         let error = session
             .compact(Some("secret-custom-instructions-never-display"))
@@ -996,6 +1005,10 @@ mod unix {
         scenario["setModel"] = json!({"reply": "success"});
         scenario["setThinkingLevel"] = json!({"reply": "success"});
         scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
             "set_model": [
                 emit(json!({
                     "type": "model_changed",
@@ -1005,7 +1018,9 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
 
         session
             .set_model(Provider::Deepseek, "deepseek-v4-pro")
@@ -1409,7 +1424,7 @@ mod unix {
         assert!(!obs_path.exists());
 
         write_scenario(&session, &base_scenario());
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
         let error = session
             .set_model(Provider::Zai, "glm-5.3-flashx")
             .expect_err("provider change is refused after start");
@@ -1474,8 +1489,16 @@ mod unix {
         let mut scenario = base_scenario();
         scenario["setModel"] = json!({"reply": "refuse"});
         scenario["setThinkingLevel"] = json!({"reply": "refuse"});
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
         write_scenario(&session, &scenario);
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
 
         let error = session
             .set_model(Provider::Deepseek, "deepseek-v4-pro")
@@ -1564,6 +1587,15 @@ mod unix {
             .expect("prestart host tools");
         session.abort().expect("abort before start is a no-op");
         assert_eq!(
+            session.steer("steer before prompt"),
+            Err(SessionCommandError::NotStarted)
+        );
+        assert_eq!(
+            session.follow_up("follow up before prompt"),
+            Err(SessionCommandError::NotStarted)
+        );
+        assert_eq!(session.compact(None), Err(SessionCommandError::NotStarted));
+        assert_eq!(
             session.next_event(EVENT_TIMEOUT),
             Err(SessionEventError::NotStarted)
         );
@@ -1613,7 +1645,7 @@ mod unix {
             emit(json!({"type": "turn_end"})),
         ]);
         write_scenario(&session, &scenario);
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         assert_eq!(next_checked(&mut session), busy_event());
         assert_eq!(session.status(), SessionStatusState::Busy);

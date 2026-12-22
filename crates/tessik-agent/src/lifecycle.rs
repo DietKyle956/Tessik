@@ -3,9 +3,11 @@
 //! The coordinator owns prepared [`Session`] handles and applies explicit
 //! lifecycle transitions without ever spawning a child on a status,
 //! interruption, or startup transition. Only a caller-issued prompt or
-//! dispatch reaches the Session lazy-spawn gate. Mind children persist for
-//! the Hub lifetime with no idle reaping; Drone children are disposed when the
-//! Drone leaves the running/idle set, when its Task ends, and on shutdown.
+//! dispatch reaches the Session lazy-spawn gate. Mind children persist across
+//! non-terminal states with no idle reaping and are disposed on terminal
+//! state, Hub shutdown, or replacement after a crash; Drone children are
+//! disposed when the Drone leaves the running/idle set, when its Task ends,
+//! and on shutdown.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -25,9 +27,9 @@ pub const HUB_SHUTDOWN_WINDOW: Duration = Duration::from_secs(7);
 /// Minimal caller-reported liveness state for a Session's owning agent.
 ///
 /// This is liveness vocabulary only, not the TES-14 persisted Drone status
-/// set. `Running` and `Idle` both keep a Drone child alive; `Interrupted` and
-/// `Terminal` leave the active set and dispose any live Drone child without
-/// spawning.
+/// set. `Running` and `Idle` keep a Drone child alive. `Interrupted` disposes
+/// any live Drone child, while a Mind child persists for the Hub lifetime.
+/// `Terminal` disposes every live child, including a Mind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleState {
     /// The agent is running a turn.
@@ -35,7 +37,7 @@ pub enum LifecycleState {
     /// The agent is idle between turns.
     Idle,
     /// The agent was interrupted or reconciled stale at startup; resumable,
-    /// but no child may remain alive.
+    /// and no live Drone child may remain.
     Interrupted,
     /// The agent reached a terminal state; no child may remain alive or spawn.
     Terminal,
@@ -46,6 +48,8 @@ pub enum LifecycleState {
 pub enum LifecycleError {
     /// The logical session key is empty or contains control characters.
     InvalidKey,
+    /// The Task id is empty or contains control characters.
+    InvalidTaskId,
     /// The logical session key is already registered.
     DuplicateSession,
     /// No registered Session has this logical key.
@@ -64,6 +68,7 @@ impl fmt::Display for LifecycleError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidKey => formatter.write_str("invalid lifecycle session key"),
+            Self::InvalidTaskId => formatter.write_str("invalid lifecycle task id"),
             Self::DuplicateSession => formatter.write_str("session key is already registered"),
             Self::UnknownSession => formatter.write_str("session key is not registered"),
             Self::NotAMind => formatter.write_str("session is not a Mind session"),
@@ -151,8 +156,8 @@ impl<'a> LifecycleRegistry<'a> {
         key: impl Into<String>,
         session: Session<'a>,
     ) -> Result<(), LifecycleError> {
-        let key = validated_key(key.into())?;
-        if !session.prepared().profile().is_mind() {
+        let key = validate_identifier(key.into(), LifecycleError::InvalidKey)?;
+        if !session.prepared().profile().liveness().is_hub_lifetime() {
             return Err(LifecycleError::NotAMind);
         }
         insert_entry(
@@ -175,9 +180,9 @@ impl<'a> LifecycleRegistry<'a> {
         task_id: impl Into<String>,
         session: Session<'a>,
     ) -> Result<(), LifecycleError> {
-        let key = validated_key(key.into())?;
-        let task_id = validate_task_id(task_id.into())?;
-        if session.prepared().profile().is_mind() {
+        let key = validate_identifier(key.into(), LifecycleError::InvalidKey)?;
+        let task_id = validate_identifier(task_id.into(), LifecycleError::InvalidTaskId)?;
+        if session.prepared().profile().liveness().is_hub_lifetime() {
             return Err(LifecycleError::NotADrone);
         }
         insert_entry(
@@ -234,7 +239,7 @@ impl<'a> LifecycleRegistry<'a> {
             .entries
             .get_mut(key)
             .ok_or(LifecycleError::UnknownSession)?;
-        if entry.profile.is_mind() {
+        if entry.profile.liveness().is_hub_lifetime() {
             return Err(LifecycleError::NotADrone);
         }
         if entry.ended {
@@ -250,7 +255,8 @@ impl<'a> LifecycleRegistry<'a> {
     /// Mind children persist for the Hub lifetime, so non-terminal states leave
     /// them untouched. Drone children are disposed with bounded graceful
     /// disposal when leaving the running/idle set (`Interrupted`/`Terminal`).
-    /// `Terminal` also refuses future prompts and dispatches.
+    /// `Terminal` disposes every live child, including a Mind, and refuses
+    /// future prompts and dispatches.
     pub fn apply_state(
         &mut self,
         key: &str,
@@ -272,7 +278,9 @@ impl<'a> LifecycleRegistry<'a> {
     pub fn end_task(&mut self, task_id: &str) -> BTreeMap<String, DisposeOutcome> {
         let mut outcomes = BTreeMap::new();
         for (key, entry) in &mut self.entries {
-            if entry.profile.is_mind() || entry.task_id.as_deref() != Some(task_id) {
+            if entry.profile.liveness().is_hub_lifetime()
+                || entry.task_id.as_deref() != Some(task_id)
+            {
                 continue;
             }
             entry.ended = true;
@@ -348,9 +356,6 @@ impl<'a> LifecycleRegistry<'a> {
     /// is disposed; unspawned Drone Sessions stay unspawned and resumable.
     pub fn startup_interrupt(&mut self) {
         for entry in self.entries.values_mut() {
-            if entry.profile.is_mind() {
-                continue;
-            }
             let _ = apply_state_to_entry(entry, LifecycleState::Interrupted);
         }
     }
@@ -358,11 +363,8 @@ impl<'a> LifecycleRegistry<'a> {
 
 fn failed_disposal_outcome() -> DisposeOutcome {
     DisposeOutcome {
-        exited_before_kill: false,
-        forced_kill: false,
-        exited: false,
         leftover_warning: true,
-        status_code: None,
+        ..DisposeOutcome::nothing_to_dispose()
     }
 }
 
@@ -370,13 +372,17 @@ fn apply_state_to_entry(
     entry: &mut SessionEntry<'_>,
     state: LifecycleState,
 ) -> Option<DisposeOutcome> {
-    if entry.profile.is_mind() {
-        // Mind persists for the Hub lifetime with no idle reaping.
-        return None;
-    }
+    let liveness = entry.profile.liveness();
     match state {
         LifecycleState::Running | LifecycleState::Idle => None,
-        LifecycleState::Interrupted => dispose_live_child(entry),
+        LifecycleState::Interrupted => {
+            if liveness.disposes_when_drone_inactive() {
+                dispose_live_child(entry)
+            } else {
+                // Mind persists for the Hub lifetime with no idle reaping.
+                None
+            }
+        }
         LifecycleState::Terminal => {
             entry.ended = true;
             dispose_live_child(entry)
@@ -392,18 +398,11 @@ fn dispose_live_child(entry: &mut SessionEntry<'_>) -> Option<DisposeOutcome> {
     }
 }
 
-fn validated_key(key: String) -> Result<String, LifecycleError> {
-    if key.is_empty() || key.chars().any(char::is_control) {
-        return Err(LifecycleError::InvalidKey);
+fn validate_identifier(value: String, invalid: LifecycleError) -> Result<String, LifecycleError> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(invalid);
     }
-    Ok(key)
-}
-
-fn validate_task_id(task_id: String) -> Result<String, LifecycleError> {
-    if task_id.is_empty() || task_id.chars().any(char::is_control) {
-        return Err(LifecycleError::InvalidKey);
-    }
-    Ok(task_id)
+    Ok(value)
 }
 
 fn insert_entry<'a>(

@@ -2,8 +2,8 @@
 //!
 //! Opening a [`Session`] prepares its isolated files and stores the complete
 //! core-supplied host tool definitions without spawning a child. The first
-//! prompt or dispatch calls [`Session::ensure_started`], which spawns one
-//! child lazily and runs the mandatory ready, v2 negotiation, built-in tool
+//! prompt or dispatch reaches the lazy-spawn gate, which spawns one child
+//! lazily and runs the mandatory ready, v2 negotiation, built-in tool
 //! surface, host tool installation, exact `toolNames`, and canonical schema
 //! hash verification. Any failure disposes the child before returning.
 
@@ -302,6 +302,10 @@ pub enum SessionCommandError {
     /// idle or terminal frame. The Session sent no wire command and changed
     /// no state.
     PromptInFlight,
+    /// The command requires a live child, but the Session has not been started
+    /// by a first prompt or dispatch. No child was spawned and no wire command
+    /// was sent.
+    NotStarted,
     /// The child answered the command with `success: false`.
     CommandRefused {
         /// Command the child refused.
@@ -322,6 +326,7 @@ impl fmt::Display for SessionCommandError {
             }
             Self::NotIdle { .. } => formatter.write_str("session must be idle for this command"),
             Self::PromptInFlight => formatter.write_str("session has a prompt in flight"),
+            Self::NotStarted => formatter.write_str("session is not started"),
             Self::CommandRefused { command } => {
                 write!(formatter, "session command {command} was refused")
             }
@@ -552,9 +557,9 @@ impl<'a> Session<'a> {
     /// and exited stream status. Any spawn or handshake failure disposes the
     /// child before returning and performs no ledger mutation.
     ///
-    /// This is only the gate; prompt and dispatch command surfaces belong to
-    /// their own issue and call this method before sending anything.
-    pub fn ensure_started(&mut self) -> Result<(), LaunchError> {
+    /// This is only the gate; only [`Session::prompt`] (and a lifecycle
+    /// registry dispatch that calls it) may reach it.
+    fn ensure_started(&mut self) -> Result<(), LaunchError> {
         if self.connection.is_some() {
             return Ok(());
         }
@@ -570,6 +575,14 @@ impl<'a> Session<'a> {
         result?;
         self.terminal = None;
         self.prompt_in_flight = false;
+        // A freshly started child replaces the previous live stream: discard
+        // any unconsumed events from the crashed child and reset adapter-owned
+        // steering dedup state so the new child's first events are not
+        // suppressed or replayed. The crashed turn's failure remains
+        // observable before this respawn; undispatched persisted events are
+        // already in the transcript.
+        self.pending_events.clear();
+        self.last_steering = None;
         self.normalizer.mark_restarted();
         Ok(())
     }
@@ -1055,8 +1068,10 @@ impl<'a> Session<'a> {
 
     /// Steer the active Session turn.
     ///
-    /// Empty or whitespace-only messages are rejected before any spawn or wire
-    /// traffic. When the verified OMP binary advertises native mid-turn
+    /// Empty or whitespace-only messages are rejected first. The Session must
+    /// already be started: before the first prompt or dispatch this returns
+    /// [`SessionCommandError::NotStarted`] without spawning a child or sending
+    /// wire traffic. When the verified OMP binary advertises native mid-turn
     /// steering this sends `steer`; otherwise it sends `follow_up` only and
     /// reports the queued message as undelivered. A `success: false` reply is
     /// reported as the command the child actually received. Queueing a
@@ -1065,7 +1080,7 @@ impl<'a> Session<'a> {
     /// snapshots.
     pub fn steer(&mut self, message: &str) -> Result<SteerOutcome, SessionCommandError> {
         validate_message(message)?;
-        self.ensure_started()?;
+        self.require_started()?;
         let native_steering = self.binary.capabilities.native_mid_turn_steering;
         if native_steering {
             self.send_checked_command(CommandKind::Steer, |connection| connection.steer(message))?;
@@ -1084,14 +1099,16 @@ impl<'a> Session<'a> {
 
     /// Queue a follow-up message for the current turn.
     ///
-    /// Empty or whitespace-only messages are rejected before any spawn or wire
-    /// traffic. The Session starts lazily if needed and checks the command
-    /// acknowledgement, refusing with [`SessionCommandError::CommandRefused`]
-    /// when the child answers `success: false`. A queued follow-up emits a
-    /// live-only `steering_updated` snapshot immediately.
+    /// Empty or whitespace-only messages are rejected first. The Session must
+    /// already be started: before the first prompt or dispatch this returns
+    /// [`SessionCommandError::NotStarted`] without spawning a child or sending
+    /// wire traffic. A live command checks the acknowledgement, refusing with
+    /// [`SessionCommandError::CommandRefused`] when the child answers
+    /// `success: false`. A queued follow-up emits a live-only
+    /// `steering_updated` snapshot immediately.
     pub fn follow_up(&mut self, message: &str) -> Result<(), SessionCommandError> {
         validate_message(message)?;
-        self.ensure_started()?;
+        self.require_started()?;
         self.send_checked_command(CommandKind::FollowUp, |connection| {
             connection.follow_up(message)
         })?;
@@ -1102,7 +1119,9 @@ impl<'a> Session<'a> {
 
     /// Request a manual compaction with optional custom instructions.
     ///
-    /// The Session starts lazily if needed and checks the command
+    /// The Session must already be started: before the first prompt or
+    /// dispatch this returns [`SessionCommandError::NotStarted`] without
+    /// spawning a child or sending wire traffic. A live command checks the
     /// acknowledgement. Lifecycle `compacting`/`idle` status and
     /// `context_compacted` come from normalized `auto_compaction_*` events, not
     /// synthetic events.
@@ -1110,7 +1129,7 @@ impl<'a> Session<'a> {
         &mut self,
         custom_instructions: Option<&str>,
     ) -> Result<(), SessionCommandError> {
-        self.ensure_started()?;
+        self.require_started()?;
         self.send_checked_command(CommandKind::Compact, |connection| {
             connection.compact(custom_instructions)
         })
@@ -1189,6 +1208,13 @@ impl<'a> Session<'a> {
         }
         if self.prompt_in_flight {
             return Err(SessionCommandError::PromptInFlight);
+        }
+        Ok(())
+    }
+
+    fn require_started(&self) -> Result<(), SessionCommandError> {
+        if self.connection.is_none() {
+            return Err(SessionCommandError::NotStarted);
         }
         Ok(())
     }
@@ -1291,13 +1317,7 @@ impl<'a> Session<'a> {
                 self.finish_detached_disposal(true);
                 outcome
             }
-            None => DisposeOutcome {
-                exited_before_kill: false,
-                forced_kill: false,
-                exited: false,
-                leftover_warning: false,
-                status_code: None,
-            },
+            None => DisposeOutcome::nothing_to_dispose(),
         }
     }
 

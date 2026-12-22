@@ -24,7 +24,8 @@ mod unix {
     use tessik_agent::rpc::error::{CapabilityMismatchDetail, RpcFailure};
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_agent::session::{
-        Session, SessionClock, SessionClockError, SessionEventError, SessionState,
+        Session, SessionClock, SessionClockError, SessionCommandError, SessionEventError,
+        SessionState,
     };
     use tessik_contract::{
         ActorKind, EVENT_SESSION_RENEWED, Provider, SessionEvent, SessionKind,
@@ -401,7 +402,7 @@ mod unix {
                 .is_none(),
             "opening a Session must not write a ledger row before a child starts"
         );
-        session.ensure_started().expect("initial fresh open");
+        session.prompt("start").expect("initial fresh open");
 
         assert_eq!(session.state(), SessionState::Started);
         assert_eq!(session.session_id(), "sess-initial");
@@ -462,7 +463,7 @@ mod unix {
                 None,
             );
             world.write_scenario(&session, &json!({}));
-            session.ensure_started().expect("fresh start");
+            session.prompt("start").expect("fresh start");
             row_before = world
                 .store
                 .get_session("sess-resume")
@@ -477,7 +478,7 @@ mod unix {
             let mut session =
                 world.open("sess-resume", SessionProfile::mind(), tools, PROMPT, None);
             assert_eq!(session.session_id(), "sess-resume");
-            session.ensure_started().expect("matching resume");
+            session.prompt("start").expect("matching resume");
             assert_eq!(session.session_id(), "sess-resume");
             assert_eq!(session.session_dir(), "sess-resume");
             stop_session(&mut session);
@@ -523,7 +524,7 @@ mod unix {
                 None,
             );
             world.write_scenario(&session, &json!({}));
-            session.ensure_started().expect("fresh start");
+            session.prompt("start").expect("fresh start");
             let row = world
                 .store
                 .get_session(old_id)
@@ -544,7 +545,7 @@ mod unix {
                 "prompt two",
                 None,
             );
-            session.ensure_started().expect("prompt renewal");
+            session.prompt("start").expect("prompt renewal");
             new_id = session.session_id().to_owned();
             assert_eq!(session.session_dir(), old_id);
             row2 = world
@@ -619,7 +620,7 @@ mod unix {
         {
             let mut session =
                 world.open(&new_id, SessionProfile::mind(), tools, "prompt two", None);
-            session.ensure_started().expect("resume new open row");
+            session.prompt("start").expect("resume new open row");
             assert_eq!(session.session_id(), new_id);
             assert_eq!(session.session_dir(), old_id);
             stop_session(&mut session);
@@ -662,7 +663,7 @@ mod unix {
             let mut session =
                 world.open(old_id, SessionProfile::mind(), host_tools(), PROMPT, None);
             world.write_scenario(&session, &json!({}));
-            session.ensure_started().expect("fresh start");
+            session.prompt("start").expect("fresh start");
             let row = world
                 .store
                 .get_session(old_id)
@@ -675,7 +676,7 @@ mod unix {
 
         let tools = changed_host_tools();
         let mut session = world.open(old_id, SessionProfile::mind(), tools.clone(), PROMPT, None);
-        session.ensure_started().expect("tools renewal");
+        session.prompt("start").expect("tools renewal");
         let new_id = session.session_id().to_owned();
         let row2 = world
             .store
@@ -740,7 +741,7 @@ mod unix {
                 Some(&worktree_a),
             );
             world.write_scenario(&session, &json!({}));
-            session.ensure_started().expect("fresh start");
+            session.prompt("start").expect("fresh start");
             let row = world.store.get_session(id).expect("read row").expect("row");
             assert_eq!(row.kind, SessionKind::Drone);
             old_native = world.tessik_home().join(&row.native_session_file);
@@ -755,7 +756,7 @@ mod unix {
             PROMPT,
             Some(&worktree_b),
         );
-        session.ensure_started().expect("worktree renewal");
+        session.prompt("start").expect("worktree renewal");
         let new_id = session.session_id().to_owned();
         let row2 = world
             .store
@@ -826,7 +827,7 @@ mod unix {
 
         let mut session = world.open(id, profile, tools, PROMPT, None);
         world.write_scenario(&session, &json!({}));
-        session.ensure_started().expect("missing file renewal");
+        session.prompt("start").expect("missing file renewal");
         let new_id = session.session_id().to_owned();
         let new_row = world
             .store
@@ -880,7 +881,7 @@ mod unix {
         {
             let mut session = world.open(id, SessionProfile::mind(), tools.clone(), PROMPT, None);
             world.write_scenario(&session, &json!({}));
-            session.ensure_started().expect("fresh start");
+            session.prompt("start").expect("fresh start");
             let row = world.store.get_session(id).expect("read row").expect("row");
             native = world.tessik_home().join(&row.native_session_file);
             stop_session(&mut session);
@@ -889,7 +890,7 @@ mod unix {
         fs::write(&native, corrupt_bytes).expect("corrupt native file");
 
         let mut session = world.open(id, SessionProfile::mind(), tools, PROMPT, None);
-        session.ensure_started().expect("corrupt renewal");
+        session.prompt("start").expect("corrupt renewal");
         let new_id = session.session_id().to_owned();
         let new_row = world
             .store
@@ -945,7 +946,7 @@ mod unix {
             let mut session = world.open(id, SessionProfile::mind(), tools.clone(), PROMPT, None);
             world.write_scenario(&session, &json!({"failResume": true}));
             session
-                .ensure_started()
+                .prompt("start")
                 .expect("fresh start ignores failResume");
             let row = world.store.get_session(id).expect("read row").expect("row");
             native1 = world.tessik_home().join(&row.native_session_file);
@@ -958,7 +959,7 @@ mod unix {
         {
             let mut session = world.open(id, SessionProfile::mind(), tools, PROMPT, None);
             session
-                .ensure_started()
+                .prompt("start")
                 .expect("failed resume retries once as fresh session");
             new_id = session.session_id().to_owned();
             row2 = world
@@ -1028,7 +1029,7 @@ mod unix {
         {
             let mut session = world.open(id, SessionProfile::mind(), tools.clone(), PROMPT, None);
             world.write_scenario(&session, &json!({}));
-            session.ensure_started().expect("fresh start");
+            session.prompt("start").expect("fresh start");
             row_before = world.store.get_session(id).expect("read row").expect("row");
             native = world.tessik_home().join(&row_before.native_session_file);
             bytes = fs::read(&native).expect("native bytes");
@@ -1062,7 +1063,7 @@ mod unix {
 
         {
             let mut session = world.open(id, SessionProfile::mind(), tools.clone(), PROMPT, None);
-            session.ensure_started().expect("guidance edit resumes");
+            session.prompt("start").expect("guidance edit resumes");
             assert_eq!(session.session_id(), id);
             assert_eq!(session.session_dir(), id);
             stop_session(&mut session);
@@ -1083,7 +1084,7 @@ mod unix {
         {
             let mut session = world.open(id, SessionProfile::mind(), tools, PROMPT, None);
             session
-                .ensure_started()
+                .prompt("start")
                 .expect("second guidance edit resumes");
             assert_eq!(session.session_id(), id);
             stop_session(&mut session);
@@ -1121,7 +1122,7 @@ mod unix {
                 None,
             );
             world.write_scenario(&session, &json!({}));
-            session.ensure_started().expect("fresh start");
+            session.prompt("start").expect("fresh start");
             let row = world
                 .store
                 .get_session(old_id)
@@ -1143,7 +1144,7 @@ mod unix {
                 "prompt two",
                 None,
             );
-            session.ensure_started().expect("prompt renewal");
+            session.prompt("start").expect("prompt renewal");
             new_id = session.session_id().to_owned();
             row2 = world
                 .store
@@ -1160,7 +1161,7 @@ mod unix {
             assert_eq!(session.session_id(), new_id);
             assert_eq!(session.session_dir(), old_id);
             session
-                .ensure_started()
+                .prompt("start")
                 .expect("reopen by original closed id resumes current open row");
             assert_eq!(session.session_id(), new_id);
             assert_eq!(session.session_dir(), old_id);
@@ -1212,7 +1213,7 @@ mod unix {
                 Some(drone_id),
             );
             world.write_scenario(&session, &json!({}));
-            session.ensure_started().expect("fresh drone start");
+            session.prompt("start").expect("fresh drone start");
             let row = world.store.get_session(id).expect("read row").expect("row");
             assert_eq!(row.drone_id.as_deref(), Some(drone_id));
             stop_session(&mut session);
@@ -1229,7 +1230,7 @@ mod unix {
                 Some(&worktree),
                 None,
             );
-            session.ensure_started().expect("drone renewal");
+            session.prompt("start").expect("drone renewal");
             new_id = session.session_id().to_owned();
             row2 = world
                 .store
@@ -1317,7 +1318,7 @@ mod unix {
             );
             world.write_scenario(&session, &json!({}));
             session.set_clock(Arc::new(FixedClock::new(initial_ms)));
-            session.ensure_started().expect("fresh start");
+            session.prompt("start").expect("fresh start");
             let row = world.store.get_session(id).expect("read row").expect("row");
             assert_eq!(row.created_at_ms, initial_ms);
             stop_session(&mut session);
@@ -1327,7 +1328,7 @@ mod unix {
         {
             let mut session = world.open(id, SessionProfile::mind(), tools, "prompt two", None);
             session.set_clock(Arc::new(FixedClock::new(renewed_ms)));
-            session.ensure_started().expect("prompt renewal");
+            session.prompt("start").expect("prompt renewal");
             new_id = session.session_id().to_owned();
             stop_session(&mut session);
         }
@@ -1356,9 +1357,12 @@ mod unix {
         world.write_scenario(&session, &json!({}));
         session.set_clock(Arc::new(FailingClock(SessionClockError::Unavailable)));
         let error = session
-            .ensure_started()
+            .prompt("start")
             .expect_err("failing clock must refuse typed");
-        assert_eq!(error, LaunchError::Clock(SessionClockError::Unavailable));
+        assert_eq!(
+            error,
+            SessionCommandError::Launch(LaunchError::Clock(SessionClockError::Unavailable))
+        );
         assert!(!session.is_spawned());
         assert_eq!(session.state(), SessionState::Prepared);
         assert!(
@@ -1392,7 +1396,7 @@ mod unix {
                 None,
             );
             world.write_scenario(&session, &json!({}));
-            session.ensure_started().expect("fresh start");
+            session.prompt("start").expect("fresh start");
             let row = world.store.get_session(id).expect("read row").expect("row");
             native1 = world.tessik_home().join(&row.native_session_file);
             bytes1 = fs::read(&native1).expect("native bytes");
@@ -1411,7 +1415,7 @@ mod unix {
         assert_eq!(before, prefix);
 
         let mut session = world.open(id, SessionProfile::mind(), tools, "prompt two", None);
-        session.ensure_started().expect("renewal");
+        session.prompt("start").expect("renewal");
         let new_id = session.session_id().to_owned();
         assert_ne!(new_id, id);
         let new_row = world
@@ -1435,6 +1439,103 @@ mod unix {
                 .join(&new_row.native_session_file)
                 .is_file()
         );
+        stop_session(&mut session);
+    }
+
+    #[test]
+    fn fresh_prompt_after_crash_discards_stale_live_events_and_steering_dedup() {
+        let world = TestWorld::new();
+        let tools = host_tools();
+        let id = "sess-crash-stale-events";
+        let mut session = world.open(id, SessionProfile::mind(), tools, PROMPT, None);
+        world.write_scenario(
+            &session,
+            &json!({
+                "onCommand": {
+                    "prompt": [
+                        emit(json!({
+                            "type": "queue_update",
+                            "steering": [{"text": "steer"}],
+                            "followUp": [],
+                            "liveSteered": 1,
+                        })),
+                        {"op": "crash", "code": 7},
+                    ],
+                },
+            }),
+        );
+        session
+            .prompt("crash turn")
+            .expect("first prompt starts and crashes");
+
+        // Deliver the steering snapshot and the exited status, leaving the
+        // crash's queued process_exited event unconsumed.
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "steering_updated",
+                "content": {"queuedSteering": 1, "queuedFollowUp": 0, "liveSteered": 1},
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "session_status",
+                "content": {"state": "exited"},
+            })))
+        );
+        assert_eq!(session.status(), SessionStatusState::Exited);
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert!(!session.is_spawned());
+
+        world.write_scenario(
+            &session,
+            &json!({
+                "onCommand": {
+                    "prompt": [
+                        emit(json!({"type": "turn_start"})),
+                        emit(json!({
+                            "type": "queue_update",
+                            "steering": [{"text": "steer"}],
+                            "followUp": [],
+                            "liveSteered": 1,
+                        })),
+                        emit(json!({"type": "turn_end"})),
+                    ],
+                },
+            }),
+        );
+        session
+            .prompt("fresh turn")
+            .expect("next prompt respawns a fresh child");
+        assert!(session.is_spawned());
+        assert_eq!(session.status(), SessionStatusState::Idle);
+
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "session_status",
+                "content": {"state": "busy"},
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "steering_updated",
+                "content": {"queuedSteering": 1, "queuedFollowUp": 0, "liveSteered": 1},
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "session_status",
+                "content": {"state": "idle"},
+            })))
+        );
+        assert!(matches!(
+            session.next_event(EVENT_TIMEOUT),
+            Err(SessionEventError::Timeout { .. })
+        ));
         stop_session(&mut session);
     }
 
@@ -1705,12 +1806,12 @@ mod unix {
         let mut session = world.open("sess-omit", SessionProfile::mind(), tools, PROMPT, None);
         world.write_scenario(&session, &json!({"omitSessionFile": true}));
         let error = session
-            .ensure_started()
+            .prompt("start")
             .expect_err("missing sessionFile must fail closed");
         match error {
-            tessik_agent::launch::LaunchError::Rpc(RpcFailure::CapabilityMismatch {
+            SessionCommandError::Launch(LaunchError::Rpc(RpcFailure::CapabilityMismatch {
                 detail: CapabilityMismatchDetail::InvalidSurface { .. },
-            }) => {}
+            })) => {}
             other => panic!("expected typed invalid-surface RPC failure, got {other:?}"),
         }
         assert!(!session.is_spawned());

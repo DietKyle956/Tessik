@@ -272,8 +272,14 @@ mod unix {
             .collect()
     }
 
+    fn ensure_started(session: &mut Session<'_>) {
+        if !session.is_spawned() {
+            session.prompt("start").expect("started");
+        }
+    }
+
     fn wait_for_notice(session: &mut Session<'_>, expected: &str) {
-        session.ensure_started().expect("started");
+        ensure_started(session);
         loop {
             match session.next_event(EVENT_TIMEOUT) {
                 Ok(SessionEvent::Notice(notice)) if notice.message == expected => return,
@@ -285,7 +291,7 @@ mod unix {
     }
 
     fn wait_for_result_notices(session: &mut Session<'_>, count: usize) {
-        session.ensure_started().expect("started");
+        ensure_started(session);
         let mut seen = 0usize;
         while seen < count {
             match session.next_event(EVENT_TIMEOUT) {
@@ -766,7 +772,7 @@ mod unix {
         ]);
         scenario["onCommand"] = json!({
             "host_tool_result": [notice_step(RESULT_MARKER)],
-            "prompt": [
+            "steer": [
                 emit(json!({
                     "type": "host_tool_cancel",
                     "id": "call-cancel",
@@ -781,7 +787,7 @@ mod unix {
         assert_eq!(wait_started(&started, 1), vec!["call-cancel".to_string()]);
         assert_eq!(session.pending_host_tool_calls(), 1);
 
-        session.prompt("trigger cancel").expect("trigger cancel");
+        session.steer("trigger cancel").expect("trigger cancel");
         wait_for_notice(&mut session, CANCEL_PROCESSED);
         assert_eq!(session.pending_host_tool_calls(), 0);
         assert_eq!(
@@ -877,13 +883,13 @@ mod unix {
             notice_step(CALLS_EMITTED),
         ]);
         scenario["onCommand"] = json!({
-            "prompt": [{"op": "crash", "code": 9}],
+            "steer": [{"op": "crash", "code": 9}],
         });
         write_scenario(&session, &scenario);
 
         wait_for_notice(&mut session, CALLS_EMITTED);
         assert_eq!(wait_started(&started, 1), vec!["call-exit".to_string()]);
-        session.prompt("trigger crash").expect("trigger crash");
+        let _ = session.steer("trigger crash");
         assert!(matches!(
             session.next_event(EVENT_TIMEOUT),
             Ok(SessionEvent::SessionStatus(_))

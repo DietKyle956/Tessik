@@ -297,7 +297,7 @@ mod unix {
                 },
             })),])),
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         let event = next_checked(&mut session);
         assert_eq!(
@@ -445,7 +445,7 @@ mod unix {
                 })),
             ])),
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         let user = expected(json!({
             "type": "user_message",
@@ -660,7 +660,7 @@ mod unix {
                 emit(json!({"type": "turn_end"})),
             ])),
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         let busy = expected(json!({
             "type": "session_status",
@@ -878,7 +878,7 @@ mod unix {
                 })),
             ])),
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         let args_at_cap = format!(
             "{{\"path\":\"{}\"}}",
@@ -999,7 +999,7 @@ mod unix {
                 })),
             ])),
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         let event = next_checked(&mut session);
         assert_eq!(
@@ -1145,7 +1145,7 @@ mod unix {
             {"name": "write"},
         ]);
         write_scenario(&session, &scenario);
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         let events = vec![
             expected(json!({
@@ -1394,7 +1394,7 @@ mod unix {
                 })),
             ])),
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         let cost_usage_json = json!({
             "inputTokens": 1200,
@@ -1618,7 +1618,7 @@ mod unix {
                 },
             })),])),
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         let error = session
             .next_event(EVENT_TIMEOUT)
@@ -1693,7 +1693,7 @@ mod unix {
                 emit(retry_frame),
             ])),
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         let error = session
             .next_event(EVENT_TIMEOUT)
@@ -1759,7 +1759,7 @@ mod unix {
             &session,
             &scenario_with_steps(json!([emit(frame.clone()), emit(frame)])),
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         for _ in 0..2 {
             let event = next_checked(&mut session);
@@ -1815,7 +1815,7 @@ mod unix {
                 })),
             ])),
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
 
         assert_eq!(
             next_checked(&mut session),
@@ -1892,7 +1892,6 @@ mod unix {
                 {"op": "crash", "code": 7},
             ])),
         );
-        session.ensure_started().expect("started");
         session
             .prompt("before crash")
             .expect("scripted prompt command");
@@ -1952,7 +1951,7 @@ mod unix {
         let world = TestWorld::new();
         let mut session = world.open(SessionProfile::mind());
         write_scenario(&session, &scenario_with_steps(json!([])));
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
         session.dispose();
 
         assert_eq!(
@@ -2211,7 +2210,7 @@ mod unix {
                 "content": {"state": "idle", "pendingTools": []},
             }))
         );
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
         let timeout = Duration::from_millis(50);
         let error = session
             .next_event(timeout)
