@@ -21,6 +21,7 @@ pub use manifest::{
     OmpTarget, PINNED_OMP_MANIFEST_BYTES, SUPPORTED_TARGETS, load_manifest_bytes,
     load_manifest_file, load_pinned_manifest,
 };
+pub use owner_only::OwnerOnlyError;
 pub use probe::{
     PROBE_HOST_TOOL_NAME, ProbeError, ProbeErrorKind, ProbeReport, ProbeTempHomeError,
     ScratchProbeReport, StartupProbeRequest, probe_host_tool_definition, run_scratch_probe,

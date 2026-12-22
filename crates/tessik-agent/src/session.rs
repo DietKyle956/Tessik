@@ -37,8 +37,8 @@ use crate::normalize::{SessionNormalizer, ToolAuditEntry, UsageFact};
 use crate::omp::VerifiedOmpBinary;
 use crate::rpc::connection::{DisposeOptions, DisposeOutcome, RpcConnection};
 use crate::rpc::error::{
-    CapabilityMismatchDetail, CommandKind, HandshakeStage, InvalidToolDefinitionReason,
-    ProtocolFailure, RpcFailure,
+    CapabilityMismatchDetail, CommandKind, HandshakeStage, InvalidSurfaceReason,
+    InvalidToolDefinitionReason, ProtocolFailure, RpcFailure,
 };
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::protocol::{
@@ -1495,11 +1495,9 @@ fn resume_failure_from_rpc(failure: RpcFailure) -> SessionRenewedResumeFailure {
         RpcFailure::Io { .. } => Cause::RpcIo,
         RpcFailure::Disposed => Cause::RpcDisposed,
         RpcFailure::CapabilityMismatch { detail } => match detail {
-            CapabilityMismatchDetail::InvalidSurface { reason }
-                if reason == REPORTED_SESSION_FILE_INVALID_REASON =>
-            {
-                Cause::ReportedFileInvalid
-            }
+            CapabilityMismatchDetail::InvalidSurface {
+                reason: InvalidSurfaceReason::SessionFileNotNonEmptyString,
+            } => Cause::ReportedFileInvalid,
             CapabilityMismatchDetail::InvalidSurface { .. }
             | CapabilityMismatchDetail::MissingTool { .. }
             | CapabilityMismatchDetail::UnexpectedBuiltin { .. }
@@ -1590,7 +1588,7 @@ fn invalid_definition(reason: InvalidToolDefinitionReason) -> RpcFailure {
     }
 }
 
-fn invalid_surface(reason: &'static str) -> RpcFailure {
+fn invalid_surface(reason: InvalidSurfaceReason) -> RpcFailure {
     RpcFailure::CapabilityMismatch {
         detail: CapabilityMismatchDetail::InvalidSurface { reason },
     }
@@ -1605,9 +1603,6 @@ fn map_control_failure(failure: RpcFailure, stage: HandshakeStage) -> RpcFailure
     }
 }
 
-const REPORTED_SESSION_FILE_INVALID_REASON: &str =
-    "get_state result sessionFile is not a non-empty string";
-
 /// Validated non-empty `sessionFile` path reported by OMP `get_state`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReportedSessionFile(String);
@@ -1619,7 +1614,7 @@ impl ReportedSessionFile {
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
             .map(|value| Self(value.to_owned()))
-            .ok_or_else(|| invalid_surface(REPORTED_SESSION_FILE_INVALID_REASON))
+            .ok_or_else(|| invalid_surface(InvalidSurfaceReason::SessionFileNotNonEmptyString))
     }
 
     fn as_str(&self) -> &str {
@@ -1792,6 +1787,14 @@ fn get_state_success(connection: &RpcConnection) -> Result<StateSuccess, RpcFail
     })
 }
 
+/// Whether the open handshake requires OMP `get_state` to report a native
+/// `sessionFile` (Session open) or accepts its absence (capability probe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionFilePolicy {
+    Required,
+    Optional,
+}
+
 fn install_and_verify_host_tools(
     connection: &RpcConnection,
     profile: SessionProfile,
@@ -1803,7 +1806,7 @@ fn install_and_verify_host_tools(
         profile,
         host_tools,
         expected_names,
-        true,
+        SessionFilePolicy::Required,
     )
 }
 
@@ -1812,7 +1815,7 @@ fn install_and_verify_host_tools_with_session_file(
     profile: SessionProfile,
     host_tools: &[Value],
     expected_names: &[String],
-    require_session_file: bool,
+    session_file: SessionFilePolicy,
 ) -> Result<(), RpcFailure> {
     let result = connection
         .set_host_tools(host_tools.to_vec())
@@ -1833,10 +1836,9 @@ fn install_and_verify_host_tools_with_session_file(
             },
         });
     }
-    let state = if require_session_file {
-        get_state_success(connection)?.state
-    } else {
-        get_state_payload(connection)?
+    let state = match session_file {
+        SessionFilePolicy::Required => get_state_success(connection)?.state,
+        SessionFilePolicy::Optional => get_state_payload(connection)?,
     };
     let surface = parse_dump_tools(&state)?;
     verify_builtin_surface(&surface, profile, expected_names)?;
@@ -1871,7 +1873,7 @@ pub(crate) fn perform_probe_handshake(
         profile,
         &host_tools,
         &expected_names,
-        false,
+        SessionFilePolicy::Optional,
     )
 }
 
@@ -1886,12 +1888,12 @@ fn parse_tool_names(result: &Value, expected: &[String]) -> Result<Vec<String>, 
     };
     let array = value
         .as_array()
-        .ok_or_else(|| invalid_surface("set_host_tools result toolNames is not an array"))?;
+        .ok_or_else(|| invalid_surface(InvalidSurfaceReason::ToolNamesNotArray))?;
     let mut names = Vec::with_capacity(array.len());
     for item in array {
         let name = item
             .as_str()
-            .ok_or_else(|| invalid_surface("toolNames contains a non-string entry"))?;
+            .ok_or_else(|| invalid_surface(InvalidSurfaceReason::ToolNamesEntryNotString))?;
         names.push(name.to_string());
     }
     Ok(names)
@@ -1906,18 +1908,18 @@ fn parse_dump_tools(state_result: &Value) -> Result<Vec<DumpTool>, RpcFailure> {
     let tools = state_result
         .get("dumpTools")
         .and_then(Value::as_array)
-        .ok_or_else(|| invalid_surface("get_state result dumpTools is not an array"))?;
+        .ok_or_else(|| invalid_surface(InvalidSurfaceReason::DumpToolsNotArray))?;
     let mut parsed = Vec::with_capacity(tools.len());
     let mut seen_names = HashSet::new();
     for entry in tools {
         let object = entry
             .as_object()
-            .ok_or_else(|| invalid_surface("dumpTools entry is not an object"))?;
+            .ok_or_else(|| invalid_surface(InvalidSurfaceReason::DumpToolsEntryNotObject))?;
         let name = object
             .get("name")
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
-            .ok_or_else(|| invalid_surface("dumpTools entry is missing a string name"))?;
+            .ok_or_else(|| invalid_surface(InvalidSurfaceReason::DumpToolsMissingName))?;
         if !seen_names.insert(name.to_string()) {
             return Err(RpcFailure::CapabilityMismatch {
                 detail: CapabilityMismatchDetail::DuplicateTool {
@@ -1930,7 +1932,7 @@ fn parse_dump_tools(state_result: &Value) -> Result<Vec<DumpTool>, RpcFailure> {
             Some(Value::String(hash)) => Some(hash.clone()),
             Some(_) => {
                 return Err(invalid_surface(
-                    "dumpTools entry schemaHash is not a string",
+                    InvalidSurfaceReason::DumpToolsSchemaHashNotString,
                 ));
             }
         };

@@ -66,7 +66,7 @@ static TIMESTAMP_FORMAT: LazyLock<Option<OwnedFormatItem>> = LazyLock::new(|| {
 });
 
 #[derive(Clone)]
-pub struct AppState {
+pub(crate) struct AppState {
     pub(crate) boot_hub_name: String,
     pub(crate) token: String,
     pub(crate) dev_origin: Option<String>,
@@ -80,13 +80,6 @@ pub struct AppState {
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
-}
-
-impl AppState {
-    /// Borrow the Hub-owned OMP runtime availability initialized at startup.
-    pub fn runtime(&self) -> &RuntimeState {
-        &self.runtime
-    }
 }
 
 /// Bind a loopback TCP listener on `127.0.0.1:<port>` and return it together
@@ -132,6 +125,10 @@ pub async fn serve(
         runtime: params.runtime,
         command_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
+    state
+        .logger
+        .log_runtime_probe(&state.runtime)
+        .map_err(|err| io::Error::other(err.to_string()))?;
 
     // Layers run in reverse registration order: last added is outermost.
     let app = Router::new()
@@ -1567,13 +1564,6 @@ mod tests {
             },
             cached: true,
         })
-    }
-
-    #[test]
-    fn app_state_exposes_the_initialized_runtime_state() {
-        let dir = tempdir().expect("create tempdir");
-        let (state, _store) = test_state(&dir);
-        assert_eq!(state.runtime(), &test_runtime());
     }
 
     fn entity(n: u128) -> String {

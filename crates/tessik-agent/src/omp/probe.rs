@@ -29,7 +29,9 @@ use crate::omp::cache::{ProbeCacheEntry, ProbeCacheError, read_probe_cache, writ
 use crate::omp::manifest::{LoadedOmpManifest, OmpCapabilities};
 use crate::omp::owner_only::{self, OwnerOnlyError};
 use crate::rpc::connection::RpcConnection;
-use crate::rpc::error::{CapabilityMismatchDetail, ProtocolFailure, RpcFailure};
+use crate::rpc::error::{
+    CapabilityMismatchDetail, InvalidSurfaceReason, ProtocolFailure, RpcFailure,
+};
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::protocol::{
     GET_STATE_FRAME_TYPE, NEGOTIATE_PROTOCOL_FRAME_TYPE, SET_HOST_TOOLS_FRAME_TYPE,
@@ -82,20 +84,8 @@ pub struct ProbeReport {
 /// Typed temporary probe home failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeTempHomeError {
-    /// `TESSIK_HOME` is relative or contains a NUL byte.
-    InvalidHomePath { reason: &'static str },
-    /// Owner-only file permissions cannot be enforced on this platform.
-    OwnerOnlyUnsupported,
-    /// A probe path is a symlink, wrong type, or wrong owner.
-    UnsafePath { path: PathBuf, reason: &'static str },
-    /// A probe path has an insecure mode.
-    InsecureMode { path: PathBuf, mode: u32 },
-    /// A probe home filesystem operation failed.
-    Io {
-        operation: &'static str,
-        path: PathBuf,
-        kind: ErrorKind,
-    },
+    /// An owner-only temporary home filesystem operation failed.
+    OwnerOnly(OwnerOnlyError),
     /// Removing the temporary probe home after the probe finished failed.
     Cleanup { path: PathBuf, kind: ErrorKind },
 }
@@ -103,31 +93,7 @@ pub enum ProbeTempHomeError {
 impl fmt::Display for ProbeTempHomeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidHomePath { reason } => {
-                write!(formatter, "invalid probe home path: {reason}")
-            }
-            Self::OwnerOnlyUnsupported => {
-                formatter.write_str("owner-only file permissions are unsupported on this platform")
-            }
-            Self::UnsafePath { path, reason } => {
-                write!(formatter, "unsafe probe path {}: {reason}", path.display())
-            }
-            Self::InsecureMode { path, mode } => {
-                write!(
-                    formatter,
-                    "probe path {} has insecure mode {mode:04o}",
-                    path.display()
-                )
-            }
-            Self::Io {
-                operation,
-                path,
-                kind,
-            } => write!(
-                formatter,
-                "failed to {operation} probe path {}: {kind:?}",
-                path.display()
-            ),
+            Self::OwnerOnly(error) => write!(formatter, "probe temporary home: {error}"),
             Self::Cleanup { path, kind } => write!(
                 formatter,
                 "failed to clean up probe path {}: {kind:?}",
@@ -141,21 +107,7 @@ impl std::error::Error for ProbeTempHomeError {}
 
 impl From<OwnerOnlyError> for ProbeTempHomeError {
     fn from(error: OwnerOnlyError) -> Self {
-        match error {
-            OwnerOnlyError::InvalidPath { reason } => Self::InvalidHomePath { reason },
-            OwnerOnlyError::OwnerOnlyUnsupported => Self::OwnerOnlyUnsupported,
-            OwnerOnlyError::UnsafePath { path, reason } => Self::UnsafePath { path, reason },
-            OwnerOnlyError::InsecureMode { path, mode } => Self::InsecureMode { path, mode },
-            OwnerOnlyError::Io {
-                operation,
-                path,
-                kind,
-            } => Self::Io {
-                operation,
-                path,
-                kind,
-            },
-        }
+        Self::OwnerOnly(error)
     }
 }
 
@@ -275,13 +227,15 @@ fn rpc_failure_kind(failure: &RpcFailure) -> ProbeErrorKind {
             | CapabilityMismatchDetail::UnexpectedBuiltin { .. }
             | CapabilityMismatchDetail::DuplicateTool { .. }
             | CapabilityMismatchDetail::InvalidToolDefinition { .. } => ProbeErrorKind::DumpTools,
-            CapabilityMismatchDetail::InvalidSurface { reason } => {
-                if reason.contains("toolNames") {
-                    ProbeErrorKind::ToolNames
-                } else {
-                    ProbeErrorKind::DumpTools
-                }
-            }
+            CapabilityMismatchDetail::InvalidSurface { reason } => match reason {
+                InvalidSurfaceReason::ToolNamesNotArray
+                | InvalidSurfaceReason::ToolNamesEntryNotString => ProbeErrorKind::ToolNames,
+                InvalidSurfaceReason::DumpToolsNotArray
+                | InvalidSurfaceReason::DumpToolsEntryNotObject
+                | InvalidSurfaceReason::DumpToolsMissingName
+                | InvalidSurfaceReason::DumpToolsSchemaHashNotString
+                | InvalidSurfaceReason::SessionFileNotNonEmptyString => ProbeErrorKind::DumpTools,
+            },
         },
         _ => ProbeErrorKind::Rpc,
     }

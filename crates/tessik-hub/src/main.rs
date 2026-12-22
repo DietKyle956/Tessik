@@ -57,7 +57,6 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
     artifacts.collect_garbage(now_epoch_ms())?;
 
     let runtime = initialize_hub_runtime(home);
-    logger.log_runtime_probe(&runtime)?;
 
     let (listener, actual_port) = server::bind_loopback(boot.port)
         .await

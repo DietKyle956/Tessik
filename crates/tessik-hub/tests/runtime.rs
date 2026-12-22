@@ -3,13 +3,14 @@
 //! These exercise the public `tessik_hub::runtime` seam: typed unavailable
 //! mapping, probe failure handling, and per-manifest-SHA cache reuse.
 
+use tessik_agent::omp::ProbeErrorKind;
 use tessik_contract::ErrorCode;
 use tessik_hub::runtime::{RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 
 #[test]
 fn unavailable_carries_typed_code_and_sanitized_display() {
     let unavailable = RuntimeUnavailable {
-        reason: RuntimeUnavailableReason::ToolNames,
+        reason: RuntimeUnavailableReason::from(ProbeErrorKind::ToolNames),
     };
     assert_eq!(unavailable.reason.as_str(), "tool_names");
     assert_eq!(unavailable.as_str(), "tool_names");
@@ -46,8 +47,8 @@ mod unix {
     use tempfile::TempDir;
     use tessik_agent::launch::SessionModel;
     use tessik_agent::omp::{
-        LoadedOmpManifest, ProbeCacheEntry, SUPPORTED_TARGETS, StartupProbeRequest, current_target,
-        load_manifest_bytes, probe_cache_path, sha256_hex, write_probe_cache,
+        LoadedOmpManifest, ProbeCacheEntry, ProbeErrorKind, SUPPORTED_TARGETS, StartupProbeRequest,
+        current_target, load_manifest_bytes, probe_cache_path, sha256_hex, write_probe_cache,
     };
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_contract::{ErrorCode, Provider};
@@ -179,7 +180,7 @@ mod unix {
             .expect_err("missing OMP binary must make runtime unavailable");
         assert_eq!(
             unavailable.reason,
-            RuntimeUnavailableReason::BinaryResolution
+            RuntimeUnavailableReason::from(ProbeErrorKind::BinaryResolution)
         );
         assert_eq!(unavailable.reason.as_str(), "binary_resolution");
         assert_eq!(unavailable.code(), ErrorCode::RuntimeUnavailable);
@@ -218,7 +219,10 @@ mod unix {
         let unavailable = state
             .availability()
             .expect_err("failed probe handshake must make runtime unavailable");
-        assert_eq!(unavailable.reason, RuntimeUnavailableReason::Rpc);
+        assert_eq!(
+            unavailable.reason,
+            RuntimeUnavailableReason::from(ProbeErrorKind::Rpc)
+        );
         assert_eq!(unavailable.reason.as_str(), "rpc");
         assert_eq!(unavailable.code(), ErrorCode::RuntimeUnavailable);
         assert_no_probe_temp_dirs(&fixture.home);
@@ -289,7 +293,7 @@ mod unix {
             .expect_err("changed manifest SHA must miss the old cache entry");
         assert_eq!(
             unavailable.reason,
-            RuntimeUnavailableReason::BinaryResolution
+            RuntimeUnavailableReason::from(ProbeErrorKind::BinaryResolution)
         );
         assert_eq!(unavailable.code(), ErrorCode::RuntimeUnavailable);
     }

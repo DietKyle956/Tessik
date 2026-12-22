@@ -17,9 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Typed owner-only filesystem failure.
 ///
 /// Some variants are constructed only on Unix or only on non-Unix builds.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OwnerOnlyError {
+pub enum OwnerOnlyError {
     InvalidPath {
         reason: &'static str,
     },

@@ -5,8 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use tessik_agent::omp::{
-    OMP_MANIFEST_PATH, OmpManifestError, PINNED_OMP_MANIFEST_BYTES, ProbeCacheError,
-    load_manifest_bytes, load_manifest_file, load_pinned_manifest, probe_cache_path, sha256_hex,
+    OMP_MANIFEST_PATH, OmpManifestError, OwnerOnlyError, PINNED_OMP_MANIFEST_BYTES,
+    ProbeCacheError, load_manifest_bytes, load_manifest_file, load_pinned_manifest,
+    probe_cache_path, sha256_hex,
 };
 
 /// Compact valid manifest whose exact raw-byte SHA-256 was computed
@@ -94,9 +95,9 @@ fn probe_cache_path_requires_lowercase_hex_sha_and_absolute_home() {
     }
     assert_eq!(
         probe_cache_path(Path::new("relative"), &sha).expect_err("relative home must fail"),
-        ProbeCacheError::InvalidHomePath {
+        ProbeCacheError::OwnerOnly(OwnerOnlyError::InvalidPath {
             reason: "must be absolute"
-        }
+        })
     );
 }
 
@@ -115,11 +116,11 @@ mod unix {
     use tempfile::TempDir;
     use tessik_agent::launch::{LaunchError, SessionModel};
     use tessik_agent::omp::{
-        LoadedOmpManifest, OmpBinaryError, OmpCapabilities, PROBE_HOST_TOOL_NAME, ProbeCacheEntry,
-        ProbeCacheError, ProbeError, ProbeErrorKind, ProbeReport, ProbeTempHomeError,
-        SUPPORTED_TARGETS, ScratchProbeReport, StartupProbeRequest, VerifiedOmpBinary,
-        current_target, load_manifest_bytes, probe_host_tool_definition, read_probe_cache,
-        run_scratch_probe, run_startup_probe, write_probe_cache,
+        LoadedOmpManifest, OmpBinaryError, OmpCapabilities, OwnerOnlyError, PROBE_HOST_TOOL_NAME,
+        ProbeCacheEntry, ProbeCacheError, ProbeError, ProbeErrorKind, ProbeReport,
+        ProbeTempHomeError, SUPPORTED_TARGETS, ScratchProbeReport, StartupProbeRequest,
+        VerifiedOmpBinary, current_target, load_manifest_bytes, probe_host_tool_definition,
+        read_probe_cache, run_scratch_probe, run_startup_probe, write_probe_cache,
     };
     use tessik_agent::rpc::error::{
         CapabilityMismatchDetail, HandshakeStage, ProtocolFailure, RpcFailure,
@@ -841,10 +842,10 @@ mod unix {
             .expect_err("symlink refused");
         assert_eq!(
             error,
-            ProbeError::Cache(ProbeCacheError::UnsafePath {
+            ProbeError::Cache(ProbeCacheError::OwnerOnly(OwnerOnlyError::UnsafePath {
                 path: cache_path,
                 reason: "a symlink",
-            })
+            }))
         );
         assert_eq!(error.kind(), ProbeErrorKind::Cache);
         assert_eq!(error.reason(), "cache");
@@ -869,10 +870,10 @@ mod unix {
             .expect_err("wrong mode refused");
         assert_eq!(
             error,
-            ProbeError::Cache(ProbeCacheError::InsecureMode {
+            ProbeError::Cache(ProbeCacheError::OwnerOnly(OwnerOnlyError::InsecureMode {
                 path: cache_path,
                 mode: 0o644,
-            })
+            }))
         );
         assert_eq!(fixture.spawn_count(), 0);
     }
@@ -900,9 +901,9 @@ mod unix {
         );
         assert_eq!(
             write_probe_cache(Path::new("relative-home"), &valid_entry).unwrap_err(),
-            ProbeCacheError::InvalidHomePath {
+            ProbeCacheError::OwnerOnly(OwnerOnlyError::InvalidPath {
                 reason: "must be absolute"
-            }
+            })
         );
 
         let symlink_home = dir.path().join("symlink-home");
@@ -914,10 +915,10 @@ mod unix {
         std::os::unix::fs::symlink(&outside, symlink_home.join("omp")).unwrap();
         assert_eq!(
             write_probe_cache(&symlink_home, &valid_entry).unwrap_err(),
-            ProbeCacheError::UnsafePath {
+            ProbeCacheError::OwnerOnly(OwnerOnlyError::UnsafePath {
                 path: symlink_home.join("omp"),
                 reason: "a symlink",
-            }
+            })
         );
 
         let wrong_mode_home = dir.path().join("wrong-mode-home");
@@ -931,10 +932,10 @@ mod unix {
         set_mode(&wrong_mode_cache, 0o640);
         assert_eq!(
             write_probe_cache(&wrong_mode_home, &valid_entry).unwrap_err(),
-            ProbeCacheError::InsecureMode {
+            ProbeCacheError::OwnerOnly(OwnerOnlyError::InsecureMode {
                 path: wrong_mode_cache.clone(),
                 mode: 0o640,
-            }
+            })
         );
         let entries: Vec<_> = fs::read_dir(&wrong_mode_omp)
             .unwrap()
@@ -1385,10 +1386,10 @@ mod unix {
         .expect_err("file home must fail");
         assert_eq!(
             error,
-            ProbeError::TempHome(ProbeTempHomeError::UnsafePath {
+            ProbeError::TempHome(ProbeTempHomeError::OwnerOnly(OwnerOnlyError::UnsafePath {
                 path: fixture.tessik_home.clone(),
                 reason: "not a directory",
-            })
+            }))
         );
         assert_eq!(error.kind(), ProbeErrorKind::TempHome);
         assert_eq!(error.reason(), "temp_home");

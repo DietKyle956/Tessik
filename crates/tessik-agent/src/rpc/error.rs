@@ -247,6 +247,48 @@ impl fmt::Display for InvalidToolDefinitionReason {
 
 impl std::error::Error for InvalidToolDefinitionReason {}
 
+/// Typed reason a host tool surface payload failed wire-shape validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidSurfaceReason {
+    ToolNamesNotArray,
+    ToolNamesEntryNotString,
+    DumpToolsNotArray,
+    DumpToolsEntryNotObject,
+    DumpToolsMissingName,
+    DumpToolsSchemaHashNotString,
+    SessionFileNotNonEmptyString,
+}
+
+impl fmt::Display for InvalidSurfaceReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ToolNamesNotArray => {
+                formatter.write_str("set_host_tools result toolNames is not an array")
+            }
+            Self::ToolNamesEntryNotString => {
+                formatter.write_str("toolNames contains a non-string entry")
+            }
+            Self::DumpToolsNotArray => {
+                formatter.write_str("get_state result dumpTools is not an array")
+            }
+            Self::DumpToolsEntryNotObject => {
+                formatter.write_str("dumpTools entry is not an object")
+            }
+            Self::DumpToolsMissingName => {
+                formatter.write_str("dumpTools entry is missing a string name")
+            }
+            Self::DumpToolsSchemaHashNotString => {
+                formatter.write_str("dumpTools entry schemaHash is not a string")
+            }
+            Self::SessionFileNotNonEmptyString => {
+                formatter.write_str("get_state result sessionFile is not a non-empty string")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidSurfaceReason {}
+
 /// Typed detail for an open-handshake capability or tool-surface mismatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapabilityMismatchDetail {
@@ -269,7 +311,7 @@ pub enum CapabilityMismatchDetail {
         actual: Option<String>,
     },
     InvalidSurface {
-        reason: &'static str,
+        reason: InvalidSurfaceReason,
     },
     InvalidToolDefinition {
         reason: InvalidToolDefinitionReason,

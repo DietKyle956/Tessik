@@ -421,7 +421,9 @@ mod tests {
             .expect("log available runtime");
         logger
             .log_runtime_probe(&RuntimeState::Unavailable(RuntimeUnavailable {
-                reason: RuntimeUnavailableReason::ToolNames,
+                reason: RuntimeUnavailableReason::from(
+                    tessik_agent::omp::ProbeErrorKind::ToolNames,
+                ),
             }))
             .expect("log unavailable runtime");
 

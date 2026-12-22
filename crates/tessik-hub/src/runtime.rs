@@ -40,41 +40,10 @@ pub struct RuntimeInfo {
 /// Sanitized, typed reason the OMP runtime is unavailable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RuntimeUnavailableReason {
+    /// A typed startup or scratch probe failure.
+    Probe(ProbeErrorKind),
     /// The embedded pinned manifest failed validation.
     ManifestInvalid,
-    /// The current platform target is not supported by the pinned manifest.
-    UnsupportedTarget,
-    /// Binary resolution, ownership, permission, or checksum verification
-    /// failed.
-    BinaryResolution,
-    /// The pinned binary `--version` probe failed or disagreed with the
-    /// manifest.
-    BinaryVersion,
-    /// Probe preparation, environment construction, or spawn failed.
-    Launch,
-    /// The owner-only probe cache could not be read or written safely.
-    Cache,
-    /// The temporary probe home could not be created, validated, or cleaned up.
-    TempHome,
-    /// The `ready` handshake frame was missing or advertised unsupported
-    /// protocol versions.
-    HandshakeReady,
-    /// Protocol v2 negotiation failed.
-    HandshakeNegotiate,
-    /// The `get_state` handshake step failed.
-    HandshakeGetState,
-    /// The `set_host_tools` handshake step failed.
-    HandshakeSetHostTools,
-    /// `set_host_tools` did not acknowledge the exact requested tool names.
-    ToolNames,
-    /// `dumpTools` did not match the expected built-in or host-tool surface.
-    DumpTools,
-    /// A reported host-tool canonical schema hash did not match.
-    SchemaHash,
-    /// The probe handshake or control command timed out.
-    Timeout,
-    /// Any other RPC framing or transport failure during the probe.
-    Rpc,
     /// The Hub could not determine its own executable path for bundled
     /// resource resolution.
     HubExecutableUnavailable,
@@ -84,22 +53,8 @@ impl RuntimeUnavailableReason {
     /// Stable snake_case reason string for logs and typed surfaces.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Probe(kind) => kind.as_str(),
             Self::ManifestInvalid => "manifest_invalid",
-            Self::UnsupportedTarget => "unsupported_target",
-            Self::BinaryResolution => "binary_resolution",
-            Self::BinaryVersion => "binary_version",
-            Self::Launch => "launch",
-            Self::Cache => "cache",
-            Self::TempHome => "temp_home",
-            Self::HandshakeReady => "handshake_ready",
-            Self::HandshakeNegotiate => "handshake_negotiate",
-            Self::HandshakeGetState => "handshake_get_state",
-            Self::HandshakeSetHostTools => "handshake_set_host_tools",
-            Self::ToolNames => "tool_names",
-            Self::DumpTools => "dump_tools",
-            Self::SchemaHash => "schema_hash",
-            Self::Timeout => "timeout",
-            Self::Rpc => "rpc",
             Self::HubExecutableUnavailable => "hub_executable_unavailable",
         }
     }
@@ -107,23 +62,7 @@ impl RuntimeUnavailableReason {
 
 impl From<ProbeErrorKind> for RuntimeUnavailableReason {
     fn from(kind: ProbeErrorKind) -> Self {
-        match kind {
-            ProbeErrorKind::UnsupportedTarget => Self::UnsupportedTarget,
-            ProbeErrorKind::BinaryResolution => Self::BinaryResolution,
-            ProbeErrorKind::BinaryVersion => Self::BinaryVersion,
-            ProbeErrorKind::Launch => Self::Launch,
-            ProbeErrorKind::Cache => Self::Cache,
-            ProbeErrorKind::TempHome => Self::TempHome,
-            ProbeErrorKind::HandshakeReady => Self::HandshakeReady,
-            ProbeErrorKind::HandshakeNegotiate => Self::HandshakeNegotiate,
-            ProbeErrorKind::HandshakeGetState => Self::HandshakeGetState,
-            ProbeErrorKind::HandshakeSetHostTools => Self::HandshakeSetHostTools,
-            ProbeErrorKind::ToolNames => Self::ToolNames,
-            ProbeErrorKind::DumpTools => Self::DumpTools,
-            ProbeErrorKind::SchemaHash => Self::SchemaHash,
-            ProbeErrorKind::Timeout => Self::Timeout,
-            ProbeErrorKind::Rpc => Self::Rpc,
-        }
+        Self::Probe(kind)
     }
 }
 
@@ -263,6 +202,7 @@ mod tests {
         ];
         for (kind, expected) in cases {
             let reason = RuntimeUnavailableReason::from(kind);
+            assert_eq!(reason.as_str(), kind.as_str());
             assert_eq!(reason.as_str(), expected);
             assert_eq!(reason.to_string(), expected);
             let unavailable = RuntimeUnavailable { reason };

@@ -7,7 +7,6 @@
 //! temporary file, fsync, and atomic rename.
 
 use std::fmt;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -32,22 +31,10 @@ pub struct ProbeCacheEntry {
 pub enum ProbeCacheError {
     /// A cache key is not exactly 64 lowercase hexadecimal characters.
     InvalidManifestSha256,
-    /// `TESSIK_HOME` is relative or contains a NUL byte.
-    InvalidHomePath { reason: &'static str },
-    /// Owner-only file permissions cannot be enforced on this platform.
-    OwnerOnlyUnsupported,
-    /// A cache path is a symlink, wrong type, or wrong owner.
-    UnsafePath { path: PathBuf, reason: &'static str },
-    /// A cache file or parent directory has an insecure mode.
-    InsecureMode { path: PathBuf, mode: u32 },
-    /// A cache filesystem operation failed.
-    Io {
-        operation: &'static str,
-        path: PathBuf,
-        kind: ErrorKind,
-    },
     /// A cache entry could not be encoded as JSON.
     Encode,
+    /// An owner-only filesystem operation failed.
+    OwnerOnly(OwnerOnlyError),
 }
 
 impl fmt::Display for ProbeCacheError {
@@ -56,34 +43,8 @@ impl fmt::Display for ProbeCacheError {
             Self::InvalidManifestSha256 => {
                 formatter.write_str("probe cache key is not 64 lowercase hexadecimal characters")
             }
-            Self::InvalidHomePath { reason } => {
-                write!(formatter, "invalid probe cache home path: {reason}")
-            }
-            Self::OwnerOnlyUnsupported => {
-                formatter.write_str("owner-only file permissions are unsupported on this platform")
-            }
-            Self::UnsafePath { path, reason } => {
-                write!(
-                    formatter,
-                    "unsafe probe cache path {}: {reason}",
-                    path.display()
-                )
-            }
-            Self::InsecureMode { path, mode } => write!(
-                formatter,
-                "probe cache path {} has insecure mode {mode:04o}",
-                path.display()
-            ),
-            Self::Io {
-                operation,
-                path,
-                kind,
-            } => write!(
-                formatter,
-                "failed to {operation} probe cache {}: {kind:?}",
-                path.display()
-            ),
             Self::Encode => formatter.write_str("failed to encode probe cache entry"),
+            Self::OwnerOnly(error) => write!(formatter, "probe cache: {error}"),
         }
     }
 }
@@ -92,21 +53,7 @@ impl std::error::Error for ProbeCacheError {}
 
 impl From<OwnerOnlyError> for ProbeCacheError {
     fn from(error: OwnerOnlyError) -> Self {
-        match error {
-            OwnerOnlyError::InvalidPath { reason } => Self::InvalidHomePath { reason },
-            OwnerOnlyError::OwnerOnlyUnsupported => Self::OwnerOnlyUnsupported,
-            OwnerOnlyError::UnsafePath { path, reason } => Self::UnsafePath { path, reason },
-            OwnerOnlyError::InsecureMode { path, mode } => Self::InsecureMode { path, mode },
-            OwnerOnlyError::Io {
-                operation,
-                path,
-                kind,
-            } => Self::Io {
-                operation,
-                path,
-                kind,
-            },
-        }
+        Self::OwnerOnly(error)
     }
 }
 
