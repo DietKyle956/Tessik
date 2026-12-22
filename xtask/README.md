@@ -24,19 +24,24 @@ directory as the repository root, so run it from the repository root.
 - `cargo xtask omp-manifest --update --version <version> --assets-dir <dir>`:
   rewrite `resources/omp/manifest.json` deterministically from local standalone
   release assets in `<dir>`, computing each target SHA-256 offline.
-- `cargo xtask omp-probe [--binary <path>] [--record] [--output <path>] [--skip-if-unconfigured]`:
-  load the strict pinned manifest, verify and run the opt-in pinned-binary
-  contract probe in an isolated temporary `TESSIK_HOME`, enforce strict output
-  verification, print the verified compact JSON report (normalized
-  `SessionEvent` output) to stdout, and optionally write it atomically with
-  `--output`. `--binary` wins over `TESSIK_OMP_BIN`, then a staged host-target
-  binary under `resources/omp/<target>/`; otherwise resolution uses the
-  temporary home and bundled path. `--skip-if-unconfigured` skips cleanly with
+- `cargo xtask omp-probe [--binary <path>] [--record|--no-record] [--output <path>] [--skip-if-unconfigured]`:
+  load the strict pinned manifest, always enforce manifest integrity and staged
+  target hash coverage with `verify_manifest`, verify and run the opt-in
+  pinned-binary contract probe in an isolated temporary `TESSIK_HOME`, enforce
+  strict output verification, print the verified compact JSON report
+  (normalized `SessionEvent` output) to stdout, and optionally write it
+  atomically with `--output`. `--binary` wins over `TESSIK_OMP_BIN`, then a
+  staged host-target binary under `resources/omp/<target>/`; otherwise
+  resolution uses the temporary home and bundled path. Recording is the default:
+  the measured `capabilities.native_mid_turn_steering` is written through
+  `omp_manifest::record_probed_capability` only after the verified output has
+  been written, and the manifest is re-verified; `--record` is accepted as an
+  explicit default and `--no-record` runs without mutating the manifest. All
+  validation (output verification, manifest parsing, and staged target hash
+  coverage) happens before any output write or manifest mutation.
+  `--skip-if-unconfigured` skips cleanly with
   `omp-probe: skipped (binary_missing)` and exit 0 without mutating the manifest
-  or output file. `--record` writes the measured
-  `capabilities.native_mid_turn_steering` through
-  `omp_manifest::record_probed_capability` and then runs `verify_manifest` to
-  enforce manifest integrity and staged target hash coverage.
+  or output file, while still enforcing manifest and staged target integrity.
 - `cargo xtask omp-probe --verify-output <path>`: read an existing probe output
   file through the strict verifier, reject malformed, unknown, missing, or
   inconsistent reports with a typed error, and print canonical compact JSON.
@@ -90,11 +95,16 @@ non-executable, or version mismatch) fail closed with typed variants from
 that do not leak binary paths, prompts, or keys, and refuse before spawning the
 RPC child.
 
-`omp-probe --record` first serializes and verifies the report with
-`verify_contract_probe_output`, then records only the measured capability in
-the manifest and verifies all target pins and any staged target binary hashes;
-the repository manifest is never mutated without `--record`. `--verify-output`
-runs the same strict output verifier on an existing report file.
+Every completed `omp-probe` run first serializes and verifies the report with
+`verify_contract_probe_output`, verifies manifest integrity and staged target
+hash coverage, writes `--output` atomically when requested, then records only
+the measured capability in the manifest and re-verifies all target pins and
+staged binary hashes. Recording is the default; `--no-record` performs the same
+validation and optional output write without mutating the manifest, and
+`--record` remains accepted as an explicit spelling of the default. Any output
+or manifest verification failure leaves the manifest byte-for-byte unchanged.
+`--verify-output` runs only the strict output verifier on an existing report
+file and never records or requires the manifest.
 
 The default test suite and CI stay stand-in-only and never spawn a real OMP
 binary. The real pinned binary smoke test is ignored by default and gated on
@@ -104,10 +114,11 @@ binary. The real pinned binary smoke test is ignored by default and gated on
 TESSIK_OMP_CONTRACT=1 cargo nextest run -P omp-contract --run-ignored only -E 'test(/^omp_contract_probe_end_to_end/)' --no-tests=pass
 ```
 
-It copies the pinned manifest into a temporary repository, resolves the binary
-from `TESSIK_OMP_BIN`, a staged host target binary, or
-`<TESSIK_HOME>/omp/<version>/omp`, skips cleanly when no verified binary is
-configured, and never touches the repository manifest.
+The ignored test lives in `tests/omp_probe_smoke.rs`. It copies the pinned
+manifest into a temporary repository, resolves the binary from `TESSIK_OMP_BIN`,
+a staged host target binary, or `<TESSIK_HOME>/omp/<version>/omp`, skips
+cleanly when no verified binary is configured, records the measured capability
+in the temporary manifest, and never touches the repository manifest.
 `--skip-if-unconfigured` provides the same clean skip path for local
 `cargo xtask omp-probe` invocations.
 
@@ -288,10 +299,17 @@ naming, deterministic offline manifest updates from local assets, fail-closed
 missing assets and malformed existing manifests, usage errors exiting 2, and
 the in-memory `ReleaseAssetSource` maintenance seam.
 
-`tests/omp_contract_probe.rs` verifies `omp-probe` usage errors, strict
-`--verify-output` acceptance and rejection, `complete_probe` manifest recording
-and capability preservation with no mutation on failure, staged target hash
-coverage after recording, atomic output writing, typed bad-override refusal
-without spawning, clean skip behavior with no output or manifest mutation, the
-opt-in gate helper, and an ignored opt-in smoke test against a verified pinned
-binary.
+`tests/omp_probe_smoke.rs` spawns the real `xtask` binary to verify
+`omp-probe` usage errors, strict `--verify-output` acceptance and rejection,
+typed bad-override and wrong-owner refusal without spawning, clean skip
+behavior with no output or manifest mutation for default, `--record`, and
+`--no-record` runs, and the ignored opt-in end-to-end test against a verified
+pinned binary.
+
+`tests/omp_contract_probe.rs` exercises the pure and library API: default
+recording options, `complete_probe` and `complete_probe_with_output` manifest
+verification and capability preservation with no mutation on any pre-record
+failure, staged target hash coverage for recording and dry runs, validating
+manifest and output before writing, atomic output writing, bad-override and
+wrong-owner refusal without spawning, clean skip behavior, and the opt-in gate
+helper.

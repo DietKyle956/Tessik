@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use xtask::GeneratorRegistry;
 use xtask::omp_manifest::{DirectoryAssetSource, ManifestUpdate};
 
-const USAGE: &str = "usage: xtask <gen|check-gen|card-harness --check|omp-manifest --check|omp-manifest --update --version <version> --assets-dir <dir>|omp-probe [--binary <path>] [--record] [--output <path>] [--skip-if-unconfigured]|omp-probe --verify-output <path>>";
+const USAGE: &str = "usage: xtask <gen|check-gen|card-harness --check|omp-manifest --check|omp-manifest --update --version <version> --assets-dir <dir>|omp-probe [--binary <path>] [--record|--no-record] [--output <path>] [--skip-if-unconfigured]|omp-probe --verify-output <path>>";
 
 fn usage_error() -> ExitCode {
     eprintln!("{USAGE}");
@@ -191,7 +191,8 @@ fn omp_manifest_check_command() -> ExitCode {
 
 fn omp_probe_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     let mut binary: Option<PathBuf> = None;
-    let mut record = false;
+    let mut record = true;
+    let mut record_specified = false;
     let mut output: Option<PathBuf> = None;
     let mut skip_if_unconfigured = false;
     let mut verify_output: Option<PathBuf> = None;
@@ -208,10 +209,18 @@ fn omp_probe_command(mut args: impl Iterator<Item = String>) -> ExitCode {
                 binary = Some(PathBuf::from(value));
             }
             "--record" => {
-                if record {
+                if record_specified {
                     return usage_error();
                 }
+                record_specified = true;
                 record = true;
+            }
+            "--no-record" => {
+                if record_specified {
+                    return usage_error();
+                }
+                record_specified = true;
+                record = false;
             }
             "--output" => {
                 if output.is_some() {
@@ -242,7 +251,7 @@ fn omp_probe_command(mut args: impl Iterator<Item = String>) -> ExitCode {
     }
 
     if let Some(path) = verify_output {
-        if binary.is_some() || record || output.is_some() || skip_if_unconfigured {
+        if binary.is_some() || record_specified || output.is_some() || skip_if_unconfigured {
             return usage_error();
         }
         return omp_probe_verify_output_command(&path);

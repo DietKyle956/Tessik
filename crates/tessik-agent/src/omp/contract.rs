@@ -34,11 +34,25 @@ use crate::rpc::protocol::{
     AGENT_END_FRAME_TYPE, GET_STATE_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION,
     PROMPT_RESULT_FRAME_TYPE, SESSION_SETTLED_FIELD, SESSION_SETTLED_FRAME_TYPE,
 };
-use crate::session::perform_probe_handshake;
+use crate::session::{perform_probe_handshake, response_payload};
 
 pub mod stub;
 
 pub use stub::{LoopbackStubProvider, StubProviderError, StubRequest};
+
+/// Resolve the `TESSIK_OMP_BIN` override from an ambient environment snapshot
+/// or, when `ambient` is `None`, from the current process environment.
+///
+/// Empty values are treated as unset. Explicit overrides take precedence at
+/// call sites before this environment fallback is consulted.
+pub fn omp_bin_env_override(ambient: Option<&BTreeMap<OsString, OsString>>) -> Option<PathBuf> {
+    let key = OsStr::new("TESSIK_OMP_BIN");
+    let value = match ambient {
+        Some(ambient) => ambient.get(key).cloned(),
+        None => std::env::var_os(key),
+    };
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
 
 /// Static prompt used for the contract probe's single scripted turn.
 pub const CONTRACT_PROBE_PROMPT: &str = "Tessik OMP contract probe. Reply with ok.";
@@ -57,8 +71,9 @@ pub const CONTRACT_PROBE_PROTOCOL: u32 = NEGOTIATED_PROTOCOL_VERSION;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeasuredCapabilities {
-    /// Whether mid-turn `steer` acceptance injected a steering user message
-    /// within the same turn.
+    /// Whether mid-turn steering injection was observed: a positive steering
+    /// update, a steering user message after the prompt, and a following
+    /// assistant message within the same turn.
     pub native_mid_turn_steering: bool,
 }
 
@@ -199,47 +214,17 @@ fn verify_report(report: &ContractProbeReport) -> Result<(), ContractProbeOutput
         return Err(ContractProbeOutputError::InvalidDefaultModels);
     }
 
-    let prompt_index = report.events.iter().position(|event| {
-        matches!(
-            event,
-            SessionEvent::UserMessage(message)
-                if !message.steering && message.text == CONTRACT_PROBE_PROMPT
-        )
-    });
-    let Some(prompt_index) = prompt_index else {
-        return Err(ContractProbeOutputError::MissingRequiredEvent(
-            "user_message",
-        ));
-    };
-    let assistant_indices: Vec<usize> = report
-        .events
-        .iter()
-        .enumerate()
-        .filter_map(|(index, event)| {
-            matches!(event, SessionEvent::AssistantMessage(_)).then_some(index)
-        })
-        .collect();
+    let prompt_index = prompt_event_index(&report.events)
+        .ok_or({ ContractProbeOutputError::MissingRequiredEvent("user_message") })?;
+    let assistant_indices = assistant_event_indices(&report.events);
     if assistant_indices.is_empty() {
         return Err(ContractProbeOutputError::MissingRequiredEvent(
             "assistant_message",
         ));
     }
-    let steered_index = report.events.iter().position(|event| {
-        matches!(
-            event,
-            SessionEvent::UserMessage(message)
-                if message.steering && message.text == CONTRACT_PROBE_STEER_MESSAGE
-        )
-    });
+    let steered_index = steered_event_index(&report.events);
     if report.capabilities.native_mid_turn_steering {
-        let has_positive_steering_update = report.events.iter().any(|event| {
-            matches!(
-                event,
-                SessionEvent::SteeringUpdated(update)
-                    if update.queued_steering > 0 || update.live_steered > 0
-            )
-        });
-        if !has_positive_steering_update {
+        if !has_positive_steering_update(&report.events) {
             return Err(ContractProbeOutputError::MissingRequiredEvent(
                 "steering_updated",
             ));
@@ -258,6 +243,62 @@ fn verify_report(report: &ContractProbeReport) -> Result<(), ContractProbeOutput
         return Err(ContractProbeOutputError::InconsistentSteeringEvidence);
     }
     Ok(())
+}
+
+fn prompt_event_index(events: &[SessionEvent]) -> Option<usize> {
+    events.iter().position(|event| {
+        matches!(
+            event,
+            SessionEvent::UserMessage(message)
+                if !message.steering && message.text == CONTRACT_PROBE_PROMPT
+        )
+    })
+}
+
+fn steered_event_index(events: &[SessionEvent]) -> Option<usize> {
+    events.iter().position(|event| {
+        matches!(
+            event,
+            SessionEvent::UserMessage(message)
+                if message.steering && message.text == CONTRACT_PROBE_STEER_MESSAGE
+        )
+    })
+}
+
+fn assistant_event_indices(events: &[SessionEvent]) -> Vec<usize> {
+    events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            matches!(event, SessionEvent::AssistantMessage(_)).then_some(index)
+        })
+        .collect()
+}
+
+fn has_positive_steering_update(events: &[SessionEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            SessionEvent::SteeringUpdated(update)
+                if update.queued_steering > 0 || update.live_steered > 0
+        )
+    })
+}
+
+/// Measure steering from observed normalized turn evidence, never from the
+/// `steer` command acknowledgement shape (ADR 0004).
+fn measure_native_mid_turn_steering(events: &[SessionEvent]) -> bool {
+    let Some(prompt_index) = prompt_event_index(events) else {
+        return false;
+    };
+    let Some(steered_index) = steered_event_index(events) else {
+        return false;
+    };
+    has_positive_steering_update(events)
+        && steered_index > prompt_index
+        && assistant_event_indices(events)
+            .iter()
+            .any(|index| *index > steered_index)
 }
 
 fn is_lowercase_sha256(value: &str) -> bool {
@@ -612,16 +653,7 @@ pub fn run_contract_probe(
     };
 
     let env_override: Option<PathBuf> = if request.override_path.is_none() {
-        let key = OsStr::new("TESSIK_OMP_BIN");
-        match request.ambient {
-            Some(ambient) => ambient
-                .get(key)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from),
-            None => std::env::var_os(key)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from),
-        }
+        omp_bin_env_override(request.ambient)
     } else {
         None
     };
@@ -779,12 +811,11 @@ fn run_contract_probe_in_home(
         return Err(ContractProbeError::Steering(reason));
     }
 
-    let steer_response = connection
+    connection
         .steer(CONTRACT_PROBE_STEER_MESSAGE)
         .map_err(|failure| {
             ContractProbeError::Steering(ContractProbeSteeringError::Command(failure))
         })?;
-    let steer_accepted = response_success(&steer_response) == Some(true);
     stub.release_first_stream();
     let _ = pump_turn_frames(
         connection,
@@ -806,19 +837,13 @@ fn run_contract_probe_in_home(
         ));
     }
 
-    let steering_injected = events.iter().any(|event| {
-        matches!(
-            event,
-            SessionEvent::UserMessage(message)
-                if message.steering && message.text == CONTRACT_PROBE_STEER_MESSAGE
-        )
-    });
+    let native_mid_turn_steering = measure_native_mid_turn_steering(&events);
     let report = ContractProbeReport {
         manifest_sha256: manifest_sha256.to_string(),
         omp_version: binary.version.clone(),
         protocol: CONTRACT_PROBE_PROTOCOL,
         capabilities: MeasuredCapabilities {
-            native_mid_turn_steering: steer_accepted && steering_injected,
+            native_mid_turn_steering,
         },
         verified_default_models,
         events,
@@ -972,13 +997,6 @@ fn check_model(
 
 fn response_success(frame: &Value) -> Option<bool> {
     frame.get("success").and_then(Value::as_bool)
-}
-
-fn response_payload(frame: &Value) -> &Value {
-    frame
-        .get("data")
-        .filter(|value| value.is_object())
-        .unwrap_or(frame)
 }
 
 #[derive(Debug, Default)]

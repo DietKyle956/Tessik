@@ -416,6 +416,69 @@ pub fn update_manifest(
     Ok(manifest)
 }
 
+const MANIFEST_WRITE_OPERATIONS: AtomicWriteOperations = AtomicWriteOperations {
+    create_directory: "create directory",
+    create_temp: "create temporary manifest",
+    write: "write temporary manifest",
+    sync: "sync temporary manifest",
+    persist: "write",
+};
+
+/// Sanitized operation labels for [`write_atomic_file`] failures.
+pub(crate) struct AtomicWriteOperations {
+    pub(crate) create_directory: &'static str,
+    pub(crate) create_temp: &'static str,
+    pub(crate) write: &'static str,
+    pub(crate) sync: &'static str,
+    pub(crate) persist: &'static str,
+}
+
+/// Failure from [`write_atomic_file`] carrying the target path and operation.
+pub(crate) struct AtomicWriteError {
+    pub(crate) path: PathBuf,
+    pub(crate) operation: &'static str,
+    pub(crate) source: io::Error,
+}
+
+/// Atomically write `contents` to `path` through a same-directory temporary
+/// file, fsyncing before rename.
+///
+/// Creates `parent` when needed, writes the temporary file, syncs it, and
+/// atomically renames it over `path`. The temporary file is owner-only
+/// (`0600` on Unix) and the rename preserves that mode. Appends a newline when
+/// `trailing_newline` is set.
+pub(crate) fn write_atomic_file(
+    path: &Path,
+    parent: &Path,
+    contents: &str,
+    trailing_newline: bool,
+    operations: AtomicWriteOperations,
+) -> Result<(), AtomicWriteError> {
+    let make_error = |operation: &'static str, source: io::Error| AtomicWriteError {
+        path: path.to_path_buf(),
+        operation,
+        source,
+    };
+    fs::create_dir_all(parent).map_err(|source| make_error(operations.create_directory, source))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|source| make_error(operations.create_temp, source))?;
+    temp.write_all(contents.as_bytes())
+        .and_then(|()| {
+            if trailing_newline {
+                temp.write_all(b"\n")
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|source| make_error(operations.write, source))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|source| make_error(operations.sync, source))?;
+    temp.persist(path)
+        .map_err(|error| make_error(operations.persist, error.error))?;
+    Ok(())
+}
+
 /// Write a rendered manifest atomically through a same-directory temporary file.
 fn write_manifest_file(path: &Path, rendered: &str) -> Result<(), OmpManifestCheckError> {
     let parent = path.parent().ok_or_else(|| OmpManifestCheckError::Io {
@@ -423,35 +486,11 @@ fn write_manifest_file(path: &Path, rendered: &str) -> Result<(), OmpManifestChe
         operation: "resolve parent directory",
         source: io::Error::other("manifest path has no parent directory"),
     })?;
-    fs::create_dir_all(parent).map_err(|source| OmpManifestCheckError::Io {
-        path: parent.to_path_buf(),
-        operation: "create directory",
-        source,
-    })?;
-    let mut temp =
-        tempfile::NamedTempFile::new_in(parent).map_err(|source| OmpManifestCheckError::Io {
-            path: path.to_path_buf(),
-            operation: "create temporary manifest",
-            source,
-        })?;
-    temp.write_all(rendered.as_bytes())
-        .map_err(|source| OmpManifestCheckError::Io {
-            path: path.to_path_buf(),
-            operation: "write temporary manifest",
-            source,
-        })?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|source| OmpManifestCheckError::Io {
-            path: path.to_path_buf(),
-            operation: "sync temporary manifest",
-            source,
-        })?;
-    temp.persist(path)
-        .map_err(|error| OmpManifestCheckError::Io {
-            path: path.to_path_buf(),
-            operation: "write",
-            source: error.error,
-        })?;
-    Ok(())
+    write_atomic_file(path, parent, rendered, false, MANIFEST_WRITE_OPERATIONS).map_err(|error| {
+        OmpManifestCheckError::Io {
+            path: error.path,
+            operation: error.operation,
+            source: error.source,
+        }
+    })
 }

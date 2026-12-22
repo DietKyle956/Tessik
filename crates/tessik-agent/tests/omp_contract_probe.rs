@@ -409,7 +409,7 @@ mod unix {
     use tessik_agent::omp::{
         ContractProbeError, ContractProbeOutcome, ContractProbeRequest, ContractProbeSkipReason,
         ContractProbeSteeringError, LoadedOmpManifest, OmpBinaryError, SUPPORTED_TARGETS,
-        current_target, load_manifest_bytes, run_contract_probe, sha256_hex,
+        current_target, load_manifest_bytes, run_contract_probe, sha256_file, sha256_hex,
     };
     use tessik_agent::rpc::error::{CommandKind, RpcFailure};
     use tessik_agent::rpc::limits::RpcLimits;
@@ -802,6 +802,51 @@ mod unix {
         run_contract_probe(request)
     }
 
+    fn foreign_owned_override(fixture: &ContractFixture) -> (PathBuf, String) {
+        use std::os::unix::fs::MetadataExt;
+
+        let euid = nix::unistd::geteuid();
+        if euid.is_root() {
+            let candidate = fixture
+                .hub_exe
+                .parent()
+                .expect("fixture bin dir")
+                .join("foreign-owned-omp");
+            let script = b"#!/bin/sh\nexit 0\n";
+            fs::write(&candidate, script).expect("write foreign-owned fixture");
+            set_mode(&candidate, 0o700);
+            let foreign_uid = 65534;
+            std::os::unix::fs::chown(&candidate, Some(foreign_uid), None)
+                .expect("chown fixture to foreign owner");
+            return (candidate, sha256_hex(script));
+        }
+
+        for candidate in [
+            "/usr/bin/env",
+            "/bin/env",
+            "/usr/bin/true",
+            "/bin/true",
+            "/usr/bin/false",
+            "/bin/false",
+            "/usr/bin/printf",
+            "/bin/printf",
+            "/usr/bin/cat",
+            "/bin/cat",
+            "/usr/bin/ls",
+            "/bin/ls",
+        ] {
+            let path = Path::new(candidate);
+            let Ok(metadata) = fs::symlink_metadata(path) else {
+                continue;
+            };
+            if metadata.file_type().is_file() && metadata.uid() != euid.as_raw() {
+                let hash = sha256_file(path).expect("hash foreign-owned system binary");
+                return (path.to_path_buf(), hash);
+            }
+        }
+        panic!("no foreign-owned regular executable available for WrongOwner test");
+    }
+
     #[cfg(target_os = "linux")]
     fn pid_alive(pid: u32) -> bool {
         match fs::read_to_string(format!("/proc/{pid}/stat")) {
@@ -1073,6 +1118,52 @@ mod unix {
     }
 
     #[test]
+    fn contract_probe_measures_steering_injection_regardless_of_steer_ack_shape() {
+        let cases = [
+            ("generic_refused_ack", true, json!({"reply": "refuse"})),
+            ("flat_refused_ack", false, json!({"reply": "refuse"})),
+            (
+                "flat_omitted_ack",
+                false,
+                json!({"frame": {"type": "steer_result"}}),
+            ),
+            (
+                "flat_misshapen_ack",
+                false,
+                json!({"frame": {"type": "steer_result", "success": "yes"}}),
+            ),
+        ];
+        for (name, generic_responses, steer) in cases {
+            let mut scenario = success_scenario();
+            scenario["genericResponses"] = json!(generic_responses);
+            scenario["steer"] = steer;
+            let fixture = ContractFixture::new(scenario);
+            let outcome = fixture
+                .run(RpcLimits::default())
+                .unwrap_or_else(|error| panic!("{name}: contract probe failed: {error}"));
+            let ContractProbeOutcome::Completed(report) = outcome else {
+                panic!("{name}: expected completed contract probe, got {outcome:?}");
+            };
+            assert!(
+                report.capabilities.native_mid_turn_steering,
+                "{name}: injected mid-turn steering must measure true"
+            );
+            assert!(report.events.iter().any(|event| matches!(
+                event,
+                SessionEvent::UserMessage(message)
+                    if message.steering && message.text == CONTRACT_PROBE_STEER_MESSAGE
+            )));
+            let serialized = serialize_contract_probe_report(&report).expect("serialize report");
+            assert_eq!(
+                verify_contract_probe_output(&serialized)
+                    .unwrap_or_else(|error| panic!("{name}: report must verify: {error}")),
+                report
+            );
+            fixture.assert_no_leftovers();
+        }
+    }
+
+    #[test]
     fn contract_probe_rejects_checksum_mismatch_before_spawn() {
         let fixture = ContractFixture::new(success_scenario());
         let wrong_hash = "b".repeat(64);
@@ -1137,28 +1228,15 @@ mod unix {
     }
 
     #[test]
-    fn contract_probe_rejects_wrong_owner_override_when_available() {
-        use std::os::unix::fs::MetadataExt;
-
-        let candidate = Path::new("/usr/bin/env");
-        let Ok(meta) = fs::symlink_metadata(candidate) else {
-            return;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return;
-        }
-        if meta.uid() == nix::unistd::geteuid().as_raw() {
-            return;
-        }
+    fn contract_probe_rejects_wrong_owner_override() {
         let fixture = ContractFixture::new(success_scenario());
-        let manifest = fixture.manifest_with_hash(&"a".repeat(64));
-        let request = request_for(&fixture, &manifest, Some(candidate), RpcLimits::default());
+        let (candidate, hash) = foreign_owned_override(&fixture);
+        let manifest = fixture.manifest_with_hash(&hash);
+        let request = request_for(&fixture, &manifest, Some(&candidate), RpcLimits::default());
         let error = run_locked(request).expect_err("wrong owner must refuse");
         assert_eq!(
             error,
-            ContractProbeError::Binary(OmpBinaryError::WrongOwner {
-                path: candidate.to_path_buf(),
-            })
+            ContractProbeError::Binary(OmpBinaryError::WrongOwner { path: candidate })
         );
         assert_eq!(fixture.spawn_count(), 0);
         fixture.assert_no_leftovers();
@@ -1284,12 +1362,7 @@ mod unix {
         let pid = observation["pid"]
             .as_u64()
             .expect("contract child pid recorded") as u32;
-        for _ in 0..100 {
-            if !pid_alive(pid) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // Error paths dispose and reap the child synchronously before returning.
         assert!(
             !pid_alive(pid),
             "contract probe left child process {pid} alive after timeout"

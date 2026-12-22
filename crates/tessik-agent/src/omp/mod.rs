@@ -21,7 +21,7 @@ pub use contract::{
     CONTRACT_PROBE_STEER_MESSAGE, ContractModelVerificationError, ContractProbeError,
     ContractProbeOutcome, ContractProbeOutputError, ContractProbeReport, ContractProbeRequest,
     ContractProbeSkipReason, ContractProbeSteeringError, LoopbackStubProvider,
-    MeasuredCapabilities, StubProviderError, StubRequest, run_contract_probe,
+    MeasuredCapabilities, StubProviderError, StubRequest, omp_bin_env_override, run_contract_probe,
     serialize_contract_probe_report, verify_contract_probe_output,
 };
 pub use hash::{sha256_file, sha256_hex};

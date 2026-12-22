@@ -200,6 +200,9 @@ struct AbortConfig {
 struct CommandReplyConfig {
     reply: ReplyMode,
     delay_ms: u64,
+    /// Optional raw flattened reply frame overriding `reply`, used to test
+    /// acknowledgement shapes beyond the fixed success/refuse modes.
+    frame: Option<Value>,
 }
 
 /// Stateful installed host tool map used by `statefulTools` get_state mode.
@@ -642,6 +645,9 @@ fn generic_response(command: &str, flat: Value) -> Value {
 
 fn command_reply(config: &CommandReplyConfig, result_frame_type: &str) -> Option<Value> {
     sleep_ms(config.delay_ms);
+    if let Some(frame) = &config.frame {
+        return Some(frame.clone());
+    }
     match config.reply {
         ReplyMode::Ignore => None,
         ReplyMode::Success => Some(json!({

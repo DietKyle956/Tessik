@@ -1767,7 +1767,7 @@ struct StateSuccess {
 /// Extract the command payload from either a real OMP generic response
 /// envelope (`{type:"response", command, success, data:{...}}`) or the
 /// flattened stand-in result frame (`{type:"..._result", success, ...}`).
-fn response_payload(frame: &Value) -> &Value {
+pub(crate) fn response_payload(frame: &Value) -> &Value {
     frame
         .get("data")
         .filter(|value| value.is_object())
@@ -2000,39 +2000,28 @@ fn verify_host_tool_schemas(
                 detail: CapabilityMismatchDetail::MissingTool { name: name.clone() },
             })?;
         let expected = canonical_schema_hash(definition);
+        let schema_mismatch = |actual: Option<String>| RpcFailure::CapabilityMismatch {
+            detail: CapabilityMismatchDetail::SchemaHashMismatch {
+                tool: name.clone(),
+                expected: expected.clone(),
+                actual,
+            },
+        };
         match &entry.schema_hash {
             Some(actual) => {
                 if actual != &expected {
-                    return Err(RpcFailure::CapabilityMismatch {
-                        detail: CapabilityMismatchDetail::SchemaHashMismatch {
-                            tool: name.clone(),
-                            expected,
-                            actual: Some(actual.clone()),
-                        },
-                    });
+                    return Err(schema_mismatch(Some(actual.clone())));
                 }
             }
             None => {
                 let Some(Value::Object(_)) = &entry.parameters else {
-                    return Err(RpcFailure::CapabilityMismatch {
-                        detail: CapabilityMismatchDetail::SchemaHashMismatch {
-                            tool: name.clone(),
-                            expected,
-                            actual: None,
-                        },
-                    });
+                    return Err(schema_mismatch(None));
                 };
                 let reported = canonical_schema_hash(
                     &serde_json::json!({"parameters": entry.parameters.clone()}),
                 );
                 if reported != expected {
-                    return Err(RpcFailure::CapabilityMismatch {
-                        detail: CapabilityMismatchDetail::SchemaHashMismatch {
-                            tool: name.clone(),
-                            expected,
-                            actual: Some(reported),
-                        },
-                    });
+                    return Err(schema_mismatch(Some(reported)));
                 }
             }
         }

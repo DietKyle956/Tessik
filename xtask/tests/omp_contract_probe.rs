@@ -1,12 +1,15 @@
-//! Acceptance tests for `cargo xtask omp-probe`: CLI usage, strict probe
-//! output verification, manifest capability recording, typed bad-override
-//! refusal, clean skip behavior, and the opt-in pinned-binary smoke test.
+//! Integration tests for `xtask::omp_probe` and `xtask::omp_manifest` library
+//! APIs: strict probe output verification, fail-closed manifest handling,
+//! capability recording order, atomic output writing, bad-override refusal,
+//! clean skip behavior, and the opt-in gate helper.
+//!
+//! Tests that spawn the `xtask` binary or a real OMP binary live in
+//! `omp_probe_smoke.rs`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16,13 +19,12 @@ use tessik_agent::omp::{
     OmpBinaryError, OmpManifest, OmpManifestError, current_target, load_manifest_file,
     serialize_contract_probe_report, verify_contract_probe_output,
 };
-use tessik_contract::SessionEvent;
 use xtask::omp_manifest::{
     BinaryStatus, OmpManifestCheckError, record_probed_capability, verify_manifest,
 };
 use xtask::omp_probe::{
-    OmpProbeError, OmpProbeOutcome, ProbeOptions, complete_probe, opt_in_enabled, run_probe,
-    verify_output_file, write_probe_output,
+    OmpProbeError, OmpProbeOutcome, ProbeOptions, complete_probe, complete_probe_with_output,
+    opt_in_enabled, run_probe, verify_output_file, write_probe_output,
 };
 
 const MANIFEST_RELATIVE_PATH: &str = "resources/omp/manifest.json";
@@ -91,17 +93,6 @@ fn manifest_repo(native_mid_turn_steering: bool) -> tempfile::TempDir {
     let repo = tempfile::tempdir().expect("create tempdir");
     write_manifest(repo.path(), &valid_manifest_value(native_mid_turn_steering));
     repo
-}
-
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("create private tempdir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))
-            .expect("set private tempdir mode");
-    }
-    dir
 }
 
 fn valid_report() -> ContractProbeReport {
@@ -188,166 +179,12 @@ fn valid_report_json() -> Value {
     })
 }
 
-fn canonical_report_json() -> String {
-    let report = verify_contract_probe_output(&valid_report_json().to_string())
-        .expect("valid report fixture");
-    serialize_contract_probe_report(&report).expect("serialize report fixture")
-}
-
-fn run_xtask(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args(args)
-        .current_dir(root)
-        .env_remove("TESSIK_OMP_BIN")
-        .env_remove("TESSIK_HOME")
-        .output()
-        .expect("spawn xtask binary")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
 #[test]
-fn omp_probe_usage_errors_exit_two_with_updated_usage() {
-    let repo = tempfile::tempdir().expect("tempdir");
-    let root = repo.path();
-    let cases: [&[&str]; 12] = [
-        &["omp-probe", "extra"],
-        &["omp-probe", "--unknown"],
-        &["omp-probe", "--binary"],
-        &["omp-probe", "--output"],
-        &["omp-probe", "--verify-output"],
-        &["omp-probe", "--verify-output", "one", "extra"],
-        &["omp-probe", "--verify-output", "one", "--record"],
-        &["omp-probe", "--binary", "one", "--binary", "two"],
-        &["omp-probe", "--record", "--record"],
-        &[
-            "omp-probe",
-            "--skip-if-unconfigured",
-            "--skip-if-unconfigured",
-        ],
-        &["omp-probe", "--output", "one", "--output", "two"],
-        &["omp-probe", "--binary"],
-    ];
-
-    for args in cases {
-        let output = run_xtask(root, args);
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "args {args:?} did not exit 2: stderr={}",
-            stderr(&output)
-        );
-        let stderr_text = stderr(&output);
-        assert!(
-            stderr_text.contains("usage: xtask") && stderr_text.contains("omp-probe"),
-            "args {args:?} missing updated usage:\n{stderr_text}"
-        );
-    }
-}
-
-#[test]
-fn verify_output_accepts_valid_report_and_rejects_malformed_tampered_and_inconsistent() {
-    let repo = tempfile::tempdir().expect("tempdir");
-    let root = repo.path();
-    let valid_path = root.join("valid-report.json");
-    fs::write(&valid_path, valid_report_json().to_string()).expect("write valid report");
-
-    let output = run_xtask(
-        root,
-        &[
-            "omp-probe",
-            "--verify-output",
-            valid_path.to_str().expect("path"),
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "valid probe output rejected: {}",
-        stderr(&output)
-    );
-    let expected = canonical_report_json();
-    assert_eq!(stdout(&output).trim(), expected);
-    assert_eq!(
-        verify_contract_probe_output(&stdout(&output)).expect("stdout verifies"),
-        verify_contract_probe_output(&expected).expect("expected verifies")
-    );
-
-    let malformed_path = root.join("malformed.json");
-    fs::write(&malformed_path, "{").expect("write malformed report");
-    let output = run_xtask(
-        root,
-        &[
-            "omp-probe",
-            "--verify-output",
-            malformed_path.to_str().expect("path"),
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("malformed contract probe JSON"),
-        "{}",
-        stderr(&output)
-    );
-
-    let mut tampered = valid_report_json();
-    tampered["protocol"] = json!(1);
-    let tampered_path = root.join("tampered.json");
-    fs::write(&tampered_path, tampered.to_string()).expect("write tampered report");
-    let output = run_xtask(
-        root,
-        &[
-            "omp-probe",
-            "--verify-output",
-            tampered_path.to_str().expect("path"),
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("required protocol 2"),
-        "{}",
-        stderr(&output)
-    );
-
-    let mut inconsistent = valid_report_json();
-    inconsistent["capabilities"]["nativeMidTurnSteering"] = json!(false);
-    let inconsistent_path = root.join("inconsistent.json");
-    fs::write(&inconsistent_path, inconsistent.to_string()).expect("write inconsistent report");
-    let output = run_xtask(
-        root,
-        &[
-            "omp-probe",
-            "--verify-output",
-            inconsistent_path.to_str().expect("path"),
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("steering evidence contradicts"),
-        "{}",
-        stderr(&output)
-    );
-
-    let missing_path = root.join("missing-report.json");
-    let output = run_xtask(
-        root,
-        &[
-            "omp-probe",
-            "--verify-output",
-            missing_path.to_str().expect("path"),
-        ],
-    );
-    assert!(!output.status.success());
-    assert!(
-        stderr(&output).contains("failed to read probe output"),
-        "{}",
-        stderr(&output)
-    );
+fn omp_probe_options_default_to_recording() {
+    let root = Path::new(".");
+    assert!(ProbeOptions::new(root).record);
+    assert!(!ProbeOptions::new(root).with_record(false).record);
+    assert!(ProbeOptions::new(root).with_record(true).record);
 }
 
 #[test]
@@ -454,10 +291,10 @@ fn complete_probe_rejects_invalid_output_and_bad_manifests_before_mutation() {
     let report = valid_report();
     let error = complete_probe(malformed_root, &report, true).expect_err("malformed manifest");
     match error {
-        OmpProbeError::Record(OmpManifestCheckError::Manifest(OmpManifestError::InvalidJson(
+        OmpProbeError::Verify(OmpManifestCheckError::Manifest(OmpManifestError::InvalidJson(
             _,
         ))) => {}
-        other => panic!("expected Record(Manifest(InvalidJson)), got {other:?}"),
+        other => panic!("expected Verify(Manifest(InvalidJson)), got {other:?}"),
     }
     assert_eq!(
         fs::read(manifest_path(malformed_root)).expect("malformed unchanged"),
@@ -467,11 +304,11 @@ fn complete_probe_rejects_invalid_output_and_bad_manifests_before_mutation() {
     let missing = tempfile::tempdir().expect("tempdir");
     let error = complete_probe(missing.path(), &report, true).expect_err("missing manifest");
     match error {
-        OmpProbeError::Record(OmpManifestCheckError::Manifest(OmpManifestError::Read {
+        OmpProbeError::Verify(OmpManifestCheckError::Manifest(OmpManifestError::Read {
             path,
             ..
         })) => assert_eq!(path, manifest_path(missing.path())),
-        other => panic!("expected Record(Manifest(Read)), got {other:?}"),
+        other => panic!("expected Verify(Manifest(Read)), got {other:?}"),
     }
     assert!(!manifest_path(missing.path()).exists());
 }
@@ -483,6 +320,7 @@ fn complete_probe_enforces_staged_target_hash_coverage_after_recording() {
     };
     let repo = manifest_repo(false);
     let root = repo.path();
+    let before = fs::read(manifest_path(root)).expect("read manifest before");
     let staged_path =
         root.join("resources/omp")
             .join(target)
@@ -504,8 +342,120 @@ fn complete_probe_enforces_staged_target_hash_coverage_after_recording() {
         }) => assert_eq!(mismatched, target),
         other => panic!("expected Verify(ChecksumMismatch), got {other:?}"),
     }
-    let loaded = load_manifest_file(&manifest_path(root)).expect("recorded manifest valid");
-    assert!(loaded.manifest.capabilities.native_mid_turn_steering);
+    assert_eq!(
+        fs::read(manifest_path(root)).expect("read manifest after error"),
+        before,
+        "pre-record verification failure must leave the manifest byte-for-byte unchanged"
+    );
+
+    let error = complete_probe(root, &report, false)
+        .expect_err("record=false must still enforce staged target hash coverage");
+    assert!(matches!(
+        error,
+        OmpProbeError::Verify(OmpManifestCheckError::ChecksumMismatch { .. })
+    ));
+    assert_eq!(
+        fs::read(manifest_path(root)).expect("read manifest after no-record error"),
+        before
+    );
+}
+
+#[test]
+fn complete_probe_validates_manifest_and_output_before_writing() {
+    let Some(target) = current_target() else {
+        return;
+    };
+    let report = valid_report();
+
+    // Manifest verification fails before any output write or manifest mutation.
+    let repo = manifest_repo(false);
+    let root = repo.path();
+    let before = fs::read(manifest_path(root)).expect("read manifest before");
+    let staged_path =
+        root.join("resources/omp")
+            .join(target)
+            .join(if target == "x86_64-pc-windows-msvc" {
+                "omp.exe"
+            } else {
+                "omp"
+            });
+    fs::create_dir_all(staged_path.parent().expect("staged parent")).expect("create staged dir");
+    fs::write(&staged_path, b"tampered staged binary").expect("write staged binary");
+    let output_path = root.join("probe-output.json");
+    let error = complete_probe_with_output(root, &report, true, Some(&output_path))
+        .expect_err("staged hash mismatch must fail before writing output");
+    assert!(matches!(
+        error,
+        OmpProbeError::Verify(OmpManifestCheckError::ChecksumMismatch { .. })
+    ));
+    assert_eq!(
+        fs::read(manifest_path(root)).expect("manifest unchanged"),
+        before
+    );
+    assert!(
+        !output_path.exists(),
+        "validation failure must not write the output file"
+    );
+
+    // Output write failure happens before manifest recording.
+    let repo = manifest_repo(false);
+    let root = repo.path();
+    let before = fs::read(manifest_path(root)).expect("read manifest before");
+    let blocked = root.join("blocked");
+    fs::write(&blocked, b"regular file blocks directory creation").expect("write blocker");
+    let output_path = blocked.join("probe-output.json");
+    let error = complete_probe_with_output(root, &report, true, Some(&output_path))
+        .expect_err("blocked output path must fail");
+    match error {
+        OmpProbeError::Io { operation, .. } => {
+            assert_eq!(operation, "create probe output directory");
+        }
+        other => panic!("expected Io, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read(manifest_path(root)).expect("manifest unchanged"),
+        before,
+        "output write failure must leave the manifest byte-for-byte unchanged"
+    );
+}
+
+#[test]
+fn complete_probe_with_output_writes_output_and_honors_record_flag() {
+    let report = valid_report();
+
+    let repo = manifest_repo(false);
+    let root = repo.path();
+    let output_path = root.join("nested").join("probe-output.json");
+    let completed = complete_probe_with_output(root, &report, true, Some(&output_path))
+        .expect("complete with output and record");
+    assert!(completed.manifest.is_some());
+    assert_eq!(
+        verify_output_file(&output_path).expect("verify written output"),
+        completed.serialized
+    );
+    assert!(
+        load_manifest_file(&manifest_path(root))
+            .expect("load manifest")
+            .manifest
+            .capabilities
+            .native_mid_turn_steering
+    );
+
+    let repo = manifest_repo(false);
+    let root = repo.path();
+    let before = fs::read(manifest_path(root)).expect("read manifest before");
+    let output_path = root.join("dry-run-output.json");
+    let completed = complete_probe_with_output(root, &report, false, Some(&output_path))
+        .expect("complete with output and no record");
+    assert!(completed.manifest.is_none());
+    assert_eq!(
+        verify_output_file(&output_path).expect("verify dry-run output"),
+        completed.serialized
+    );
+    assert_eq!(
+        fs::read(manifest_path(root)).expect("manifest unchanged"),
+        before
+    );
 }
 
 #[test]
@@ -524,6 +474,16 @@ fn write_probe_output_round_trips_through_strict_verifier() {
     );
     let verified = verify_output_file(&output_path).expect("verify output file");
     assert_eq!(verified, serialized);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&output_path)
+            .expect("stat probe output")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "probe output must be owner-only");
+    }
 
     write_probe_output(&output_path, &serialized).expect("overwrite probe output");
     assert_eq!(
@@ -553,160 +513,90 @@ fn opt_in_gate_requires_exact_one() {
 }
 
 #[test]
-#[ignore = "requires verified pinned OMP binary; run with -P omp-contract --run-ignored only and TESSIK_OMP_CONTRACT=1"]
-fn omp_contract_probe_end_to_end_against_verified_pinned_binary() {
-    if !opt_in_enabled(std::env::var("TESSIK_OMP_CONTRACT").ok().as_deref()) {
-        println!("omp-probe: skipped (TESSIK_OMP_CONTRACT is not 1)");
-        return;
-    }
-
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repository root");
-    let source_manifest = repo_root.join(MANIFEST_RELATIVE_PATH);
-    let source_bytes = fs::read(&source_manifest).expect("read pinned manifest");
-
-    let temp_repo = tempfile::tempdir().expect("temp repo");
-    let temp_root = temp_repo.path();
-    let target_manifest = manifest_path(temp_root);
-    fs::create_dir_all(target_manifest.parent().expect("manifest parent"))
-        .expect("create manifest dir");
-    fs::write(&target_manifest, &source_bytes).expect("copy manifest");
-    let loaded = load_manifest_file(&target_manifest).expect("load copied manifest");
-
-    let target = current_target().expect("supported host target");
-    let staged_name = if target == "x86_64-pc-windows-msvc" {
-        "omp.exe"
-    } else {
-        "omp"
-    };
-    let env_binary = std::env::var_os("TESSIK_OMP_BIN")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
-    let staged = repo_root
-        .join("resources/omp")
-        .join(target)
-        .join(staged_name);
-    let cached = std::env::var_os("TESSIK_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .map(|home| {
-            home.join("omp")
-                .join(&loaded.manifest.version)
-                .join(staged_name)
-        })
-        .filter(|path| path.is_file());
-    let resolved_binary = env_binary
-        .or_else(|| staged.is_file().then_some(staged))
-        .or(cached);
-
-    let state = private_tempdir();
-    let hub_exe = std::env::current_exe().expect("current executable");
-    let options = ProbeOptions::new(temp_root)
-        .with_binary(resolved_binary.as_deref())
-        .with_tessik_home(Some(state.path()))
-        .with_hub_exe(Some(&hub_exe))
-        .with_skip_when_binary_missing(true)
-        .with_record(true);
-
-    match run_probe(options).expect("contract probe end-to-end") {
-        OmpProbeOutcome::Skipped(reason) => {
-            println!("omp-probe: skipped ({})", reason.as_str());
-        }
-        OmpProbeOutcome::Completed(completed) => {
-            let report = &completed.report;
-            assert_eq!(report.protocol, 2);
-            assert_eq!(
-                report.verified_default_models,
-                CONTRACT_PROBE_DEFAULT_MODEL_IDS
-                    .iter()
-                    .map(|model| (*model).to_string())
-                    .collect::<Vec<_>>()
-            );
-            assert!(
-                !report.events.is_empty(),
-                "probe must emit normalized session events"
-            );
-            assert!(report.events.iter().any(|event| matches!(
-                event,
-                SessionEvent::UserMessage(message)
-                    if !message.steering && message.text == CONTRACT_PROBE_PROMPT
-            )));
-            assert!(
-                report
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, SessionEvent::AssistantMessage(_)))
-            );
-            assert!(report.events.iter().any(|event| matches!(
-                event,
-                SessionEvent::SteeringUpdated(update)
-                    if update.queued_steering > 0 || update.live_steered > 0
-            )));
-            assert!(report.events.iter().any(|event| matches!(
-                event,
-                SessionEvent::UserMessage(message)
-                    if message.steering && message.text == CONTRACT_PROBE_STEER_MESSAGE
-            )));
-
-            assert!(completed.manifest.is_some());
-            let recorded = load_manifest_file(&target_manifest).expect("load recorded manifest");
-            assert_eq!(
-                recorded.manifest.capabilities.native_mid_turn_steering,
-                report.capabilities.native_mid_turn_steering
-            );
-            let verified = verify_manifest(temp_root).expect("verify recorded manifest");
-            assert_eq!(
-                verified.native_mid_turn_steering,
-                report.capabilities.native_mid_turn_steering
-            );
-
-            assert_eq!(
-                fs::read(&source_manifest).expect("re-read source manifest"),
-                source_bytes,
-                "opt-in probe must never mutate the repository manifest"
-            );
-        }
-    }
-}
-
-#[test]
-fn omp_probe_cli_skips_cleanly_without_binary_and_maps_skip_reason() {
+fn omp_probe_library_skips_when_binary_missing_and_errors_without_skip_flag() {
     let repo = manifest_repo(true);
     let root = repo.path();
     let before = fs::read(manifest_path(root)).expect("read manifest before");
-    let output_path = root.join("probe-output.json");
+    let state = root.join("state");
+    let hub_exe = root.join("bin").join("tessik-hub");
+    let ambient = BTreeMap::<OsString, OsString>::new();
 
-    let output = run_xtask(
-        root,
-        &[
-            "omp-probe",
-            "--skip-if-unconfigured",
-            "--record",
-            "--output",
-            output_path.to_str().expect("output path"),
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "skip probe must exit zero: {}",
-        stderr(&output)
-    );
-    let stdout = stdout(&output);
-    assert!(
-        stdout.contains("omp-probe: skipped (binary_missing)"),
-        "missing skip line: {stdout}"
-    );
-    assert!(
-        stdout.contains(ContractProbeSkipReason::BinaryMissing.as_str()),
-        "skip reason mapping missing: {stdout}"
+    let skipped = run_probe(
+        ProbeOptions::new(root)
+            .with_ambient(Some(&ambient))
+            .with_tessik_home(Some(&state))
+            .with_hub_exe(Some(&hub_exe))
+            .with_skip_when_binary_missing(true),
+    )
+    .expect("missing binary skips");
+    assert_eq!(
+        skipped,
+        OmpProbeOutcome::Skipped(ContractProbeSkipReason::BinaryMissing)
     );
     assert_eq!(
-        fs::read(manifest_path(root)).expect("read manifest after"),
+        fs::read(manifest_path(root)).expect("read manifest after skip"),
         before,
         "skipped probe must not mutate the manifest"
     );
-    assert!(!output_path.exists(), "skipped probe must not write output");
+
+    let error = run_probe(
+        ProbeOptions::new(root)
+            .with_ambient(Some(&ambient))
+            .with_tessik_home(Some(&state))
+            .with_hub_exe(Some(&hub_exe)),
+    )
+    .expect_err("missing binary errors without skip flag");
+    assert!(matches!(
+        error,
+        OmpProbeError::Probe(ContractProbeError::Binary(OmpBinaryError::Missing { .. }))
+    ));
+    assert_eq!(
+        fs::read(manifest_path(root)).expect("read manifest after error"),
+        before
+    );
+}
+
+#[test]
+fn omp_probe_library_enforces_manifest_coverage_on_skip_path() {
+    let Some(target) = current_target() else {
+        return;
+    };
+    let repo = manifest_repo(true);
+    let root = repo.path();
+    let before = fs::read(manifest_path(root)).expect("read manifest before");
+    let staged_path =
+        root.join("resources/omp")
+            .join(target)
+            .join(if target == "x86_64-pc-windows-msvc" {
+                "omp.exe"
+            } else {
+                "omp"
+            });
+    fs::create_dir_all(staged_path.parent().expect("staged parent")).expect("create staged dir");
+    fs::write(&staged_path, b"tampered staged binary").expect("write staged binary");
+    let state = root.join("state");
+    let hub_exe = root.join("bin").join("tessik-hub");
+    let ambient = BTreeMap::<OsString, OsString>::new();
+
+    for record in [true, false] {
+        let error = run_probe(
+            ProbeOptions::new(root)
+                .with_ambient(Some(&ambient))
+                .with_tessik_home(Some(&state))
+                .with_hub_exe(Some(&hub_exe))
+                .with_skip_when_binary_missing(true)
+                .with_record(record),
+        )
+        .expect_err("tampered staged binary must fail even when probing would skip");
+        assert!(matches!(
+            error,
+            OmpProbeError::Verify(OmpManifestCheckError::ChecksumMismatch { .. })
+        ));
+    }
+    assert_eq!(
+        fs::read(manifest_path(root)).expect("manifest unchanged"),
+        before
+    );
 }
 
 #[test]
@@ -766,45 +656,11 @@ fn omp_probe_honors_ambient_tessik_omp_bin_once_and_explicit_binary_wins() {
     );
 }
 
-#[test]
-fn omp_probe_library_skips_when_binary_missing_and_errors_without_skip_flag() {
-    let repo = manifest_repo(true);
-    let root = repo.path();
-    let state = root.join("state");
-    let hub_exe = root.join("bin").join("tessik-hub");
-    let ambient = BTreeMap::<OsString, OsString>::new();
-
-    let skipped = run_probe(
-        ProbeOptions::new(root)
-            .with_ambient(Some(&ambient))
-            .with_tessik_home(Some(&state))
-            .with_hub_exe(Some(&hub_exe))
-            .with_skip_when_binary_missing(true),
-    )
-    .expect("missing binary skips");
-    assert_eq!(
-        skipped,
-        OmpProbeOutcome::Skipped(ContractProbeSkipReason::BinaryMissing)
-    );
-
-    let error = run_probe(
-        ProbeOptions::new(root)
-            .with_ambient(Some(&ambient))
-            .with_tessik_home(Some(&state))
-            .with_hub_exe(Some(&hub_exe)),
-    )
-    .expect_err("missing binary errors without skip flag");
-    assert!(matches!(
-        error,
-        OmpProbeError::Probe(ContractProbeError::Binary(OmpBinaryError::Missing { .. }))
-    ));
-}
-
 #[cfg(unix)]
 mod unix {
     use super::*;
 
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     const SCRIPT_VERSION: &str = "18.12.6";
 
@@ -934,25 +790,6 @@ mod unix {
                 !error.to_string().contains("synthetic-sentinel"),
                 "{name}: error leaked prompt or sentinel text: {error}"
             );
-
-            let cli = run_xtask(
-                root,
-                &[
-                    "omp-probe",
-                    "--binary",
-                    wrapper.to_str().expect("wrapper path"),
-                ],
-            );
-            assert!(!cli.status.success(), "{name}: CLI must fail");
-            let cli_stderr = stderr(&cli);
-            assert!(
-                cli_stderr.contains(name),
-                "{name}: CLI stderr missing error summary: {cli_stderr}"
-            );
-            assert!(
-                !cli_stderr.contains(wrapper.to_string_lossy().as_ref()),
-                "{name}: CLI stderr leaked wrapper path: {cli_stderr}"
-            );
             assert!(
                 !marker.exists(),
                 "{name}: bad override must not spawn the wrapper"
@@ -989,39 +826,67 @@ mod unix {
                 .with_hub_exe(Some(&hub_exe))
                 .with_skip_when_binary_missing(true),
         )
-        .expect_err("staged binary is selected and checksum-checked");
+        .expect_err("staged binary hash coverage is enforced before resolution");
         assert!(
             matches!(
                 error,
-                OmpProbeError::Probe(ContractProbeError::Binary(
-                    OmpBinaryError::ChecksumMismatch { .. }
-                ))
+                OmpProbeError::Verify(OmpManifestCheckError::ChecksumMismatch { .. })
             ),
             "unexpected typed error: {error:?}"
         );
     }
 
     #[test]
-    fn omp_probe_refuses_wrong_owner_override_when_available() {
-        use std::os::unix::fs::MetadataExt;
-
-        let candidate = Path::new("/usr/bin/env");
-        let Ok(meta) = fs::symlink_metadata(candidate) else {
-            return;
-        };
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return;
-        }
-        if meta.uid() == nix::unistd::geteuid().as_raw() {
-            return;
-        }
-        let repo = manifest_repo(true);
+    fn omp_probe_refuses_wrong_owner_override() {
+        let euid = nix::unistd::geteuid().as_raw();
+        let repo = tempfile::tempdir().expect("tempdir");
         let root = repo.path();
+        let marker = root.join("spawn-marker");
+        let (binary, wrapper_marker) = if euid == 0 {
+            let wrapper = write_wrapper(root, &marker, SCRIPT_VERSION);
+            let foreign_uid = if euid == 65534 { 65533 } else { 65534 };
+            std::os::unix::fs::chown(&wrapper, Some(foreign_uid), None)
+                .expect("chown fixture to non-root uid");
+            (wrapper, Some(marker))
+        } else {
+            let candidates = [
+                "/usr/bin/env",
+                "/bin/env",
+                "/usr/bin/true",
+                "/bin/true",
+                "/usr/bin/sh",
+                "/bin/sh",
+                "/usr/bin/cat",
+                "/bin/cat",
+            ];
+            let binary = candidates
+                .iter()
+                .map(Path::new)
+                .find(|candidate| {
+                    let Ok(meta) = fs::symlink_metadata(candidate) else {
+                        return false;
+                    };
+                    meta.file_type().is_file()
+                        && meta.uid() != euid
+                        && meta.mode() & 0o022 == 0
+                        && meta.mode() & 0o100 != 0
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "non-root test requires a foreign-owned regular executable with safe mode"
+                    )
+                })
+                .to_path_buf();
+            (binary, None)
+        };
+        let bytes = fs::read(&binary).expect("read foreign-owned binary");
+        write_manifest(root, &manifest_with_hash(&sha256_hex(&bytes)));
+
         let state = root.join("state");
         let hub_exe = root.join("hub-exe");
         let ambient = BTreeMap::<OsString, OsString>::new();
         let error = run_probe(library_probe_options(
-            root, candidate, &ambient, &state, &hub_exe,
+            root, &binary, &ambient, &state, &hub_exe,
         ))
         .expect_err("wrong owner must refuse");
         assert!(
@@ -1033,25 +898,14 @@ mod unix {
             ),
             "unexpected typed error: {error:?}"
         );
-
-        let cli = run_xtask(
-            root,
-            &[
-                "omp-probe",
-                "--binary",
-                candidate.to_str().expect("candidate path"),
-            ],
-        );
-        assert!(!cli.status.success());
         assert!(
-            stderr(&cli).contains("wrong owner"),
-            "CLI stderr missing wrong owner: {}",
-            stderr(&cli)
+            !error
+                .to_string()
+                .contains(binary.to_string_lossy().as_ref()),
+            "sanitized error leaked binary path: {error}"
         );
-        assert!(
-            !stderr(&cli).contains(candidate.to_string_lossy().as_ref()),
-            "CLI stderr leaked binary path: {}",
-            stderr(&cli)
-        );
+        if let Some(marker) = wrapper_marker {
+            assert!(!marker.exists(), "wrong-owner wrapper must not be spawned");
+        }
     }
 }
