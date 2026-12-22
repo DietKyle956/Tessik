@@ -409,7 +409,7 @@ mod unix {
     use tessik_agent::omp::{
         ContractProbeError, ContractProbeOutcome, ContractProbeRequest, ContractProbeSkipReason,
         ContractProbeSteeringError, LoadedOmpManifest, OmpBinaryError, SUPPORTED_TARGETS,
-        current_target, load_manifest_bytes, run_contract_probe, sha256_file, sha256_hex,
+        current_target, load_manifest_bytes, run_contract_probe, sha256_hex,
     };
     use tessik_agent::rpc::error::{CommandKind, RpcFailure};
     use tessik_agent::rpc::limits::RpcLimits;
@@ -802,11 +802,47 @@ mod unix {
         run_contract_probe(request)
     }
 
-    fn foreign_owned_override(fixture: &ContractFixture) -> (PathBuf, String) {
+    const FOREIGN_OWNED_SCAN_DIRS: &[&str] = &[
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/opt/homebrew/bin",
+    ];
+
+    fn find_foreign_owned_executable(euid: u32) -> Option<(PathBuf, String)> {
         use std::os::unix::fs::MetadataExt;
 
-        let euid = nix::unistd::geteuid();
-        if euid.is_root() {
+        for directory in FOREIGN_OWNED_SCAN_DIRS {
+            let Ok(entries) = fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(metadata) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !metadata.file_type().is_file()
+                    || metadata.uid() == euid
+                    || metadata.mode() & 0o022 != 0
+                    || metadata.mode() & 0o100 == 0
+                {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                return Some((path, sha256_hex(&bytes)));
+            }
+        }
+        None
+    }
+
+    fn foreign_owned_override(fixture: &ContractFixture) -> Option<(PathBuf, String)> {
+        let euid = nix::unistd::geteuid().as_raw();
+        if euid == 0 {
             let candidate = fixture
                 .hub_exe
                 .parent()
@@ -815,36 +851,13 @@ mod unix {
             let script = b"#!/bin/sh\nexit 0\n";
             fs::write(&candidate, script).expect("write foreign-owned fixture");
             set_mode(&candidate, 0o700);
-            let foreign_uid = 65534;
-            std::os::unix::fs::chown(&candidate, Some(foreign_uid), None)
-                .expect("chown fixture to foreign owner");
-            return (candidate, sha256_hex(script));
-        }
-
-        for candidate in [
-            "/usr/bin/env",
-            "/bin/env",
-            "/usr/bin/true",
-            "/bin/true",
-            "/usr/bin/false",
-            "/bin/false",
-            "/usr/bin/printf",
-            "/bin/printf",
-            "/usr/bin/cat",
-            "/bin/cat",
-            "/usr/bin/ls",
-            "/bin/ls",
-        ] {
-            let path = Path::new(candidate);
-            let Ok(metadata) = fs::symlink_metadata(path) else {
-                continue;
-            };
-            if metadata.file_type().is_file() && metadata.uid() != euid.as_raw() {
-                let hash = sha256_file(path).expect("hash foreign-owned system binary");
-                return (path.to_path_buf(), hash);
+            let foreign_uid = if euid == 65534 { 65533 } else { 65534 };
+            if std::os::unix::fs::chown(&candidate, Some(foreign_uid), None).is_ok() {
+                return Some((candidate, sha256_hex(script)));
             }
+            let _ = fs::remove_file(&candidate);
         }
-        panic!("no foreign-owned regular executable available for WrongOwner test");
+        find_foreign_owned_executable(euid)
     }
 
     #[cfg(target_os = "linux")]
@@ -1230,7 +1243,14 @@ mod unix {
     #[test]
     fn contract_probe_rejects_wrong_owner_override() {
         let fixture = ContractFixture::new(success_scenario());
-        let (candidate, hash) = foreign_owned_override(&fixture);
+        let Some((candidate, hash)) = foreign_owned_override(&fixture) else {
+            eprintln!(
+                "skipping contract_probe_rejects_wrong_owner_override: environment exposes no \
+                 foreign-owned regular executable; deterministic WrongOwner coverage lives in \
+                 tessik-agent unit test omp::binary::tests::unix_permission_checks_match_contract"
+            );
+            return;
+        };
         let manifest = fixture.manifest_with_hash(&hash);
         let request = request_for(&fixture, &manifest, Some(&candidate), RpcLimits::default());
         let error = run_locked(request).expect_err("wrong owner must refuse");

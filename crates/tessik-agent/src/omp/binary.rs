@@ -881,6 +881,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn wrong_owner_refusal_is_deterministic_without_foreign_fixture() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current-owner-omp");
+        fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let owner_uid = metadata.uid();
+        let other_uid = owner_uid.wrapping_add(1);
+
+        let error = check_unix_permissions(&path, owner_uid, metadata.mode(), other_uid)
+            .expect_err("mismatched owner uid must be refused");
+        assert_eq!(error, OmpBinaryError::WrongOwner { path: path.clone() });
+        assert!(
+            error
+                .to_string()
+                .contains("is not owned by the current user"),
+            "unexpected WrongOwner display: {error}"
+        );
+        // Ownership refusal takes precedence over later mode checks.
+        assert_eq!(
+            check_unix_permissions(&path, owner_uid, 0o777, other_uid),
+            Err(OmpBinaryError::WrongOwner { path })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unix_permission_checks_match_contract() {
         let path = Path::new("/tmp/omp");
         assert_eq!(
