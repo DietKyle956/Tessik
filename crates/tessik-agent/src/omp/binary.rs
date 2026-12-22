@@ -379,12 +379,20 @@ fn probe_version_with_timeout(
     expected_version: &str,
     timeout: Duration,
 ) -> Result<(), OmpBinaryError> {
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    command
         .arg("--version")
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Script launchers (such as a local Bun-based OMP build) resolve their
+    // interpreter through PATH. It is an allowed ambient variable and carries
+    // no credentials, so preserve it without inheriting anything else.
+    if let Some(path_value) = std::env::var_os("PATH") {
+        command.env("PATH", path_value);
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| OmpBinaryError::VersionProbeFailed {
             reason: format!("failed to run `{} --version`: {error}", path.display()),
@@ -869,6 +877,35 @@ mod tests {
             read_execute,
             false
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrong_owner_refusal_is_deterministic_without_foreign_fixture() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current-owner-omp");
+        fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let owner_uid = metadata.uid();
+        let other_uid = owner_uid.wrapping_add(1);
+
+        let error = check_unix_permissions(&path, owner_uid, metadata.mode(), other_uid)
+            .expect_err("mismatched owner uid must be refused");
+        assert_eq!(error, OmpBinaryError::WrongOwner { path: path.clone() });
+        assert!(
+            error
+                .to_string()
+                .contains("is not owned by the current user"),
+            "unexpected WrongOwner display: {error}"
+        );
+        // Ownership refusal takes precedence over later mode checks.
+        assert_eq!(
+            check_unix_permissions(&path, owner_uid, 0o777, other_uid),
+            Err(OmpBinaryError::WrongOwner { path })
+        );
     }
 
     #[cfg(unix)]

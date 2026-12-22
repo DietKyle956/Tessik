@@ -49,6 +49,8 @@ pub const NEGOTIATED_PROTOCOL_VERSION: u32 = 2;
 pub const CHUNK_ID_FIELD: &str = "chunkId";
 pub const CHUNK_INDEX_FIELD: &str = "index";
 pub const CHUNK_TOTAL_FIELD: &str = "total";
+/// OMP v2 alias for `total`; Tessik emits `total` and accepts either.
+pub const CHUNK_COUNT_FIELD: &str = "count";
 pub const CHUNK_DATA_FIELD: &str = "data";
 
 const FRAME_TYPE_FIELD: &str = "type";
@@ -120,6 +122,7 @@ pub enum ChunkDecodeError {
     MissingField,
     InvalidField,
     UnsupportedFrameType,
+    ConflictingCountFields,
 }
 
 impl fmt::Display for ChunkDecodeError {
@@ -128,6 +131,9 @@ impl fmt::Display for ChunkDecodeError {
             Self::MissingField => formatter.write_str("rpc_chunk frame is missing a field"),
             Self::InvalidField => formatter.write_str("rpc_chunk frame has an invalid field"),
             Self::UnsupportedFrameType => formatter.write_str("frame type is not rpc_chunk"),
+            Self::ConflictingCountFields => {
+                formatter.write_str("rpc_chunk total and count disagree")
+            }
         }
     }
 }
@@ -165,15 +171,30 @@ pub fn decode_chunk_frame(value: &Value) -> Result<ChunkFrame, ChunkDecodeError>
             .get(CHUNK_INDEX_FIELD)
             .ok_or(ChunkDecodeError::MissingField)?,
     )?;
-    let total = parse_u32_field(
-        object
-            .get(CHUNK_TOTAL_FIELD)
-            .ok_or(ChunkDecodeError::MissingField)?,
-    )?;
+    // OMP v2 chunk frames carry `count`; Tessik's stand-in and tests carry
+    // `total`. Accept either, but fail closed when both disagree.
+    let total_field = object
+        .get(CHUNK_TOTAL_FIELD)
+        .map(parse_u32_field)
+        .transpose()?;
+    let count_field = object
+        .get(CHUNK_COUNT_FIELD)
+        .map(parse_u32_field)
+        .transpose()?;
+    let total = match (total_field, count_field) {
+        (Some(total), Some(count)) if total != count => {
+            return Err(ChunkDecodeError::ConflictingCountFields);
+        }
+        (Some(total), _) => total,
+        (None, Some(count)) => count,
+        (None, None) => return Err(ChunkDecodeError::MissingField),
+    };
     if total == 0 || index >= total {
         return Err(ChunkDecodeError::InvalidField);
     }
 
+    // Extra fields (including OMP's `byteLength`, the whole payload size) are
+    // ignored; reassembly limits are enforced on the decoded bytes.
     let data = object
         .get(CHUNK_DATA_FIELD)
         .ok_or(ChunkDecodeError::MissingField)?

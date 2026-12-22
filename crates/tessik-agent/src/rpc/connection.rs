@@ -584,6 +584,51 @@ impl Shared {
         }
     }
 
+    /// Waits up to `timeout` for the reader thread to finish draining stdout
+    /// to EOF before the inbound queue is closed. Frames emitted by the child
+    /// before exit can still be in the pipe after the child is reaped; closing
+    /// the queue first would reject them in `try_push` and lose them.
+    ///
+    /// Returns early when the reader is paused at the inbound high-water mark:
+    /// the queue must be closed to wake it, so waiting longer cannot drain it.
+    fn wait_for_reader_drain(&self, timeout: Duration) -> bool {
+        let current = thread::current().id();
+        let handle = {
+            let mut threads = self.lock_threads();
+            if threads.reader_id == Some(current) {
+                return true;
+            }
+            let Some(handle) = threads.reader.take() else {
+                return true;
+            };
+            handle
+        };
+        let started = Instant::now();
+        loop {
+            if handle.is_finished() {
+                let _ = handle.join();
+                return true;
+            }
+            if self.queue.is_paused() {
+                self.restore_reader_handle(handle);
+                return false;
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                self.restore_reader_handle(handle);
+                return false;
+            }
+            thread::sleep((timeout - elapsed).min(Duration::from_millis(1)));
+        }
+    }
+
+    fn restore_reader_handle(&self, handle: JoinHandle<()>) {
+        let mut threads = self.lock_threads();
+        if threads.reader.is_none() {
+            threads.reader = Some(handle);
+        }
+    }
+
     fn mark_writer_finished(&self) {
         let mut finished = self
             .writer_finished
@@ -1122,10 +1167,13 @@ impl RpcConnection {
     /// gracefully, so surviving descendants are removed on that path too. If
     /// the direct child is still running after the graceful window, the whole
     /// process tree is force-killed and the direct child is given up to
-    /// `timing.kill_wait` to exit. The inbound queue is then closed so waiting
-    /// receivers and a reader paused at the inbound high-water mark wake
-    /// before the transport threads are joined with a bounded timeout (or
-    /// detached when the tree is left over).
+    /// `timing.kill_wait` to exit. The reader is then given a bounded window
+    /// to drain frames the child emitted before exiting (such as an abort
+    /// acknowledgement or notice) to EOF before the inbound queue is closed,
+    /// so receivers observe those frames before the disposal failure. Closing
+    /// the queue also wakes a reader paused at the inbound high-water mark or
+    /// waiting receivers, before the transport threads are joined with a
+    /// bounded timeout (or detached when the tree is left over).
     ///
     /// Pending request waiters wake with [`RpcFailure::Disposed`]. If the
     /// connection was already disposed this returns without sending or killing
@@ -1234,15 +1282,27 @@ impl RpcConnection {
             }
         }
 
-        // Close the inbound queue before joining any transport thread so a
-        // reader paused at the inbound high-water mark is woken and exits.
-        self.shared.queue.close_with_failure(failure);
         if leftover_warning {
+            // Close the inbound queue to wake a paused reader, then detach
+            // rather than waiting on a pipe a surviving descendant may hold.
+            self.shared.queue.close_with_failure(failure);
             tracing::warn!("RPC child process tree did not exit cleanly during dispose");
             self.shared.detach_threads_except_current();
         } else {
             let thread_join_timeout = WRITER_DRAIN_TIMEOUT.min(options.timing.kill_wait);
-            self.shared.join_threads_except_current(thread_join_timeout);
+            let drain_started = Instant::now();
+            // Let the reader drain frames the child emitted before exiting
+            // (for example an abort acknowledgement/notice) to EOF before the
+            // inbound queue is closed with the disposal failure. Otherwise
+            // those frames race `close_with_failure` and `try_push` rejects
+            // them, so receivers see `Disposed` without the queued frames.
+            let _ = self.shared.wait_for_reader_drain(thread_join_timeout);
+            // Close the inbound queue before joining any remaining transport
+            // thread so a reader paused at the inbound high-water mark is
+            // woken and exits.
+            self.shared.queue.close_with_failure(failure);
+            let remaining = thread_join_timeout.saturating_sub(drain_started.elapsed());
+            self.shared.join_threads_except_current(remaining);
         }
 
         DisposeOutcome {

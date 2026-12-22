@@ -18,6 +18,7 @@ pub enum ChunkErrorReason {
     InvalidBase64,
     UnexpectedIndex,
     TotalMismatch,
+    ConflictingCountFields,
     ChunkTooLarge,
     NestedChunk,
     Incomplete,
@@ -33,6 +34,9 @@ impl fmt::Display for ChunkErrorReason {
             Self::UnexpectedIndex => formatter.write_str("rpc_chunk index is out of sequence"),
             Self::TotalMismatch => {
                 formatter.write_str("rpc_chunk total does not match earlier chunks")
+            }
+            Self::ConflictingCountFields => {
+                formatter.write_str("rpc_chunk total and count disagree")
             }
             Self::ChunkTooLarge => {
                 formatter.write_str("rpc_chunk decoded payload exceeds the chunk limit")
