@@ -16,12 +16,17 @@
 
 pub mod host_tool;
 pub mod launch;
+pub mod lifecycle;
 pub mod normalize;
 pub mod omp;
 pub mod rpc;
 pub mod session;
 
 pub use host_tool::{HostToolCancelReason, HostToolErrorCode, HostToolFailure};
+pub use lifecycle::{
+    HUB_SHUTDOWN_WINDOW, LeftoverWarning, LifecycleError, LifecycleRegistry, LifecycleState,
+    ShutdownReport,
+};
 pub use session::{
     Session, SessionClock, SessionClockError, SessionCommandError, SessionEventError, SessionState,
     SessionSubscription, SteerOutcome, SystemClock, UsageRecorder,

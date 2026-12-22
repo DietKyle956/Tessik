@@ -21,8 +21,8 @@ mod unix {
     use sha2::{Digest, Sha256};
     use tessik_agent::launch::{
         ExtraExtensionHook, HostEnvironment, LaunchContext, LaunchError, LaunchPlan,
-        NO_EXTRA_EXTENSION_HOOK, NoExtraExtensionHook, PreparedSession, SessionModel, SessionPaths,
-        SessionProfile, SessionRequest, prepare_session,
+        NO_EXTRA_EXTENSION_HOOK, NoExtraExtensionHook, PreparedSession, SessionLiveness,
+        SessionModel, SessionPaths, SessionProfile, SessionRequest, prepare_session,
     };
     use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::limits::RpcLimits;
@@ -1025,6 +1025,23 @@ mod unix {
             true,
             "0700",
         );
+    }
+
+    #[test]
+    fn profile_liveness_policies_are_typed_and_preserve_tools_and_compaction() {
+        let mind = SessionProfile::mind();
+        assert_eq!(mind.liveness(), SessionLiveness::HubLifetime);
+        assert!(mind.liveness().is_hub_lifetime());
+        assert!(!mind.liveness().disposes_when_drone_inactive());
+        assert_eq!(mind.tool_args(), &["--no-tools"]);
+        assert_eq!(mind.compaction().threshold_tokens, 250_000);
+
+        let drone = SessionProfile::drone();
+        assert_eq!(drone.liveness(), SessionLiveness::DroneActive);
+        assert!(!drone.liveness().is_hub_lifetime());
+        assert!(drone.liveness().disposes_when_drone_inactive());
+        assert_eq!(drone.tool_args(), &["--tools", "read,bash,edit,write"]);
+        assert_eq!(drone.compaction(), mind.compaction());
     }
 
     #[test]

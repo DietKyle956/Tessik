@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tessik_contract::{
-    Provider, SessionEvent, SessionRenewedReason, SessionRenewedResumeFailure, SessionStatusState,
-    SessionSteeringUpdated,
+    Provider, SessionEvent, SessionProcessExited, SessionRenewedReason,
+    SessionRenewedResumeFailure, SessionStatusState, SessionSteeringUpdated,
 };
 use tessik_core::keychain::Keychain;
 use tessik_core::redaction::Redactor;
@@ -546,9 +546,11 @@ impl<'a> Session<'a> {
     /// mismatch or missing/corrupt file spawns a fresh Session in the same
     /// directory and atomically renews the ledger row. A failed resume retries
     /// once as a fresh session. Without a persisted row, the first call opens
-    /// a fresh initial row. Later calls reuse the verified live connection and
-    /// never respawn. Any spawn or handshake failure disposes the child before
-    /// returning and performs no ledger mutation.
+    /// a fresh initial row. While a child is live this reuses the verified
+    /// connection; after a crash or disposal it spawns a fresh child through
+    /// the same resume/renewal rules and clears the previous terminal failure
+    /// and exited stream status. Any spawn or handshake failure disposes the
+    /// child before returning and performs no ledger mutation.
     ///
     /// This is only the gate; prompt and dispatch command surfaces belong to
     /// their own issue and call this method before sending anything.
@@ -556,7 +558,7 @@ impl<'a> Session<'a> {
         if self.connection.is_some() {
             return Ok(());
         }
-        match self.current_row.clone() {
+        let result = match self.current_row.clone() {
             None => self.start_initial_fresh(),
             Some(row) => {
                 if row.status != SessionRowStatus::Open {
@@ -564,7 +566,12 @@ impl<'a> Session<'a> {
                 }
                 self.start_existing_session(&row)
             }
-        }
+        };
+        result?;
+        self.terminal = None;
+        self.prompt_in_flight = false;
+        self.normalizer.mark_restarted();
+        Ok(())
     }
 
     fn start_initial_fresh(&mut self) -> Result<(), LaunchError> {
@@ -851,11 +858,13 @@ impl<'a> Session<'a> {
     /// Return the next normalized Session event, consuming raw frames
     /// internally and appending persisted events to the Session transcript.
     ///
-    /// Live-only events are returned without touching the transcript. Raw
-    /// frames that normalize to nothing are skipped while the overall timeout
-    /// deadline is honored. When the child exits or the connection reaches a
-    /// terminal error, a live-only `session_status{exited}` event is queued
-    /// before the terminal error is propagated.
+    /// Never spawns: a Prepared Session with no child connection returns
+    /// [`SessionEventError::NotStarted`] until a prompt or dispatch starts the
+    /// child. Live-only events are returned without touching the transcript.
+    /// Raw frames that normalize to nothing are skipped while the overall
+    /// timeout deadline is honored. When the child exits or the connection
+    /// reaches a terminal error, a live-only `session_status{exited}` event is
+    /// queued before the terminal error is propagated.
     pub fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, SessionEventError> {
         if let Some(event) = self.pending_events.pop_front() {
             return Ok(event);
@@ -864,7 +873,7 @@ impl<'a> Session<'a> {
             return Err(error.to_error());
         }
         if self.connection.is_none() {
-            self.ensure_started().map_err(SessionEventError::Launch)?;
+            return Err(SessionEventError::NotStarted);
         }
         let deadline = Instant::now().checked_add(timeout);
         loop {
@@ -1276,13 +1285,10 @@ impl<'a> Session<'a> {
     /// Without a live child no teardown runs and the returned outcome reports
     /// no confirmed exit.
     pub fn dispose_gracefully(&mut self, options: DisposeOptions) -> DisposeOutcome {
-        self.prompt_in_flight = false;
-        self.host_tool_bridge
-            .cancel_all(HostToolCancelReason::Disposed);
-        match self.connection.take() {
+        match self.take_live_connection_for_disposal() {
             Some(connection) => {
                 let outcome = connection.dispose_gracefully(options);
-                self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
+                self.finish_detached_disposal(true);
                 outcome
             }
             None => DisposeOutcome {
@@ -1292,6 +1298,25 @@ impl<'a> Session<'a> {
                 leftover_warning: false,
                 status_code: None,
             },
+        }
+    }
+
+    /// Detach the live connection for bounded graceful disposal by an external
+    /// concurrency coordinator, preserving the Session terminal bookkeeping
+    /// performed by [`Session::dispose_gracefully`] (ADR 0004).
+    pub(crate) fn take_live_connection_for_disposal(&mut self) -> Option<RpcConnection> {
+        self.prompt_in_flight = false;
+        self.host_tool_bridge
+            .cancel_all(HostToolCancelReason::Disposed);
+        self.connection.take()
+    }
+
+    /// Complete a detached graceful disposal once the connection outcome is
+    /// known, queueing the same exited status and disposed terminal error as
+    /// [`Session::dispose_gracefully`].
+    pub(crate) fn finish_detached_disposal(&mut self, had_connection: bool) {
+        if had_connection {
+            self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
         }
     }
 
@@ -1305,7 +1330,12 @@ impl<'a> Session<'a> {
         if self.terminal.is_some() {
             return;
         }
-        let events = self.normalizer.mark_exited();
+        let mut events = self.normalizer.mark_exited();
+        if let TerminalFailure::Rpc(RpcFailure::ProcessExited { code }) = &failure {
+            events.push(SessionEvent::ProcessExited(SessionProcessExited {
+                exit_code: *code,
+            }));
+        }
         let append_result = append_transcript_events(self.prepared.paths(), &events);
         self.pending_events.extend(events);
         self.connection = None;

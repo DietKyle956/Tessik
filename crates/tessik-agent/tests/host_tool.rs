@@ -273,6 +273,7 @@ mod unix {
     }
 
     fn wait_for_notice(session: &mut Session<'_>, expected: &str) {
+        session.ensure_started().expect("started");
         loop {
             match session.next_event(EVENT_TIMEOUT) {
                 Ok(SessionEvent::Notice(notice)) if notice.message == expected => return,
@@ -284,6 +285,7 @@ mod unix {
     }
 
     fn wait_for_result_notices(session: &mut Session<'_>, count: usize) {
+        session.ensure_started().expect("started");
         let mut seen = 0usize;
         while seen < count {
             match session.next_event(EVENT_TIMEOUT) {
@@ -886,6 +888,12 @@ mod unix {
             session.next_event(EVENT_TIMEOUT),
             Ok(SessionEvent::SessionStatus(_))
         ));
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(SessionEvent::ProcessExited(
+                tessik_contract::SessionProcessExited { exit_code: Some(9) }
+            ))
+        );
         assert!(matches!(
             session.next_event(EVENT_TIMEOUT),
             Err(SessionEventError::Rpc(

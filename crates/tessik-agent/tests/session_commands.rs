@@ -25,7 +25,9 @@ mod unix {
     use tessik_agent::rpc::connection::{DisposeOptions, DisposeTiming};
     use tessik_agent::rpc::error::CommandKind;
     use tessik_agent::rpc::limits::RpcLimits;
-    use tessik_agent::session::{Session, SessionCommandError, SessionState, SteerOutcome};
+    use tessik_agent::session::{
+        Session, SessionCommandError, SessionEventError, SessionState, SteerOutcome,
+    };
     use tessik_contract::{Provider, SessionEvent, SessionStatusState};
     use tessik_core::HostToolScope;
     use tessik_core::keychain::{Keychain, KeychainError};
@@ -579,6 +581,7 @@ mod unix {
             emit(json!({"type": "notice", "level": "info", "message": "after-changed"})),
         ]);
         write_scenario(&session, &scenario);
+        session.ensure_started().expect("started");
 
         assert_eq!(
             next_checked(&mut session),
@@ -1517,6 +1520,69 @@ mod unix {
     }
 
     #[test]
+    fn prepared_session_operations_never_spawn_before_prompt() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert!(!session.is_spawned());
+        assert_eq!(session.status(), SessionStatusState::Idle);
+        assert_eq!(
+            session.snapshot_event(),
+            expected(json!({
+                "type": "session_snapshot",
+                "content": {"state": "idle", "pendingTools": []},
+            }))
+        );
+        {
+            let mut subscription = session.subscribe();
+            assert_eq!(
+                subscription
+                    .next_event(EVENT_TIMEOUT)
+                    .expect("subscription snapshot"),
+                expected(json!({
+                    "type": "session_snapshot",
+                    "content": {"state": "idle", "pendingTools": []},
+                }))
+            );
+        }
+        session
+            .set_host_tools(vec![json!({
+                "name": "read_guidance",
+                "description": "Read guidance",
+                "parameters": {"type": "object"},
+            })])
+            .expect("prestart host tools");
+        session.abort().expect("abort before start is a no-op");
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Err(SessionEventError::NotStarted)
+        );
+        assert!(!session.is_spawned());
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert!(!obs_path.exists(), "pre-prompt operations must not spawn");
+
+        session
+            .prompt("first prompt")
+            .expect("prompt starts lazily");
+        assert!(session.is_spawned());
+        assert_eq!(session.state(), SessionState::Started);
+        assert!(obs_path.exists(), "first prompt must spawn the child");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+        session.dispose();
+    }
+
+    #[test]
     fn subscribe_emits_snapshot_first_then_live_typed_deltas_and_status() {
         let world = TestWorld::new();
         let mut session = world.open(true);
@@ -1547,6 +1613,7 @@ mod unix {
             emit(json!({"type": "turn_end"})),
         ]);
         write_scenario(&session, &scenario);
+        session.ensure_started().expect("started");
 
         assert_eq!(next_checked(&mut session), busy_event());
         assert_eq!(session.status(), SessionStatusState::Busy);

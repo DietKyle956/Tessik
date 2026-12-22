@@ -11,6 +11,7 @@ mod unix {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use crate::common::NoopHandler;
     use serde_json::{Value, json};
@@ -22,10 +23,12 @@ mod unix {
     use tessik_agent::rpc::connection::{DisposeOptions, DisposeTiming};
     use tessik_agent::rpc::error::{CapabilityMismatchDetail, RpcFailure};
     use tessik_agent::rpc::limits::RpcLimits;
-    use tessik_agent::session::{Session, SessionClock, SessionClockError, SessionState};
+    use tessik_agent::session::{
+        Session, SessionClock, SessionClockError, SessionEventError, SessionState,
+    };
     use tessik_contract::{
-        ActorKind, EVENT_SESSION_RENEWED, Provider, SessionKind, SessionRenewedReason,
-        SessionRenewedResumeFailure,
+        ActorKind, EVENT_SESSION_RENEWED, Provider, SessionEvent, SessionKind,
+        SessionRenewedReason, SessionRenewedResumeFailure, SessionStatusState,
     };
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
@@ -304,6 +307,16 @@ mod unix {
             },
         }));
         tools
+    }
+
+    const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn emit(frame: Value) -> Value {
+        json!({"op": "emit", "frame": frame})
+    }
+
+    fn expected_event(value: Value) -> SessionEvent {
+        serde_json::from_value(value).expect("event literal")
     }
 
     fn stop_session(session: &mut Session<'_>) {
@@ -1423,6 +1436,266 @@ mod unix {
                 .is_file()
         );
         stop_session(&mut session);
+    }
+
+    #[test]
+    fn crashed_turn_failure_is_reported_once_then_next_prompt_respawns_and_resumes_same_native_file()
+     {
+        let world = TestWorld::new();
+        let tools = host_tools();
+        let id = "sess-crash-resume";
+        let mut session = world.open(id, SessionProfile::mind(), tools, PROMPT, None);
+        world.write_scenario(
+            &session,
+            &json!({
+                "onCommand": {
+                    "prompt": [
+                        emit(json!({"type": "turn_start"})),
+                        emit(json!({
+                            "type": "message_end",
+                            "messageId": "msg-before-crash",
+                            "message": {
+                                "role": "user",
+                                "content": [{"type": "text", "text": "before crash"}],
+                            },
+                        })),
+                        {"op": "crash", "code": 7},
+                    ],
+                },
+            }),
+        );
+        session
+            .prompt("crash turn")
+            .expect("first prompt starts and crashes");
+
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "session_status",
+                "content": {"state": "busy"},
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "user_message",
+                "content": {
+                    "messageId": "msg-before-crash",
+                    "text": "before crash",
+                    "steering": false,
+                },
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "session_status",
+                "content": {"state": "exited"},
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "process_exited",
+                "content": {"exitCode": 7},
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Err(SessionEventError::Rpc(RpcFailure::ProcessExited {
+                code: Some(7),
+            }))
+        );
+        assert_eq!(session.status(), SessionStatusState::Exited);
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert!(!session.is_spawned());
+
+        let row_before = world
+            .store
+            .get_session(id)
+            .expect("read row")
+            .expect("open row");
+        assert_eq!(row_before.status, SessionRowStatus::Open);
+        let native_path = world.tessik_home().join(&row_before.native_session_file);
+        assert!(native_path.is_file());
+
+        world.write_scenario(
+            &session,
+            &json!({
+                "onCommand": {
+                    "prompt": [
+                        emit(json!({"type": "turn_start"})),
+                        emit(json!({
+                            "type": "message_end",
+                            "messageId": "msg-after-respawn",
+                            "message": {
+                                "role": "user",
+                                "content": [{"type": "text", "text": "after respawn"}],
+                            },
+                        })),
+                        emit(json!({"type": "turn_end"})),
+                    ],
+                },
+            }),
+        );
+        session
+            .prompt("respawn turn")
+            .expect("next prompt respawns");
+
+        assert!(session.is_spawned());
+        assert_eq!(session.state(), SessionState::Started);
+        assert_eq!(session.session_id(), id);
+        assert_eq!(session.status(), SessionStatusState::Idle);
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "session_status",
+                "content": {"state": "busy"},
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "user_message",
+                "content": {
+                    "messageId": "msg-after-respawn",
+                    "text": "after respawn",
+                    "steering": false,
+                },
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "session_status",
+                "content": {"state": "idle"},
+            })))
+        );
+        let row_after = world.store.get_session(id).expect("read row").expect("row");
+        assert_eq!(row_after, row_before);
+        assert!(world.renewed_events().is_empty());
+
+        stop_session(&mut session);
+        let history = world.read_history();
+        assert_eq!(history.len(), 2);
+        assert_ne!(history[0]["pid"], history[1]["pid"]);
+        assert!(history[0]["flags"]["resume"].is_null());
+        assert_eq!(
+            history[1]["flags"]["resume"].as_str(),
+            Some(native_path.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn crashed_turn_renews_when_native_file_is_corrupt_on_next_prompt() {
+        let world = TestWorld::new();
+        let tools = host_tools();
+        let id = "sess-crash-renew";
+        let mut session = world.open(id, SessionProfile::mind(), tools, PROMPT, None);
+        world.write_scenario(
+            &session,
+            &json!({
+                "onCommand": {
+                    "prompt": [{"op": "crash", "code": 5}],
+                },
+            }),
+        );
+        session
+            .prompt("crash turn")
+            .expect("first prompt starts and crashes");
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "session_status",
+                "content": {"state": "exited"},
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "process_exited",
+                "content": {"exitCode": 5},
+            })))
+        );
+        assert!(matches!(
+            session.next_event(EVENT_TIMEOUT),
+            Err(SessionEventError::Rpc(RpcFailure::ProcessExited {
+                code: Some(5),
+            }))
+        ));
+
+        let old_row = world
+            .store
+            .get_session(id)
+            .expect("read row")
+            .expect("open row");
+        fs::write(
+            world.tessik_home().join(&old_row.native_session_file),
+            b"{\"type\":\"not-session\",\"id\":\"x\"}\n",
+        )
+        .expect("corrupt native file");
+
+        world.write_scenario(
+            &session,
+            &json!({
+                "onCommand": {
+                    "prompt": [
+                        emit(json!({"type": "turn_start"})),
+                        emit(json!({"type": "turn_end"})),
+                    ],
+                },
+            }),
+        );
+        session
+            .prompt("after corrupt file")
+            .expect("next prompt renews");
+
+        assert!(session.is_spawned());
+        assert_eq!(session.state(), SessionState::Started);
+        assert_eq!(session.status(), SessionStatusState::Idle);
+        assert_ne!(session.session_id(), id);
+        let new_id = session.session_id().to_owned();
+        let renewed = world.renewed_events();
+        assert_eq!(renewed.len(), 1);
+        assert_renewed_event(
+            &renewed[0],
+            id,
+            &new_id,
+            SessionRenewedReason::FileCorrupt,
+            None,
+            None,
+        );
+        let new_row = world
+            .store
+            .get_session(&new_id)
+            .expect("read new row")
+            .expect("new row");
+        assert_ne!(new_row.native_session_file, old_row.native_session_file);
+        assert!(
+            world
+                .tessik_home()
+                .join(&new_row.native_session_file)
+                .is_file()
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "session_status",
+                "content": {"state": "busy"},
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "session_status",
+                "content": {"state": "idle"},
+            })))
+        );
+        stop_session(&mut session);
+        let history = world.read_history();
+        assert_eq!(history.len(), 2);
+        assert!(history[0]["flags"]["resume"].is_null());
+        assert!(history[1]["flags"]["resume"].is_null());
     }
 
     #[test]

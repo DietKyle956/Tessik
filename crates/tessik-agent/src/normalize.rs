@@ -160,6 +160,15 @@ impl SessionNormalizer {
         events
     }
 
+    /// Reset transport-bound state after a fresh child replaces a terminated
+    /// connection, clearing exited status without emitting a transition.
+    pub fn mark_restarted(&mut self) {
+        self.clear_inflight();
+        self.turn_active = false;
+        self.compaction = None;
+        self.status = SessionStatusState::Idle;
+    }
+
     fn set_status(&mut self, next: SessionStatusState, events: &mut Vec<SessionEvent>) {
         if self.status != next {
             self.status = next;

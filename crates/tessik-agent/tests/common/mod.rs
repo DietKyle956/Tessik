@@ -67,6 +67,7 @@ pub const CONTRACT_EVENT_TYPES: &[&str] = &[
     "steering_updated",
     "session_status",
     "session_snapshot",
+    "process_exited",
 ];
 
 pub fn scenario_connection(
