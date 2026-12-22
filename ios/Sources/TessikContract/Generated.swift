@@ -2450,6 +2450,19 @@ public struct SessionStatusPayload: Codable {
 	}
 }
 
+/// Live-only `process_exited` payload.
+/// 
+/// `exitCode` is omitted when the child terminated without an exit code, such
+/// as signal termination; absent codes are never defaulted to zero.
+public struct SessionProcessExited: Codable {
+	/// Process exit code when the child reported one.
+	public let exitCode: Int32?
+
+	public init(exitCode: Int32?) {
+		self.exitCode = exitCode
+	}
+}
+
 /// In-flight assistant message carried by a live Session snapshot.
 public struct SessionActiveMessage: Codable {
 	/// Message id of the active assistant message.
@@ -2734,6 +2747,8 @@ public enum SessionEvent: Codable {
 	case sessionStatus(SessionStatusPayload)
 	/// First live payload after subscribing to a Session stream.
 	case sessionSnapshot(SessionSnapshotPayload)
+	/// Live-only child process exit notification.
+	case processExited(SessionProcessExited)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case userMessage = "user_message",
@@ -2748,7 +2763,8 @@ public enum SessionEvent: Codable {
 			thinkingDelta = "thinking_delta",
 			steeringUpdated = "steering_updated",
 			sessionStatus = "session_status",
-			sessionSnapshot = "session_snapshot"
+			sessionSnapshot = "session_snapshot",
+			processExited = "process_exited"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -2824,6 +2840,11 @@ public enum SessionEvent: Codable {
 					self = .sessionSnapshot(content)
 					return
 				}
+			case .processExited:
+				if let content = try? container.decode(SessionProcessExited.self, forKey: .content) {
+					self = .processExited(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(SessionEvent.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for SessionEvent"))
@@ -2870,6 +2891,9 @@ public enum SessionEvent: Codable {
 			try container.encode(content, forKey: .content)
 		case .sessionSnapshot(let content):
 			try container.encode(CodingKeys.sessionSnapshot, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .processExited(let content):
+			try container.encode(CodingKeys.processExited, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -4598,6 +4622,22 @@ public func encodeSessionPendingTool(_ value: SessionPendingTool) throws -> Data
 }
 
 public func encodeSessionPendingToolJSON(_ value: SessionPendingTool) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSessionProcessExited(_ data: Data) throws -> SessionProcessExited {
+	try ContractWire.decode(SessionProcessExited.self, from: data)
+}
+
+public func decodeSessionProcessExited(_ json: String) throws -> SessionProcessExited {
+	try ContractWire.decode(SessionProcessExited.self, from: json)
+}
+
+public func encodeSessionProcessExited(_ value: SessionProcessExited) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSessionProcessExitedJSON(_ value: SessionProcessExited) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 

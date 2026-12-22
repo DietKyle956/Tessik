@@ -315,6 +315,8 @@ pub enum SessionEvent {
     SessionStatus(SessionStatusPayload),
     /// First live payload after subscribing to a Session stream.
     SessionSnapshot(SessionSnapshotPayload),
+    /// Live-only child process exit notification.
+    ProcessExited(SessionProcessExited),
 }
 
 /// Persisted `user_message` payload.
@@ -594,6 +596,19 @@ pub struct SessionSteeringUpdated {
 pub struct SessionStatusPayload {
     /// Current Session status state.
     pub state: SessionStatusState,
+}
+
+/// Live-only `process_exited` payload.
+///
+/// `exitCode` is omitted when the child terminated without an exit code, such
+/// as signal termination; absent codes are never defaulted to zero.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionProcessExited {
+    /// Process exit code when the child reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 
 /// Live-only `session_snapshot` payload sent first after stream subscribe.

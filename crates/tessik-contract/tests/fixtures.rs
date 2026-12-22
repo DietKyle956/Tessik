@@ -44,8 +44,8 @@ use tessik_contract::{
     SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
     SESSION_RESULT_JSON_MAX_BYTES, Sequence, ServerFrame, ServerFrameKind, SessionActiveMessage,
     SessionAssistantMessage, SessionContextCompacted, SessionDelta, SessionEvent, SessionKind,
-    SessionModelChanged, SessionNotice, SessionPendingTool, SessionRenewedEvent,
-    SessionRenewedPayload, SessionRenewedReason, SessionRenewedResumeFailure,
+    SessionModelChanged, SessionNotice, SessionPendingTool, SessionProcessExited,
+    SessionRenewedEvent, SessionRenewedPayload, SessionRenewedReason, SessionRenewedResumeFailure,
     SessionSnapshotPayload, SessionStatusPayload, SessionStatusState, SessionSteeringUpdated,
     SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted,
     SessionTruncationMarker, SessionTurnFailed, SessionUsage, SessionUserMessage, Settings,
@@ -5704,6 +5704,36 @@ fn session_status_fixture_round_trips_and_matches_literals() {
 }
 
 #[test]
+fn session_process_exited_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_process_exited.json");
+    assert_eq!(
+        event,
+        SessionEvent::ProcessExited(SessionProcessExited { exit_code: Some(7) })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "process_exited");
+    assert_eq!(value["content"]["exitCode"], 7);
+    assert!(value.get("payload").is_none());
+}
+
+#[test]
+fn session_process_exited_without_exit_code_fixture_omits_exit_code() {
+    let event: SessionEvent =
+        assert_canonical_round_trip("session_process_exited_without_exit_code.json");
+    assert_eq!(
+        event,
+        SessionEvent::ProcessExited(SessionProcessExited { exit_code: None })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "process_exited");
+    assert_eq!(value["content"], serde_json::json!({}));
+    assert!(
+        value["content"].get("exitCode").is_none(),
+        "absent exitCode must stay absent"
+    );
+}
+
+#[test]
 fn session_snapshot_fixture_round_trips_and_matches_literals() {
     let event: SessionEvent = assert_canonical_round_trip("session_snapshot.json");
     assert_eq!(
@@ -5750,7 +5780,7 @@ fn session_snapshot_idle_fixture_omits_active_message_and_empty_tools() {
     assert!(value["content"].get("activeMessage").is_none());
 }
 
-const SESSION_FIXTURE_NAMES: [&str; 20] = [
+const SESSION_FIXTURE_NAMES: [&str; 22] = [
     "session_user_message.json",
     "session_assistant_message.json",
     "session_assistant_message_usage_without_cost.json",
@@ -5769,6 +5799,8 @@ const SESSION_FIXTURE_NAMES: [&str; 20] = [
     "session_thinking_delta.json",
     "session_steering_updated.json",
     "session_status.json",
+    "session_process_exited.json",
+    "session_process_exited_without_exit_code.json",
     "session_snapshot.json",
     "session_snapshot_idle.json",
 ];
