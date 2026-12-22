@@ -14,10 +14,15 @@
 //! with pending-request correlation and stderr draining, and the scripted
 //! stand-in binary used by tests.
 
+pub mod host_tool;
 pub mod launch;
 pub mod normalize;
 pub mod omp;
 pub mod rpc;
 pub mod session;
 
-pub use session::{Session, SessionEventError, SessionState, SessionSubscription, UsageRecorder};
+pub use host_tool::{HostToolCancelReason, HostToolErrorCode, HostToolFailure};
+pub use session::{
+    Session, SessionClock, SessionClockError, SessionEventError, SessionState, SessionSubscription,
+    SystemClock, UsageRecorder,
+};

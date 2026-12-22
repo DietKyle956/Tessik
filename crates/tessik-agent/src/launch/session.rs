@@ -9,11 +9,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tessik_contract::SessionEvent;
+use tessik_contract::{SessionEvent, SessionKind};
 
 use crate::launch::LaunchError;
 use crate::launch::overlay::SessionOverlay;
-use crate::launch::profile::{SessionKind, SessionModel, SessionProfile};
+use crate::launch::profile::{SessionModel, SessionProfile};
 
 /// Absolute managed paths for one Session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +166,9 @@ pub struct SessionRequest<'a> {
     /// Existing absolute worktree directory required for a Drone Session;
     /// must be absent for a Mind Session.
     pub drone_cwd: Option<&'a Path>,
+    /// Optional Drone entity id linked to a Drone Session row. `None` is
+    /// allowed; when present it must be non-empty with no control characters.
+    pub drone_id: Option<&'a str>,
 }
 
 impl<'a> SessionRequest<'a> {
@@ -186,7 +189,14 @@ impl<'a> SessionRequest<'a> {
             model: model.into(),
             system_prompt,
             drone_cwd,
+            drone_id: None,
         }
+    }
+
+    /// Attach or clear the optional Drone entity id for this Session.
+    pub fn with_drone_id(mut self, drone_id: Option<&'a str>) -> Self {
+        self.drone_id = drone_id;
+        self
     }
 }
 
@@ -264,9 +274,27 @@ where
     R: std::borrow::Borrow<SessionRequest<'a>>,
 {
     let request = request.borrow();
+    prepare_session_for_dir_key(request, request.session_id)
+}
+
+/// Validate and prepare all managed directories and files for a Session using
+/// `session_dir` as the stable on-disk Session directory key.
+///
+/// The request's `session_id` is still validated as a Session identifier, but
+/// the managed paths derive from `session_dir` so a renewed Session generation
+/// keeps the same directory, transcript, and OMP session home.
+pub fn prepare_session_for_dir_key<'a, R>(
+    request: R,
+    session_dir: &str,
+) -> Result<PreparedSession, LaunchError>
+where
+    R: std::borrow::Borrow<SessionRequest<'a>>,
+{
+    let request = request.borrow();
     validate_session_id(request.session_id)?;
+    validate_session_id(session_dir)?;
     request.model.validate()?;
-    let paths = SessionPaths::for_session(request.tessik_home, request.session_id)?;
+    let paths = SessionPaths::for_session(request.tessik_home, session_dir)?;
 
     let cwd = match request.profile.kind() {
         SessionKind::Mind => {

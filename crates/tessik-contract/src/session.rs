@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::{U53, typeshare};
 
-use crate::EntityId;
+use crate::{EntityId, EventActor, EventRefs, Sequence, Timestamp};
 
 /// Maximum byte length of `argumentsJson` before it is replaced with a typed
 /// [`SessionTruncationMarker`] (256 KiB, ADR 0004).
@@ -21,6 +21,20 @@ pub const SESSION_RESULT_JSON_MAX_BYTES: usize = 262_144;
 
 /// Maximum byte length of `errorMessage` (4 KiB, ADR 0004).
 pub const SESSION_ERROR_MESSAGE_MAX_BYTES: usize = 4_096;
+
+/// Closed Drone host tool set (ADR 0008).
+///
+/// Task writes, settlement, links, dispatch, steering, `finish_drone`,
+/// `cancel_drone`, settings, transcript reads, and other-Task tools are
+/// deliberately absent: Drone authority is closed to its own Task.
+pub const DRONE_HOST_TOOL_NAMES: &[&str] = &[
+    "read_guidance",
+    "emit_card",
+    "revise_card",
+    "withdraw_card",
+    "reply_to_card",
+    "submit_report",
+];
 
 /// Provider that can serve a Session model or Sub-Mind request (ADR 0005).
 #[typeshare]
@@ -85,6 +99,185 @@ pub enum SessionStatusState {
     #[serde(rename = "exited")]
     Exited,
 }
+
+/// Kind of Session profile: orchestrator Mind or Task Drone.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// Orchestrator Mind Session.
+    Mind,
+    /// Task Drone Session.
+    Drone,
+}
+
+impl SessionKind {
+    /// Canonical lowercase wire/stamp label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mind => "mind",
+            Self::Drone => "drone",
+        }
+    }
+}
+
+/// Why a Session was renewed under a new session id (ADR 0004).
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRenewedReason {
+    /// The Session prompt changed.
+    PromptChanged,
+    /// The Session tool set changed.
+    ToolsChanged,
+    /// The Session worktree changed.
+    WorktreeChanged,
+    /// The persisted Session file was missing.
+    FileMissing,
+    /// The persisted Session file was corrupt.
+    FileCorrupt,
+}
+
+impl SessionRenewedReason {
+    /// Canonical lowercase wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PromptChanged => "prompt_changed",
+            Self::ToolsChanged => "tools_changed",
+            Self::WorktreeChanged => "worktree_changed",
+            Self::FileMissing => "file_missing",
+            Self::FileCorrupt => "file_corrupt",
+        }
+    }
+}
+
+/// Typed, sanitized cause of a failed resume attempt that triggered a fresh
+/// Session launch.
+///
+/// The closed [`SessionRenewedReason`] set stays unchanged; this enum supplies
+/// the finer resume failure cause recorded alongside it in
+/// [`SessionRenewedPayload::resume_failure`]. Variants carry no paths,
+/// messages, payloads, or other diagnostics.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRenewedResumeFailure {
+    /// OMP reported a session file that resolves to a different file than the
+    /// stored native session file reference.
+    ReportedFileMismatch,
+    /// OMP reported a session file path that failed validation.
+    ReportedFileInvalid,
+    /// OMP reported a session file path that resolves through a symlink.
+    ReportedFileSymlink,
+    /// The stored native session file reference or session directory failed
+    /// validation.
+    StoredFileRefInvalid,
+    /// The selected provider key was missing.
+    ProviderKeyMissing,
+    /// The OS keychain was unavailable.
+    KeychainUnavailable,
+    /// The OS keychain returned another failure.
+    KeychainFailure,
+    /// The prepared Session model or launch configuration failed validation.
+    LaunchConfigInvalid,
+    /// The child launch environment failed validation.
+    LaunchEnvironmentInvalid,
+    /// The extra-extension hook failed.
+    LaunchHookFailed,
+    /// Extra launch arguments were rejected.
+    LaunchArgumentsRejected,
+    /// A filesystem operation during launch failed.
+    LaunchIoFailed,
+    /// Computing or validating the resume stamp failed.
+    ResumeStampInvalid,
+    /// RPC framing failed.
+    RpcFraming,
+    /// A bounded RPC queue overflowed.
+    RpcQueueOverflow,
+    /// An RPC control command timed out.
+    RpcCommandTimeout,
+    /// The child process exited before the resume completed.
+    RpcProcessExited,
+    /// An RPC I/O operation failed.
+    RpcIo,
+    /// The RPC connection was disposed.
+    RpcDisposed,
+    /// The RPC handshake reported a capability mismatch.
+    RpcCapabilityMismatch,
+    /// The RPC protocol handshake failed.
+    RpcProtocol,
+    /// The RPC open handshake timed out.
+    RpcHandshakeTimeout,
+}
+
+impl SessionRenewedResumeFailure {
+    /// Canonical lowercase wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReportedFileMismatch => "reported_file_mismatch",
+            Self::ReportedFileInvalid => "reported_file_invalid",
+            Self::ReportedFileSymlink => "reported_file_symlink",
+            Self::StoredFileRefInvalid => "stored_file_ref_invalid",
+            Self::ProviderKeyMissing => "provider_key_missing",
+            Self::KeychainUnavailable => "keychain_unavailable",
+            Self::KeychainFailure => "keychain_failure",
+            Self::LaunchConfigInvalid => "launch_config_invalid",
+            Self::LaunchEnvironmentInvalid => "launch_environment_invalid",
+            Self::LaunchHookFailed => "launch_hook_failed",
+            Self::LaunchArgumentsRejected => "launch_arguments_rejected",
+            Self::LaunchIoFailed => "launch_io_failed",
+            Self::ResumeStampInvalid => "resume_stamp_invalid",
+            Self::RpcFraming => "rpc_framing",
+            Self::RpcQueueOverflow => "rpc_queue_overflow",
+            Self::RpcCommandTimeout => "rpc_command_timeout",
+            Self::RpcProcessExited => "rpc_process_exited",
+            Self::RpcIo => "rpc_io",
+            Self::RpcDisposed => "rpc_disposed",
+            Self::RpcCapabilityMismatch => "rpc_capability_mismatch",
+            Self::RpcProtocol => "rpc_protocol",
+            Self::RpcHandshakeTimeout => "rpc_handshake_timeout",
+        }
+    }
+}
+
+/// Compact durable facts for a renewed Session.
+///
+/// Prompts, paths, and transcripts never travel in the event payload. `reason`
+/// stays within the closed five-value [`SessionRenewedReason`] set;
+/// `resumeFailure` records why a failed resume attempt was retried as a fresh
+/// Session and is omitted when renewal was not caused by a failed resume.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRenewedPayload {
+    /// Session id that was replaced.
+    pub previous_session_id: EntityId,
+    /// New Session id.
+    pub session_id: EntityId,
+    /// Reason the Session was renewed.
+    pub reason: SessionRenewedReason,
+    /// Typed cause of a failed resume attempt, omitted when renewal was not
+    /// caused by a failed resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_failure: Option<SessionRenewedResumeFailure>,
+}
+
+/// Durable `session_renewed` domain event envelope.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRenewedEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: SessionRenewedPayload,
+}
+
+/// Wire event type string for the durable `session_renewed` event.
+pub const EVENT_SESSION_RENEWED: &str = "session_renewed";
 
 /// Normalized Session event union used for both live streams and persisted
 /// transcript entries (ADR 0004).

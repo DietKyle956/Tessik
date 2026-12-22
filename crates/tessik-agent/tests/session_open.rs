@@ -4,14 +4,18 @@
 //! These tests drive the public `Session` handle against the real
 //! `tessik-omp-standin` child over pipes and never spawn OMP.
 
+mod common;
+
 #[cfg(unix)]
 mod unix {
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use crate::common::NoopHandler;
     use serde_json::{Value, json};
     use tessik_agent::launch::{
         HostEnvironment, LaunchError, SessionModel, SessionProfile, SessionRequest,
@@ -27,6 +31,7 @@ mod unix {
     use tessik_contract::Provider;
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
+    use tessik_core::{HostToolHandler, HostToolScope};
 
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
@@ -67,13 +72,18 @@ mod unix {
     struct TestWorld {
         dir: tempfile::TempDir,
         keychain: FakeKeychain,
+        store: Arc<tessik_store::Store>,
     }
 
     impl TestWorld {
         fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store =
+                Arc::new(tessik_store::Store::open(&dir.path().join("hub.db")).expect("store"));
             Self {
-                dir: tempfile::tempdir().expect("tempdir"),
+                dir,
                 keychain: FakeKeychain::new(),
+                store,
             }
         }
 
@@ -100,12 +110,23 @@ mod unix {
                 "system prompt",
                 (!profile.is_mind()).then_some(worktree.as_path()),
             );
+            let scope = if profile.is_mind() {
+                HostToolScope::Mind
+            } else {
+                HostToolScope::Drone {
+                    task_id: "task-open".to_string(),
+                    drone_id: "drone-open".to_string(),
+                }
+            };
+            let handler: Arc<dyn HostToolHandler> = Arc::new(NoopHandler { scope });
             Session::open(
                 request,
                 host_environment(),
                 binary(),
                 &self.keychain,
                 host_tools,
+                handler,
+                self.store.clone(),
                 limits,
             )
         }

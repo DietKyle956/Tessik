@@ -9,16 +9,28 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use tessik_contract::{SessionEvent, SessionStatusState};
+use tessik_contract::{
+    SessionEvent, SessionRenewedReason, SessionRenewedResumeFailure, SessionStatusState,
+};
 use tessik_core::keychain::Keychain;
 use tessik_core::redaction::Redactor;
+use tessik_core::{
+    HostToolHandler, OpenSessionRecord, RenewSessionRecord, SessionLedger, SessionLedgerError,
+    SessionRecord, SessionRowStatus, new_session_id, validate_open_session_record,
+};
 
+use crate::host_tool::{HostToolBridge, HostToolCancelReason, HostToolFailure};
 use crate::launch::{
-    HostEnvironment, LaunchError, LaunchPlan, PreparedSession, SessionProfile, SessionRequest,
-    append_transcript_events, prepare_session,
+    HostEnvironment, LaunchError, LaunchPlan, NativeFileRefError, NativeFileStatus,
+    PreparedSession, ResumeStamp, SessionProfile, SessionRequest, StoredResumeState,
+    append_transcript_events, classify_renewal, compute_resume_stamp, inspect_native_session_file,
+    prepare_session_for_dir_key, resolve_native_session_file, stored_native_file_ref,
+    validate_session_id,
 };
 use crate::normalize::{SessionNormalizer, ToolAuditEntry, UsageFact};
 use crate::omp::VerifiedOmpBinary;
@@ -29,8 +41,9 @@ use crate::rpc::error::{
 };
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::protocol::{
-    GET_STATE_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE, READY_PROTOCOL_VERSION,
-    SET_HOST_TOOLS_FRAME_TYPE,
+    GET_STATE_FRAME_TYPE, HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_CANCEL_FRAME_TYPE,
+    HOST_TOOL_UPDATE_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE,
+    READY_PROTOCOL_VERSION, SET_HOST_TOOLS_FRAME_TYPE,
 };
 use crate::rpc::schema::canonical_schema_hash;
 
@@ -55,6 +68,58 @@ pub trait UsageRecorder: Send {
         &mut self,
         usage: UsageFact,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+}
+
+/// Sanitized failure reading a timestamp from a [`SessionClock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionClockError {
+    /// The clock reported a time before the Unix epoch.
+    BeforeEpoch,
+    /// The timestamp does not fit in signed 64-bit Unix milliseconds.
+    OutOfRange,
+    /// The clock source is unavailable.
+    Unavailable,
+}
+
+impl fmt::Display for SessionClockError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforeEpoch => formatter.write_str("session clock is before the Unix epoch"),
+            Self::OutOfRange => {
+                formatter.write_str("session clock timestamp overflows signed milliseconds")
+            }
+            Self::Unavailable => formatter.write_str("session clock is unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for SessionClockError {}
+
+/// Injectable source of Unix-millisecond timestamps for durable Session rows
+/// and events.
+pub trait SessionClock: Send + Sync {
+    /// Return the current time as signed Unix milliseconds.
+    fn now_unix_ms(&self) -> Result<i64, SessionClockError>;
+}
+
+/// Default [`SessionClock`] backed by the operating system clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl SystemClock {
+    /// Construct the system clock.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl SessionClock for SystemClock {
+    fn now_unix_ms(&self) -> Result<i64, SessionClockError> {
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| SessionClockError::BeforeEpoch)?;
+        i64::try_from(elapsed.as_millis()).map_err(|_| SessionClockError::OutOfRange)
+    }
 }
 
 /// Typed failure from the normalized Session event stream.
@@ -193,15 +258,24 @@ pub struct Session<'a> {
     host: HostEnvironment,
     binary: VerifiedOmpBinary,
     keychain: &'a dyn Keychain,
+    ledger: Arc<dyn SessionLedger>,
     limits: RpcLimits,
     host_tools: Vec<Value>,
     host_tool_names: Vec<String>,
+    host_tool_bridge: Arc<HostToolBridge>,
     connection: Option<RpcConnection>,
+    tessik_home: PathBuf,
+    stamp: ResumeStamp,
+    session_dir: String,
+    session_id: String,
+    current_row: Option<SessionRecord>,
     normalizer: SessionNormalizer,
     pending_events: VecDeque<SessionEvent>,
     pending_usage: Vec<UsageFact>,
     recorded_usage_keys: HashSet<(String, String)>,
     usage_recorder: Option<Box<dyn UsageRecorder>>,
+    clock: Arc<dyn SessionClock>,
+    drone_id: Option<String>,
     terminal: Option<TerminalFailure>,
 }
 
@@ -209,19 +283,56 @@ impl<'a> Session<'a> {
     /// Prepare a Session's files and construct an open, unspawned Session.
     ///
     /// This validates the complete core-supplied host tool definitions before
-    /// touching disk, stores their validated names, calls [`prepare_session`],
+    /// touching disk, stores their validated names, computes the resume
+    /// stamp, resolves any persisted current Session row without writing or
+    /// spawning (a closed row redirects to the open row for its stable
+    /// session directory, and an absent id may name that stable directory
+    /// directly), prepares the Session files under the stable directory key,
     /// and performs no child spawn.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         request: SessionRequest<'_>,
         host: HostEnvironment,
         binary: VerifiedOmpBinary,
         keychain: &'a dyn Keychain,
         host_tools: Vec<Value>,
+        host_tool_handler: Arc<dyn HostToolHandler>,
+        ledger: Arc<dyn SessionLedger>,
         limits: RpcLimits,
     ) -> Result<Self, LaunchError> {
         let host_tool_names = validate_host_tools(&host_tools).map_err(LaunchError::Rpc)?;
-        let session_id = request.session_id.to_owned();
-        let prepared = prepare_session(request)?;
+        validate_session_id(request.session_id)?;
+        if let Some(drone_id) = request.drone_id {
+            validate_drone_id(drone_id)?;
+        }
+        let stamp = compute_resume_stamp(request.system_prompt, &request.profile, &host_tools)
+            .map_err(LaunchError::ResumeStamp)?;
+        let current_row = match ledger
+            .get_session(request.session_id)
+            .map_err(LaunchError::SessionLedger)?
+        {
+            Some(row) if row.status == SessionRowStatus::Open => Some(row),
+            Some(row) => match ledger
+                .get_open_session_by_dir(&row.session_dir)
+                .map_err(LaunchError::SessionLedger)?
+            {
+                Some(open) => Some(open),
+                None => return Err(LaunchError::SessionRowClosed),
+            },
+            None => ledger
+                .get_open_session_by_dir(request.session_id)
+                .map_err(LaunchError::SessionLedger)?,
+        };
+        let session_dir = current_row
+            .as_ref()
+            .map(|row| row.session_dir.clone())
+            .unwrap_or_else(|| request.session_id.to_owned());
+        let session_id = current_row
+            .as_ref()
+            .map(|row| row.id.clone())
+            .unwrap_or_else(|| request.session_id.to_owned());
+        let tessik_home = request.tessik_home.to_path_buf();
+        let prepared = prepare_session_for_dir_key(&request, &session_dir)?;
         let mut redactor = Redactor::default();
         let account = prepared.model().provider_account();
         if !account.is_empty() {
@@ -232,20 +343,35 @@ impl<'a> Session<'a> {
                 redactor.register_secret(secret);
             }
         }
+        let host_tool_bridge = Arc::new(HostToolBridge::new(
+            host_tool_handler,
+            redactor.clone(),
+            prepared.profile().kind(),
+            &limits,
+        ));
         Ok(Self {
             prepared,
             host,
             binary,
             keychain,
+            ledger,
             limits,
             host_tools,
             host_tool_names,
+            host_tool_bridge,
             connection: None,
-            normalizer: SessionNormalizer::new(session_id, redactor),
+            tessik_home,
+            stamp,
+            session_dir,
+            normalizer: SessionNormalizer::new(session_id.clone(), redactor),
+            session_id,
+            current_row,
             pending_events: VecDeque::new(),
             pending_usage: Vec::new(),
             recorded_usage_keys: HashSet::new(),
             usage_recorder: None,
+            clock: Arc::new(SystemClock),
+            drone_id: request.drone_id.map(str::to_owned),
             terminal: None,
         })
     }
@@ -281,13 +407,27 @@ impl<'a> Session<'a> {
         self.connection.as_ref()
     }
 
+    /// Active Session row id, updated when a renewal opens a new row.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Stable Session directory key reused across renewals.
+    pub fn session_dir(&self) -> &str {
+        &self.session_dir
+    }
+
     /// Single lazy-spawn gate called before the first prompt or dispatch sends
     /// any command.
     ///
-    /// The first call spawns one child and runs the complete mandatory open
-    /// handshake against the stored complete host tool definitions. Later
-    /// calls reuse the verified live connection and never respawn. Any spawn
-    /// or handshake failure disposes the child before returning.
+    /// A persisted open row resumes its native session file when the resume
+    /// stamp, kind, working directory, and native file are all valid; any
+    /// mismatch or missing/corrupt file spawns a fresh Session in the same
+    /// directory and atomically renews the ledger row. A failed resume retries
+    /// once as a fresh session. Without a persisted row, the first call opens
+    /// a fresh initial row. Later calls reuse the verified live connection and
+    /// never respawn. Any spawn or handshake failure disposes the child before
+    /// returning and performs no ledger mutation.
     ///
     /// This is only the gate; prompt and dispatch command surfaces belong to
     /// their own issue and call this method before sending anything.
@@ -295,20 +435,233 @@ impl<'a> Session<'a> {
         if self.connection.is_some() {
             return Ok(());
         }
-        let plan = LaunchPlan::with_defaults(&self.prepared, &self.host);
+        match self.current_row.clone() {
+            None => self.start_initial_fresh(),
+            Some(row) => {
+                if row.status != SessionRowStatus::Open {
+                    return Err(LaunchError::SessionRowClosed);
+                }
+                self.start_existing_session(&row)
+            }
+        }
+    }
+
+    fn start_initial_fresh(&mut self) -> Result<(), LaunchError> {
+        let cwd = self.cwd_string()?;
+        let created_at_ms = self.now_unix_ms()?;
+        let started = self.spawn_and_handshake(None)?;
+        let NormalizedStart {
+            connection,
+            native_session_file,
+        } = started.normalize(&self.tessik_home, &self.session_dir)?;
+        let record = OpenSessionRecord {
+            id: self.session_id.clone(),
+            kind: self.prepared.profile().kind(),
+            drone_id: self.drone_id.clone(),
+            session_dir: self.session_dir.clone(),
+            native_session_file,
+            stamp: self.stamp.stamp.clone(),
+            prompt_hash: self.stamp.prompt_hash.clone(),
+            tools_hash: self.stamp.tools_hash.clone(),
+            cwd,
+            created_at_ms,
+        };
+        if let Err(error) = validate_open_session_record(&record) {
+            connection.dispose();
+            return Err(LaunchError::SessionLedger(error));
+        }
+        let row = match self.ledger.open_session(record) {
+            Ok(row) => row,
+            Err(error) => {
+                connection.dispose();
+                return Err(LaunchError::SessionLedger(error));
+            }
+        };
+        self.install_open_row(row, connection);
+        Ok(())
+    }
+
+    fn start_existing_session(&mut self, row: &SessionRecord) -> Result<(), LaunchError> {
+        let current_cwd = self.cwd_string()?;
+        let (stored_path, native_status) = match resolve_native_session_file(
+            &self.tessik_home,
+            &row.session_dir,
+            &row.native_session_file,
+        ) {
+            Ok(path) => {
+                let status = inspect_native_session_file(&path);
+                (Some(path), status)
+            }
+            Err(_) => (None, NativeFileStatus::Corrupt),
+        };
+        let stored = StoredResumeState {
+            stamp: row.stamp.as_str(),
+            prompt_hash: row.prompt_hash.as_str(),
+            tools_hash: row.tools_hash.as_str(),
+            kind: row.kind,
+            cwd: row.cwd.as_str(),
+        };
+        let reason = classify_renewal(
+            &stored,
+            &self.stamp,
+            self.prepared.profile().kind(),
+            &current_cwd,
+            native_status,
+        );
+        match (reason, stored_path) {
+            (None, Some(path)) => match self.try_resume(row, &path) {
+                Ok(connection) => {
+                    self.connection = Some(connection);
+                    Ok(())
+                }
+                Err(cause) => self.renew_fresh(
+                    row,
+                    SessionRenewedReason::FileCorrupt,
+                    Some(cause),
+                    &current_cwd,
+                ),
+            },
+            (Some(reason), _) => self.renew_fresh(row, reason, None, &current_cwd),
+            (None, None) => {
+                // `classify_renewal` returns `None` only for a valid native
+                // file, which requires a resolved stored path. Fail closed by
+                // renewing if that invariant is ever violated.
+                self.renew_fresh(row, SessionRenewedReason::FileCorrupt, None, &current_cwd)
+            }
+        }
+    }
+
+    fn renew_fresh(
+        &mut self,
+        previous: &SessionRecord,
+        reason: SessionRenewedReason,
+        resume_failure: Option<SessionRenewedResumeFailure>,
+        current_cwd: &str,
+    ) -> Result<(), LaunchError> {
+        let created_at_ms = self.now_unix_ms()?;
+        let started = self.spawn_and_handshake(None)?;
+        self.complete_renewal(
+            previous,
+            started,
+            reason,
+            resume_failure,
+            current_cwd,
+            created_at_ms,
+        )
+    }
+
+    fn try_resume(
+        &self,
+        row: &SessionRecord,
+        stored_path: &Path,
+    ) -> Result<RpcConnection, SessionRenewedResumeFailure> {
+        let started = match self.spawn_and_handshake(Some(stored_path)) {
+            Ok(started) => started,
+            Err(error) => return Err(resume_failure_from_launch(error)),
+        };
+        let normalized = stored_native_file_ref(
+            &self.tessik_home,
+            &row.session_dir,
+            started.reported_session_file.as_str(),
+        );
+        match normalized {
+            Ok(normalized) if normalized == row.native_session_file => Ok(started.connection),
+            Ok(_) => {
+                started.connection.dispose();
+                Err(SessionRenewedResumeFailure::ReportedFileMismatch)
+            }
+            Err(error) => {
+                started.connection.dispose();
+                Err(resume_failure_from_native_ref(error))
+            }
+        }
+    }
+
+    fn complete_renewal(
+        &mut self,
+        previous: &SessionRecord,
+        started: StartedSession,
+        reason: SessionRenewedReason,
+        resume_failure: Option<SessionRenewedResumeFailure>,
+        current_cwd: &str,
+        created_at_ms: i64,
+    ) -> Result<(), LaunchError> {
+        let NormalizedStart {
+            connection,
+            native_session_file,
+        } = started.normalize(&self.tessik_home, &previous.session_dir)?;
+        if native_session_file == previous.native_session_file {
+            connection.dispose();
+            return Err(LaunchError::NativeFileNotRenewed);
+        }
+        let renewal = RenewSessionRecord {
+            previous_session_id: previous.id.clone(),
+            id: new_session_id(),
+            kind: self.prepared.profile().kind(),
+            session_dir: previous.session_dir.clone(),
+            native_session_file,
+            stamp: self.stamp.stamp.clone(),
+            prompt_hash: self.stamp.prompt_hash.clone(),
+            tools_hash: self.stamp.tools_hash.clone(),
+            cwd: current_cwd.to_owned(),
+            reason,
+            resume_failure,
+            created_at_ms,
+        };
+        let outcome = match self.ledger.renew_session(renewal) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                connection.dispose();
+                return Err(LaunchError::SessionLedger(error));
+            }
+        };
+        self.install_open_row(outcome.current, connection);
+        Ok(())
+    }
+
+    fn spawn_and_handshake(&self, resume: Option<&Path>) -> Result<StartedSession, LaunchError> {
+        let plan = LaunchPlan::with_resume(&self.prepared, &self.host, resume);
         let connection = plan.spawn(&self.binary, self.keychain, self.limits.clone())?;
-        if let Err(failure) = perform_open_handshake(
+        match perform_open_handshake(
             &connection,
             *self.prepared.profile(),
             &self.host_tools,
             &self.host_tool_names,
             &self.limits,
         ) {
-            connection.dispose();
-            return Err(LaunchError::Rpc(failure));
+            Ok(outcome) => Ok(StartedSession {
+                connection,
+                reported_session_file: outcome.reported_session_file,
+            }),
+            Err(failure) => {
+                connection.dispose();
+                Err(LaunchError::Rpc(failure))
+            }
         }
+    }
+
+    fn now_unix_ms(&self) -> Result<i64, LaunchError> {
+        let value = self.clock.now_unix_ms().map_err(LaunchError::Clock)?;
+        if value < 0 {
+            return Err(LaunchError::Clock(SessionClockError::BeforeEpoch));
+        }
+        Ok(value)
+    }
+
+    fn install_open_row(&mut self, row: SessionRecord, connection: RpcConnection) {
+        self.session_id = row.id.clone();
+        self.current_row = Some(row);
         self.connection = Some(connection);
-        Ok(())
+    }
+
+    fn cwd_string(&self) -> Result<String, LaunchError> {
+        let cwd = self.prepared.cwd();
+        cwd.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| LaunchError::InvalidPath {
+                path: cwd.to_path_buf(),
+                reason: "working directory is not valid UTF-8",
+            })
     }
 
     /// Replace the complete host tool definition set.
@@ -345,6 +698,11 @@ impl<'a> Session<'a> {
     /// reporting usage.
     pub fn set_usage_recorder(&mut self, recorder: Box<dyn UsageRecorder>) {
         self.usage_recorder = Some(recorder);
+    }
+
+    /// Replace the clock used for durable Session row and event timestamps.
+    pub fn set_clock(&mut self, clock: Arc<dyn SessionClock>) {
+        self.clock = clock;
     }
 
     /// Drain buffered usage facts accumulated while no recorder was configured.
@@ -394,9 +752,10 @@ impl<'a> Session<'a> {
             if let Some(error) = &self.terminal {
                 return Err(error.to_error());
             }
+            self.expire_host_tool_calls();
+            let now = Instant::now();
             let remaining = match deadline {
                 Some(deadline) => {
-                    let now = Instant::now();
                     if now >= deadline {
                         return Err(SessionEventError::Timeout { timeout });
                     }
@@ -404,21 +763,47 @@ impl<'a> Session<'a> {
                 }
                 None => timeout,
             };
-            let Some(connection) = self.connection.as_ref() else {
-                return Err(SessionEventError::NotStarted);
+            let wait = match self.host_tool_bridge.next_deadline() {
+                Some(host_deadline) => remaining.min(host_deadline.saturating_duration_since(now)),
+                None => remaining,
             };
-            match connection.recv_frame_timeout(remaining) {
-                Ok(Some(frame)) => {
-                    let batch = self.normalizer.normalize(&frame);
-                    if !batch.events.is_empty() {
-                        append_transcript_events(self.prepared.paths(), &batch.events)?;
-                        self.pending_events.extend(batch.events);
+            if wait.is_zero() {
+                continue;
+            }
+            let result = {
+                let Some(connection) = self.connection.as_ref() else {
+                    return Err(SessionEventError::NotStarted);
+                };
+                connection.recv_frame_timeout(wait)
+            };
+            match result {
+                Ok(Some(frame)) => match frame.get("type").and_then(Value::as_str) {
+                    Some(HOST_TOOL_CALL_FRAME_TYPE) => {
+                        if let Some(connection) = self.connection.as_ref() {
+                            let handle = connection.handle();
+                            HostToolBridge::submit_frame(&self.host_tool_bridge, &frame, &handle);
+                        }
                     }
-                    if let Some(usage) = batch.usage {
-                        self.record_usage(usage)?;
+                    Some(HOST_TOOL_CANCEL_FRAME_TYPE) => {
+                        self.host_tool_bridge.handle_cancel_frame(&frame);
+                    }
+                    Some(HOST_TOOL_UPDATE_FRAME_TYPE) => {}
+                    _ => {
+                        let batch = self.normalizer.normalize(&frame);
+                        if !batch.events.is_empty() {
+                            append_transcript_events(self.prepared.paths(), &batch.events)?;
+                            self.pending_events.extend(batch.events);
+                        }
+                        if let Some(usage) = batch.usage {
+                            self.record_usage(usage)?;
+                        }
+                    }
+                },
+                Ok(None) => {
+                    if deadline.is_none() && wait == remaining {
+                        return Err(SessionEventError::Timeout { timeout });
                     }
                 }
-                Ok(None) => return Err(SessionEventError::Timeout { timeout }),
                 Err(failure) => {
                     self.handle_terminal(TerminalFailure::Rpc(failure));
                 }
@@ -426,7 +811,19 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn record_usage(&mut self, usage: UsageFact) -> Result<(), SessionEventError> {
+    fn expire_host_tool_calls(&self) {
+        if self.host_tool_bridge.pending_count() == 0 {
+            return;
+        }
+        let Some(connection) = self.connection.as_ref() else {
+            return;
+        };
+        let handle = connection.handle();
+        self.host_tool_bridge.expire_due(Instant::now(), &handle);
+    }
+
+    fn record_usage(&mut self, mut usage: UsageFact) -> Result<(), SessionEventError> {
+        usage.session_id = self.session_id.clone();
         let key = (usage.session_id.clone(), usage.message_id.clone());
         if self.recorded_usage_keys.contains(&key) {
             return Ok(());
@@ -453,15 +850,49 @@ impl<'a> Session<'a> {
         self.normalizer.status()
     }
 
+    /// Number of host tool calls currently pending in workers.
+    pub fn pending_host_tool_calls(&self) -> usize {
+        self.host_tool_bridge.pending_count()
+    }
+
+    /// Drain typed host tool failures recorded since the last call.
+    pub fn take_host_tool_failures(&mut self) -> Vec<HostToolFailure> {
+        self.host_tool_bridge.take_failures()
+    }
+
+    /// Cancel pending host tool calls for a turn abort and send `abort`.
+    ///
+    /// Pending calls are dropped with [`HostToolCancelReason::TurnAbort`]
+    /// before the connection's abort command is sent; no host tool result is
+    /// sent for a dropped call.
+    pub fn abort(&mut self) -> Result<(), RpcFailure> {
+        self.host_tool_bridge
+            .cancel_all(HostToolCancelReason::TurnAbort);
+        if let Some(connection) = self.connection.as_ref() {
+            connection.abort().map(|_| ())
+        } else {
+            Ok(())
+        }
+    }
+
     /// Immediately dispose the child process tree, if any.
     pub fn dispose(&mut self) {
-        if let Some(connection) = self.connection.take() {
-            connection.dispose();
-            self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
+        if self.connection.is_some() {
+            self.host_tool_bridge
+                .cancel_all(HostToolCancelReason::Disposed);
+            if let Some(connection) = self.connection.take() {
+                connection.dispose();
+                self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
+            }
         }
     }
 
     fn handle_terminal(&mut self, failure: TerminalFailure) {
+        let cancel_reason = match &failure {
+            TerminalFailure::Rpc(RpcFailure::Disposed) => HostToolCancelReason::Disposed,
+            _ => HostToolCancelReason::ChildExited,
+        };
+        self.host_tool_bridge.cancel_all(cancel_reason);
         if self.terminal.is_some() {
             return;
         }
@@ -478,6 +909,99 @@ impl<'a> Session<'a> {
                 self.terminal = Some(TerminalFailure::Launch(error));
             }
         }
+    }
+}
+
+fn validate_drone_id(drone_id: &str) -> Result<(), LaunchError> {
+    if drone_id.is_empty() || drone_id.chars().any(char::is_control) {
+        return Err(LaunchError::SessionLedger(
+            SessionLedgerError::InvalidDroneId,
+        ));
+    }
+    Ok(())
+}
+
+/// Map a failed resume attempt's launch or handshake error to the closed,
+/// sanitized contract cause recorded on the `session_renewed` event.
+///
+/// Timestamps are acquired before any resume attempt starts, so
+/// `LaunchError::Clock` cannot occur inside a resume attempt; it maps
+/// defensively to [`SessionRenewedResumeFailure::LaunchIoFailed`]. Ledger
+/// storage failures likewise map to `LaunchIoFailed` because the contract set
+/// has no ledger-specific variant.
+fn resume_failure_from_launch(error: LaunchError) -> SessionRenewedResumeFailure {
+    use SessionRenewedResumeFailure as Cause;
+    match error {
+        LaunchError::InvalidSessionId
+        | LaunchError::UnsupportedProvider(_)
+        | LaunchError::InvalidModel
+        | LaunchError::InvalidThinkingLevel
+        | LaunchError::UnexpectedDroneCwd
+        | LaunchError::MissingDroneCwd
+        | LaunchError::InvalidPath { .. }
+        | LaunchError::InvalidCwd { .. }
+        | LaunchError::SessionRowClosed => Cause::LaunchConfigInvalid,
+        LaunchError::UnsafePath { .. }
+        | LaunchError::InsecureMode { .. }
+        | LaunchError::TranscriptSerialization
+        | LaunchError::OwnerOnlyUnsupported
+        | LaunchError::Io { .. }
+        | LaunchError::SessionLedger(_)
+        | LaunchError::Clock(_) => Cause::LaunchIoFailed,
+        LaunchError::InvalidDeliveryEnv { .. }
+        | LaunchError::InvalidHostEnvironment { .. }
+        | LaunchError::ForbiddenDeliveryEnv { .. } => Cause::LaunchEnvironmentInvalid,
+        LaunchError::HookFailed => Cause::LaunchHookFailed,
+        LaunchError::ForbiddenArgument | LaunchError::SecretInArguments => {
+            Cause::LaunchArgumentsRejected
+        }
+        LaunchError::MissingProviderKey { .. } => Cause::ProviderKeyMissing,
+        LaunchError::KeychainUnavailable { .. } => Cause::KeychainUnavailable,
+        LaunchError::KeychainFailure { .. } => Cause::KeychainFailure,
+        LaunchError::Rpc(failure) => resume_failure_from_rpc(failure),
+        LaunchError::ResumeStamp(_) => Cause::ResumeStampInvalid,
+        LaunchError::NativeFileRef(error) => resume_failure_from_native_ref(error),
+        LaunchError::NativeFileNotRenewed => Cause::ReportedFileMismatch,
+    }
+}
+
+fn resume_failure_from_rpc(failure: RpcFailure) -> SessionRenewedResumeFailure {
+    use SessionRenewedResumeFailure as Cause;
+    match failure {
+        RpcFailure::Framing(_) => Cause::RpcFraming,
+        RpcFailure::QueueOverflow { .. } => Cause::RpcQueueOverflow,
+        RpcFailure::CommandTimeout { .. } => Cause::RpcCommandTimeout,
+        RpcFailure::ProcessExited { .. } => Cause::RpcProcessExited,
+        RpcFailure::Io { .. } => Cause::RpcIo,
+        RpcFailure::Disposed => Cause::RpcDisposed,
+        RpcFailure::CapabilityMismatch { detail } => match detail {
+            CapabilityMismatchDetail::InvalidSurface { reason }
+                if reason == REPORTED_SESSION_FILE_INVALID_REASON =>
+            {
+                Cause::ReportedFileInvalid
+            }
+            CapabilityMismatchDetail::InvalidSurface { .. }
+            | CapabilityMismatchDetail::MissingTool { .. }
+            | CapabilityMismatchDetail::UnexpectedBuiltin { .. }
+            | CapabilityMismatchDetail::DuplicateTool { .. }
+            | CapabilityMismatchDetail::ToolNamesMismatch { .. }
+            | CapabilityMismatchDetail::SchemaHashMismatch { .. }
+            | CapabilityMismatchDetail::InvalidToolDefinition { .. } => {
+                Cause::RpcCapabilityMismatch
+            }
+        },
+        RpcFailure::Protocol { .. } => Cause::RpcProtocol,
+        RpcFailure::HandshakeTimeout { .. } => Cause::RpcHandshakeTimeout,
+    }
+}
+
+fn resume_failure_from_native_ref(error: NativeFileRefError) -> SessionRenewedResumeFailure {
+    use NativeFileRefError as Ref;
+    use SessionRenewedResumeFailure as Cause;
+    match error {
+        Ref::InvalidSessionDir | Ref::InvalidStoredRef => Cause::StoredFileRefInvalid,
+        Ref::InvalidReportedPath => Cause::ReportedFileInvalid,
+        Ref::Symlink => Cause::ReportedFileSymlink,
     }
 }
 
@@ -561,21 +1085,85 @@ fn map_control_failure(failure: RpcFailure, stage: HandshakeStage) -> RpcFailure
     }
 }
 
+const REPORTED_SESSION_FILE_INVALID_REASON: &str =
+    "get_state result sessionFile is not a non-empty string";
+
+/// Validated non-empty `sessionFile` path reported by OMP `get_state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReportedSessionFile(String);
+
+impl ReportedSessionFile {
+    fn parse(state_result: &Value) -> Result<Self, RpcFailure> {
+        state_result
+            .get("sessionFile")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|value| Self(value.to_owned()))
+            .ok_or_else(|| invalid_surface(REPORTED_SESSION_FILE_INVALID_REASON))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+struct StartedSession {
+    connection: RpcConnection,
+    reported_session_file: ReportedSessionFile,
+}
+
+struct NormalizedStart {
+    connection: RpcConnection,
+    native_session_file: String,
+}
+
+impl StartedSession {
+    fn normalize(
+        self,
+        tessik_home: &Path,
+        session_dir: &str,
+    ) -> Result<NormalizedStart, LaunchError> {
+        match stored_native_file_ref(
+            tessik_home,
+            session_dir,
+            self.reported_session_file.as_str(),
+        ) {
+            Ok(native_session_file) => Ok(NormalizedStart {
+                connection: self.connection,
+                native_session_file,
+            }),
+            Err(error) => {
+                self.connection.dispose();
+                Err(LaunchError::NativeFileRef(error))
+            }
+        }
+    }
+}
+
+struct OpenHandshake {
+    reported_session_file: ReportedSessionFile,
+}
+
 fn perform_open_handshake(
     connection: &RpcConnection,
     profile: SessionProfile,
     host_tools: &[Value],
     host_tool_names: &[String],
     limits: &RpcLimits,
-) -> Result<(), RpcFailure> {
+) -> Result<OpenHandshake, RpcFailure> {
     let ready = wait_for_ready(connection, limits.ready_timeout)?;
     verify_ready(&ready)?;
     verify_negotiation(connection)?;
-    let state = get_state_success(connection)?;
+    let StateSuccess {
+        state,
+        reported_session_file,
+    } = get_state_success(connection)?;
     let surface = parse_dump_tools(&state)?;
     verify_builtin_surface(&surface, profile, &[])?;
     install_and_verify_host_tools(connection, profile, host_tools, host_tool_names)?;
-    Ok(())
+    Ok(OpenHandshake {
+        reported_session_file,
+    })
 }
 
 fn wait_for_ready(connection: &RpcConnection, timeout: Duration) -> Result<Value, RpcFailure> {
@@ -656,7 +1244,12 @@ fn verify_negotiation(connection: &RpcConnection) -> Result<(), RpcFailure> {
     Ok(())
 }
 
-fn get_state_success(connection: &RpcConnection) -> Result<Value, RpcFailure> {
+struct StateSuccess {
+    state: Value,
+    reported_session_file: ReportedSessionFile,
+}
+
+fn get_state_success(connection: &RpcConnection) -> Result<StateSuccess, RpcFailure> {
     let result = connection
         .get_state()
         .map_err(|failure| map_control_failure(failure, HandshakeStage::GetState))?;
@@ -667,7 +1260,11 @@ fn get_state_success(connection: &RpcConnection) -> Result<Value, RpcFailure> {
             },
         });
     }
-    Ok(result)
+    let reported_session_file = ReportedSessionFile::parse(&result)?;
+    Ok(StateSuccess {
+        state: result,
+        reported_session_file,
+    })
 }
 
 fn install_and_verify_host_tools(
@@ -695,7 +1292,7 @@ fn install_and_verify_host_tools(
             },
         });
     }
-    let state = get_state_success(connection)?;
+    let StateSuccess { state, .. } = get_state_success(connection)?;
     let surface = parse_dump_tools(&state)?;
     verify_builtin_surface(&surface, profile, expected_names)?;
     verify_host_tool_schemas(&surface, host_tools, expected_names)?;

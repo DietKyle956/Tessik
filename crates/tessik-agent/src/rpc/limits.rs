@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use tessik_core::{HOST_TOOL_CALL_TIMEOUT, MAX_PENDING_HOST_TOOL_CALLS};
+
 /// Maximum individual stdout frame payload size (1 MiB).
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 /// Maximum reassembled `rpc_chunk` payload size (64 MiB).
@@ -64,6 +66,8 @@ pub struct RpcLimits {
     pub control_command_timeout: Duration,
     pub ready_timeout: Duration,
     pub abort_command_timeout: Duration,
+    pub max_pending_host_tool_calls: usize,
+    pub host_tool_call_timeout: Duration,
 }
 
 impl Default for RpcLimits {
@@ -84,6 +88,8 @@ impl Default for RpcLimits {
             control_command_timeout: CONTROL_COMMAND_TIMEOUT,
             ready_timeout: READY_TIMEOUT,
             abort_command_timeout: ABORT_COMMAND_TIMEOUT,
+            max_pending_host_tool_calls: MAX_PENDING_HOST_TOOL_CALLS,
+            host_tool_call_timeout: HOST_TOOL_CALL_TIMEOUT,
         }
     }
 }

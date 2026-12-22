@@ -1600,6 +1600,7 @@ dependencies = [
  "tempfile",
  "tessik-contract",
  "tessik-core",
+ "tessik-store",
  "tracing",
  "windows-sys 0.61.2",
 ]

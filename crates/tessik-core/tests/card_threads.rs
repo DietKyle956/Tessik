@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use tessik_contract::{
     ACTIVITY_VISIBLE_EVENT_TYPES, CARD_MESSAGE_BODY_MAX_BYTES, CardAuthor, EVENT_CARD_ANSWERED,
     EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED,
-    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
+    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_SESSION_RENEWED,
 };
 use tessik_core::{
     CardAuthorScope, CardReplyView, CardValidationError, DEFAULT_CARD_MESSAGES_LIMIT,
@@ -60,6 +60,8 @@ fn activity_visibility_matches_contract_visible_set_and_fixtures() {
         "card_replied_event.json",
         "card_read_event.json",
         "hub_name_set_event.json",
+        "session_renewed_event.json",
+        "session_renewed_resume_failure_event.json",
     ] {
         let event_type = fixture_event_type(excluded);
         assert!(
@@ -72,6 +74,7 @@ fn activity_visibility_matches_contract_visible_set_and_fixtures() {
     assert_eq!(EVENT_CARD_REPLIED, "card_replied");
     assert_eq!(EVENT_CARD_READ, "card_read");
     assert_eq!(EVENT_HUB_NAME_SET, "hub_name_set");
+    assert_eq!(EVENT_SESSION_RENEWED, "session_renewed");
 
     for unknown in ["", "unknown_event", "task_created", "card_read "] {
         assert!(!is_activity_visible_event(unknown));

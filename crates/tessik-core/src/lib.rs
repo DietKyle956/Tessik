@@ -13,9 +13,11 @@ mod card;
 pub mod card_body;
 pub mod egress;
 mod frame;
+mod host_tool;
 pub mod keychain;
 pub mod redaction;
 pub mod secret;
+mod session;
 
 pub use redaction::{REDACTED, Redactor, redact_and_cap, redact_patterns};
 pub use secret::Secret;
@@ -42,6 +44,17 @@ pub use frame::{
     FRAME_RUNTIME_BRIDGE_URL, FRAME_RUNTIME_CONTENT_TYPE, FramePolicyError, FrameSchemeResource,
     FrameSchemeResponse, assemble_data_document, assemble_scripted_document, csp_sha256_source,
     frame_csp, parent_app_csp, resolve_tessik_frame_request,
+};
+pub use host_tool::{
+    DRONE_HOST_TOOL_NAMES, HOST_TOOL_CALL_TIMEOUT, HostToolCall, HostToolHandler, HostToolRefusal,
+    HostToolRefusalCode, HostToolScope, MAX_PENDING_HOST_TOOL_CALLS, ToolPolicy,
+    authorize_host_tool_call, dispatch_host_tool,
+};
+pub use session::{
+    OpenSessionRecord, RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError,
+    SessionRecord, SessionRowStatus, new_session_id, parse_session_kind,
+    validate_open_session_record, validate_renew_session_record, validate_session_dir,
+    validate_session_hash, validate_session_id, validate_session_record,
 };
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).
