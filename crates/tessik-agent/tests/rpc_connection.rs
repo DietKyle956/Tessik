@@ -478,6 +478,104 @@ fn chunked_frames_reassemble_into_intact_event() {
 }
 
 #[test]
+fn omp_count_chunk_frames_reassemble_through_connection() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let frame = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": "omp chunked payload ".repeat(40),
+        },
+    });
+    let payload = serde_json::to_vec(&frame).expect("serialize payload");
+    let chunk_size = 64;
+    let count = payload.len().div_ceil(chunk_size);
+    let steps: Vec<Value> = payload
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(index, bytes)| {
+            let line = json!({
+                "type": "rpc_chunk",
+                "chunkId": "omp-chunk-1",
+                "index": index,
+                "count": count,
+                "byteLength": payload.len(),
+                "data": STANDARD.encode(bytes),
+            })
+            .to_string();
+            json!({"op": "emitLine", "line": line})
+        })
+        .collect();
+    let scenario = json!({
+        "emitReady": false,
+        "readStdin": false,
+        "steps": steps,
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+
+    assert_eq!(recv_one(&connection), frame);
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Ok(None)
+    );
+}
+
+#[test]
+fn conflicting_chunk_counts_fail_closed_without_partial_emit() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let payload = serde_json::to_vec(&json!({
+        "type": "message_end",
+        "data": "partial payload must not emit",
+    }))
+    .expect("serialize payload");
+    let split = payload.len() / 2;
+    let first_line = json!({
+        "type": "rpc_chunk",
+        "chunkId": "conflict-1",
+        "index": 0,
+        "count": 2,
+        "data": STANDARD.encode(&payload[..split]),
+    })
+    .to_string();
+    let conflict_line = json!({
+        "type": "rpc_chunk",
+        "chunkId": "conflict-1",
+        "index": 1,
+        "count": 2,
+        "total": 3,
+        "data": STANDARD.encode(&payload[split..]),
+    })
+    .to_string();
+    let scenario = json!({
+        "emitReady": false,
+        "readStdin": false,
+        "steps": [
+            {"op": "emitLine", "line": first_line},
+            {"op": "emitLine", "line": conflict_line},
+        ],
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+
+    let expected = RpcFailure::Framing(FramingFailure::InvalidChunk {
+        reason: ChunkErrorReason::ConflictingCountFields,
+    });
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(2)),
+        Err(expected)
+    );
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Err(RpcFailure::Framing(FramingFailure::InvalidChunk {
+            reason: ChunkErrorReason::ConflictingCountFields,
+        }))
+    );
+}
+
+#[test]
 fn outbound_overflow_is_reported_immediately_when_queue_full() {
     let limits = RpcLimits {
         outbound_queue_capacity: 2,
@@ -1573,6 +1671,148 @@ fn dispose_gracefully_sends_abort_before_close_on_real_child() {
     assert_eq!(
         connection.recv_frame_timeout(Duration::from_secs(1)),
         Ok(Some(json!({"type": "notice", "message": "abort-received"})))
+    );
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Err(RpcFailure::Disposed)
+    );
+}
+
+struct GatedFrameReader {
+    gate: Gate,
+    frame: Vec<u8>,
+    delivered: bool,
+}
+
+impl Read for GatedFrameReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.delivered {
+            return Ok(0);
+        }
+        let (lock, condvar) = &*self.gate;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !state.released {
+            state = condvar
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        drop(state);
+        let mut line = self.frame.clone();
+        line.push(b'\n');
+        assert!(line.len() <= buf.len(), "test frame exceeds reader buffer");
+        buf[..line.len()].copy_from_slice(&line);
+        self.delivered = true;
+        Ok(line.len())
+    }
+}
+
+struct SignalingExitChild {
+    stdin: Arc<Mutex<FakeStdinState>>,
+    exit_polled: Arc<(Mutex<bool>, Condvar)>,
+    status: Option<ExitStatus>,
+}
+
+impl RpcChildHandle for SignalingExitChild {
+    fn kill(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.status {
+            return Ok(Some(status));
+        }
+        if self.stdin.lock().expect("fake stdin lock").closed {
+            let status = fake_exit_status(0);
+            self.status = Some(status);
+            let (lock, condvar) = &*self.exit_polled;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            condvar.notify_all();
+            return Ok(Some(status));
+        }
+        Ok(None)
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        match self.try_wait()? {
+            Some(status) => Ok(status),
+            None => Err(io::Error::other("fake child did not exit")),
+        }
+    }
+}
+
+#[test]
+fn dispose_gracefully_drains_inbound_frames_before_closing_queue() {
+    let gate = new_gate();
+    let stdin_state = Arc::new(Mutex::new(FakeStdinState::default()));
+    let exit_polled = Arc::new((Mutex::new(false), Condvar::new()));
+    let connection = Arc::new(
+        RpcConnection::from_parts(
+            FakeStdin {
+                state: Arc::clone(&stdin_state),
+            },
+            GatedFrameReader {
+                gate: Arc::clone(&gate),
+                frame: serde_json::to_vec(&json!({
+                    "type": "notice",
+                    "message": "emitted-before-exit",
+                }))
+                .expect("serialize frame"),
+                delivered: false,
+            },
+            SignalingExitChild {
+                stdin: Arc::clone(&stdin_state),
+                exit_polled: Arc::clone(&exit_polled),
+                status: None,
+            },
+            RpcLimits::default(),
+        )
+        .expect("build gated connection"),
+    );
+    let dispose_connection = Arc::clone(&connection);
+    let dispose_thread = thread::spawn(move || {
+        dispose_connection.dispose_gracefully(DisposeOptions {
+            send_abort: false,
+            timing: DisposeTiming {
+                graceful_wait: Duration::from_secs(1),
+                kill_wait: Duration::from_secs(1),
+            },
+        })
+    });
+
+    // Wait until dispose observed the child exit, then confirm it has not
+    // closed the inbound queue while the reader still holds an in-flight
+    // frame from before that exit.
+    {
+        let (lock, condvar) = &*exit_polled;
+        let state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (state, _) = condvar
+            .wait_timeout_while(state, Duration::from_secs(2), |polled| !*polled)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(*state, "dispose never observed the child exit");
+    }
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(50)),
+        Ok(None),
+        "dispose closed the inbound queue before the reader drained stdout"
+    );
+
+    release_gate(&gate);
+    let outcome = dispose_thread.join().expect("dispose thread");
+    assert!(outcome.exited_before_kill);
+    assert!(outcome.exited);
+    assert!(!outcome.forced_kill);
+    assert!(!outcome.leftover_warning);
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(1)),
+        Ok(Some(
+            json!({"type": "notice", "message": "emitted-before-exit"})
+        ))
     );
     assert_eq!(
         connection.recv_frame_timeout(Duration::from_millis(100)),

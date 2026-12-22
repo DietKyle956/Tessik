@@ -9,19 +9,20 @@ use tessik_agent::rpc::limits::{
     OUTBOUND_QUEUE_CAPACITY, READY_TIMEOUT, RpcLimits,
 };
 use tessik_agent::rpc::protocol::{
-    ABORT_FRAME_TYPE, ABORT_RESULT_FRAME_TYPE, CHUNK_DATA_FIELD, CHUNK_ID_FIELD, CHUNK_INDEX_FIELD,
-    CHUNK_TOTAL_FIELD, COMPACT_FRAME_TYPE, COMPACT_RESULT_FRAME_TYPE, CONTROL_RESULT_FRAME_TYPES,
-    ChunkDecodeError, ChunkEncodeError, ChunkFrame, FOLLOW_UP_FRAME_TYPE,
-    FOLLOW_UP_RESULT_FRAME_TYPE, GET_STATE_FRAME_TYPE, GET_STATE_RESULT_FRAME_TYPE,
-    HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_CANCEL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE,
-    HOST_TOOL_UPDATE_FRAME_TYPE, KNOWN_INBOUND_EVENT_FRAME_TYPES, NEGOTIATE_PROTOCOL_FRAME_TYPE,
-    NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, PROMPT_FRAME_TYPE,
-    PROMPT_RESULT_FRAME_TYPE, READY_FRAME_TYPE, READY_PROTOCOL_VERSION, RPC_CHUNK_FRAME_TYPE,
-    RPC_FRAME_ERROR_FRAME_TYPE, SESSION_SETTLED_FRAME_TYPE, SET_HOST_TOOLS_FRAME_TYPE,
-    SET_HOST_TOOLS_RESULT_FRAME_TYPE, SET_MODEL_FRAME_TYPE, SET_MODEL_RESULT_FRAME_TYPE,
-    SET_THINKING_LEVEL_FRAME_TYPE, SET_THINKING_LEVEL_RESULT_FRAME_TYPE, STEER_FRAME_TYPE,
-    STEER_RESULT_FRAME_TYPE, chunk_frames, decode_chunk_frame, encode_chunk_frame,
-    is_control_result_frame_type, is_known_inbound_event_frame,
+    ABORT_FRAME_TYPE, ABORT_RESULT_FRAME_TYPE, CHUNK_COUNT_FIELD, CHUNK_DATA_FIELD, CHUNK_ID_FIELD,
+    CHUNK_INDEX_FIELD, CHUNK_TOTAL_FIELD, COMPACT_FRAME_TYPE, COMPACT_RESULT_FRAME_TYPE,
+    CONTROL_RESULT_FRAME_TYPES, ChunkDecodeError, ChunkEncodeError, ChunkFrame,
+    FOLLOW_UP_FRAME_TYPE, FOLLOW_UP_RESULT_FRAME_TYPE, GET_STATE_FRAME_TYPE,
+    GET_STATE_RESULT_FRAME_TYPE, HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_CANCEL_FRAME_TYPE,
+    HOST_TOOL_RESULT_FRAME_TYPE, HOST_TOOL_UPDATE_FRAME_TYPE, KNOWN_INBOUND_EVENT_FRAME_TYPES,
+    NEGOTIATE_PROTOCOL_FRAME_TYPE, NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE,
+    NEGOTIATED_PROTOCOL_VERSION, PROMPT_FRAME_TYPE, PROMPT_RESULT_FRAME_TYPE, READY_FRAME_TYPE,
+    READY_PROTOCOL_VERSION, RPC_CHUNK_FRAME_TYPE, RPC_FRAME_ERROR_FRAME_TYPE,
+    SESSION_SETTLED_FRAME_TYPE, SET_HOST_TOOLS_FRAME_TYPE, SET_HOST_TOOLS_RESULT_FRAME_TYPE,
+    SET_MODEL_FRAME_TYPE, SET_MODEL_RESULT_FRAME_TYPE, SET_THINKING_LEVEL_FRAME_TYPE,
+    SET_THINKING_LEVEL_RESULT_FRAME_TYPE, STEER_FRAME_TYPE, STEER_RESULT_FRAME_TYPE, chunk_frames,
+    decode_chunk_frame, encode_chunk_frame, is_control_result_frame_type,
+    is_known_inbound_event_frame,
 };
 
 #[test]
@@ -274,6 +275,99 @@ fn chunk_decode_rejects_missing_unsupported_and_invalid_fields() {
     assert_std_error(&ChunkDecodeError::MissingField);
     assert_std_error(&ChunkDecodeError::InvalidField);
     assert_std_error(&ChunkDecodeError::UnsupportedFrameType);
+    assert_std_error(&ChunkDecodeError::ConflictingCountFields);
+}
+
+#[test]
+fn chunk_decode_accepts_omp_count_alias_and_rejects_conflicting_counts() {
+    use serde_json::json;
+
+    let omp_value = json!({
+        "type": "rpc_chunk",
+        "chunkId": "omp-1",
+        "index": 1,
+        "count": 3,
+        "byteLength": 4096,
+        "data": "aGVsbG8=",
+    });
+    let chunk = decode_chunk_frame(&omp_value).expect("OMP count alias accepted");
+    assert_eq!(
+        chunk,
+        ChunkFrame {
+            chunk_id: "omp-1".to_string(),
+            index: 1,
+            total: 3,
+            data: "aGVsbG8=".to_string(),
+        }
+    );
+
+    let agreeing = json!({
+        "type": "rpc_chunk",
+        "chunkId": "both-1",
+        "index": 0,
+        "total": 2,
+        "count": 2,
+        "data": "",
+    });
+    assert_eq!(
+        decode_chunk_frame(&agreeing)
+            .expect("agreeing total and count accepted")
+            .total,
+        2
+    );
+
+    let conflict = json!({
+        "type": "rpc_chunk",
+        "chunkId": "conflict-1",
+        "index": 0,
+        "total": 2,
+        "count": 3,
+        "data": "",
+    });
+    assert_eq!(
+        decode_chunk_frame(&conflict),
+        Err(ChunkDecodeError::ConflictingCountFields)
+    );
+
+    let missing_both = json!({
+        "type": "rpc_chunk",
+        "chunkId": "missing-1",
+        "index": 0,
+        "data": "",
+    });
+    assert_eq!(
+        decode_chunk_frame(&missing_both),
+        Err(ChunkDecodeError::MissingField)
+    );
+
+    for (label, value) in [
+        ("count non-integer", {
+            let mut value = omp_value.clone();
+            value["count"] = json!("3");
+            value
+        }),
+        ("count overflow", {
+            let mut value = omp_value.clone();
+            value["count"] = json!(u64::from(u32::MAX) + 1);
+            value
+        }),
+        ("count zero", {
+            let mut value = omp_value.clone();
+            value["count"] = json!(0);
+            value
+        }),
+        ("index equals count", {
+            let mut value = omp_value.clone();
+            value["index"] = json!(3);
+            value
+        }),
+    ] {
+        assert_eq!(
+            decode_chunk_frame(&value),
+            Err(ChunkDecodeError::InvalidField),
+            "{label}"
+        );
+    }
 }
 
 #[test]
@@ -317,6 +411,7 @@ fn protocol_frame_constants_match_rpc_v2() {
     assert_eq!(CHUNK_ID_FIELD, "chunkId");
     assert_eq!(CHUNK_INDEX_FIELD, "index");
     assert_eq!(CHUNK_TOTAL_FIELD, "total");
+    assert_eq!(CHUNK_COUNT_FIELD, "count");
     assert_eq!(CHUNK_DATA_FIELD, "data");
 }
 

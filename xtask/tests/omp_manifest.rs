@@ -5,10 +5,11 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tessik_agent::omp::{OmpCapabilities, OmpManifest};
+use tessik_agent::omp::{OmpCapabilities, OmpManifest, OmpManifestError};
 use xtask::omp_manifest::{
-    DirectoryAssetSource, ManifestUpdate, ReleaseAssetSource, ReleaseSpec,
-    build_manifest_from_release, update_manifest, verify_manifest,
+    DirectoryAssetSource, ManifestUpdate, OmpManifestCheckError, ReleaseAssetSource, ReleaseSpec,
+    build_manifest_from_release, record_probed_capability, render_manifest, update_manifest,
+    verify_manifest,
 };
 
 const MANIFEST_RELATIVE_PATH: &str = "resources/omp/manifest.json";
@@ -719,6 +720,211 @@ fn update_writes_through_public_library_seam() {
     assert_eq!(manifest.version, "24.0.0");
     let on_disk = OmpManifest::load_from(&manifest_path(root)).expect("load manifest");
     assert_eq!(on_disk, manifest);
+}
+
+#[test]
+fn record_probed_capability_preserves_pins_and_verify_manifest_still_checks_hashes() {
+    let repo = fixture_repo();
+    let root = repo.path();
+
+    let linux_binary = b"pinned linux standalone binary bytes";
+    let linux_path = root.join("resources/omp/x86_64-unknown-linux-gnu/omp");
+    fs::create_dir_all(linux_path.parent().expect("linux parent")).expect("create linux dir");
+    fs::write(&linux_path, linux_binary).expect("write linux binary");
+
+    let mut value = valid_manifest_value();
+    value["targets"]["x86_64-unknown-linux-gnu"]["sha256"] = json!(sha256_hex(linux_binary));
+    write_manifest(root, &render_value(&value));
+
+    let original = OmpManifest::load_from(&manifest_path(root)).expect("load original manifest");
+    assert!(original.capabilities.native_mid_turn_steering);
+    assert_eq!(original.targets.len(), 5);
+
+    let recorded = record_probed_capability(root, true).expect("record true capability");
+    assert!(recorded.capabilities.native_mid_turn_steering);
+    assert_eq!(recorded.version, original.version);
+    assert_eq!(recorded.protocol, original.protocol);
+    assert_eq!(recorded.targets, original.targets);
+
+    let first = fs::read_to_string(manifest_path(root)).expect("read manifest after true");
+    assert_eq!(first, render_manifest(&recorded));
+    assert!(first.ends_with('\n'));
+    let field_positions = [
+        "\"version\"",
+        "\"protocol\"",
+        "\"targets\"",
+        "\"capabilities\"",
+    ]
+    .map(|field| first.find(field).expect("field present in manifest"));
+    assert!(field_positions.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let recorded_false = record_probed_capability(root, false).expect("record false capability");
+    assert!(!recorded_false.capabilities.native_mid_turn_steering);
+    assert_eq!(recorded_false.version, original.version);
+    assert_eq!(recorded_false.protocol, original.protocol);
+    assert_eq!(recorded_false.targets, original.targets);
+    assert_eq!(recorded_false.targets.len(), 5);
+
+    let second = fs::read_to_string(manifest_path(root)).expect("read manifest after false");
+    assert_eq!(second, render_manifest(&recorded_false));
+    assert_ne!(second, first);
+    assert!(second.ends_with('\n'));
+    let second_positions = [
+        "\"version\"",
+        "\"protocol\"",
+        "\"targets\"",
+        "\"capabilities\"",
+    ]
+    .map(|field| second.find(field).expect("field present in manifest"));
+    assert!(second_positions.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let recorded_again = record_probed_capability(root, true).expect("record true again");
+    assert_eq!(recorded_again, recorded);
+    assert_eq!(
+        fs::read_to_string(manifest_path(root)).expect("read manifest after toggling back"),
+        first,
+        "recording the same capability is not deterministic"
+    );
+
+    let report = verify_manifest(root).expect("verify manifest after recording");
+    assert_eq!(report.version, original.version);
+    assert_eq!(report.protocol, original.protocol);
+    assert!(report.native_mid_turn_steering);
+    assert_eq!(report.targets.len(), 5);
+    let linux = report
+        .targets
+        .iter()
+        .find(|target| target.target == "x86_64-unknown-linux-gnu")
+        .expect("linux target report");
+    assert!(matches!(
+        &linux.binary,
+        xtask::omp_manifest::BinaryStatus::Verified { path } if path == &linux_path
+    ));
+    for other in report
+        .targets
+        .iter()
+        .filter(|target| target.target != "x86_64-unknown-linux-gnu")
+    {
+        assert!(matches!(
+            &other.binary,
+            xtask::omp_manifest::BinaryStatus::Absent { .. }
+        ));
+    }
+
+    fs::write(&linux_path, b"tampered binary bytes").expect("tamper staged binary");
+    let error =
+        verify_manifest(root).expect_err("checksum mismatch must still fail after recording");
+    assert!(matches!(
+        error,
+        OmpManifestCheckError::ChecksumMismatch { .. }
+    ));
+}
+
+#[test]
+fn record_probed_capability_fails_closed_on_missing_or_malformed_manifest() {
+    let missing = tempfile::tempdir().expect("create tempdir");
+    let error = record_probed_capability(missing.path(), false).expect_err("missing manifest");
+    match &error {
+        OmpManifestCheckError::Manifest(OmpManifestError::Read { path, .. }) => {
+            assert_eq!(path, &manifest_path(missing.path()));
+        }
+        other => panic!("expected Manifest(Read), got {other:?}"),
+    }
+    assert_eq!(
+        missing.path().join(MANIFEST_RELATIVE_PATH),
+        manifest_path(missing.path())
+    );
+    assert!(
+        snapshot_tree(missing.path()).is_empty(),
+        "failed missing-manifest record left files behind"
+    );
+
+    let malformed_cases = [
+        (
+            "malformed json",
+            "{ not json".to_string(),
+            "invalid OMP manifest JSON",
+        ),
+        (
+            "unknown root field",
+            render_value(&{
+                let mut value = valid_manifest_value();
+                value["extra"] = json!(true);
+                value
+            }),
+            "unknown field `extra`",
+        ),
+        (
+            "malformed capability",
+            render_value(&{
+                let mut value = valid_manifest_value();
+                value["capabilities"]["native_mid_turn_steering"] = json!("yes");
+                value
+            }),
+            "capabilities.native_mid_turn_steering",
+        ),
+    ];
+
+    for (name, json, expected_message) in malformed_cases {
+        let repo = fixture_repo();
+        let root = repo.path();
+        write_manifest(root, &json);
+        let before = snapshot_tree(root);
+
+        let error = record_probed_capability(root, true).expect_err(name);
+        assert!(
+            matches!(&error, OmpManifestCheckError::Manifest(_)),
+            "{name}: expected Manifest error, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(expected_message),
+            "{name}: error missing `{expected_message}`: {message}"
+        );
+        assert_eq!(
+            snapshot_tree(root),
+            before,
+            "{name}: failed record mutated files"
+        );
+    }
+
+    let repo = fixture_repo();
+    let root = repo.path();
+    let mut value = valid_manifest_value();
+    value["targets"]["x86_64-unknown-linux-gnu"]["sha256"] = json!("not-a-hash");
+    write_manifest(root, &render_value(&value));
+    let before = snapshot_tree(root);
+    let error = record_probed_capability(root, true).expect_err("invalid target hash");
+    assert!(matches!(
+        &error,
+        OmpManifestCheckError::Manifest(OmpManifestError::InvalidTargetSha256 { .. })
+    ));
+    assert_eq!(snapshot_tree(root), before);
+}
+
+#[test]
+fn record_probed_capability_round_trips_through_agent_manifest_parser() {
+    let repo = fixture_repo();
+    let root = repo.path();
+
+    let recorded = record_probed_capability(root, false).expect("record false capability");
+    let raw = fs::read_to_string(manifest_path(root)).expect("read recorded manifest");
+    let parsed = OmpManifest::parse_json(&raw).expect("parse_json accepts recorded manifest");
+    let loaded =
+        OmpManifest::load_from(&manifest_path(root)).expect("load_from accepts recorded manifest");
+
+    assert_eq!(parsed, recorded);
+    assert_eq!(loaded, recorded);
+    assert!(!loaded.capabilities.native_mid_turn_steering);
+    assert_eq!(loaded.version, "18.12.6");
+    assert_eq!(loaded.protocol, 1);
+    assert_eq!(loaded.targets.len(), 5);
+    for (target, _) in TARGET_ASSETS {
+        assert!(
+            loaded.targets.contains_key(target),
+            "recorded manifest missing target {target}"
+        );
+    }
 }
 
 #[test]

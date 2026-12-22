@@ -139,6 +139,11 @@ impl FrameDecoder {
                     reason: ChunkErrorReason::InvalidField,
                 });
             }
+            Err(ChunkDecodeError::ConflictingCountFields) => {
+                return Err(FramingFailure::InvalidChunk {
+                    reason: ChunkErrorReason::ConflictingCountFields,
+                });
+            }
         };
         let decoded = STANDARD
             .decode(&chunk.data)
