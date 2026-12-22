@@ -122,6 +122,50 @@ fn resolves_cached_binary_under_tessik_home() {
 
     assert_eq!(resolved.path, cached);
     assert_eq!(resolved.version, VERSION);
+    assert!(resolved.capabilities.native_mid_turn_steering);
+}
+
+#[test]
+fn carries_manifest_capabilities_from_resolver() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let content = b"pinned fake omp binary";
+    let hash = sha256_hex(content);
+    let mut targets = serde_json::Map::new();
+    for target in SUPPORTED_TARGETS {
+        targets.insert(
+            target.to_string(),
+            json!({
+                "url": format!("https://example.test/omp/{VERSION}/{target}/omp"),
+                "sha256": hash,
+            }),
+        );
+    }
+    let value = json!({
+        "version": VERSION,
+        "protocol": 1,
+        "targets": serde_json::Value::Object(targets),
+        "capabilities": { "native_mid_turn_steering": false },
+    });
+    let manifest = OmpManifest::parse_json(&value.to_string()).expect("valid test manifest");
+    let cached = home.join("omp").join(VERSION).join(OMP_EXECUTABLE);
+    write_regular(&cached, content, 0o700);
+
+    let resolved = resolve(
+        &manifest,
+        None,
+        &home,
+        &dir.path().join("bin").join("tessik-hub"),
+        TARGET,
+    )
+    .expect("resolve cached binary");
+
+    assert_eq!(
+        resolved.capabilities,
+        tessik_agent::omp::OmpCapabilities {
+            native_mid_turn_steering: false,
+        }
+    );
 }
 
 #[test]

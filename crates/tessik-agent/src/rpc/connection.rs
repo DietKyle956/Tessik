@@ -25,9 +25,10 @@ use crate::rpc::limits::{
 };
 use crate::rpc::process_tree::ProcessTreeChild;
 use crate::rpc::protocol::{
-    ABORT_FRAME_TYPE, GET_STATE_FRAME_TYPE, NEGOTIATE_PROTOCOL_FRAME_TYPE,
-    NEGOTIATED_PROTOCOL_VERSION, SET_HOST_TOOLS_FRAME_TYPE, is_control_result_frame_type,
-    is_known_inbound_event_frame,
+    ABORT_FRAME_TYPE, COMPACT_FRAME_TYPE, FOLLOW_UP_FRAME_TYPE, GET_STATE_FRAME_TYPE,
+    NEGOTIATE_PROTOCOL_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, PROMPT_FRAME_TYPE,
+    SET_HOST_TOOLS_FRAME_TYPE, SET_MODEL_FRAME_TYPE, SET_THINKING_LEVEL_FRAME_TYPE,
+    STEER_FRAME_TYPE, is_control_result_frame_type, is_known_inbound_event_frame,
 };
 use crate::rpc::queue::BoundedEventQueue;
 
@@ -861,6 +862,84 @@ impl RpcConnection {
             ABORT_FRAME_TYPE,
             Value::Null,
             self.shared.limits.abort_command_timeout,
+        )
+    }
+
+    /// Enqueues a fire-and-forget `prompt` command and returns its correlation
+    /// id. Completion is observed through the inbound `prompt_result` event.
+    pub fn send_prompt(&self, message: &str) -> Result<u64, RpcFailure> {
+        let params = Value::Object(Map::from_iter([(
+            "message".to_string(),
+            Value::String(message.to_string()),
+        )]));
+        self.send_command(PROMPT_FRAME_TYPE, params)
+    }
+
+    /// Sends the `steer` control command.
+    pub fn steer(&self, message: &str) -> Result<Value, RpcFailure> {
+        let params = Value::Object(Map::from_iter([(
+            "message".to_string(),
+            Value::String(message.to_string()),
+        )]));
+        self.request(
+            STEER_FRAME_TYPE,
+            params,
+            self.shared.limits.control_command_timeout,
+        )
+    }
+
+    /// Sends the `follow_up` control command.
+    pub fn follow_up(&self, message: &str) -> Result<Value, RpcFailure> {
+        let params = Value::Object(Map::from_iter([(
+            "message".to_string(),
+            Value::String(message.to_string()),
+        )]));
+        self.request(
+            FOLLOW_UP_FRAME_TYPE,
+            params,
+            self.shared.limits.control_command_timeout,
+        )
+    }
+
+    /// Sends the `compact` control command with optional custom instructions.
+    pub fn compact(&self, custom_instructions: Option<&str>) -> Result<Value, RpcFailure> {
+        let mut fields = Map::new();
+        if let Some(instructions) = custom_instructions {
+            fields.insert(
+                "customInstructions".to_string(),
+                Value::String(instructions.to_string()),
+            );
+        }
+        self.request(
+            COMPACT_FRAME_TYPE,
+            Value::Object(fields),
+            self.shared.limits.control_command_timeout,
+        )
+    }
+
+    /// Sends the `set_model` control command.
+    pub fn set_model(&self, provider: &str, model_id: &str) -> Result<Value, RpcFailure> {
+        let params = Value::Object(Map::from_iter([
+            ("provider".to_string(), Value::String(provider.to_string())),
+            ("modelId".to_string(), Value::String(model_id.to_string())),
+        ]));
+        self.request(
+            SET_MODEL_FRAME_TYPE,
+            params,
+            self.shared.limits.control_command_timeout,
+        )
+    }
+
+    /// Sends the `set_thinking_level` control command.
+    pub fn set_thinking_level(&self, level: &str) -> Result<Value, RpcFailure> {
+        let params = Value::Object(Map::from_iter([(
+            "level".to_string(),
+            Value::String(level.to_string()),
+        )]));
+        self.request(
+            SET_THINKING_LEVEL_FRAME_TYPE,
+            params,
+            self.shared.limits.control_command_timeout,
         )
     }
 

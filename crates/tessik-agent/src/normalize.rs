@@ -18,6 +18,11 @@ use tessik_contract::{
 };
 use tessik_core::redaction::{Redactor, redact_and_cap};
 
+use crate::rpc::protocol::{
+    AGENT_END_FRAME_TYPE, PROMPT_RESULT_FRAME_TYPE, SESSION_SETTLED_FIELD,
+    SESSION_SETTLED_FRAME_TYPE, TURN_END_FRAME_TYPE,
+};
+
 /// Usage reported by one assistant message in this Session.
 ///
 /// The normalizer emits a fact for every valid `message_end` with usage,
@@ -107,7 +112,7 @@ impl SessionNormalizer {
             "tool_execution_start" => self.handle_tool_execution_start(frame),
             "tool_execution_update" => self.handle_tool_execution_update(frame),
             "tool_execution_end" => self.handle_tool_execution_end(frame),
-            "prompt_result" => self.handle_prompt_result(frame),
+            PROMPT_RESULT_FRAME_TYPE => self.handle_prompt_result(frame),
             "auto_compaction_start" => self.handle_auto_compaction_start(frame),
             "auto_compaction_end" => self.handle_auto_compaction_end(frame),
             "model_changed" => self.handle_model_changed(frame),
@@ -119,7 +124,9 @@ impl SessionNormalizer {
             "message_update" => self.handle_message_update(frame),
             "queue_update" => self.handle_queue_update(frame),
             "agent_start" | "turn_start" => self.handle_turn_started(),
-            "turn_end" | "agent_end" | "session_settled" => self.handle_terminal(),
+            TURN_END_FRAME_TYPE | AGENT_END_FRAME_TYPE | SESSION_SETTLED_FRAME_TYPE => {
+                self.handle_terminal()
+            }
             _ => NormalizedBatch::default(),
         }
     }
@@ -441,7 +448,7 @@ impl SessionNormalizer {
                 error_message,
             }));
         }
-        if let Some(settled) = frame.get("sessionSettled").and_then(Value::as_bool) {
+        if let Some(settled) = frame.get(SESSION_SETTLED_FIELD).and_then(Value::as_bool) {
             if settled {
                 self.clear_inflight();
                 self.turn_active = false;

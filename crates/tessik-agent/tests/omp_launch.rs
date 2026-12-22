@@ -24,7 +24,7 @@ mod unix {
         NO_EXTRA_EXTENSION_HOOK, NoExtraExtensionHook, PreparedSession, SessionModel, SessionPaths,
         SessionProfile, SessionRequest, prepare_session,
     };
-    use tessik_agent::omp::VerifiedOmpBinary;
+    use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_agent::rpc::{DisposeOptions, DisposeTiming};
     use tessik_contract::{Provider, SessionKind};
@@ -142,6 +142,9 @@ mod unix {
         VerifiedOmpBinary {
             path: PathBuf::from(STANDIN_PATH),
             version: OMP_VERSION.to_string(),
+            capabilities: OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
         }
     }
 

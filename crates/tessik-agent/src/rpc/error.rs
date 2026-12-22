@@ -5,8 +5,9 @@ use std::io::ErrorKind;
 use std::time::Duration;
 
 use crate::rpc::protocol::{
-    ABORT_FRAME_TYPE, GET_STATE_FRAME_TYPE, NEGOTIATE_PROTOCOL_FRAME_TYPE,
-    SET_HOST_TOOLS_FRAME_TYPE,
+    ABORT_FRAME_TYPE, COMPACT_FRAME_TYPE, FOLLOW_UP_FRAME_TYPE, GET_STATE_FRAME_TYPE,
+    NEGOTIATE_PROTOCOL_FRAME_TYPE, PROMPT_FRAME_TYPE, SET_HOST_TOOLS_FRAME_TYPE,
+    SET_MODEL_FRAME_TYPE, SET_THINKING_LEVEL_FRAME_TYPE, STEER_FRAME_TYPE,
 };
 
 /// Reason an `rpc_chunk` frame or chunk sequence was rejected.
@@ -133,6 +134,12 @@ pub enum CommandKind {
     GetState,
     SetHostTools,
     Abort,
+    Prompt,
+    Steer,
+    FollowUp,
+    Compact,
+    SetModel,
+    SetThinkingLevel,
     Other(String),
 }
 
@@ -143,6 +150,12 @@ impl CommandKind {
             GET_STATE_FRAME_TYPE => Self::GetState,
             SET_HOST_TOOLS_FRAME_TYPE => Self::SetHostTools,
             ABORT_FRAME_TYPE => Self::Abort,
+            PROMPT_FRAME_TYPE => Self::Prompt,
+            STEER_FRAME_TYPE => Self::Steer,
+            FOLLOW_UP_FRAME_TYPE => Self::FollowUp,
+            COMPACT_FRAME_TYPE => Self::Compact,
+            SET_MODEL_FRAME_TYPE => Self::SetModel,
+            SET_THINKING_LEVEL_FRAME_TYPE => Self::SetThinkingLevel,
             other => Self::Other(other.to_string()),
         }
     }
@@ -153,6 +166,12 @@ impl CommandKind {
             Self::GetState => GET_STATE_FRAME_TYPE,
             Self::SetHostTools => SET_HOST_TOOLS_FRAME_TYPE,
             Self::Abort => ABORT_FRAME_TYPE,
+            Self::Prompt => PROMPT_FRAME_TYPE,
+            Self::Steer => STEER_FRAME_TYPE,
+            Self::FollowUp => FOLLOW_UP_FRAME_TYPE,
+            Self::Compact => COMPACT_FRAME_TYPE,
+            Self::SetModel => SET_MODEL_FRAME_TYPE,
+            Self::SetThinkingLevel => SET_THINKING_LEVEL_FRAME_TYPE,
             Self::Other(other) => other,
         }
     }
@@ -165,6 +184,12 @@ impl fmt::Display for CommandKind {
             Self::GetState => formatter.write_str(GET_STATE_FRAME_TYPE),
             Self::SetHostTools => formatter.write_str(SET_HOST_TOOLS_FRAME_TYPE),
             Self::Abort => formatter.write_str(ABORT_FRAME_TYPE),
+            Self::Prompt => formatter.write_str(PROMPT_FRAME_TYPE),
+            Self::Steer => formatter.write_str(STEER_FRAME_TYPE),
+            Self::FollowUp => formatter.write_str(FOLLOW_UP_FRAME_TYPE),
+            Self::Compact => formatter.write_str(COMPACT_FRAME_TYPE),
+            Self::SetModel => formatter.write_str(SET_MODEL_FRAME_TYPE),
+            Self::SetThinkingLevel => formatter.write_str(SET_THINKING_LEVEL_FRAME_TYPE),
             Self::Other(_) => formatter.write_str("unknown command"),
         }
     }
