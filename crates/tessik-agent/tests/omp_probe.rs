@@ -74,10 +74,11 @@ fn pinned_manifest_bytes_are_embedded_from_repository_resource() {
 
 #[test]
 fn probe_cache_path_requires_lowercase_hex_sha_and_absolute_home() {
-    let home = Path::new("/tmp/tessik-home");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("tessik-home");
     let sha = "a".repeat(64);
     assert_eq!(
-        probe_cache_path(home, &sha).expect("valid key"),
+        probe_cache_path(&home, &sha).expect("valid key"),
         home.join("omp").join(format!("probe-{sha}.json"))
     );
     for bad in [
@@ -89,7 +90,7 @@ fn probe_cache_path_requires_lowercase_hex_sha_and_absolute_home() {
         "a".repeat(65),
     ] {
         assert_eq!(
-            probe_cache_path(home, &bad).expect_err("invalid sha must fail"),
+            probe_cache_path(&home, &bad).expect_err("invalid sha must fail"),
             ProbeCacheError::InvalidManifestSha256
         );
     }
