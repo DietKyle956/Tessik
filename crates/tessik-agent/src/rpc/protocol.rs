@@ -35,7 +35,11 @@ pub const HOST_TOOL_RESULT_FRAME_TYPE: &str = "host_tool_result";
 pub const HOST_TOOL_UPDATE_FRAME_TYPE: &str = "host_tool_update";
 pub const HOST_TOOL_CANCEL_FRAME_TYPE: &str = "host_tool_cancel";
 pub const PROMPT_RESULT_FRAME_TYPE: &str = "prompt_result";
+pub const TURN_END_FRAME_TYPE: &str = "turn_end";
+pub const AGENT_END_FRAME_TYPE: &str = "agent_end";
 pub const SESSION_SETTLED_FRAME_TYPE: &str = "session_settled";
+/// Boolean field on `prompt_result` reporting whether the Session settled.
+pub const SESSION_SETTLED_FIELD: &str = "sessionSettled";
 
 /// Protocol version advertised by the child's `ready` frame.
 pub const READY_PROTOCOL_VERSION: u32 = 1;
@@ -59,9 +63,9 @@ pub const KNOWN_INBOUND_EVENT_FRAME_TYPES: &[&str] = &[
     PROMPT_RESULT_FRAME_TYPE,
     SESSION_SETTLED_FRAME_TYPE,
     "agent_start",
-    "agent_end",
+    AGENT_END_FRAME_TYPE,
     "turn_start",
-    "turn_end",
+    TURN_END_FRAME_TYPE,
     "message_start",
     "message_update",
     "message_end",

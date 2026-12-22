@@ -777,28 +777,56 @@ mod unix {
     }
 
     #[test]
-    fn successful_abort_clears_prompt_in_flight_guard() {
+    fn successful_abort_keeps_prompt_in_flight_guard_until_lifecycle_drained() {
         let world = TestWorld::new();
         let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial = session.model().clone();
         let mut scenario = base_scenario();
         scenario["abort"] = json!({"reply": "success"});
         scenario["setModel"] = json!({"reply": "success"});
+        scenario["setThinkingLevel"] = json!({"reply": "success"});
         scenario["onCommand"] = json!({
             "prompt": [emit(json!({"type": "turn_start"}))],
+            "abort": [emit(json!({
+                "type": "prompt_result",
+                "status": "aborted",
+                "sessionSettled": true,
+            }))],
         });
         write_scenario(&session, &scenario);
 
         session.prompt("start a turn").expect("prompt accepted");
-        assert_eq!(
-            session.set_model(Provider::Deepseek, "deepseek-v4-pro"),
-            Err(SessionCommandError::NotIdle {
-                status: SessionStatusState::Busy
-            })
-        );
         session.abort().expect("abort succeeds");
+        assert_eq!(session.status(), SessionStatusState::Idle);
+
+        let error = session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect_err("accepted abort must not clear the in-flight prompt guard");
+        assert_eq!(error, SessionCommandError::PromptInFlight);
+        let error = session
+            .set_thinking_level("low")
+            .expect_err("accepted abort must not clear the in-flight prompt guard");
+        assert_eq!(error, SessionCommandError::PromptInFlight);
+        assert_eq!(session.model(), &initial);
+
+        let observation = read_observation(&obs_path);
+        let types = command_types(&observation);
+        assert!(
+            types
+                .iter()
+                .all(|kind| kind != "set_model" && kind != "set_thinking_level"),
+            "residual prompt guard must refuse idle commands without wire traffic"
+        );
+
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
         session
             .set_model(Provider::Deepseek, "deepseek-v4-pro")
-            .expect("successful abort clears the in-flight prompt guard");
+            .expect("drained aborted lifecycle clears the in-flight prompt guard");
+        session
+            .set_thinking_level("low")
+            .expect("drained aborted lifecycle allows thinking changes");
 
         session.dispose();
     }
@@ -1222,21 +1250,11 @@ mod unix {
         let error = session
             .set_model(Provider::Deepseek, "deepseek-v4-pro")
             .expect_err("model change is refused while a prompt is in flight");
-        assert_eq!(
-            error,
-            SessionCommandError::NotIdle {
-                status: SessionStatusState::Busy
-            }
-        );
+        assert_eq!(error, SessionCommandError::PromptInFlight);
         let error = session
             .set_thinking_level("low")
             .expect_err("thinking change is refused while a prompt is in flight");
-        assert_eq!(
-            error,
-            SessionCommandError::NotIdle {
-                status: SessionStatusState::Busy
-            }
-        );
+        assert_eq!(error, SessionCommandError::PromptInFlight);
         assert_eq!(session.model(), &initial);
 
         assert_eq!(next_checked(&mut session), busy_event());
@@ -1314,9 +1332,7 @@ mod unix {
         session.prompt("fails").expect("prompt accepted");
         assert_eq!(
             session.set_model(Provider::Deepseek, "deepseek-v4-pro"),
-            Err(SessionCommandError::NotIdle {
-                status: SessionStatusState::Busy
-            })
+            Err(SessionCommandError::PromptInFlight)
         );
         assert_eq!(
             next_checked(&mut session),
@@ -1352,9 +1368,7 @@ mod unix {
         session.prompt("settled").expect("prompt accepted");
         assert_eq!(
             session.set_model(Provider::Deepseek, "deepseek-v4-pro"),
-            Err(SessionCommandError::NotIdle {
-                status: SessionStatusState::Busy
-            })
+            Err(SessionCommandError::PromptInFlight)
         );
         assert_eq!(
             next_checked(&mut session),

@@ -1,7 +1,6 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -1867,25 +1866,6 @@ fn dispose_gracefully_graceful_exit_removes_surviving_descendants() {
     drop(guard);
 }
 
-fn wait_for_observation_commands(path: &Path, expected: usize) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Ok(bytes) = fs::read(path)
-            && let Ok(observation) = serde_json::from_slice::<Value>(&bytes)
-            && observation["lifecycle"]["controlCommands"]
-                .as_array()
-                .is_some_and(|commands| commands.len() >= expected)
-        {
-            return observation;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {expected} observed control commands"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
 fn assert_absent_fields(entry: &Value, fields: &[&str]) {
     let object = entry.as_object().expect("control command object");
     for field in fields {
@@ -1955,7 +1935,10 @@ fn typed_session_commands_send_exact_payloads_and_correlate_results() {
     assert_eq!(prompt_result["type"], "prompt_result");
     assert_eq!(prompt_result["success"], true);
 
-    let observation = wait_for_observation_commands(&observation_path, 7);
+    // The stand-in persists each control command before writing its response
+    // frame, so the observation file is complete once the last result arrives.
+    let bytes = fs::read(&observation_path).expect("observation file");
+    let observation: Value = serde_json::from_slice(&bytes).expect("observation JSON");
     let commands = observation["lifecycle"]["controlCommands"]
         .as_array()
         .expect("controlCommands array");
@@ -2078,10 +2061,10 @@ fn typed_session_command_timeouts_are_typed_and_ignore_returns_no_response() {
         ..Default::default()
     };
     let scenario = json!({
-        "steer": {"delayMs": 300},
-        "followUp": {"delayMs": 300},
-        "compact": {"delayMs": 300},
-        "setModel": {"delayMs": 300},
+        "steer": {"reply": "ignore"},
+        "followUp": {"reply": "ignore"},
+        "compact": {"reply": "ignore"},
+        "setModel": {"reply": "ignore"},
         "setThinkingLevel": {"reply": "ignore"},
     });
     let (connection, _dir) = scenario_connection(&scenario, limits);

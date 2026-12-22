@@ -42,9 +42,10 @@ use crate::rpc::error::{
 };
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::protocol::{
-    GET_STATE_FRAME_TYPE, HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_CANCEL_FRAME_TYPE,
-    HOST_TOOL_UPDATE_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE,
-    READY_PROTOCOL_VERSION, SET_HOST_TOOLS_FRAME_TYPE,
+    AGENT_END_FRAME_TYPE, GET_STATE_FRAME_TYPE, HOST_TOOL_CALL_FRAME_TYPE,
+    HOST_TOOL_CANCEL_FRAME_TYPE, HOST_TOOL_UPDATE_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION,
+    PROMPT_RESULT_FRAME_TYPE, READY_FRAME_TYPE, READY_PROTOCOL_VERSION, SESSION_SETTLED_FIELD,
+    SESSION_SETTLED_FRAME_TYPE, SET_HOST_TOOLS_FRAME_TYPE, TURN_END_FRAME_TYPE,
 };
 use crate::rpc::schema::canonical_schema_hash;
 
@@ -297,6 +298,10 @@ pub enum SessionCommandError {
         /// Observed non-idle lifecycle status.
         status: SessionStatusState,
     },
+    /// A prompt was accepted and its lifecycle has not yet been drained to an
+    /// idle or terminal frame. The Session sent no wire command and changed
+    /// no state.
+    PromptInFlight,
     /// The child answered the command with `success: false`.
     CommandRefused {
         /// Command the child refused.
@@ -316,6 +321,7 @@ impl fmt::Display for SessionCommandError {
                 formatter.write_str("changing provider requires respawning the session")
             }
             Self::NotIdle { .. } => formatter.write_str("session must be idle for this command"),
+            Self::PromptInFlight => formatter.write_str("session has a prompt in flight"),
             Self::CommandRefused { command } => {
                 write!(formatter, "session command {command} was refused")
             }
@@ -372,6 +378,10 @@ pub struct Session<'a> {
     current_row: Option<SessionRecord>,
     normalizer: SessionNormalizer,
     pending_events: VecDeque<SessionEvent>,
+    /// Last emitted steering snapshot. Adapter-owned counts start at zero and
+    /// count accepted follow-up commands since the last authoritative OMP
+    /// `queue_update`; it exists only to suppress identical consecutive
+    /// snapshots.
     last_steering: Option<SessionSteeringUpdated>,
     prompt_in_flight: bool,
     pending_usage: Vec<UsageFact>,
@@ -902,18 +912,20 @@ impl<'a> Session<'a> {
                     Some(HOST_TOOL_UPDATE_FRAME_TYPE) => {}
                     _ => {
                         let frame_type = frame.get("type").and_then(Value::as_str);
-                        if frame_type == Some("prompt_result") {
+                        if frame_type == Some(PROMPT_RESULT_FRAME_TYPE) {
                             let prompt_failed =
                                 frame.get("status").and_then(Value::as_str) == Some("error");
-                            let settled =
-                                frame.get("sessionSettled").and_then(Value::as_bool) == Some(true);
+                            let settled = frame.get(SESSION_SETTLED_FIELD).and_then(Value::as_bool)
+                                == Some(true);
                             if prompt_failed || settled {
                                 self.prompt_in_flight = false;
                             }
                         }
                         if matches!(
                             frame_type,
-                            Some("turn_end") | Some("agent_end") | Some("session_settled")
+                            Some(TURN_END_FRAME_TYPE)
+                                | Some(AGENT_END_FRAME_TYPE)
+                                | Some(SESSION_SETTLED_FRAME_TYPE)
                         ) {
                             self.prompt_in_flight = false;
                         }
@@ -922,6 +934,8 @@ impl<'a> Session<'a> {
                         for event in batch.events {
                             match &event {
                                 SessionEvent::SteeringUpdated(snapshot) => {
+                                    // Suppress only identical consecutive
+                                    // snapshots; any changed count emits.
                                     if self.last_steering.as_ref() == Some(snapshot) {
                                         continue;
                                     }
@@ -1045,32 +1059,12 @@ impl<'a> Session<'a> {
         self.ensure_started()?;
         let native_steering = self.binary.capabilities.native_mid_turn_steering;
         if native_steering {
-            let result = {
-                let connection = self
-                    .connection
-                    .as_ref()
-                    .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
-                connection.steer(message)?
-            };
-            if !command_succeeded(&result) {
-                return Err(SessionCommandError::CommandRefused {
-                    command: CommandKind::Steer,
-                });
-            }
+            self.send_checked_command(CommandKind::Steer, |connection| connection.steer(message))?;
             Ok(SteerOutcome::LiveSteered)
         } else {
-            let result = {
-                let connection = self
-                    .connection
-                    .as_ref()
-                    .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
-                connection.follow_up(message)?
-            };
-            if !command_succeeded(&result) {
-                return Err(SessionCommandError::CommandRefused {
-                    command: CommandKind::FollowUp,
-                });
-            }
+            self.send_checked_command(CommandKind::FollowUp, |connection| {
+                connection.follow_up(message)
+            })?;
             let event = self.queue_follow_up_event();
             self.pending_events.push_back(event);
             Ok(SteerOutcome::QueuedFollowUp {
@@ -1089,18 +1083,9 @@ impl<'a> Session<'a> {
     pub fn follow_up(&mut self, message: &str) -> Result<(), SessionCommandError> {
         validate_message(message)?;
         self.ensure_started()?;
-        let result = {
-            let connection = self
-                .connection
-                .as_ref()
-                .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
-            connection.follow_up(message)?
-        };
-        if !command_succeeded(&result) {
-            return Err(SessionCommandError::CommandRefused {
-                command: CommandKind::FollowUp,
-            });
-        }
+        self.send_checked_command(CommandKind::FollowUp, |connection| {
+            connection.follow_up(message)
+        })?;
         let event = self.queue_follow_up_event();
         self.pending_events.push_back(event);
         Ok(())
@@ -1117,17 +1102,9 @@ impl<'a> Session<'a> {
         custom_instructions: Option<&str>,
     ) -> Result<(), SessionCommandError> {
         self.ensure_started()?;
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
-        let result = connection.compact(custom_instructions)?;
-        if !command_succeeded(&result) {
-            return Err(SessionCommandError::CommandRefused {
-                command: CommandKind::Compact,
-            });
-        }
-        Ok(())
+        self.send_checked_command(CommandKind::Compact, |connection| {
+            connection.compact(custom_instructions)
+        })
     }
 
     /// Change the model within the Session's current provider.
@@ -1164,18 +1141,9 @@ impl<'a> Session<'a> {
         if self.connection.is_none() {
             return self.apply_model_target(target);
         }
-        let result = {
-            let connection = self
-                .connection
-                .as_ref()
-                .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
-            connection.set_model(target.provider_cli_id(), &target.model_id)?
-        };
-        if !command_succeeded(&result) {
-            return Err(SessionCommandError::CommandRefused {
-                command: CommandKind::SetModel,
-            });
-        }
+        self.send_checked_command(CommandKind::SetModel, |connection| {
+            connection.set_model(target.provider_cli_id(), &target.model_id)
+        })?;
         self.apply_model_target(target)
     }
 
@@ -1199,18 +1167,9 @@ impl<'a> Session<'a> {
         if self.connection.is_none() {
             return self.apply_model_target(target);
         }
-        let result = {
-            let connection = self
-                .connection
-                .as_ref()
-                .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
-            connection.set_thinking_level(&target.thinking_level)?
-        };
-        if !command_succeeded(&result) {
-            return Err(SessionCommandError::CommandRefused {
-                command: CommandKind::SetThinkingLevel,
-            });
-        }
+        self.send_checked_command(CommandKind::SetThinkingLevel, |connection| {
+            connection.set_thinking_level(&target.thinking_level)
+        })?;
         self.apply_model_target(target)
     }
 
@@ -1220,13 +1179,38 @@ impl<'a> Session<'a> {
             return Err(SessionCommandError::NotIdle { status });
         }
         if self.prompt_in_flight {
-            return Err(SessionCommandError::NotIdle {
-                status: SessionStatusState::Busy,
-            });
+            return Err(SessionCommandError::PromptInFlight);
         }
         Ok(())
     }
 
+    /// Send one control command over the live connection and map a
+    /// `success: false` acknowledgement to [`SessionCommandError::CommandRefused`].
+    fn send_checked_command<F>(
+        &self,
+        command: CommandKind,
+        send: F,
+    ) -> Result<(), SessionCommandError>
+    where
+        F: FnOnce(&RpcConnection) -> Result<Value, RpcFailure>,
+    {
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
+        let result = send(connection)?;
+        if !command_succeeded(&result) {
+            return Err(SessionCommandError::CommandRefused { command });
+        }
+        Ok(())
+    }
+
+    /// Build the adapter-owned steering snapshot for one accepted follow-up.
+    ///
+    /// The counts are adapter-owned, not provider-reported fields: they start
+    /// at zero and count accepted `follow_up` commands since the last
+    /// authoritative OMP `queue_update`. Dedupe in [`Session::next_event`]
+    /// suppresses only identical consecutive snapshots, never a changed count.
     fn queue_follow_up_event(&mut self) -> SessionEvent {
         let (queued_steering, queued_follow_up, live_steered) = match &self.last_steering {
             Some(last) => (
@@ -1256,28 +1240,17 @@ impl<'a> Session<'a> {
     /// When the Session has not started this is a no-op. Pending host tool
     /// calls are dropped with [`HostToolCancelReason::TurnAbort`] before the
     /// connection's abort command is sent; no host tool result is sent for a
-    /// dropped call. An accepted abort clears any in-flight prompt guard.
-    /// Lifecycle status transitions remain driven by normalized events.
+    /// dropped call. An accepted abort does not clear the in-flight prompt
+    /// guard; the guard clears only when a drained lifecycle frame reports an
+    /// idle or terminal state. Lifecycle status transitions remain driven by
+    /// normalized events.
     pub fn abort(&mut self) -> Result<(), SessionCommandError> {
         if self.connection.is_none() {
             return Ok(());
         }
         self.host_tool_bridge
             .cancel_all(HostToolCancelReason::TurnAbort);
-        let result = {
-            let connection = self
-                .connection
-                .as_ref()
-                .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
-            connection.abort()?
-        };
-        if !command_succeeded(&result) {
-            return Err(SessionCommandError::CommandRefused {
-                command: CommandKind::Abort,
-            });
-        }
-        self.prompt_in_flight = false;
-        Ok(())
+        self.send_checked_command(CommandKind::Abort, RpcConnection::abort)
     }
 
     /// Immediately dispose the child process tree, if any.

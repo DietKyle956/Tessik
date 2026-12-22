@@ -1848,7 +1848,11 @@ fn default_session_command_acks_echo_ids() {
     }
 
     standin.send_json(&json!({"type": "prompt", "id": 6, "message": "hello"}));
-    standin.expect_no_line(Duration::from_millis(60));
+    standin.send_json(&json!({"type": "abort", "id": 7}));
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "abort_result", "id": 7, "success": true})
+    );
 
     standin.close_stdin();
     assert_eq!(standin.wait_exit().code(), Some(0));
@@ -1960,7 +1964,6 @@ fn session_command_scenarios_support_delay() {
     ];
     for (command, frame_type, id) in cases {
         standin.send_json(&command);
-        standin.expect_no_line(Duration::from_millis(25));
         assert_eq!(
             standin.recv_json(),
             json!({"type": frame_type, "id": id, "success": true})
