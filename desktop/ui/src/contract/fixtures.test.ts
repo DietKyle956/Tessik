@@ -1157,6 +1157,26 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "session_process_exited.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
+    "session_process_exited_without_exit_code.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
     "session_snapshot.json",
     "session",
     decodeSessionEvent,
@@ -1186,7 +1206,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 89 fixture files and every contract category", () => {
+  test("cover all 91 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -1252,6 +1272,8 @@ describe("canonical fixtures", () => {
       "session_context_compacted_minimal.json",
       "session_model_changed.json",
       "session_notice.json",
+      "session_process_exited.json",
+      "session_process_exited_without_exit_code.json",
       "session_renewed_event.json",
       "session_renewed_resume_failure_event.json",
       "session_snapshot.json",
@@ -1340,6 +1362,8 @@ describe("canonical fixtures", () => {
       "event",
       "events",
       "meta",
+      "session",
+      "session",
       "session",
       "session",
       "session",
@@ -2262,6 +2286,14 @@ describe("session event contract coverage", () => {
         type: "session_snapshot",
         content: { state: "idle", pendingTools: [] },
       },
+      {
+        type: "process_exited",
+        content: { exitCode: 7 },
+      },
+      {
+        type: "process_exited",
+        content: {},
+      },
     ];
 
     for (const { type, content } of cases) {
@@ -2389,6 +2421,17 @@ describe("session event contract coverage", () => {
     });
     expect(encodeSessionEvent(turnFailedMinimal)).toBe(
       '{"content":{"stopReason":"error"},"type":"turn_failed"}\n',
+    );
+
+    const processExitedMinimal = decodeSessionEvent(
+      await readFixture("session_process_exited_without_exit_code.json"),
+    );
+    expect(processExitedMinimal).toEqual({
+      type: "process_exited",
+      content: {},
+    });
+    expect(encodeSessionEvent(processExitedMinimal)).toBe(
+      '{"content":{},"type":"process_exited"}\n',
     );
   });
 

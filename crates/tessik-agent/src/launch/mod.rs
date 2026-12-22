@@ -21,8 +21,8 @@ pub use environment::{ALLOWED_AMBIENT_ENV_KEYS, HostEnvironment, build_child_env
 pub use hook::{ExtraExtensionHook, LaunchContext, NO_EXTRA_EXTENSION_HOOK, NoExtraExtensionHook};
 pub use overlay::{MARKETPLACE_AUTO_UPDATE_OFF, SessionOverlay};
 pub use profile::{
-    CompactionSettings, DRONE_BUILTIN_TOOLS, DRONE_TOOL_ARGS, MIND_TOOL_ARGS, SessionModel,
-    SessionProfile,
+    CompactionSettings, DRONE_BUILTIN_TOOLS, DRONE_TOOL_ARGS, MIND_TOOL_ARGS, SessionLiveness,
+    SessionModel, SessionProfile,
 };
 pub use resume::{
     NativeFileRefError, NativeFileStatus, ResumeStamp, ResumeStampError, StoredResumeState,

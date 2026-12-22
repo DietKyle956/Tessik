@@ -25,7 +25,9 @@ mod unix {
     use tessik_agent::rpc::connection::{DisposeOptions, DisposeTiming};
     use tessik_agent::rpc::error::CommandKind;
     use tessik_agent::rpc::limits::RpcLimits;
-    use tessik_agent::session::{Session, SessionCommandError, SessionState, SteerOutcome};
+    use tessik_agent::session::{
+        Session, SessionCommandError, SessionEventError, SessionState, SteerOutcome,
+    };
     use tessik_contract::{Provider, SessionEvent, SessionStatusState};
     use tessik_core::HostToolScope;
     use tessik_core::keychain::{Keychain, KeychainError};
@@ -349,6 +351,7 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         assert_eq!(
             session.steer("live steer message"),
@@ -409,6 +412,7 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         assert_eq!(
             session.steer("queued steer message"),
@@ -463,6 +467,7 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         session
             .follow_up("explicit follow up")
@@ -499,6 +504,7 @@ mod unix {
         let mut scenario = base_scenario();
         scenario["followUp"] = json!({"reply": "success"});
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         assert_eq!(
             session.steer("queued steer message"),
@@ -579,6 +585,7 @@ mod unix {
             emit(json!({"type": "notice", "level": "info", "message": "after-changed"})),
         ]);
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         assert_eq!(
             next_checked(&mut session),
@@ -645,6 +652,7 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         session
             .follow_up("explicit follow up")
@@ -679,6 +687,7 @@ mod unix {
         scenario["steer"] = json!({"reply": "refuse"});
         scenario["followUp"] = json!({"reply": "refuse"});
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         let error = session
             .steer("secret-steer-body-never-display")
@@ -720,6 +729,7 @@ mod unix {
         let mut scenario = base_scenario();
         scenario["followUp"] = json!({"reply": "refuse"});
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         let error = session
             .steer("secret-queued-body-never-display")
@@ -851,7 +861,7 @@ mod unix {
         scenario["abort"] = json!({"reply": "refuse"});
         write_scenario(&session, &scenario);
 
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
         let error = session.abort().expect_err("abort refusal is typed");
         assert_eq!(
             error,
@@ -894,6 +904,7 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         session.compact(None).expect("compact accepted");
         assert_eq!(next_checked(&mut session), status_event("compacting"));
@@ -961,6 +972,7 @@ mod unix {
         let mut scenario = base_scenario();
         scenario["compact"] = json!({"reply": "refuse"});
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         let error = session
             .compact(Some("secret-custom-instructions-never-display"))
@@ -993,6 +1005,10 @@ mod unix {
         scenario["setModel"] = json!({"reply": "success"});
         scenario["setThinkingLevel"] = json!({"reply": "success"});
         scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
             "set_model": [
                 emit(json!({
                     "type": "model_changed",
@@ -1002,7 +1018,9 @@ mod unix {
             ],
         });
         write_scenario(&session, &scenario);
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
 
         session
             .set_model(Provider::Deepseek, "deepseek-v4-pro")
@@ -1406,7 +1424,7 @@ mod unix {
         assert!(!obs_path.exists());
 
         write_scenario(&session, &base_scenario());
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
         let error = session
             .set_model(Provider::Zai, "glm-5.3-flashx")
             .expect_err("provider change is refused after start");
@@ -1471,8 +1489,16 @@ mod unix {
         let mut scenario = base_scenario();
         scenario["setModel"] = json!({"reply": "refuse"});
         scenario["setThinkingLevel"] = json!({"reply": "refuse"});
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
         write_scenario(&session, &scenario);
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
 
         let error = session
             .set_model(Provider::Deepseek, "deepseek-v4-pro")
@@ -1517,6 +1543,78 @@ mod unix {
     }
 
     #[test]
+    fn prepared_session_operations_never_spawn_before_prompt() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert!(!session.is_spawned());
+        assert_eq!(session.status(), SessionStatusState::Idle);
+        assert_eq!(
+            session.snapshot_event(),
+            expected(json!({
+                "type": "session_snapshot",
+                "content": {"state": "idle", "pendingTools": []},
+            }))
+        );
+        {
+            let mut subscription = session.subscribe();
+            assert_eq!(
+                subscription
+                    .next_event(EVENT_TIMEOUT)
+                    .expect("subscription snapshot"),
+                expected(json!({
+                    "type": "session_snapshot",
+                    "content": {"state": "idle", "pendingTools": []},
+                }))
+            );
+        }
+        session
+            .set_host_tools(vec![json!({
+                "name": "read_guidance",
+                "description": "Read guidance",
+                "parameters": {"type": "object"},
+            })])
+            .expect("prestart host tools");
+        session.abort().expect("abort before start is a no-op");
+        assert_eq!(
+            session.steer("steer before prompt"),
+            Err(SessionCommandError::NotStarted)
+        );
+        assert_eq!(
+            session.follow_up("follow up before prompt"),
+            Err(SessionCommandError::NotStarted)
+        );
+        assert_eq!(session.compact(None), Err(SessionCommandError::NotStarted));
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Err(SessionEventError::NotStarted)
+        );
+        assert!(!session.is_spawned());
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert!(!obs_path.exists(), "pre-prompt operations must not spawn");
+
+        session
+            .prompt("first prompt")
+            .expect("prompt starts lazily");
+        assert!(session.is_spawned());
+        assert_eq!(session.state(), SessionState::Started);
+        assert!(obs_path.exists(), "first prompt must spawn the child");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+        session.dispose();
+    }
+
+    #[test]
     fn subscribe_emits_snapshot_first_then_live_typed_deltas_and_status() {
         let world = TestWorld::new();
         let mut session = world.open(true);
@@ -1547,6 +1645,7 @@ mod unix {
             emit(json!({"type": "turn_end"})),
         ]);
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         assert_eq!(next_checked(&mut session), busy_event());
         assert_eq!(session.status(), SessionStatusState::Busy);

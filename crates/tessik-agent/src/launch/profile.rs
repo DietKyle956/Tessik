@@ -14,6 +14,22 @@ pub const DRONE_BUILTIN_TOOLS: &[&str] = &["read", "bash", "edit", "write"];
 /// Built-in tool argument vector for a Drone Session (ADR 0004).
 pub const DRONE_TOOL_ARGS: &[&str] = &["--tools", "read,bash,edit,write"];
 
+/// Process liveness policy for a Session profile (ADR 0004, 0007, 0008).
+///
+/// This is liveness metadata only; it is not the TES-14 persisted Drone
+/// status vocabulary. Callers use it to decide whether an idle or inactive
+/// transition may dispose a child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLiveness {
+    /// Mind: the child stays alive for the Hub lifetime with no idle reaping
+    /// and is disposed only on Hub shutdown or replacement after a crash.
+    HubLifetime,
+    /// Drone: the child stays alive while the Drone is running or idle and is
+    /// disposed on leaving those states, when its Task ends, and on Hub
+    /// shutdown.
+    DroneActive,
+}
+
 /// Shared OMP auto-compaction overlay settings (ADR 0005, 0007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionSettings {
@@ -65,6 +81,11 @@ impl SessionProfile {
         matches!(self.kind, SessionKind::Mind)
     }
 
+    /// Whether this is a Drone profile.
+    pub const fn is_drone(self) -> bool {
+        matches!(self.kind, SessionKind::Drone)
+    }
+
     /// Built-in tool launch arguments in ADR-0004 order.
     pub const fn tool_args(self) -> &'static [&'static str] {
         match self.kind {
@@ -84,6 +105,14 @@ impl SessionProfile {
     /// Shared compaction defaults for this profile.
     pub const fn compaction(self) -> CompactionSettings {
         CompactionSettings::DEFAULT
+    }
+
+    /// Process liveness policy for this profile (ADR 0004, 0008).
+    pub const fn liveness(self) -> SessionLiveness {
+        match self.kind {
+            SessionKind::Mind => SessionLiveness::HubLifetime,
+            SessionKind::Drone => SessionLiveness::DroneActive,
+        }
     }
 }
 

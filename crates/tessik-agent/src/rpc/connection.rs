@@ -90,6 +90,19 @@ pub struct DisposeOutcome {
     pub status_code: Option<i32>,
 }
 
+impl DisposeOutcome {
+    /// Outcome when there was no live child to dispose.
+    pub const fn nothing_to_dispose() -> Self {
+        Self {
+            exited_before_kill: false,
+            forced_kill: false,
+            exited: false,
+            leftover_warning: false,
+            status_code: None,
+        }
+    }
+}
+
 /// Handle to the child process owned by an [`RpcConnection`].
 ///
 /// This trait is the seam for process lifecycle work so tests can substitute
@@ -1245,13 +1258,7 @@ impl RpcConnection {
                     status_code: None,
                 }
             }
-            ExitObservation::StillRunning => DisposeOutcome {
-                exited_before_kill: false,
-                forced_kill: false,
-                exited: false,
-                leftover_warning: false,
-                status_code: None,
-            },
+            ExitObservation::StillRunning => DisposeOutcome::nothing_to_dispose(),
         }
     }
 
@@ -1316,6 +1323,23 @@ fn command_fields(params: Value) -> Result<Map<String, Value>, RpcFailure> {
     }
 }
 
+/// Classify a transport I/O failure against the child's actual exit state.
+///
+/// A transport write or read error often races a real child exit (for example
+/// `BrokenPipe` once the child closes stdin on exit). When the child has
+/// exited, the failure must surface as [`RpcFailure::ProcessExited`] so the
+/// Session emits its typed `process_exited` event instead of an untyped I/O
+/// error.
+fn terminal_failure_for_io(shared: &Shared, kind: ErrorKind) -> RpcFailure {
+    match shared.child.poll_exit() {
+        ExitObservation::Exited(status) => RpcFailure::ProcessExited {
+            code: status.code(),
+        },
+        ExitObservation::ReapedWithoutStatus => RpcFailure::ProcessExited { code: None },
+        ExitObservation::StillRunning => RpcFailure::Io { kind },
+    }
+}
+
 fn finish_terminal(shared: &Shared, failure: RpcFailure, kill_child: bool) -> bool {
     let waiters = {
         let mut state = shared.lock_state();
@@ -1359,7 +1383,8 @@ fn stderr_loop(mut stderr: Box<dyn Read + Send>) {
 fn writer_loop(shared: Arc<Shared>, mut stdin: Box<dyn Write + Send>, receiver: Receiver<Vec<u8>>) {
     while let Ok(line) = receiver.recv() {
         if let Err(error) = stdin.write_all(&line).and_then(|()| stdin.flush()) {
-            finish_terminal(&shared, RpcFailure::Io { kind: error.kind() }, true);
+            let failure = terminal_failure_for_io(&shared, error.kind());
+            finish_terminal(&shared, failure, true);
             break;
         }
     }
@@ -1394,7 +1419,8 @@ fn reader_loop(shared: Arc<Shared>, mut stdout: Box<dyn Read + Send>, limits: Rp
             Ok(bytes) => decoder.feed(&buffer[..bytes]),
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => {
-                finish_terminal(&shared, RpcFailure::Io { kind: error.kind() }, true);
+                let failure = terminal_failure_for_io(&shared, error.kind());
+                finish_terminal(&shared, failure, true);
                 break;
             }
         }

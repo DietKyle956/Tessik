@@ -22,8 +22,8 @@ mod unix {
     use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::error::RpcFailure;
     use tessik_agent::rpc::limits::RpcLimits;
-    use tessik_agent::session::Session;
     use tessik_agent::session::UsageRecorder;
+    use tessik_agent::session::{Session, SessionState};
     use tessik_contract::{
         Provider, SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
         SESSION_RESULT_JSON_MAX_BYTES, SessionEvent, SessionStatusState, SessionUsage,
@@ -94,6 +94,10 @@ mod unix {
         }
 
         fn open(&self, profile: SessionProfile) -> Session<'_> {
+            self.open_named("event-stream", profile)
+        }
+
+        fn open_named(&self, session_id: &str, profile: SessionProfile) -> Session<'_> {
             let tessik_home = self.tessik_home();
             let worktree = self.dir.path().join("worktree");
             if !profile.is_mind() {
@@ -101,7 +105,7 @@ mod unix {
             }
             let request = SessionRequest::new(
                 &tessik_home,
-                "event-stream",
+                session_id,
                 profile,
                 SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").expect("model"),
                 "system prompt",
@@ -227,6 +231,34 @@ mod unix {
         fs::metadata(path).expect("metadata").permissions().mode() & 0o777
     }
 
+    fn observation_path(session: &Session<'_>) -> PathBuf {
+        session
+            .prepared()
+            .paths()
+            .home
+            .join("standin-observation.json")
+    }
+
+    fn read_observation(path: &Path) -> Value {
+        let bytes = fs::read(path).unwrap_or_else(|error| {
+            panic!("failed to read observation {}: {error}", path.display())
+        });
+        serde_json::from_slice(&bytes).expect("observation JSON")
+    }
+
+    fn observation_pid(observation: &Value) -> u32 {
+        u32::try_from(observation["pid"].as_u64().expect("observation pid")).expect("pid u32")
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
     fn recorder_pair() -> (Arc<Mutex<Vec<UsageFact>>>, Box<dyn UsageRecorder>) {
         struct CapturingRecorder {
             facts: Arc<Mutex<Vec<UsageFact>>>,
@@ -265,6 +297,7 @@ mod unix {
                 },
             })),])),
         );
+        session.prompt("start").expect("started");
 
         let event = next_checked(&mut session);
         assert_eq!(
@@ -412,6 +445,7 @@ mod unix {
                 })),
             ])),
         );
+        session.prompt("start").expect("started");
 
         let user = expected(json!({
             "type": "user_message",
@@ -626,6 +660,7 @@ mod unix {
                 emit(json!({"type": "turn_end"})),
             ])),
         );
+        session.prompt("start").expect("started");
 
         let busy = expected(json!({
             "type": "session_status",
@@ -843,6 +878,7 @@ mod unix {
                 })),
             ])),
         );
+        session.prompt("start").expect("started");
 
         let args_at_cap = format!(
             "{{\"path\":\"{}\"}}",
@@ -963,6 +999,7 @@ mod unix {
                 })),
             ])),
         );
+        session.prompt("start").expect("started");
 
         let event = next_checked(&mut session);
         assert_eq!(
@@ -1108,6 +1145,7 @@ mod unix {
             {"name": "write"},
         ]);
         write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
 
         let events = vec![
             expected(json!({
@@ -1356,6 +1394,7 @@ mod unix {
                 })),
             ])),
         );
+        session.prompt("start").expect("started");
 
         let cost_usage_json = json!({
             "inputTokens": 1200,
@@ -1579,6 +1618,7 @@ mod unix {
                 },
             })),])),
         );
+        session.prompt("start").expect("started");
 
         let error = session
             .next_event(EVENT_TIMEOUT)
@@ -1653,6 +1693,7 @@ mod unix {
                 emit(retry_frame),
             ])),
         );
+        session.prompt("start").expect("started");
 
         let error = session
             .next_event(EVENT_TIMEOUT)
@@ -1718,6 +1759,7 @@ mod unix {
             &session,
             &scenario_with_steps(json!([emit(frame.clone()), emit(frame)])),
         );
+        session.prompt("start").expect("started");
 
         for _ in 0..2 {
             let event = next_checked(&mut session);
@@ -1773,6 +1815,7 @@ mod unix {
                 })),
             ])),
         );
+        session.prompt("start").expect("started");
 
         assert_eq!(
             next_checked(&mut session),
@@ -1831,7 +1874,7 @@ mod unix {
     }
 
     #[test]
-    fn exited_child_queues_exited_status_before_process_exited_error() {
+    fn exited_child_queues_exited_status_and_process_exited_before_error() {
         let world = TestWorld::new();
         let mut session = world.open(SessionProfile::mind());
         let transcript = session.prepared().paths().transcript_path.clone();
@@ -1849,7 +1892,6 @@ mod unix {
                 {"op": "crash", "code": 7},
             ])),
         );
-        session.ensure_started().expect("started");
         session
             .prompt("before crash")
             .expect("scripted prompt command");
@@ -1870,6 +1912,13 @@ mod unix {
             expected(json!({
                 "type": "session_status",
                 "content": {"state": "exited"},
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "process_exited",
+                "content": {"exitCode": 7},
             }))
         );
         assert_eq!(session.status(), SessionStatusState::Exited);
@@ -1902,7 +1951,7 @@ mod unix {
         let world = TestWorld::new();
         let mut session = world.open(SessionProfile::mind());
         write_scenario(&session, &scenario_with_steps(json!([])));
-        session.ensure_started().expect("started");
+        session.prompt("start").expect("started");
         session.dispose();
 
         assert_eq!(
@@ -1920,6 +1969,234 @@ mod unix {
     }
 
     #[test]
+    fn crashed_session_emits_process_exited_only_for_itself_while_sibling_keeps_serving() {
+        let world = TestWorld::new();
+        let mut crashed = world.open_named("crash-isolation-a", SessionProfile::mind());
+        let mut healthy = world.open_named("crash-isolation-b", SessionProfile::mind());
+        let healthy_obs_path = observation_path(&healthy);
+        write_scenario(
+            &crashed,
+            &json!({
+                "onCommand": {
+                    "prompt": [
+                        emit(json!({"type": "turn_start"})),
+                        emit(json!({
+                            "type": "message_end",
+                            "messageId": "msg-a-before-crash",
+                            "message": {
+                                "role": "user",
+                                "content": [{"type": "text", "text": "crash A"}],
+                            },
+                        })),
+                        {"op": "crash", "code": 13},
+                    ],
+                },
+            }),
+        );
+        write_scenario(
+            &healthy,
+            &json!({
+                "onCommand": {
+                    "prompt": [
+                        emit(json!({"type": "turn_start"})),
+                        emit(json!({
+                            "type": "message_end",
+                            "messageId": "msg-b-healthy",
+                            "message": {
+                                "role": "user",
+                                "content": [{"type": "text", "text": "serve B"}],
+                            },
+                        })),
+                        emit(json!({"type": "turn_end"})),
+                    ],
+                },
+            }),
+        );
+
+        healthy.prompt("warm up").expect("healthy first prompt");
+        assert_eq!(
+            next_checked(&mut healthy),
+            expected(json!({
+                "type": "session_status",
+                "content": {"state": "busy"},
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut healthy),
+            expected(json!({
+                "type": "user_message",
+                "content": {
+                    "messageId": "msg-b-healthy",
+                    "text": "serve B",
+                    "steering": false,
+                },
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut healthy),
+            expected(json!({
+                "type": "session_status",
+                "content": {"state": "idle"},
+            }))
+        );
+        let healthy_pid = observation_pid(&read_observation(&healthy_obs_path));
+        assert!(pid_alive(healthy_pid));
+
+        crashed.prompt("crash A").expect("crash prompt");
+        assert_eq!(
+            next_checked(&mut crashed),
+            expected(json!({
+                "type": "session_status",
+                "content": {"state": "busy"},
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut crashed),
+            expected(json!({
+                "type": "user_message",
+                "content": {
+                    "messageId": "msg-a-before-crash",
+                    "text": "crash A",
+                    "steering": false,
+                },
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut crashed),
+            expected(json!({
+                "type": "session_status",
+                "content": {"state": "exited"},
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut crashed),
+            expected(json!({
+                "type": "process_exited",
+                "content": {"exitCode": 13},
+            }))
+        );
+        assert_eq!(
+            crashed.next_event(EVENT_TIMEOUT),
+            Err(SessionEventError::Rpc(RpcFailure::ProcessExited {
+                code: Some(13),
+            }))
+        );
+        assert_eq!(crashed.status(), SessionStatusState::Exited);
+        assert_eq!(crashed.state(), SessionState::Prepared);
+        assert!(!crashed.is_spawned());
+
+        assert!(healthy.is_spawned());
+        assert_eq!(healthy.status(), SessionStatusState::Idle);
+        let healthy_observation = read_observation(&healthy_obs_path);
+        assert_eq!(observation_pid(&healthy_observation), healthy_pid);
+        assert!(healthy_observation["lifecycle"]["exited"].is_null());
+        assert!(pid_alive(healthy_pid));
+
+        healthy
+            .prompt("serve after sibling crash")
+            .expect("healthy second prompt");
+        let busy = next_checked(&mut healthy);
+        let message = next_checked(&mut healthy);
+        let idle = next_checked(&mut healthy);
+        assert_eq!(
+            busy,
+            expected(json!({
+                "type": "session_status",
+                "content": {"state": "busy"},
+            }))
+        );
+        assert_eq!(
+            message,
+            expected(json!({
+                "type": "user_message",
+                "content": {
+                    "messageId": "msg-b-healthy",
+                    "text": "serve B",
+                    "steering": false,
+                },
+            }))
+        );
+        assert_eq!(
+            idle,
+            expected(json!({
+                "type": "session_status",
+                "content": {"state": "idle"},
+            }))
+        );
+        for event in [&busy, &message, &idle] {
+            assert!(
+                !matches!(event, SessionEvent::ProcessExited(_)),
+                "healthy Session stream must not emit process_exited: {event:?}"
+            );
+        }
+        assert_eq!(healthy.status(), SessionStatusState::Idle);
+        assert!(healthy.is_spawned());
+        assert_eq!(
+            observation_pid(&read_observation(&healthy_obs_path)),
+            healthy_pid
+        );
+        assert!(pid_alive(healthy_pid));
+
+        healthy.dispose();
+        crashed.dispose();
+    }
+
+    #[test]
+    fn prepared_session_next_event_refuses_without_spawning() {
+        let world = TestWorld::new();
+        let mut session = world.open(SessionProfile::mind());
+        let obs_path = session
+            .prepared()
+            .paths()
+            .home
+            .join("standin-observation.json");
+        write_scenario(
+            &session,
+            &scenario_with_steps(json!([emit(json!({
+                "type": "message_end",
+                "messageId": "msg-never-spawn",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "never spawned"}],
+                },
+            }))])),
+        );
+
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Err(SessionEventError::NotStarted)
+        );
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert!(!session.is_spawned());
+        assert_eq!(session.status(), SessionStatusState::Idle);
+        assert_eq!(
+            session.snapshot_event(),
+            expected(json!({
+                "type": "session_snapshot",
+                "content": {"state": "idle", "pendingTools": []},
+            }))
+        );
+        {
+            let mut subscription = session.subscribe();
+            assert_eq!(
+                subscription
+                    .next_event(EVENT_TIMEOUT)
+                    .expect("first subscription payload is snapshot"),
+                expected(json!({
+                    "type": "session_snapshot",
+                    "content": {"state": "idle", "pendingTools": []},
+                }))
+            );
+        }
+        assert!(
+            !obs_path.exists(),
+            "reading a Prepared Session must not spawn"
+        );
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert!(!session.is_spawned());
+    }
+
+    #[test]
     fn next_event_times_out_without_events_and_exposes_idle_snapshot() {
         let world = TestWorld::new();
         let mut session = world.open(SessionProfile::mind());
@@ -1933,6 +2210,7 @@ mod unix {
                 "content": {"state": "idle", "pendingTools": []},
             }))
         );
+        session.prompt("start").expect("started");
         let timeout = Duration::from_millis(50);
         let error = session
             .next_event(timeout)

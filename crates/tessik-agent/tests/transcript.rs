@@ -121,6 +121,10 @@ mod unix {
                 "type": "session_snapshot",
                 "content": {"state": "idle", "pendingTools": []}
             })),
+            event_from_json(json!({
+                "type": "process_exited",
+                "content": {"exitCode": 7}
+            })),
         ]
     }
 

@@ -2943,6 +2943,35 @@ final class ContractFixtureTests: XCTestCase {
         try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
     }
 
+    func testSessionProcessExitedFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_process_exited.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .processExited(let payload) = event else {
+            XCTFail("expected process_exited session event")
+            return
+        }
+        XCTAssertEqual(payload.exitCode, 7)
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionProcessExitedWithoutExitCodeFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_process_exited_without_exit_code.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .processExited(let payload) = event else {
+            XCTFail("expected process_exited session event")
+            return
+        }
+        XCTAssertNil(payload.exitCode)
+        let encoded = try encodeSessionEventJSON(event)
+        XCTAssertEqual(encoded, #"{"content":{},"type":"process_exited"}"# + "\n")
+        XCTAssertFalse(encoded.contains("exitCode"))
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
     func testSessionSnapshotFixtureRoundTrip() throws {
         let fixtureText = try loadFixture("session_snapshot.json")
         let event = try decodeSessionEvent(fixtureText)
@@ -3218,6 +3247,8 @@ final class ContractFixtureTests: XCTestCase {
             "session_thinking_delta.json",
             "session_steering_updated.json",
             "session_status.json",
+            "session_process_exited.json",
+            "session_process_exited_without_exit_code.json",
             "session_snapshot.json",
             "session_snapshot_idle.json",
         ]
