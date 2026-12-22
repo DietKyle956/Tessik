@@ -262,14 +262,14 @@ impl PreparedSession {
             {
                 ensure_owned_dir(&self.paths.home)?;
                 write_managed_file(&self.paths.overlay_path, overlay_yaml.as_bytes())?;
+                self.overlay = overlay;
+                self.overlay_yaml = overlay_yaml;
             }
             #[cfg(not(unix))]
             {
                 let _ = overlay_yaml;
                 return Err(LaunchError::OwnerOnlyUnsupported);
             }
-            self.overlay = overlay;
-            self.overlay_yaml = overlay_yaml;
         }
         self.model = model;
         Ok(())

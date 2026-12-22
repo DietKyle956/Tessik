@@ -1528,7 +1528,7 @@ mod unix {
                 "messageId": "msg-sub",
                 "message": {
                     "role": "assistant",
-                    "content": [{"type": "text", "text": "Hel"}],
+                    "content": [{"type": "text", "text": "He"}],
                 },
             })),
             emit(json!({
@@ -1541,7 +1541,7 @@ mod unix {
                 "assistantMessageEvent": {
                     "type": "text_delta",
                     "contentIndex": 0,
-                    "delta": "lo",
+                    "delta": "llo",
                 },
             })),
             emit(json!({"type": "turn_end"})),
@@ -1575,7 +1575,7 @@ mod unix {
             delivered[1],
             expected(json!({
                 "type": "assistant_delta",
-                "content": {"messageId": "msg-sub", "delta": "lo"},
+                "content": {"messageId": "msg-sub", "delta": "llo"},
             }))
         );
         assert_eq!(delivered[2], idle_event());
