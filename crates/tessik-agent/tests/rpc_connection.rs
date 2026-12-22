@@ -13,7 +13,8 @@ use tessik_agent::rpc::error::{
     ChunkErrorReason, CommandKind, FramingFailure, QueueDirection, RpcFailure,
 };
 use tessik_agent::rpc::limits::{
-    DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT, MAX_FRAME_BYTES, RpcLimits, WRITER_DRAIN_TIMEOUT,
+    DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT, HUB_SHUTDOWN_WINDOW, MAX_FRAME_BYTES, RpcLimits,
+    WRITER_DRAIN_TIMEOUT,
 };
 use tessik_agent::rpc::{DisposeOptions, DisposeOutcome, DisposeTiming};
 use tracing::field::{Field, Visit};
@@ -1397,6 +1398,15 @@ fn dispose_defaults_match_adr_0004_timing() {
         WRITER_DRAIN_TIMEOUT.min(short_graceful_wait),
         short_graceful_wait
     );
+    // The shutdown window must bound every additive dispose phase: writer
+    // drain, graceful wait, forced-kill wait, and post-kill thread join.
+    let writer_drain = WRITER_DRAIN_TIMEOUT.min(timing.graceful_wait);
+    let post_kill_join = WRITER_DRAIN_TIMEOUT.min(timing.kill_wait);
+    assert_eq!(
+        timing.graceful_wait + timing.kill_wait + writer_drain + post_kill_join,
+        HUB_SHUTDOWN_WINDOW
+    );
+    assert_eq!(HUB_SHUTDOWN_WINDOW, Duration::from_secs(8));
 }
 
 #[test]

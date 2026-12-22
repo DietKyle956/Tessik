@@ -20,7 +20,7 @@ mod unix {
         HUB_SHUTDOWN_WINDOW, LifecycleError, LifecycleRegistry, LifecycleState,
     };
     use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
-    use tessik_agent::rpc::limits::RpcLimits;
+    use tessik_agent::rpc::limits::{RpcLimits, WRITER_DRAIN_TIMEOUT};
     use tessik_agent::rpc::{DisposeOptions, DisposeTiming};
     use tessik_agent::session::{Session, SessionState};
     use tessik_contract::Provider;
@@ -663,10 +663,12 @@ mod unix {
 
     #[test]
     fn hub_shutdown_disposes_all_children_in_parallel_within_one_bounded_window() {
-        assert_eq!(HUB_SHUTDOWN_WINDOW, Duration::from_secs(7));
+        assert_eq!(HUB_SHUTDOWN_WINDOW, Duration::from_secs(8));
         let default_timing = DisposeTiming::default();
+        let writer_drain = WRITER_DRAIN_TIMEOUT.min(default_timing.graceful_wait);
+        let post_kill_join = WRITER_DRAIN_TIMEOUT.min(default_timing.kill_wait);
         assert_eq!(
-            default_timing.graceful_wait + default_timing.kill_wait,
+            default_timing.graceful_wait + default_timing.kill_wait + writer_drain + post_kill_join,
             HUB_SHUTDOWN_WINDOW
         );
 
