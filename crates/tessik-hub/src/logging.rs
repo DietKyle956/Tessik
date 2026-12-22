@@ -346,6 +346,32 @@ mod tests {
     }
 
     #[test]
+    fn logger_redacts_bearer_and_api_key_patterns_in_outgoing_lines() {
+        let dir = tempdir().expect("tempdir");
+        let logger = HubLogger::open(dir.path()).expect("open logger");
+        let request_id = RequestId::generate();
+        logger
+            .log_http_request(
+                &request_id,
+                "GET",
+                "/api/Bearer bearer-marker-1 /x-api-key:api-marker-2 /token=token-marker-3 /sk-live-marker-4",
+                404,
+            )
+            .expect("write log");
+        let text =
+            fs::read_to_string(dir.path().join("logs").join(ACTIVE_LOG_NAME)).expect("read log");
+        for marker in [
+            "bearer-marker-1",
+            "api-marker-2",
+            "token-marker-3",
+            "sk-live-marker-4",
+        ] {
+            assert!(!text.contains(marker), "leaked {marker} in {text}");
+        }
+        assert!(text.contains(REDACTED), "log was {text}");
+    }
+
+    #[test]
     fn request_ids_are_unique_and_non_empty() {
         let first = RequestId::generate();
         let second = RequestId::generate();

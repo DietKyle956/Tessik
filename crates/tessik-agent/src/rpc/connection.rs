@@ -3,9 +3,10 @@
 //! The connection owns the piped stdin/stdout/stderr transport, bounded
 //! outbound command queue, bounded inbound event queue, pending request
 //! correlation, process-tree teardown, and graceful disposal. Child stderr is
-//! drained in bounded chunks into a fixed buffer and discarded; no raw stderr
-//! is logged. Framing, limits, and error vocabulary come from the sibling RPC
-//! primitives.
+//! read in bounded 16 KiB lines, redacted, and logged through `tracing`;
+//! overlong lines are dropped without logging any content so a truncated raw
+//! prefix can never leak part of a secret. Framing, limits, and error
+//! vocabulary come from the sibling RPC primitives.
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
@@ -17,11 +18,13 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
+use tessik_core::redaction::{Redactor, redact_and_cap};
 
 use crate::rpc::error::{CommandKind, FramingFailure, QueueDirection, RpcFailure};
 use crate::rpc::frame::{FrameDecoder, encode_command_line};
 use crate::rpc::limits::{
-    DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT, RpcLimits, WRITER_DRAIN_TIMEOUT,
+    DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT, RpcLimits, STDERR_LINE_MAX_BYTES,
+    WRITER_DRAIN_TIMEOUT,
 };
 use crate::rpc::process_tree::ProcessTreeChild;
 use crate::rpc::protocol::{
@@ -673,11 +676,15 @@ impl RpcConnection {
     /// Spawns `command` with piped stdin, stdout, and stderr and starts the RPC
     /// transport threads.
     ///
-    /// Child stderr is drained in bounded chunks into a fixed buffer and
-    /// discarded so an unread stderr pipe never blocks the child. No raw
-    /// stderr is logged; TES-71 replaces this sink with redacted bounded-line
-    /// logging.
-    pub fn spawn(mut command: Command, limits: RpcLimits) -> Result<Self, RpcFailure> {
+    /// Child stderr is read in bounded 16 KiB lines (overlong lines are
+    /// dropped without logging their content), redacted with `redactor`, and
+    /// logged through `tracing`, always draining the pipe to EOF so an unread
+    /// pipe never blocks the child.
+    pub fn spawn(
+        mut command: Command,
+        limits: RpcLimits,
+        redactor: Redactor,
+    ) -> Result<Self, RpcFailure> {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -708,7 +715,14 @@ impl RpcConnection {
                 kind: ErrorKind::Other,
             });
         };
-        Self::from_parts_with_stderr(stdin, stdout, Some(Box::new(stderr)), child, limits)
+        Self::from_parts_with_stderr(
+            stdin,
+            stdout,
+            Some(Box::new(stderr)),
+            child,
+            limits,
+            redactor,
+        )
     }
 
     /// Builds a connection from already-owned transport halves and a child
@@ -719,7 +733,7 @@ impl RpcConnection {
         child: impl RpcChildHandle + 'static,
         limits: RpcLimits,
     ) -> Result<Self, RpcFailure> {
-        Self::from_parts_with_stderr(stdin, stdout, None, child, limits)
+        Self::from_parts_with_stderr(stdin, stdout, None, child, limits, Redactor::default())
     }
 
     fn from_parts_with_stderr(
@@ -728,6 +742,7 @@ impl RpcConnection {
         stderr: Option<Box<dyn Read + Send>>,
         child: impl RpcChildHandle + 'static,
         limits: RpcLimits,
+        redactor: Redactor,
     ) -> Result<Self, RpcFailure> {
         let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(limits.outbound_queue_capacity);
         let shared = Arc::new(Shared {
@@ -756,7 +771,7 @@ impl RpcConnection {
         let stderr_handle = match stderr {
             Some(stderr) => match thread::Builder::new()
                 .name("rpc-stderr".to_string())
-                .spawn(move || stderr_loop(stderr))
+                .spawn(move || stderr_loop(stderr, redactor))
             {
                 Ok(handle) => Some(handle),
                 Err(error) => {
@@ -1366,18 +1381,81 @@ fn finish_terminal(shared: &Shared, failure: RpcFailure, kill_child: bool) -> bo
     true
 }
 
-fn stderr_loop(mut stderr: Box<dyn Read + Send>) {
-    // Drain in bounded chunks into a fixed buffer and discard. Raw stderr must
-    // never be logged by this layer; TES-71 owns redacted bounded-line logging.
-    let mut buffer = [0u8; 16 * 1024];
+/// Fixed marker logged when a stderr line exceeds the bounded line size.
+///
+/// Overlong lines are never logged partially: truncating raw bytes before
+/// redaction could expose a prefix of a loaded provider secret or credential
+/// that straddles the cap.
+const STDERR_OVERLONG_MARKER: &str = "[overlong stderr line dropped]";
+
+fn stderr_loop(mut stderr: Box<dyn Read + Send>, redactor: Redactor) {
+    let mut buffer = [0u8; 8 * 1024];
+    let mut line = Vec::with_capacity(STDERR_LINE_MAX_BYTES.min(4096));
+    let mut truncated = false;
     loop {
         match stderr.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(_) => {}
+            Ok(0) => {
+                flush_stderr_line(&mut line, &mut truncated, &redactor);
+                break;
+            }
+            Ok(bytes) => {
+                let mut chunk = &buffer[..bytes];
+                while !chunk.is_empty() {
+                    match chunk.iter().position(|byte| *byte == b'\n') {
+                        Some(index) => {
+                            append_stderr_line_bytes(&mut line, &chunk[..index], &mut truncated);
+                            flush_stderr_line(&mut line, &mut truncated, &redactor);
+                            chunk = &chunk[index + 1..];
+                        }
+                        None => {
+                            append_stderr_line_bytes(&mut line, chunk, &mut truncated);
+                            break;
+                        }
+                    }
+                }
+            }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
+}
+
+fn append_stderr_line_bytes(line: &mut Vec<u8>, bytes: &[u8], truncated: &mut bool) {
+    if bytes.is_empty() {
+        return;
+    }
+    let remaining = STDERR_LINE_MAX_BYTES.saturating_sub(line.len());
+    if bytes.len() > remaining {
+        line.extend_from_slice(&bytes[..remaining]);
+        *truncated = true;
+    } else {
+        line.extend_from_slice(bytes);
+    }
+}
+
+fn flush_stderr_line(line: &mut Vec<u8>, truncated: &mut bool, redactor: &Redactor) {
+    let was_truncated = std::mem::take(truncated);
+    if was_truncated {
+        // Never log a partial overlong line: redaction only sees the retained
+        // prefix, so a secret straddling the cap would leak an unredacted
+        // prefix. Drop the content entirely after draining to the newline.
+        line.clear();
+        tracing::info!(line = %STDERR_OVERLONG_MARKER, "OMP child stderr");
+        return;
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.is_empty() {
+        return;
+    }
+    let text = String::from_utf8_lossy(line);
+    let redacted = redact_and_cap(&text, redactor, STDERR_LINE_MAX_BYTES);
+    line.clear();
+    if redacted.is_empty() {
+        return;
+    }
+    tracing::info!(line = %redacted, "OMP child stderr");
 }
 
 fn writer_loop(shared: Arc<Shared>, mut stdin: Box<dyn Write + Send>, receiver: Receiver<Vec<u8>>) {

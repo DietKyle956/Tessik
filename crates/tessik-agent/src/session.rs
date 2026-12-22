@@ -386,6 +386,7 @@ pub struct Session<'a> {
     host_tools: Vec<Value>,
     host_tool_names: Vec<String>,
     host_tool_bridge: Arc<HostToolBridge>,
+    redactor: Redactor,
     connection: Option<RpcConnection>,
     tessik_home: PathBuf,
     stamp: ResumeStamp,
@@ -467,8 +468,9 @@ impl<'a> Session<'a> {
         let account = prepared.model().provider_account();
         if !account.is_empty() {
             // Register the loaded provider secret so it can never reappear in
-            // redacted error text. Missing keys stay unregistered and fail
-            // later at spawn with the existing typed LaunchError.
+            // redacted error text or child stderr logs. Missing keys stay
+            // unregistered and fail later at spawn with the existing typed
+            // LaunchError.
             if let Ok(secret) = keychain.load(account) {
                 redactor.register_secret(secret);
             }
@@ -479,6 +481,7 @@ impl<'a> Session<'a> {
             prepared.profile().kind(),
             &limits,
         ));
+        let normalizer = SessionNormalizer::new(session_id.clone(), redactor.clone());
         let model = prepared.model().clone();
         Ok(Self {
             prepared,
@@ -491,11 +494,12 @@ impl<'a> Session<'a> {
             host_tools,
             host_tool_names,
             host_tool_bridge,
+            redactor,
             connection: None,
             tessik_home,
             stamp,
             session_dir,
-            normalizer: SessionNormalizer::new(session_id.clone(), redactor),
+            normalizer,
             session_id,
             current_row,
             pending_outputs: VecDeque::new(),
@@ -780,7 +784,12 @@ impl<'a> Session<'a> {
 
     fn spawn_and_handshake(&self, resume: Option<&Path>) -> Result<StartedSession, LaunchError> {
         let plan = LaunchPlan::with_resume(&self.prepared, &self.host, resume);
-        let connection = plan.spawn(&self.binary, self.keychain, self.limits.clone())?;
+        let connection = plan.spawn(
+            &self.binary,
+            self.keychain,
+            self.limits.clone(),
+            self.redactor.clone(),
+        )?;
         match perform_open_handshake(
             &connection,
             *self.prepared.profile(),

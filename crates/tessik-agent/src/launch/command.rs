@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use tessik_core::keychain::{Keychain, KeychainError};
+use tessik_core::redaction::Redactor;
 use tessik_core::secret::Secret;
 
 use crate::launch::LaunchError;
@@ -176,13 +177,14 @@ impl<'a> LaunchPlan<'a> {
     /// Missing or unavailable keys map to typed redacted errors with no
     /// provider switch. The keychain backend is scoped to
     /// `KEYCHAIN_SERVICE`; the account is `model.provider_account()`. The
-    /// loaded [`Secret`] is dropped immediately after the command carries the
-    /// key into the child environment at the spawn boundary.
+    /// loaded [`Secret`] is registered with `redactor` so child stderr logs
+    /// replace it with `[redacted]`, and never reaches argv or diagnostics.
     pub fn spawn(
         &self,
         binary: &VerifiedOmpBinary,
         keychain: &dyn Keychain,
         limits: RpcLimits,
+        mut redactor: Redactor,
     ) -> Result<RpcConnection, LaunchError> {
         let model = self.prepared.model();
         model.validate()?;
@@ -202,8 +204,9 @@ impl<'a> LaunchPlan<'a> {
                     },
                 })?;
         let command = self.command(binary, &provider_key)?;
+        redactor.register_secret(provider_key.clone());
         drop(provider_key);
-        RpcConnection::spawn(command, limits).map_err(LaunchError::Rpc)
+        RpcConnection::spawn(command, limits, redactor).map_err(LaunchError::Rpc)
     }
 }
 
@@ -649,7 +652,12 @@ mod tests {
             result: Err(KeychainError::Load),
         };
         let error = plan
-            .spawn(&binary(), &keychain, RpcLimits::default())
+            .spawn(
+                &binary(),
+                &keychain,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .err()
             .expect("missing key must fail before spawn");
         assert_eq!(
@@ -668,7 +676,12 @@ mod tests {
             result: Err(KeychainError::Unavailable),
         };
         let error = plan
-            .spawn(&binary(), &unavailable, RpcLimits::default())
+            .spawn(
+                &binary(),
+                &unavailable,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .err()
             .unwrap();
         assert_eq!(
@@ -699,7 +712,12 @@ mod tests {
             result: Err(KeychainError::Load),
         };
         let error = zai_plan
-            .spawn(&binary(), &zai_keychain, RpcLimits::default())
+            .spawn(
+                &binary(),
+                &zai_keychain,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .err()
             .unwrap();
         assert_eq!(
@@ -729,7 +747,12 @@ mod tests {
             },
         };
         let error = plan
-            .spawn(&missing_binary, &keychain, RpcLimits::default())
+            .spawn(
+                &missing_binary,
+                &keychain,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .err()
             .expect("missing binary must fail spawn");
         assert!(matches!(error, LaunchError::Rpc(_)));

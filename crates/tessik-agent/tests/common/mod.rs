@@ -5,14 +5,103 @@
 
 #![allow(dead_code)]
 
+use std::fmt;
 use std::fs;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tessik_agent::rpc::connection::RpcConnection;
 use tessik_agent::rpc::limits::RpcLimits;
+use tessik_core::redaction::Redactor;
 use tessik_core::{HostToolCall, HostToolHandler, HostToolRefusal, HostToolScope};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
+
+struct CaptureVisitor {
+    text: String,
+}
+
+impl Visit for CaptureVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.text, "{}={:?} ", field.name(), value);
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        use std::fmt::Write as _;
+        let _ = write!(self.text, "{}={} ", field.name(), value);
+    }
+}
+
+struct CaptureSubscriber;
+
+static CAPTURED: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
+static CAPTURED_NOTIFY: LazyLock<Condvar> = LazyLock::new(Condvar::new);
+static CAPTURE_INSTALL: LazyLock<()> = LazyLock::new(|| {
+    let _ = tracing::subscriber::set_global_default(CaptureSubscriber);
+});
+
+/// Process-wide captured tracing events for this integration test binary.
+pub fn captured_log() -> &'static Mutex<String> {
+    &CAPTURED
+}
+
+/// Blocks on a condition variable until the captured tracing output contains
+/// `needle`, returning a snapshot of the full capture. No polling or sleeps.
+pub fn wait_for_captured_log_contains(timeout: Duration, needle: &str) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut captured = captured_log().lock().expect("captured log lock");
+    loop {
+        if captured.contains(needle) {
+            return captured.clone();
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            panic!("timed out waiting for captured log to contain {needle:?}: {captured}");
+        };
+        let (next, _) = CAPTURED_NOTIFY
+            .wait_timeout(captured, remaining)
+            .expect("captured log wait");
+        captured = next;
+    }
+}
+
+/// Installs the process-wide tracing capture subscriber once.
+pub fn install_trace_capture() {
+    LazyLock::force(&CAPTURE_INSTALL);
+}
+
+impl Subscriber for CaptureSubscriber {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut visitor = CaptureVisitor {
+            text: String::new(),
+        };
+        event.record(&mut visitor);
+        if let Ok(mut captured) = captured_log().lock() {
+            captured.push_str(&visitor.text);
+            captured.push('\n');
+        }
+        CAPTURED_NOTIFY.notify_all();
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
 
 /// No-op host tool handler for Session open and event-stream tests.
 pub struct NoopHandler {
@@ -83,7 +172,8 @@ pub fn scenario_connection(
     .expect("write scenario");
     let mut command = Command::new(env!("CARGO_BIN_EXE_tessik-omp-standin"));
     command.arg(&path).env_remove("TESSIK_OMP_STANDIN_SCENARIO");
-    let connection = RpcConnection::spawn(command, limits).expect("spawn connection");
+    let connection =
+        RpcConnection::spawn(command, limits, Redactor::default()).expect("spawn connection");
     (connection, dir)
 }
 
