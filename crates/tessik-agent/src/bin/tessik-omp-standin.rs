@@ -21,7 +21,7 @@ use tessik_agent::rpc::protocol::{
     FOLLOW_UP_FRAME_TYPE, FOLLOW_UP_RESULT_FRAME_TYPE, GET_STATE_FRAME_TYPE,
     GET_STATE_RESULT_FRAME_TYPE, HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE,
     NEGOTIATE_PROTOCOL_FRAME_TYPE, NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE,
-    NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE, READY_PROTOCOL_VERSION,
+    NEGOTIATED_PROTOCOL_VERSION, PROMPT_FRAME_TYPE, READY_FRAME_TYPE, READY_PROTOCOL_VERSION,
     SET_HOST_TOOLS_FRAME_TYPE, SET_HOST_TOOLS_RESULT_FRAME_TYPE, SET_MODEL_FRAME_TYPE,
     SET_MODEL_RESULT_FRAME_TYPE, SET_THINKING_LEVEL_FRAME_TYPE,
     SET_THINKING_LEVEL_RESULT_FRAME_TYPE, STEER_FRAME_TYPE, STEER_RESULT_FRAME_TYPE, chunk_frames,
@@ -65,6 +65,9 @@ struct Scenario {
     ready_frame: Option<Value>,
     ready_delay_ms: u64,
     read_stdin: bool,
+    /// Emit real-OMP-style generic `response` envelopes and `parameters`-based
+    /// dumpTools entries instead of the flattened stand-in frames.
+    generic_responses: bool,
     negotiate: NegotiateConfig,
     get_state: GetStateConfig,
     set_host_tools: SetHostToolsConfig,
@@ -97,6 +100,7 @@ impl Default for Scenario {
             ready_frame: None,
             ready_delay_ms: 0,
             read_stdin: true,
+            generic_responses: false,
             negotiate: NegotiateConfig::default(),
             get_state: GetStateConfig::default(),
             set_host_tools: SetHostToolsConfig::default(),
@@ -150,7 +154,10 @@ struct GetStateConfig {
     duplicate_host_tools: Vec<String>,
     omit_host_schema_hash: Vec<String>,
     schema_hash_overrides: BTreeMap<String, String>,
+    parameters_overrides: BTreeMap<String, Value>,
+    omit_host_parameters: Vec<String>,
     omit_session_file: bool,
+    model: Option<Value>,
 }
 
 impl Default for GetStateConfig {
@@ -165,7 +172,10 @@ impl Default for GetStateConfig {
             duplicate_host_tools: Vec::new(),
             omit_host_schema_hash: Vec::new(),
             schema_hash_overrides: BTreeMap::new(),
+            parameters_overrides: BTreeMap::new(),
+            omit_host_parameters: Vec::new(),
             omit_session_file: false,
+            model: None,
         }
     }
 }
@@ -196,6 +206,7 @@ struct CommandReplyConfig {
 #[derive(Default)]
 struct ToolSurface {
     installed: Vec<Value>,
+    model: Option<Value>,
 }
 
 impl ToolSurface {
@@ -203,7 +214,7 @@ impl ToolSurface {
         self.installed = tools;
     }
 
-    fn dump_tools(&self, config: &GetStateConfig) -> Value {
+    fn dump_tools(&self, config: &GetStateConfig, generic_responses: bool) -> Value {
         if !config.stateful_tools {
             return config.dump_tools.clone();
         }
@@ -215,7 +226,27 @@ impl ToolSurface {
             if config.omit_host_tools.iter().any(|omitted| omitted == name) {
                 continue;
             }
-            let entry = if config
+            let entry = if generic_responses {
+                let mut entry = serde_json::Map::new();
+                entry.insert("name".to_string(), json!(name));
+                if !config
+                    .omit_host_parameters
+                    .iter()
+                    .any(|omitted| omitted == name)
+                {
+                    let parameters = config
+                        .parameters_overrides
+                        .get(name)
+                        .cloned()
+                        .or_else(|| definition.get("parameters").cloned())
+                        .unwrap_or_else(|| json!({}));
+                    entry.insert("parameters".to_string(), parameters);
+                }
+                if let Some(schema_hash) = config.schema_hash_overrides.get(name) {
+                    entry.insert("schemaHash".to_string(), json!(schema_hash));
+                }
+                Value::Object(entry)
+            } else if config
                 .omit_host_schema_hash
                 .iter()
                 .any(|omitted| omitted == name)
@@ -320,7 +351,10 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
 
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let mut surface = ToolSurface::default();
+    let mut surface = ToolSurface {
+        installed: Vec::new(),
+        model: scenario.get_state.model.clone(),
+    };
 
     sleep_ms(scenario.ready_delay_ms);
     if scenario.emit_ready {
@@ -462,7 +496,7 @@ fn control_response(
         GET_STATE_FRAME_TYPE => {
             let config = &scenario.get_state;
             sleep_ms(config.delay_ms);
-            let dump_tools = surface.dump_tools(config);
+            let dump_tools = surface.dump_tools(config, scenario.generic_responses);
             match config.reply {
                 ReplyMode::Ignore => return None,
                 ReplyMode::Success => {
@@ -471,6 +505,9 @@ fn control_response(
                         "success": true,
                         "dumpTools": dump_tools,
                     });
+                    if let Some(model) = &surface.model {
+                        response["model"] = model.clone();
+                    }
                     if let Some(session) = session {
                         response["sessionId"] = json!(session.id);
                         if !(scenario.omit_session_file || config.omit_session_file) {
@@ -536,17 +573,71 @@ fn control_response(
         STEER_FRAME_TYPE => command_reply(&scenario.steer, STEER_RESULT_FRAME_TYPE)?,
         FOLLOW_UP_FRAME_TYPE => command_reply(&scenario.follow_up, FOLLOW_UP_RESULT_FRAME_TYPE)?,
         COMPACT_FRAME_TYPE => command_reply(&scenario.compact, COMPACT_RESULT_FRAME_TYPE)?,
-        SET_MODEL_FRAME_TYPE => command_reply(&scenario.set_model, SET_MODEL_RESULT_FRAME_TYPE)?,
+        SET_MODEL_FRAME_TYPE => {
+            let reply = command_reply(&scenario.set_model, SET_MODEL_RESULT_FRAME_TYPE)?;
+            if reply.get("success").and_then(Value::as_bool) == Some(true)
+                && surface.model.is_some()
+                && let (Some(provider), Some(model_id)) = (
+                    command.get("provider").and_then(Value::as_str),
+                    command.get("modelId").and_then(Value::as_str),
+                )
+            {
+                surface.model = Some(json!({"provider": provider, "id": model_id}));
+            }
+            reply
+        }
         SET_THINKING_LEVEL_FRAME_TYPE => command_reply(
             &scenario.set_thinking_level,
             SET_THINKING_LEVEL_RESULT_FRAME_TYPE,
         )?,
+        PROMPT_FRAME_TYPE if scenario.generic_responses => json!({
+            "type": PROMPT_FRAME_TYPE,
+            "success": true,
+        }),
         _ => return None,
     };
     if let Some(id) = id {
         response["id"] = id;
     }
+    if scenario.generic_responses {
+        response = generic_response(frame_type, response);
+    }
     Some(response)
+}
+
+/// Rewrite a flattened stand-in reply into real OMP's generic response
+/// envelope: `{type:"response", id?, command, success, error?, data?}`.
+fn generic_response(command: &str, flat: Value) -> Value {
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("type".to_string(), json!("response"));
+    if let Some(id) = flat.get("id") {
+        envelope.insert("id".to_string(), id.clone());
+    }
+    envelope.insert("command".to_string(), json!(command));
+    let success = flat
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    envelope.insert("success".to_string(), json!(success));
+    let mut data = serde_json::Map::new();
+    if let Some(object) = flat.as_object() {
+        for (key, value) in object {
+            if matches!(key.as_str(), "type" | "id" | "success" | "error" | "code") {
+                continue;
+            }
+            data.insert(key.clone(), value.clone());
+        }
+    }
+    if !data.is_empty() {
+        envelope.insert("data".to_string(), Value::Object(data));
+    }
+    if let Some(error) = flat.get("error") {
+        envelope.insert("error".to_string(), error.clone());
+    }
+    if let Some(code) = flat.get("code") {
+        envelope.insert("code".to_string(), code.clone());
+    }
+    Value::Object(envelope)
 }
 
 fn command_reply(config: &CommandReplyConfig, result_frame_type: &str) -> Option<Value> {

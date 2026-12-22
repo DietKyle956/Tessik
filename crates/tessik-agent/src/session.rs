@@ -1764,6 +1764,16 @@ struct StateSuccess {
     reported_session_file: ReportedSessionFile,
 }
 
+/// Extract the command payload from either a real OMP generic response
+/// envelope (`{type:"response", command, success, data:{...}}`) or the
+/// flattened stand-in result frame (`{type:"..._result", success, ...}`).
+fn response_payload(frame: &Value) -> &Value {
+    frame
+        .get("data")
+        .filter(|value| value.is_object())
+        .unwrap_or(frame)
+}
+
 fn get_state_payload(connection: &RpcConnection) -> Result<Value, RpcFailure> {
     let result = connection
         .get_state()
@@ -1775,7 +1785,7 @@ fn get_state_payload(connection: &RpcConnection) -> Result<Value, RpcFailure> {
             },
         });
     }
-    Ok(result)
+    Ok(response_payload(&result).clone())
 }
 
 fn get_state_success(connection: &RpcConnection) -> Result<StateSuccess, RpcFailure> {
@@ -1878,7 +1888,8 @@ pub(crate) fn perform_probe_handshake(
 }
 
 fn parse_tool_names(result: &Value, expected: &[String]) -> Result<Vec<String>, RpcFailure> {
-    let Some(value) = result.get("toolNames") else {
+    let payload = response_payload(result);
+    let Some(value) = payload.get("toolNames") else {
         return Err(RpcFailure::CapabilityMismatch {
             detail: CapabilityMismatchDetail::ToolNamesMismatch {
                 expected: expected.to_vec(),
@@ -1902,6 +1913,7 @@ fn parse_tool_names(result: &Value, expected: &[String]) -> Result<Vec<String>, 
 struct DumpTool {
     name: String,
     schema_hash: Option<String>,
+    parameters: Option<Value>,
 }
 
 fn parse_dump_tools(state_result: &Value) -> Result<Vec<DumpTool>, RpcFailure> {
@@ -1939,6 +1951,7 @@ fn parse_dump_tools(state_result: &Value) -> Result<Vec<DumpTool>, RpcFailure> {
         parsed.push(DumpTool {
             name: name.to_string(),
             schema_hash,
+            parameters: object.get("parameters").cloned(),
         });
     }
     Ok(parsed)
@@ -1987,14 +2000,41 @@ fn verify_host_tool_schemas(
                 detail: CapabilityMismatchDetail::MissingTool { name: name.clone() },
             })?;
         let expected = canonical_schema_hash(definition);
-        if entry.schema_hash.as_deref() != Some(expected.as_str()) {
-            return Err(RpcFailure::CapabilityMismatch {
-                detail: CapabilityMismatchDetail::SchemaHashMismatch {
-                    tool: name.clone(),
-                    expected,
-                    actual: entry.schema_hash.clone(),
-                },
-            });
+        match &entry.schema_hash {
+            Some(actual) => {
+                if actual != &expected {
+                    return Err(RpcFailure::CapabilityMismatch {
+                        detail: CapabilityMismatchDetail::SchemaHashMismatch {
+                            tool: name.clone(),
+                            expected,
+                            actual: Some(actual.clone()),
+                        },
+                    });
+                }
+            }
+            None => {
+                let Some(Value::Object(_)) = &entry.parameters else {
+                    return Err(RpcFailure::CapabilityMismatch {
+                        detail: CapabilityMismatchDetail::SchemaHashMismatch {
+                            tool: name.clone(),
+                            expected,
+                            actual: None,
+                        },
+                    });
+                };
+                let reported = canonical_schema_hash(
+                    &serde_json::json!({"parameters": entry.parameters.clone()}),
+                );
+                if reported != expected {
+                    return Err(RpcFailure::CapabilityMismatch {
+                        detail: CapabilityMismatchDetail::SchemaHashMismatch {
+                            tool: name.clone(),
+                            expected,
+                            actual: Some(reported),
+                        },
+                    });
+                }
+            }
         }
     }
     Ok(())

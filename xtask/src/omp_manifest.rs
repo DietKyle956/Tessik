@@ -12,7 +12,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use tessik_agent::omp::{
@@ -351,6 +351,34 @@ pub fn render_manifest(manifest: &OmpManifest) -> String {
     rendered
 }
 
+/// Record the probed native mid-turn steering capability in the pinned manifest.
+///
+/// Loads `resources/omp/manifest.json` through the strict shared parser, updates
+/// only `capabilities.native_mid_turn_steering`, and rewrites the manifest
+/// deterministically with the version, protocol, and all target pins preserved.
+/// A malformed or missing manifest fails closed with a typed error before any
+/// file is touched. The rendered manifest is validated before an atomic write,
+/// so a failure never leaves a partial file behind.
+pub fn record_probed_capability(
+    repo_root: &Path,
+    native_mid_turn_steering: bool,
+) -> Result<OmpManifest, OmpManifestCheckError> {
+    let manifest_path = repo_root.join(OMP_MANIFEST_PATH);
+    let existing = OmpManifest::load_from(&manifest_path)?;
+    let updated = OmpManifest {
+        version: existing.version,
+        protocol: existing.protocol,
+        targets: existing.targets,
+        capabilities: OmpCapabilities {
+            native_mid_turn_steering,
+        },
+    };
+    let rendered = render_manifest(&updated);
+    let validated = OmpManifest::parse_json(&rendered)?;
+    write_manifest_file(&manifest_path, &rendered)?;
+    Ok(validated)
+}
+
 /// Rewrite `resources/omp/manifest.json` deterministically from local assets.
 ///
 /// When a manifest already exists, its protocol and capability flags are
@@ -384,18 +412,46 @@ pub fn update_manifest(
     };
     let rendered = build_manifest_from_release(&spec, update.assets_source.as_ref())?;
     let manifest = OmpManifest::parse_json(&rendered)?;
+    write_manifest_file(&manifest_path, &rendered)?;
+    Ok(manifest)
+}
 
-    if let Some(parent) = manifest_path.parent() {
-        fs::create_dir_all(parent).map_err(|source| OmpManifestCheckError::Io {
-            path: parent.to_path_buf(),
-            operation: "create directory",
-            source,
-        })?;
-    }
-    fs::write(&manifest_path, rendered).map_err(|source| OmpManifestCheckError::Io {
-        path: manifest_path,
-        operation: "write",
+/// Write a rendered manifest atomically through a same-directory temporary file.
+fn write_manifest_file(path: &Path, rendered: &str) -> Result<(), OmpManifestCheckError> {
+    let parent = path.parent().ok_or_else(|| OmpManifestCheckError::Io {
+        path: path.to_path_buf(),
+        operation: "resolve parent directory",
+        source: io::Error::other("manifest path has no parent directory"),
+    })?;
+    fs::create_dir_all(parent).map_err(|source| OmpManifestCheckError::Io {
+        path: parent.to_path_buf(),
+        operation: "create directory",
         source,
     })?;
-    Ok(manifest)
+    let mut temp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|source| OmpManifestCheckError::Io {
+            path: path.to_path_buf(),
+            operation: "create temporary manifest",
+            source,
+        })?;
+    temp.write_all(rendered.as_bytes())
+        .map_err(|source| OmpManifestCheckError::Io {
+            path: path.to_path_buf(),
+            operation: "write temporary manifest",
+            source,
+        })?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|source| OmpManifestCheckError::Io {
+            path: path.to_path_buf(),
+            operation: "sync temporary manifest",
+            source,
+        })?;
+    temp.persist(path)
+        .map_err(|error| OmpManifestCheckError::Io {
+            path: path.to_path_buf(),
+            operation: "write",
+            source: error.error,
+        })?;
+    Ok(())
 }

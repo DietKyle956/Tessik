@@ -24,6 +24,22 @@ directory as the repository root, so run it from the repository root.
 - `cargo xtask omp-manifest --update --version <version> --assets-dir <dir>`:
   rewrite `resources/omp/manifest.json` deterministically from local standalone
   release assets in `<dir>`, computing each target SHA-256 offline.
+- `cargo xtask omp-probe [--binary <path>] [--record] [--output <path>] [--skip-if-unconfigured]`:
+  load the strict pinned manifest, verify and run the opt-in pinned-binary
+  contract probe in an isolated temporary `TESSIK_HOME`, enforce strict output
+  verification, print the verified compact JSON report (normalized
+  `SessionEvent` output) to stdout, and optionally write it atomically with
+  `--output`. `--binary` wins over `TESSIK_OMP_BIN`, then a staged host-target
+  binary under `resources/omp/<target>/`; otherwise resolution uses the
+  temporary home and bundled path. `--skip-if-unconfigured` skips cleanly with
+  `omp-probe: skipped (binary_missing)` and exit 0 without mutating the manifest
+  or output file. `--record` writes the measured
+  `capabilities.native_mid_turn_steering` through
+  `omp_manifest::record_probed_capability` and then runs `verify_manifest` to
+  enforce manifest integrity and staged target hash coverage.
+- `cargo xtask omp-probe --verify-output <path>`: read an existing probe output
+  file through the strict verifier, reject malformed, unknown, missing, or
+  inconsistent reports with a typed error, and print canonical compact JSON.
 
 Unknown commands, missing flags, and extra arguments exit nonzero and print
 usage to stderr with exit code 2.
@@ -57,6 +73,43 @@ sorted order, the output is validated through the shared parser before writing,
 and a missing asset or malformed existing manifest leaves the file untouched.
 The pure transformation is exposed as `omp_manifest::build_manifest_from_release`
 with the `ReleaseAssetSource` seam for offline tests.
+
+## Opt-in pinned-binary contract probe
+
+`cargo xtask omp-probe` drives the shared contract probe in
+`tessik_agent::omp::contract`: it loads `resources/omp/manifest.json` through
+the strict parser, resolves and verifies the pinned binary (`--binary`, then
+`TESSIK_OMP_BIN`, then `resources/omp/<target>/omp`, then the temporary home
+and bundled resource paths), runs `--version` and the credential-free scratch
+probe, measures native mid-turn steering against a local loopback `auth: none`
+OpenAI-compatible stub provider with no real sign-in or provider keys, verifies
+the built-in default model IDs, and normalizes the turn into `SessionEvent`s.
+Bad binary overrides (checksum mismatch, wrong owner, group/world writable,
+non-executable, or version mismatch) fail closed with typed variants from
+`ContractProbeError` wrapped by `OmpProbeError::Probe`, print sanitized errors
+that do not leak binary paths, prompts, or keys, and refuse before spawning the
+RPC child.
+
+`omp-probe --record` first serializes and verifies the report with
+`verify_contract_probe_output`, then records only the measured capability in
+the manifest and verifies all target pins and any staged target binary hashes;
+the repository manifest is never mutated without `--record`. `--verify-output`
+runs the same strict output verifier on an existing report file.
+
+The default test suite and CI stay stand-in-only and never spawn a real OMP
+binary. The real pinned binary smoke test is ignored by default and gated on
+`TESSIK_OMP_CONTRACT=1`:
+
+```sh
+TESSIK_OMP_CONTRACT=1 cargo nextest run -P omp-contract --run-ignored only -E 'test(/^omp_contract_probe_end_to_end/)' --no-tests=pass
+```
+
+It copies the pinned manifest into a temporary repository, resolves the binary
+from `TESSIK_OMP_BIN`, a staged host target binary, or
+`<TESSIK_HOME>/omp/<version>/omp`, skips cleanly when no verified binary is
+configured, and never touches the repository manifest.
+`--skip-if-unconfigured` provides the same clean skip path for local
+`cargo xtask omp-probe` invocations.
 
 ## Generated contract files
 
@@ -234,3 +287,11 @@ capability entries, staged binary checksum verification for Linux and Windows
 naming, deterministic offline manifest updates from local assets, fail-closed
 missing assets and malformed existing manifests, usage errors exiting 2, and
 the in-memory `ReleaseAssetSource` maintenance seam.
+
+`tests/omp_contract_probe.rs` verifies `omp-probe` usage errors, strict
+`--verify-output` acceptance and rejection, `complete_probe` manifest recording
+and capability preservation with no mutation on failure, staged target hash
+coverage after recording, atomic output writing, typed bad-override refusal
+without spawning, clean skip behavior with no output or manifest mutation, the
+opt-in gate helper, and an ignored opt-in smoke test against a verified pinned
+binary.

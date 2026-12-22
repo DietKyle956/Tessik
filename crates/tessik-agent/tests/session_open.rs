@@ -462,6 +462,169 @@ mod unix {
     }
 
     #[test]
+    fn mind_open_handshake_succeeds_with_generic_omp_responses_and_parameters_schemas() {
+        let world = TestWorld::new();
+        let tools = mind_host_tools();
+        let mut session =
+            world.open_session(SessionProfile::mind(), tools.clone(), RpcLimits::default());
+        let obs_path = observation_path(&session);
+        write_scenario(
+            &session,
+            &json!({
+                "genericResponses": true,
+                "getState": {
+                    "statefulTools": true,
+                    "builtinTools": [],
+                },
+            }),
+        );
+
+        session
+            .prompt("start")
+            .expect("generic OMP envelope handshake succeeds");
+        assert!(session.is_spawned());
+        let observation = read_observation(&obs_path);
+        let commands = control_commands(&observation);
+        let types: Vec<&str> = commands
+            .iter()
+            .filter_map(|command| command["type"].as_str())
+            .filter(|command_type| *command_type != "prompt")
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "negotiate_protocol",
+                "get_state",
+                "set_host_tools",
+                "get_state",
+            ]
+        );
+        session.dispose();
+        assert!(!session.is_spawned());
+    }
+
+    #[test]
+    fn generic_omp_parameters_schema_mismatch_fails_closed() {
+        let world = TestWorld::new();
+        let tools = mind_host_tools();
+        let expected_hash = canonical_schema_hash(&tools[1]);
+        let wrong_parameters = json!({
+            "type": "object",
+            "properties": {"body": {"type": "string"}},
+            "required": ["body"],
+        });
+        let mut session = world.open_session(SessionProfile::mind(), tools, RpcLimits::default());
+        let obs_path = observation_path(&session);
+        write_scenario(
+            &session,
+            &json!({
+                "genericResponses": true,
+                "getState": {
+                    "statefulTools": true,
+                    "builtinTools": [],
+                    "parametersOverrides": {
+                        "create_card": wrong_parameters,
+                    },
+                },
+            }),
+        );
+
+        let error = session
+            .prompt("start")
+            .expect_err("reported parameters mismatch must fail closed");
+        let actual = match error {
+            SessionCommandError::Launch(LaunchError::Rpc(failure)) => failure,
+            other => {
+                panic!("expected SessionCommandError::Launch(LaunchError::Rpc), got {other:?}")
+            }
+        };
+        match actual {
+            RpcFailure::CapabilityMismatch {
+                detail:
+                    CapabilityMismatchDetail::SchemaHashMismatch {
+                        tool,
+                        expected,
+                        actual,
+                    },
+            } => {
+                assert_eq!(tool, "create_card");
+                assert_eq!(expected, expected_hash);
+                let reported = actual.expect("reported schema hash");
+                assert_ne!(reported, expected_hash);
+            }
+            other => panic!("expected schema hash mismatch, got {other:?}"),
+        }
+        assert_disposed_without_prompt(&session, &obs_path);
+    }
+
+    #[test]
+    fn generic_omp_missing_reported_parameters_fails_closed() {
+        let world = TestWorld::new();
+        let tools = mind_host_tools();
+        let expected_hash = canonical_schema_hash(&tools[1]);
+        let mut session = world.open_session(SessionProfile::mind(), tools, RpcLimits::default());
+        let obs_path = observation_path(&session);
+        write_scenario(
+            &session,
+            &json!({
+                "genericResponses": true,
+                "getState": {
+                    "statefulTools": true,
+                    "builtinTools": [],
+                    "omitHostParameters": ["create_card"],
+                },
+            }),
+        );
+
+        expect_open_failure(
+            &mut session,
+            &obs_path,
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::SchemaHashMismatch {
+                    tool: "create_card".to_string(),
+                    expected: expected_hash,
+                    actual: None,
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn generic_omp_tool_names_mismatch_fails_closed() {
+        let world = TestWorld::new();
+        let tools = mind_host_tools();
+        let expected: Vec<String> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("name").to_string())
+            .collect();
+        let mut actual = expected.clone();
+        actual.swap(0, 1);
+        let mut session = world.open_session(SessionProfile::mind(), tools, RpcLimits::default());
+        let obs_path = observation_path(&session);
+        write_scenario(
+            &session,
+            &json!({
+                "genericResponses": true,
+                "getState": {
+                    "statefulTools": true,
+                    "builtinTools": [],
+                },
+                "setHostTools": {
+                    "toolNames": actual,
+                },
+            }),
+        );
+
+        expect_open_failure(
+            &mut session,
+            &obs_path,
+            RpcFailure::CapabilityMismatch {
+                detail: CapabilityMismatchDetail::ToolNamesMismatch { expected, actual },
+            },
+        );
+    }
+
+    #[test]
     fn missing_host_tool_after_install_fails_closed_and_disposes_child() {
         let world = TestWorld::new();
         let mut session = world.open_session(

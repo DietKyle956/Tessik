@@ -379,12 +379,20 @@ fn probe_version_with_timeout(
     expected_version: &str,
     timeout: Duration,
 ) -> Result<(), OmpBinaryError> {
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    command
         .arg("--version")
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Script launchers (such as a local Bun-based OMP build) resolve their
+    // interpreter through PATH. It is an allowed ambient variable and carries
+    // no credentials, so preserve it without inheriting anything else.
+    if let Some(path_value) = std::env::var_os("PATH") {
+        command.env("PATH", path_value);
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| OmpBinaryError::VersionProbeFailed {
             reason: format!("failed to run `{} --version`: {error}", path.display()),

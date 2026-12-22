@@ -259,6 +259,124 @@ fn feed_json_frame(decoder: &mut FrameDecoder, frame: &Value) {
     decoder.feed(b"\n");
 }
 
+fn omp_chunk_frames(chunk_id: &str, payload: &[u8], chunk_size: usize) -> Vec<Value> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    if payload.is_empty() {
+        return vec![json!({
+            "type": "rpc_chunk",
+            "chunkId": chunk_id,
+            "index": 0,
+            "count": 1,
+            "byteLength": 0,
+            "data": "",
+        })];
+    }
+    let count = payload.len().div_ceil(chunk_size);
+    payload
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(index, bytes)| {
+            json!({
+                "type": "rpc_chunk",
+                "chunkId": chunk_id,
+                "index": index,
+                "count": count,
+                "byteLength": payload.len(),
+                "data": STANDARD.encode(bytes),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn reassembles_omp_v2_count_chunk_frames_into_one_frame() {
+    let payload = json!({"type": "get_state_result", "value": "omp-count-shape"});
+    let payload_bytes = serde_json::to_vec(&payload).expect("serialize payload");
+    let chunks = omp_chunk_frames("omp-count-1", &payload_bytes, 7);
+    assert!(chunks.len() > 1);
+
+    let mut decoder = FrameDecoder::new(RpcLimits::default());
+    for chunk in &chunks[..chunks.len() - 1] {
+        feed_json_frame(&mut decoder, chunk);
+        assert!(decoder.next_frame().is_none());
+    }
+    feed_json_frame(&mut decoder, &chunks[chunks.len() - 1]);
+
+    assert_eq!(decoder.next_frame(), Some(Ok(payload)));
+    assert!(decoder.next_frame().is_none());
+    assert!(decoder.finish().is_none());
+}
+
+#[test]
+fn rejects_conflicting_total_and_count_fields_without_emitting_partial_frame() {
+    let payload = json!({"type": "ready", "data": "0123456789"});
+    let payload_bytes = serde_json::to_vec(&payload).expect("serialize payload");
+    let chunks = omp_chunk_frames("conflict-id", &payload_bytes, 5);
+    assert!(chunks.len() > 1);
+
+    let mut decoder = FrameDecoder::new(RpcLimits::default());
+    feed_json_frame(&mut decoder, &chunks[0]);
+    assert!(decoder.next_frame().is_none());
+
+    let mut conflicting = chunks[1].clone();
+    conflicting["total"] = json!(99);
+    feed_json_frame(&mut decoder, &conflicting);
+
+    assert_eq!(
+        decoder.next_frame(),
+        Some(Err(FramingFailure::InvalidChunk {
+            reason: ChunkErrorReason::ConflictingCountFields,
+        }))
+    );
+    assert!(decoder.next_frame().is_none());
+    assert!(decoder.finish().is_none());
+}
+
+#[test]
+fn rejects_omp_chunks_with_missing_or_invalid_count_alias() {
+    let cases = [
+        (
+            json!({"type": "rpc_chunk", "chunkId": "no-count", "index": 0, "data": ""}),
+            ChunkErrorReason::MissingField,
+        ),
+        (
+            json!({"type": "rpc_chunk", "chunkId": "zero-count", "index": 0, "count": 0, "data": ""}),
+            ChunkErrorReason::InvalidField,
+        ),
+        (
+            json!({"type": "rpc_chunk", "chunkId": "bad-count", "index": 0, "count": "2", "data": ""}),
+            ChunkErrorReason::InvalidField,
+        ),
+        (
+            json!({"type": "rpc_chunk", "chunkId": "out-of-range", "index": 2, "count": 2, "data": ""}),
+            ChunkErrorReason::InvalidField,
+        ),
+        (
+            json!({
+                "type": "rpc_chunk",
+                "chunkId": "conflict-only",
+                "index": 0,
+                "count": 2,
+                "total": 3,
+                "data": "",
+            }),
+            ChunkErrorReason::ConflictingCountFields,
+        ),
+    ];
+    for (frame, reason) in cases {
+        let mut decoder = FrameDecoder::new(RpcLimits::default());
+        feed_json_frame(&mut decoder, &frame);
+        assert_eq!(
+            decoder.next_frame(),
+            Some(Err(FramingFailure::InvalidChunk { reason }))
+        );
+        assert!(decoder.next_frame().is_none());
+        assert!(decoder.finish().is_none());
+    }
+}
+
 #[test]
 fn reassembles_chunks_into_one_frame() {
     let payload = json!({"type": "get_state_result", "value": "abcdefgh"});

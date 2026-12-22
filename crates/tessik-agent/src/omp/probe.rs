@@ -493,7 +493,7 @@ fn run_scratch_probe_in_home(
     })
 }
 
-struct ProbeHome {
+pub(crate) struct ProbeHome {
     root: PathBuf,
     home: PathBuf,
     coding_agent_dir: PathBuf,
@@ -505,7 +505,18 @@ struct ProbeHome {
 }
 
 impl ProbeHome {
-    fn create(tessik_home: &Path, model: &SessionModel) -> Result<Self, ProbeTempHomeError> {
+    pub(crate) fn create(
+        tessik_home: &Path,
+        model: &SessionModel,
+    ) -> Result<Self, ProbeTempHomeError> {
+        Self::create_with_models(tessik_home, model, None)
+    }
+
+    pub(crate) fn create_with_models(
+        tessik_home: &Path,
+        model: &SessionModel,
+        models_yml: Option<&str>,
+    ) -> Result<Self, ProbeTempHomeError> {
         owner_only::validate_absolute_path(tessik_home)?;
         let omp_dir = tessik_home.join("omp");
         owner_only::ensure_owned_dir(tessik_home, true)?;
@@ -541,6 +552,10 @@ impl ProbeHome {
             }
             owner_only::write_file_owner_only(&guard.prompt_path, PROBE_SYSTEM_PROMPT.as_bytes())?;
             owner_only::write_file_owner_only(&guard.overlay_path, overlay_yaml.as_bytes())?;
+            if let Some(models_yml) = models_yml {
+                let models_path = guard.coding_agent_dir.join("models.yml");
+                owner_only::write_file_owner_only(&models_path, models_yml.as_bytes())?;
+            }
             Ok(())
         })();
         if let Err(error) = populate {
@@ -550,7 +565,31 @@ impl ProbeHome {
         Ok(guard)
     }
 
-    fn cleanup(&mut self) -> Result<(), ProbeTempHomeError> {
+    pub(crate) fn home_dir(&self) -> &Path {
+        &self.home
+    }
+
+    pub(crate) fn coding_agent_dir(&self) -> &Path {
+        &self.coding_agent_dir
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub(crate) fn session_dir(&self) -> &Path {
+        &self.session_dir
+    }
+
+    pub(crate) fn prompt_path(&self) -> &Path {
+        &self.prompt_path
+    }
+
+    pub(crate) fn overlay_path(&self) -> &Path {
+        &self.overlay_path
+    }
+
+    pub(crate) fn cleanup(&mut self) -> Result<(), ProbeTempHomeError> {
         if self.cleaned {
             return Ok(());
         }

@@ -478,6 +478,104 @@ fn chunked_frames_reassemble_into_intact_event() {
 }
 
 #[test]
+fn omp_count_chunk_frames_reassemble_through_connection() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let frame = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": "omp chunked payload ".repeat(40),
+        },
+    });
+    let payload = serde_json::to_vec(&frame).expect("serialize payload");
+    let chunk_size = 64;
+    let count = payload.len().div_ceil(chunk_size);
+    let steps: Vec<Value> = payload
+        .chunks(chunk_size)
+        .enumerate()
+        .map(|(index, bytes)| {
+            let line = json!({
+                "type": "rpc_chunk",
+                "chunkId": "omp-chunk-1",
+                "index": index,
+                "count": count,
+                "byteLength": payload.len(),
+                "data": STANDARD.encode(bytes),
+            })
+            .to_string();
+            json!({"op": "emitLine", "line": line})
+        })
+        .collect();
+    let scenario = json!({
+        "emitReady": false,
+        "readStdin": false,
+        "steps": steps,
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+
+    assert_eq!(recv_one(&connection), frame);
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Ok(None)
+    );
+}
+
+#[test]
+fn conflicting_chunk_counts_fail_closed_without_partial_emit() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let payload = serde_json::to_vec(&json!({
+        "type": "message_end",
+        "data": "partial payload must not emit",
+    }))
+    .expect("serialize payload");
+    let split = payload.len() / 2;
+    let first_line = json!({
+        "type": "rpc_chunk",
+        "chunkId": "conflict-1",
+        "index": 0,
+        "count": 2,
+        "data": STANDARD.encode(&payload[..split]),
+    })
+    .to_string();
+    let conflict_line = json!({
+        "type": "rpc_chunk",
+        "chunkId": "conflict-1",
+        "index": 1,
+        "count": 2,
+        "total": 3,
+        "data": STANDARD.encode(&payload[split..]),
+    })
+    .to_string();
+    let scenario = json!({
+        "emitReady": false,
+        "readStdin": false,
+        "steps": [
+            {"op": "emitLine", "line": first_line},
+            {"op": "emitLine", "line": conflict_line},
+        ],
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+
+    let expected = RpcFailure::Framing(FramingFailure::InvalidChunk {
+        reason: ChunkErrorReason::ConflictingCountFields,
+    });
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(2)),
+        Err(expected)
+    );
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_millis(100)),
+        Err(RpcFailure::Framing(FramingFailure::InvalidChunk {
+            reason: ChunkErrorReason::ConflictingCountFields,
+        }))
+    );
+}
+
+#[test]
 fn outbound_overflow_is_reported_immediately_when_queue_full() {
     let limits = RpcLimits {
         outbound_queue_capacity: 2,
