@@ -79,6 +79,7 @@ struct Scenario {
     observation_path: Option<String>,
     observation_history_path: Option<String>,
     observe_paths: Vec<ObservePathConfig>,
+    write_home_log: bool,
     fail_resume: bool,
     omit_session_file: bool,
     spawn_descendant: bool,
@@ -110,6 +111,7 @@ impl Default for Scenario {
             observation_path: None,
             observation_history_path: None,
             observe_paths: Vec::new(),
+            write_home_log: false,
             fail_resume: false,
             omit_session_file: false,
             spawn_descendant: false,
@@ -257,6 +259,12 @@ enum Step {
     EmitOversize {
         bytes: usize,
     },
+    EmitStderr {
+        line: String,
+    },
+    EmitStderrBytes {
+        bytes: Vec<u8>,
+    },
     EmitChunks {
         chunk_id: String,
         frame: Value,
@@ -299,6 +307,9 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
         std::process::exit(1);
     }
     let native_session = prepare_native_session(&observer.flags)?;
+    if scenario.write_home_log {
+        write_home_log()?;
+    }
     if scenario.spawn_descendant {
         sleep_ms(scenario.descendant_delay_ms);
         let depth = scenario.descendant_depth.max(1);
@@ -308,6 +319,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
     observer.persist()?;
 
     let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
     let mut surface = ToolSurface::default();
 
     sleep_ms(scenario.ready_delay_ms);
@@ -320,7 +332,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
         write_frame(&mut stdout, &ready)?;
         observer.persist()?;
     }
-    execute_steps(&mut stdout, &scenario.steps, &mut observer)?;
+    execute_steps(&mut stdout, &mut stderr, &scenario.steps, &mut observer)?;
 
     if !scenario.read_stdin {
         loop {
@@ -352,7 +364,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
         if let Some(frame_type) = frame_type
             && let Some(steps) = scenario.on_command.get(frame_type)
         {
-            execute_steps(&mut stdout, steps, &mut observer)?;
+            execute_steps(&mut stdout, &mut stderr, steps, &mut observer)?;
         }
     }
 
@@ -558,6 +570,8 @@ fn step_op(step: &Step) -> &'static str {
         Step::Emit { .. } => "emit",
         Step::EmitLine { .. } => "emitLine",
         Step::EmitOversize { .. } => "emitOversize",
+        Step::EmitStderr { .. } => "emitStderr",
+        Step::EmitStderrBytes { .. } => "emitStderrBytes",
         Step::EmitChunks { .. } => "emitChunks",
         Step::EmitHostToolCall { .. } => "emitHostToolCall",
         Step::Delay { .. } => "delay",
@@ -567,6 +581,7 @@ fn step_op(step: &Step) -> &'static str {
 
 fn execute_steps(
     stdout: &mut impl Write,
+    stderr: &mut impl Write,
     steps: &[Step],
     observer: &mut Observer,
 ) -> Result<(), String> {
@@ -578,6 +593,13 @@ fn execute_steps(
             Step::EmitOversize { bytes } => {
                 let line = oversize_line(*bytes)?;
                 write_line(stdout, &line)?;
+            }
+            Step::EmitStderr { line } => write_stderr_line(stderr, line)?,
+            Step::EmitStderrBytes { bytes } => {
+                stderr
+                    .write_all(bytes)
+                    .and_then(|()| stderr.flush())
+                    .map_err(|error| format!("write stderr: {error}"))?;
             }
             Step::EmitChunks {
                 chunk_id,
@@ -667,6 +689,14 @@ fn write_line(stdout: &mut impl Write, line: &str) -> Result<(), String> {
         .and_then(|()| stdout.write_all(b"\n"))
         .and_then(|()| stdout.flush())
         .map_err(|error| format!("write stdout: {error}"))
+}
+
+fn write_stderr_line(stderr: &mut impl Write, line: &str) -> Result<(), String> {
+    stderr
+        .write_all(line.as_bytes())
+        .and_then(|()| stderr.write_all(b"\n"))
+        .and_then(|()| stderr.flush())
+        .map_err(|error| format!("write stderr: {error}"))
 }
 
 fn helper_depth(raw_args: &[OsString]) -> Option<u32> {
@@ -1041,6 +1071,37 @@ fn resolve_history_path(home: Option<&Path>, configured: Option<&str>) -> Option
 struct NativeSession {
     file: String,
     id: String,
+}
+
+fn write_home_log() -> Result<(), String> {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "HOME is unset for home log write".to_string())?;
+    let dir = PathBuf::from(home).join(".omp").join("logs");
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|error| format!("failed to create home log dir {}: {error}", dir.display()))?;
+    let path = dir.join("omp.log");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|error| format!("failed to open home log {}: {error}", path.display()))?;
+    file.write_all(b"tessik-standin-omp-log\n")
+        .and_then(|()| file.flush())
+        .map_err(|error| format!("failed to write home log {}: {error}", path.display()))
 }
 
 fn prepare_native_session(flags: &ParsedFlags) -> Result<Option<NativeSession>, String> {

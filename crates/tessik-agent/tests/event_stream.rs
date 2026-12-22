@@ -14,7 +14,10 @@ mod unix {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use crate::common::{CONTRACT_EVENT_TYPES, NoopHandler, RAW_ONLY_FRAME_TYPES};
+    use crate::common::{
+        CONTRACT_EVENT_TYPES, NoopHandler, RAW_ONLY_FRAME_TYPES, install_trace_capture,
+        wait_for_captured_log_contains,
+    };
     use serde_json::{Value, json};
     use tessik_agent::SessionEventError;
     use tessik_agent::launch::{HostEnvironment, SessionModel, SessionProfile, SessionRequest};
@@ -955,6 +958,108 @@ mod unix {
             session.next_event(QUIET_TIMEOUT),
             Err(SessionEventError::Timeout { .. })
         ));
+    }
+
+    #[test]
+    fn stderr_and_logs_redact_secrets_and_never_emit_payloads_or_errors() {
+        install_trace_capture();
+        const PROMPT_SENTINEL: &str = "PROMPT_SENTINEL_e4a7";
+        const TOOL_ARGS_SENTINEL: &str = "TOOL_ARGS_SENTINEL_b91c";
+        const TOOL_RESULT_SENTINEL: &str = "TOOL_RESULT_SENTINEL_72d0";
+        const TRANSCRIPT_SENTINEL: &str = "TRANSCRIPT_SENTINEL_a553";
+        const RAW_FRAME_SENTINEL: &str = "RAW_FRAME_SENTINEL_8c1e";
+        const BEARER: &str = "session-bearer-token-6f20";
+        const API_KEY: &str = "session-api-key-value-3b9d";
+        const STDERR_MARKER: &str = "SESSION_STDERR_LOGGED_LINE_51af";
+
+        let world = TestWorld::new();
+        let mut session = world.open(SessionProfile::drone());
+        let mut scenario = scenario_with_prompt_steps(json!([
+            {
+                "op": "emitStderr",
+                "line": format!(
+                    "provider key {SENTINEL_KEY} Authorization: Bearer {BEARER} x-api-key: {API_KEY}"
+                ),
+            },
+            {"op": "emitStderr", "line": STDERR_MARKER},
+            emit(json!({
+                "type": "tool_execution_start",
+                "toolCallId": "tool-payload",
+                "toolName": "bash",
+                "args": {"command": TOOL_ARGS_SENTINEL},
+            })),
+            emit(json!({
+                "type": "tool_execution_end",
+                "toolCallId": "tool-payload",
+                "toolName": "bash",
+                "result": {"stdout": TOOL_RESULT_SENTINEL},
+                "isError": false,
+            })),
+            emit(json!({
+                "type": "message_end",
+                "messageId": "msg-transcript-sentinel",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": TRANSCRIPT_SENTINEL}],
+                },
+            })),
+            emit(json!({
+                "type": "future_additive_event",
+                "payload": {"raw": RAW_FRAME_SENTINEL},
+            })),
+            {"op": "crash", "code": 9},
+        ]));
+        scenario["getState"]["builtinTools"] = json!([
+            {"name": "read"},
+            {"name": "bash"},
+            {"name": "edit"},
+            {"name": "write"},
+        ]);
+        write_scenario(&session, &scenario);
+        session.prompt(PROMPT_SENTINEL).expect("started");
+
+        let mut normalized_events = 0usize;
+        let error_text = loop {
+            match session.next_event(EVENT_TIMEOUT) {
+                Ok(_) => normalized_events += 1,
+                Err(SessionEventError::Rpc(failure)) => {
+                    break format!("{failure} {failure:?}");
+                }
+                Err(other) => panic!("unexpected event error: {other:?}"),
+            }
+        };
+        assert!(normalized_events > 0, "expected normalized events to flow");
+
+        let captured = wait_for_captured_log_contains(Duration::from_secs(2), STDERR_MARKER);
+
+        assert!(
+            captured.contains("[redacted]"),
+            "expected redaction marker in captured trace: {captured}"
+        );
+        let forbidden = [
+            PROMPT_SENTINEL,
+            TOOL_ARGS_SENTINEL,
+            TOOL_RESULT_SENTINEL,
+            TRANSCRIPT_SENTINEL,
+            RAW_FRAME_SENTINEL,
+            SENTINEL_KEY,
+            BEARER,
+            API_KEY,
+        ];
+        for sentinel in forbidden {
+            assert!(
+                !captured.contains(sentinel),
+                "sensitive value `{sentinel}` leaked into trace logs: {captured}"
+            );
+            assert!(
+                !error_text.contains(sentinel),
+                "sensitive value `{sentinel}` leaked into error envelope: {error_text}"
+            );
+        }
+        assert!(
+            !error_text.contains(STDERR_MARKER),
+            "OMP stderr leaked into error envelope: {error_text}"
+        );
     }
 
     #[test]

@@ -14,6 +14,8 @@ pub const MAX_IN_FLIGHT_REASSEMBLIES: usize = 64;
 pub const MAX_HOST_COMMAND_BYTES: usize = 1_048_576;
 /// Maximum base64 payload carried by one chunk frame (256 KiB).
 pub const MAX_CHUNK_BYTES: usize = 262_144;
+/// Maximum child stderr line length processed and logged (16 KiB).
+pub const STDERR_LINE_MAX_BYTES: usize = 16 * 1024;
 /// Maximum queued outbound host commands.
 pub const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 /// Inbound queue high-water mark in bytes.
