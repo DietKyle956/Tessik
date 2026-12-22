@@ -11,18 +11,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
 
-use crate::launch::SessionProfile;
+use crate::launch::SessionLiveness;
 use crate::rpc::connection::RpcConnection;
 use crate::rpc::{DisposeOptions, DisposeOutcome};
 use crate::session::{Session, SessionCommandError};
 
-/// One bounded window for Hub shutdown child disposal (ADR 0004).
-///
-/// Every live child is disposed concurrently, so the total shutdown wait is
-/// bounded by this one window rather than the sum over children.
-pub const HUB_SHUTDOWN_WINDOW: Duration = Duration::from_secs(7);
+pub use crate::rpc::limits::HUB_SHUTDOWN_WINDOW;
 
 /// Minimal caller-reported liveness state for a Session's owning agent.
 ///
@@ -125,7 +120,6 @@ pub struct ShutdownReport {
 
 struct SessionEntry<'a> {
     session: Session<'a>,
-    profile: SessionProfile,
     task_id: Option<String>,
     ended: bool,
 }
@@ -157,14 +151,13 @@ impl<'a> LifecycleRegistry<'a> {
         session: Session<'a>,
     ) -> Result<(), LifecycleError> {
         let key = validate_identifier(key.into(), LifecycleError::InvalidKey)?;
-        if !session.prepared().profile().liveness().is_hub_lifetime() {
+        if !session.prepared().profile().is_mind() {
             return Err(LifecycleError::NotAMind);
         }
         insert_entry(
             &mut self.entries,
             key,
             SessionEntry {
-                profile: *session.prepared().profile(),
                 session,
                 task_id: None,
                 ended: false,
@@ -182,14 +175,13 @@ impl<'a> LifecycleRegistry<'a> {
     ) -> Result<(), LifecycleError> {
         let key = validate_identifier(key.into(), LifecycleError::InvalidKey)?;
         let task_id = validate_identifier(task_id.into(), LifecycleError::InvalidTaskId)?;
-        if session.prepared().profile().liveness().is_hub_lifetime() {
+        if !session.prepared().profile().is_drone() {
             return Err(LifecycleError::NotADrone);
         }
         insert_entry(
             &mut self.entries,
             key,
             SessionEntry {
-                profile: *session.prepared().profile(),
                 session,
                 task_id: Some(task_id),
                 ended: false,
@@ -211,17 +203,21 @@ impl<'a> LifecycleRegistry<'a> {
         self.entries.get(key).map(|entry| &entry.session)
     }
 
-    /// Send a prompt through the Session lazy-spawn gate.
+    /// Send a prompt through a Mind Session's lazy-spawn gate.
     ///
     /// This is the only Mind path that may spawn a child: the Session's
     /// existing `prompt` validates the message first and then spawns lazily
-    /// on the first turn. A registered terminal Session refuses without
-    /// spawning.
+    /// on the first turn. Drone Sessions refuse prompt with
+    /// [`LifecycleError::NotAMind`] before any spawn. A registered terminal
+    /// Session refuses with [`LifecycleError::SessionEnded`] without spawning.
     pub fn prompt(&mut self, key: &str, message: &str) -> Result<(), LifecycleError> {
         let entry = self
             .entries
             .get_mut(key)
             .ok_or(LifecycleError::UnknownSession)?;
+        if !entry.session.prepared().profile().is_mind() {
+            return Err(LifecycleError::NotAMind);
+        }
         if entry.ended {
             return Err(LifecycleError::SessionEnded);
         }
@@ -233,13 +229,14 @@ impl<'a> LifecycleRegistry<'a> {
     ///
     /// A Drone Session starts its OMP child only when this first dispatch
     /// prompt is submitted. Mind Sessions refuse dispatch with
-    /// [`LifecycleError::NotADrone`] before any spawn.
+    /// [`LifecycleError::NotADrone`] before any spawn, and a registered
+    /// terminal Session refuses with [`LifecycleError::SessionEnded`].
     pub fn dispatch(&mut self, key: &str, message: &str) -> Result<(), LifecycleError> {
         let entry = self
             .entries
             .get_mut(key)
             .ok_or(LifecycleError::UnknownSession)?;
-        if entry.profile.liveness().is_hub_lifetime() {
+        if !entry.session.prepared().profile().is_drone() {
             return Err(LifecycleError::NotADrone);
         }
         if entry.ended {
@@ -256,7 +253,7 @@ impl<'a> LifecycleRegistry<'a> {
     /// them untouched. Drone children are disposed with bounded graceful
     /// disposal when leaving the running/idle set (`Interrupted`/`Terminal`).
     /// `Terminal` disposes every live child, including a Mind, and refuses
-    /// future prompts and dispatches.
+    /// future transitions, prompts, and dispatches.
     pub fn apply_state(
         &mut self,
         key: &str,
@@ -266,6 +263,9 @@ impl<'a> LifecycleRegistry<'a> {
             .entries
             .get_mut(key)
             .ok_or(LifecycleError::UnknownSession)?;
+        if entry.ended {
+            return Err(LifecycleError::SessionEnded);
+        }
         Ok(apply_state_to_entry(entry, state))
     }
 
@@ -278,7 +278,7 @@ impl<'a> LifecycleRegistry<'a> {
     pub fn end_task(&mut self, task_id: &str) -> BTreeMap<String, DisposeOutcome> {
         let mut outcomes = BTreeMap::new();
         for (key, entry) in &mut self.entries {
-            if entry.profile.liveness().is_hub_lifetime()
+            if entry.session.prepared().profile().is_mind()
                 || entry.task_id.as_deref() != Some(task_id)
             {
                 continue;
@@ -334,7 +334,7 @@ impl<'a> LifecycleRegistry<'a> {
         let mut leftover_warnings = Vec::new();
         for (key, outcome) in results {
             if let Some(entry) = self.entries.get_mut(&key) {
-                entry.session.finish_detached_disposal(true);
+                entry.session.finish_detached_disposal();
             }
             if outcome.exited {
                 exited += 1;
@@ -372,15 +372,16 @@ fn apply_state_to_entry(
     entry: &mut SessionEntry<'_>,
     state: LifecycleState,
 ) -> Option<DisposeOutcome> {
-    let liveness = entry.profile.liveness();
+    if entry.ended {
+        return None;
+    }
     match state {
         LifecycleState::Running | LifecycleState::Idle => None,
         LifecycleState::Interrupted => {
-            if liveness.disposes_when_drone_inactive() {
-                dispose_live_child(entry)
-            } else {
+            match entry.session.prepared().profile().liveness() {
+                SessionLiveness::DroneActive => dispose_live_child(entry),
                 // Mind persists for the Hub lifetime with no idle reaping.
-                None
+                SessionLiveness::HubLifetime => None,
             }
         }
         LifecycleState::Terminal => {

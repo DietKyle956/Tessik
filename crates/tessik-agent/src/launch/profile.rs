@@ -30,19 +30,6 @@ pub enum SessionLiveness {
     DroneActive,
 }
 
-impl SessionLiveness {
-    /// Whether the child lives for the whole Hub lifetime regardless of idle
-    /// or status transitions.
-    pub const fn is_hub_lifetime(self) -> bool {
-        matches!(self, Self::HubLifetime)
-    }
-
-    /// Whether leaving the Drone running/idle set disposes the child.
-    pub const fn disposes_when_drone_inactive(self) -> bool {
-        matches!(self, Self::DroneActive)
-    }
-}
-
 /// Shared OMP auto-compaction overlay settings (ADR 0005, 0007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionSettings {
@@ -92,6 +79,11 @@ impl SessionProfile {
     /// Whether this is a Mind profile.
     pub const fn is_mind(self) -> bool {
         matches!(self.kind, SessionKind::Mind)
+    }
+
+    /// Whether this is a Drone profile.
+    pub const fn is_drone(self) -> bool {
+        matches!(self.kind, SessionKind::Drone)
     }
 
     /// Built-in tool launch arguments in ADR-0004 order.

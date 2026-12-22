@@ -41,6 +41,13 @@ pub const DISPOSE_GRACEFUL_WAIT: Duration = Duration::from_secs(5);
 /// Graceful dispose wait for the process tree to exit after a forced kill
 /// (ADR-0004).
 pub const DISPOSE_KILL_WAIT: Duration = Duration::from_secs(2);
+/// One bounded window for Hub shutdown child disposal (ADR-0004).
+///
+/// Every live child is disposed concurrently, so the total shutdown wait is
+/// bounded by one disposal window rather than the sum over children. Derived
+/// from the graceful and kill waits so the disposal limits have one source of
+/// truth.
+pub const HUB_SHUTDOWN_WINDOW: Duration = DISPOSE_GRACEFUL_WAIT.saturating_add(DISPOSE_KILL_WAIT);
 /// Upper bound on waiting for the writer thread to drain queued commands and
 /// close child stdin during graceful disposal before detaching it and moving
 /// on to the bounded child-exit waits.

@@ -390,8 +390,8 @@ mod unix {
         assert!(registry.is_spawned("drone"));
         assert!(pid_alive(drone_pid));
         registry
-            .prompt("drone", "continue work")
-            .expect("drone prompt");
+            .dispatch("drone", "continue work")
+            .expect("drone dispatch");
         let drone_after = world.read_observation(&drone_obs_path);
         assert_eq!(
             observation_pid(&drone_after),
@@ -471,10 +471,10 @@ mod unix {
         assert!(pid_alive(mind_pid));
 
         // Interrupted Drones resume by spawning a fresh child only when the
-        // next prompt arrives.
+        // next dispatch arrives.
         registry
-            .prompt("drone", "resume work")
-            .expect("resume prompt");
+            .dispatch("drone", "resume work")
+            .expect("resume dispatch");
         assert!(registry.is_spawned("drone"));
         let second_drone_pid = observation_pid(&world.read_observation(&drone_obs_path));
         assert_ne!(
@@ -492,7 +492,7 @@ mod unix {
         assert!(wait_for_dead(second_drone_pid, Duration::from_secs(5)));
         assert_eq!(
             registry.prompt("drone", "after terminal"),
-            Err(LifecycleError::SessionEnded)
+            Err(LifecycleError::NotAMind)
         );
         assert_eq!(
             registry.dispatch("drone", "after terminal"),
@@ -639,7 +639,7 @@ mod unix {
         assert!(!registry.is_spawned("drone-a"));
         assert!(wait_for_dead(pid_a, Duration::from_secs(5)));
         assert_eq!(
-            registry.prompt("drone-a", "after task end"),
+            registry.dispatch("drone-a", "after task end"),
             Err(LifecycleError::SessionEnded)
         );
 
@@ -763,10 +763,16 @@ mod unix {
                 "child {pid} survived Hub shutdown"
             );
         }
-        for key in ["mind", "drone-1", "drone-2", "drone-3"] {
+        assert!(!registry.is_spawned("mind"), "mind still holds a child");
+        assert_eq!(
+            registry.prompt("mind", "after shutdown"),
+            Err(LifecycleError::SessionEnded),
+            "mind must refuse new spawns after shutdown"
+        );
+        for key in ["drone-1", "drone-2", "drone-3"] {
             assert!(!registry.is_spawned(key), "{key} still holds a child");
             assert_eq!(
-                registry.prompt(key, "after shutdown"),
+                registry.dispatch(key, "after shutdown"),
                 Err(LifecycleError::SessionEnded),
                 "{key} must refuse new spawns after shutdown"
             );
@@ -864,5 +870,126 @@ mod unix {
                 "child {pid} must be reaped after shutdown drops its connection"
             );
         }
+    }
+
+    #[test]
+    fn profile_appropriate_lazy_spawn_paths_reject_wrong_profile_without_spawning() {
+        let world = TestWorld::new();
+        let mind = world.open("mind-wrong-path", SessionProfile::mind(), None, None);
+        let mind_obs_path = world.observation_path(&mind);
+        world.write_scenario(&mind, json!({}));
+        let worktree = world.worktree("drone-wrong-path");
+        let drone = world.open(
+            "drone-wrong-path",
+            SessionProfile::drone(),
+            Some(&worktree),
+            Some("drone-wrong-path"),
+        );
+        let drone_obs_path = world.observation_path(&drone);
+        world.write_scenario(&drone, json!({}));
+
+        let mut registry = LifecycleRegistry::new();
+        registry.register_mind("mind", mind).expect("register mind");
+        registry
+            .register_drone("drone", "task-wrong-path", drone)
+            .expect("register drone");
+
+        assert_eq!(
+            registry.prompt("drone", "drones cannot use prompt"),
+            Err(LifecycleError::NotAMind)
+        );
+        assert_eq!(
+            registry.dispatch("mind", "minds cannot use dispatch"),
+            Err(LifecycleError::NotADrone)
+        );
+        assert!(!registry.is_spawned("mind"));
+        assert!(!registry.is_spawned("drone"));
+        assert!(!mind_obs_path.exists());
+        assert!(!drone_obs_path.exists());
+
+        registry.prompt("mind", "mind path").expect("mind prompt");
+        registry
+            .dispatch("drone", "drone path")
+            .expect("drone dispatch");
+        assert!(registry.is_spawned("mind"));
+        assert!(registry.is_spawned("drone"));
+    }
+
+    #[test]
+    fn post_terminal_lifecycle_transitions_fail_closed() {
+        let world = TestWorld::new();
+        let mind = world.open("mind-ended", SessionProfile::mind(), None, None);
+        let mind_obs_path = world.observation_path(&mind);
+        world.write_scenario(&mind, json!({}));
+        let worktree = world.worktree("drone-ended");
+        let drone = world.open(
+            "drone-ended",
+            SessionProfile::drone(),
+            Some(&worktree),
+            Some("drone-ended"),
+        );
+        let drone_obs_path = world.observation_path(&drone);
+        world.write_scenario(&drone, json!({}));
+
+        let mut registry = LifecycleRegistry::new();
+        registry.register_mind("mind", mind).expect("register mind");
+        registry
+            .register_drone("drone", "task-ended", drone)
+            .expect("register drone");
+        registry.prompt("mind", "spawn mind").expect("mind prompt");
+        registry
+            .dispatch("drone", "spawn drone")
+            .expect("drone dispatch");
+        let mind_pid = observation_pid(&world.read_observation(&mind_obs_path));
+        let drone_pid = observation_pid(&world.read_observation(&drone_obs_path));
+
+        registry
+            .apply_state("mind", LifecycleState::Terminal)
+            .expect("mind terminal transition");
+        registry
+            .apply_state("drone", LifecycleState::Terminal)
+            .expect("drone terminal transition");
+        assert!(!registry.is_spawned("mind"));
+        assert!(!registry.is_spawned("drone"));
+        assert!(wait_for_dead(mind_pid, Duration::from_secs(5)));
+        assert!(wait_for_dead(drone_pid, Duration::from_secs(5)));
+
+        for state in [
+            LifecycleState::Running,
+            LifecycleState::Idle,
+            LifecycleState::Interrupted,
+            LifecycleState::Terminal,
+        ] {
+            assert_eq!(
+                registry.apply_state("mind", state),
+                Err(LifecycleError::SessionEnded),
+                "post-terminal mind {state:?} must fail closed"
+            );
+            assert_eq!(
+                registry.apply_state("drone", state),
+                Err(LifecycleError::SessionEnded),
+                "post-terminal drone {state:?} must fail closed"
+            );
+        }
+        assert_eq!(
+            registry.prompt("mind", "after terminal"),
+            Err(LifecycleError::SessionEnded)
+        );
+        assert_eq!(
+            registry.dispatch("drone", "after terminal"),
+            Err(LifecycleError::SessionEnded)
+        );
+        assert!(!registry.is_spawned("mind"));
+        assert!(!registry.is_spawned("drone"));
+        assert_eq!(
+            observation_pid(&world.read_observation(&mind_obs_path)),
+            mind_pid,
+            "post-terminal transitions must not spawn a new Mind child"
+        );
+        assert_eq!(
+            observation_pid(&world.read_observation(&drone_obs_path)),
+            drone_pid,
+            "post-terminal transitions must not spawn a new Drone child"
+        );
     }
 }

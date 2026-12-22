@@ -1443,7 +1443,7 @@ mod unix {
     }
 
     #[test]
-    fn fresh_prompt_after_crash_discards_stale_live_events_and_steering_dedup() {
+    fn fresh_prompt_after_crash_delivers_crash_events_before_new_child_and_resets_steering_dedup() {
         let world = TestWorld::new();
         let tools = host_tools();
         let id = "sess-crash-stale-events";
@@ -1469,7 +1469,7 @@ mod unix {
             .expect("first prompt starts and crashes");
 
         // Deliver the steering snapshot and the exited status, leaving the
-        // crash's queued process_exited event unconsumed.
+        // crash's queued process_exited event and terminal failure unconsumed.
         assert_eq!(
             session.next_event(EVENT_TIMEOUT),
             Ok(expected_event(json!({
@@ -1511,6 +1511,21 @@ mod unix {
         assert!(session.is_spawned());
         assert_eq!(session.status(), SessionStatusState::Idle);
 
+        // The crashed turn's remaining typed event and terminal failure stay
+        // observable in order ahead of the fresh child's events.
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(expected_event(json!({
+                "type": "process_exited",
+                "content": {"exitCode": 7},
+            })))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Err(SessionEventError::Rpc(RpcFailure::ProcessExited {
+                code: Some(7),
+            }))
+        );
         assert_eq!(
             session.next_event(EVENT_TIMEOUT),
             Ok(expected_event(json!({
@@ -1518,6 +1533,8 @@ mod unix {
                 "content": {"state": "busy"},
             })))
         );
+        // Identical steering snapshot from the fresh child proves the dedup
+        // state was reset without replaying the crashed child's event.
         assert_eq!(
             session.next_event(EVENT_TIMEOUT),
             Ok(expected_event(json!({

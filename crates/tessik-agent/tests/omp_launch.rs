@@ -1031,15 +1031,15 @@ mod unix {
     fn profile_liveness_policies_are_typed_and_preserve_tools_and_compaction() {
         let mind = SessionProfile::mind();
         assert_eq!(mind.liveness(), SessionLiveness::HubLifetime);
-        assert!(mind.liveness().is_hub_lifetime());
-        assert!(!mind.liveness().disposes_when_drone_inactive());
+        assert!(mind.is_mind());
+        assert!(!mind.is_drone());
         assert_eq!(mind.tool_args(), &["--no-tools"]);
         assert_eq!(mind.compaction().threshold_tokens, 250_000);
 
         let drone = SessionProfile::drone();
         assert_eq!(drone.liveness(), SessionLiveness::DroneActive);
-        assert!(!drone.liveness().is_hub_lifetime());
-        assert!(drone.liveness().disposes_when_drone_inactive());
+        assert!(drone.is_drone());
+        assert!(!drone.is_mind());
         assert_eq!(drone.tool_args(), &["--tools", "read,bash,edit,write"]);
         assert_eq!(drone.compaction(), mind.compaction());
     }

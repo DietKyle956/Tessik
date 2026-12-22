@@ -198,6 +198,17 @@ impl TerminalFailure {
     }
 }
 
+/// Ordered output already produced by a child stream segment but not yet
+/// consumed by the caller.
+///
+/// Events and a superseded terminal failure share one queue so a crashed
+/// segment's failure remains between its own events and a later child's
+/// events after respawn.
+enum PendingOutput {
+    Event(SessionEvent),
+    Failure(TerminalFailure),
+}
+
 trait SubscriptionSession {
     fn snapshot_event(&self) -> SessionEvent;
     fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, SessionEventError>;
@@ -382,7 +393,7 @@ pub struct Session<'a> {
     session_id: String,
     current_row: Option<SessionRecord>,
     normalizer: SessionNormalizer,
-    pending_events: VecDeque<SessionEvent>,
+    pending_outputs: VecDeque<PendingOutput>,
     /// Last emitted steering snapshot. Adapter-owned counts start at zero and
     /// count accepted follow-up commands since the last authoritative OMP
     /// `queue_update`; it exists only to suppress identical consecutive
@@ -395,6 +406,7 @@ pub struct Session<'a> {
     clock: Arc<dyn SessionClock>,
     drone_id: Option<String>,
     terminal: Option<TerminalFailure>,
+    terminal_reported: bool,
 }
 
 impl<'a> Session<'a> {
@@ -486,7 +498,7 @@ impl<'a> Session<'a> {
             normalizer: SessionNormalizer::new(session_id.clone(), redactor),
             session_id,
             current_row,
-            pending_events: VecDeque::new(),
+            pending_outputs: VecDeque::new(),
             last_steering: None,
             prompt_in_flight: false,
             pending_usage: Vec::new(),
@@ -495,6 +507,7 @@ impl<'a> Session<'a> {
             clock: Arc::new(SystemClock),
             drone_id: request.drone_id.map(str::to_owned),
             terminal: None,
+            terminal_reported: false,
         })
     }
 
@@ -553,12 +566,14 @@ impl<'a> Session<'a> {
     /// once as a fresh session. Without a persisted row, the first call opens
     /// a fresh initial row. While a child is live this reuses the verified
     /// connection; after a crash or disposal it spawns a fresh child through
-    /// the same resume/renewal rules and clears the previous terminal failure
-    /// and exited stream status. Any spawn or handshake failure disposes the
-    /// child before returning and performs no ledger mutation.
+    /// the same resume/renewal rules, resetting the live status and steering
+    /// dedup for the new child. Any undelivered events and terminal failure of
+    /// the previous child remain queued in order ahead of the new stream. Any
+    /// spawn or handshake failure disposes the child before returning and
+    /// performs no ledger mutation.
     ///
-    /// This is only the gate; only [`Session::prompt`] (and a lifecycle
-    /// registry dispatch that calls it) may reach it.
+    /// This is only the gate; caller-issued Mind prompts (and lifecycle
+    /// dispatch prompts for Drones) may reach it.
     fn ensure_started(&mut self) -> Result<(), LaunchError> {
         if self.connection.is_some() {
             return Ok(());
@@ -573,15 +588,18 @@ impl<'a> Session<'a> {
             }
         };
         result?;
-        self.terminal = None;
+        // The fresh child's stream begins after everything the previous child
+        // already produced: keep queued events, and turn an unobserved previous
+        // terminal failure into an ordered barrier ahead of the new child's
+        // events. A failure already returned to the caller is not replayed.
+        if let Some(failure) = self.terminal.take()
+            && !self.terminal_reported
+        {
+            self.pending_outputs
+                .push_back(PendingOutput::Failure(failure));
+        }
+        self.terminal_reported = false;
         self.prompt_in_flight = false;
-        // A freshly started child replaces the previous live stream: discard
-        // any unconsumed events from the crashed child and reset adapter-owned
-        // steering dedup state so the new child's first events are not
-        // suppressed or replayed. The crashed turn's failure remains
-        // observable before this respawn; undispatched persisted events are
-        // already in the transcript.
-        self.pending_events.clear();
         self.last_steering = None;
         self.normalizer.mark_restarted();
         Ok(())
@@ -879,22 +897,22 @@ impl<'a> Session<'a> {
     /// reaches a terminal error, a live-only `session_status{exited}` event is
     /// queued before the terminal error is propagated.
     pub fn next_event(&mut self, timeout: Duration) -> Result<SessionEvent, SessionEventError> {
-        if let Some(event) = self.pending_events.pop_front() {
-            return Ok(event);
+        if let Some(output) = self.pop_pending_output() {
+            return output;
         }
-        if let Some(error) = &self.terminal {
-            return Err(error.to_error());
+        if let Some(error) = self.report_terminal() {
+            return Err(error);
         }
         if self.connection.is_none() {
             return Err(SessionEventError::NotStarted);
         }
         let deadline = Instant::now().checked_add(timeout);
         loop {
-            if let Some(event) = self.pending_events.pop_front() {
-                return Ok(event);
+            if let Some(output) = self.pop_pending_output() {
+                return output;
             }
-            if let Some(error) = &self.terminal {
-                return Err(error.to_error());
+            if let Some(error) = self.report_terminal() {
+                return Err(error);
             }
             self.expire_host_tool_calls();
             let now = Instant::now();
@@ -980,7 +998,8 @@ impl<'a> Session<'a> {
                         }
                         if !events.is_empty() {
                             append_transcript_events(self.prepared.paths(), &events)?;
-                            self.pending_events.extend(events);
+                            self.pending_outputs
+                                .extend(events.into_iter().map(PendingOutput::Event));
                         }
                         if let Some(usage) = batch.usage {
                             self.record_usage(usage)?;
@@ -997,6 +1016,19 @@ impl<'a> Session<'a> {
                 }
             }
         }
+    }
+
+    fn pop_pending_output(&mut self) -> Option<Result<SessionEvent, SessionEventError>> {
+        match self.pending_outputs.pop_front()? {
+            PendingOutput::Event(event) => Some(Ok(event)),
+            PendingOutput::Failure(failure) => Some(Err(failure.to_error())),
+        }
+    }
+
+    fn report_terminal(&mut self) -> Option<SessionEventError> {
+        let error = self.terminal.as_ref()?.to_error();
+        self.terminal_reported = true;
+        Some(error)
     }
 
     fn expire_host_tool_calls(&self) {
@@ -1090,7 +1122,7 @@ impl<'a> Session<'a> {
                 connection.follow_up(message)
             })?;
             let event = self.queue_follow_up_event();
-            self.pending_events.push_back(event);
+            self.pending_outputs.push_back(PendingOutput::Event(event));
             Ok(SteerOutcome::QueuedFollowUp {
                 undelivered: message.to_owned(),
             })
@@ -1113,7 +1145,7 @@ impl<'a> Session<'a> {
             connection.follow_up(message)
         })?;
         let event = self.queue_follow_up_event();
-        self.pending_events.push_back(event);
+        self.pending_outputs.push_back(PendingOutput::Event(event));
         Ok(())
     }
 
@@ -1314,7 +1346,7 @@ impl<'a> Session<'a> {
         match self.take_live_connection_for_disposal() {
             Some(connection) => {
                 let outcome = connection.dispose_gracefully(options);
-                self.finish_detached_disposal(true);
+                self.finish_detached_disposal();
                 outcome
             }
             None => DisposeOutcome::nothing_to_dispose(),
@@ -1334,10 +1366,8 @@ impl<'a> Session<'a> {
     /// Complete a detached graceful disposal once the connection outcome is
     /// known, queueing the same exited status and disposed terminal error as
     /// [`Session::dispose_gracefully`].
-    pub(crate) fn finish_detached_disposal(&mut self, had_connection: bool) {
-        if had_connection {
-            self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
-        }
+    pub(crate) fn finish_detached_disposal(&mut self) {
+        self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
     }
 
     fn handle_terminal(&mut self, failure: TerminalFailure) {
@@ -1357,7 +1387,8 @@ impl<'a> Session<'a> {
             }));
         }
         let append_result = append_transcript_events(self.prepared.paths(), &events);
-        self.pending_events.extend(events);
+        self.pending_outputs
+            .extend(events.into_iter().map(PendingOutput::Event));
         self.connection = None;
         match append_result {
             Ok(_) => self.terminal = Some(failure),
@@ -1368,6 +1399,7 @@ impl<'a> Session<'a> {
                 self.terminal = Some(TerminalFailure::Launch(error));
             }
         }
+        self.terminal_reported = false;
     }
 }
 
