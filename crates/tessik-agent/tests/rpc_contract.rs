@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use tessik_agent::rpc::error::CommandKind;
 use tessik_agent::rpc::limits::{
     ABORT_COMMAND_TIMEOUT, CONTROL_COMMAND_TIMEOUT, INBOUND_HIGH_WATER_BYTES,
     INBOUND_HIGH_WATER_FRAMES, INBOUND_LOW_WATER_BYTES, INBOUND_LOW_WATER_FRAMES,
@@ -9,15 +10,18 @@ use tessik_agent::rpc::limits::{
 };
 use tessik_agent::rpc::protocol::{
     ABORT_FRAME_TYPE, ABORT_RESULT_FRAME_TYPE, CHUNK_DATA_FIELD, CHUNK_ID_FIELD, CHUNK_INDEX_FIELD,
-    CHUNK_TOTAL_FIELD, CONTROL_RESULT_FRAME_TYPES, ChunkDecodeError, ChunkEncodeError, ChunkFrame,
-    GET_STATE_FRAME_TYPE, GET_STATE_RESULT_FRAME_TYPE, HOST_TOOL_CALL_FRAME_TYPE,
-    HOST_TOOL_CANCEL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE, HOST_TOOL_UPDATE_FRAME_TYPE,
-    KNOWN_INBOUND_EVENT_FRAME_TYPES, NEGOTIATE_PROTOCOL_FRAME_TYPE,
-    NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, PROMPT_RESULT_FRAME_TYPE,
-    READY_FRAME_TYPE, READY_PROTOCOL_VERSION, RPC_CHUNK_FRAME_TYPE, RPC_FRAME_ERROR_FRAME_TYPE,
-    SESSION_SETTLED_FRAME_TYPE, SET_HOST_TOOLS_FRAME_TYPE, SET_HOST_TOOLS_RESULT_FRAME_TYPE,
-    chunk_frames, decode_chunk_frame, encode_chunk_frame, is_control_result_frame_type,
-    is_known_inbound_event_frame,
+    CHUNK_TOTAL_FIELD, COMPACT_FRAME_TYPE, COMPACT_RESULT_FRAME_TYPE, CONTROL_RESULT_FRAME_TYPES,
+    ChunkDecodeError, ChunkEncodeError, ChunkFrame, FOLLOW_UP_FRAME_TYPE,
+    FOLLOW_UP_RESULT_FRAME_TYPE, GET_STATE_FRAME_TYPE, GET_STATE_RESULT_FRAME_TYPE,
+    HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_CANCEL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE,
+    HOST_TOOL_UPDATE_FRAME_TYPE, KNOWN_INBOUND_EVENT_FRAME_TYPES, NEGOTIATE_PROTOCOL_FRAME_TYPE,
+    NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, PROMPT_FRAME_TYPE,
+    PROMPT_RESULT_FRAME_TYPE, READY_FRAME_TYPE, READY_PROTOCOL_VERSION, RPC_CHUNK_FRAME_TYPE,
+    RPC_FRAME_ERROR_FRAME_TYPE, SESSION_SETTLED_FRAME_TYPE, SET_HOST_TOOLS_FRAME_TYPE,
+    SET_HOST_TOOLS_RESULT_FRAME_TYPE, SET_MODEL_FRAME_TYPE, SET_MODEL_RESULT_FRAME_TYPE,
+    SET_THINKING_LEVEL_FRAME_TYPE, SET_THINKING_LEVEL_RESULT_FRAME_TYPE, STEER_FRAME_TYPE,
+    STEER_RESULT_FRAME_TYPE, chunk_frames, decode_chunk_frame, encode_chunk_frame,
+    is_control_result_frame_type, is_known_inbound_event_frame,
 };
 
 #[test]
@@ -286,6 +290,20 @@ fn protocol_frame_constants_match_rpc_v2() {
     assert_eq!(SET_HOST_TOOLS_RESULT_FRAME_TYPE, "set_host_tools_result");
     assert_eq!(ABORT_FRAME_TYPE, "abort");
     assert_eq!(ABORT_RESULT_FRAME_TYPE, "abort_result");
+    assert_eq!(PROMPT_FRAME_TYPE, "prompt");
+    assert_eq!(STEER_FRAME_TYPE, "steer");
+    assert_eq!(STEER_RESULT_FRAME_TYPE, "steer_result");
+    assert_eq!(FOLLOW_UP_FRAME_TYPE, "follow_up");
+    assert_eq!(FOLLOW_UP_RESULT_FRAME_TYPE, "follow_up_result");
+    assert_eq!(COMPACT_FRAME_TYPE, "compact");
+    assert_eq!(COMPACT_RESULT_FRAME_TYPE, "compact_result");
+    assert_eq!(SET_MODEL_FRAME_TYPE, "set_model");
+    assert_eq!(SET_MODEL_RESULT_FRAME_TYPE, "set_model_result");
+    assert_eq!(SET_THINKING_LEVEL_FRAME_TYPE, "set_thinking_level");
+    assert_eq!(
+        SET_THINKING_LEVEL_RESULT_FRAME_TYPE,
+        "set_thinking_level_result"
+    );
     assert_eq!(RPC_CHUNK_FRAME_TYPE, "rpc_chunk");
     assert_eq!(RPC_FRAME_ERROR_FRAME_TYPE, "rpc_frame_error");
     assert_eq!(HOST_TOOL_CALL_FRAME_TYPE, "host_tool_call");
@@ -335,7 +353,23 @@ fn known_inbound_event_frame_types_are_classified() {
     for frame_type in KNOWN_INBOUND_EVENT_FRAME_TYPES {
         assert!(is_known_inbound_event_frame(frame_type), "{frame_type}");
     }
-    for frame_type in ["unknown_event", "negotiate_protocol", "READY", ""] {
+    for frame_type in [
+        "unknown_event",
+        "negotiate_protocol",
+        "READY",
+        "",
+        "prompt",
+        "steer",
+        "follow_up",
+        "compact",
+        "set_model",
+        "set_thinking_level",
+        "steer_result",
+        "follow_up_result",
+        "compact_result",
+        "set_model_result",
+        "set_thinking_level_result",
+    ] {
         assert!(!is_known_inbound_event_frame(frame_type), "{frame_type}");
     }
 }
@@ -349,6 +383,11 @@ fn control_result_frame_types_are_classified() {
             "get_state_result",
             "set_host_tools_result",
             "abort_result",
+            "steer_result",
+            "follow_up_result",
+            "compact_result",
+            "set_model_result",
+            "set_thinking_level_result",
         ]
     );
     for frame_type in CONTROL_RESULT_FRAME_TYPES {
@@ -364,6 +403,28 @@ fn control_result_frame_types_are_classified() {
     ] {
         assert!(!is_control_result_frame_type(frame_type), "{frame_type}");
     }
+}
+
+#[test]
+fn command_kind_maps_session_commands_and_displays_safely() {
+    let cases = [
+        ("prompt", CommandKind::Prompt),
+        ("steer", CommandKind::Steer),
+        ("follow_up", CommandKind::FollowUp),
+        ("compact", CommandKind::Compact),
+        ("set_model", CommandKind::SetModel),
+        ("set_thinking_level", CommandKind::SetThinkingLevel),
+    ];
+    for (command_type, expected) in cases {
+        let kind = CommandKind::from_command_type(command_type);
+        assert_eq!(kind, expected, "{command_type}");
+        assert_eq!(kind.command_type(), command_type, "{command_type}");
+        assert_eq!(kind.to_string(), command_type, "{command_type}");
+    }
+    assert_eq!(
+        CommandKind::from_command_type("custom").to_string(),
+        "unknown command"
+    );
 }
 
 #[test]

@@ -1,9 +1,8 @@
-use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,76 +12,19 @@ use tessik_agent::rpc::error::{
     ChunkErrorReason, CommandKind, FramingFailure, QueueDirection, RpcFailure,
 };
 use tessik_agent::rpc::limits::{
-    DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT, MAX_FRAME_BYTES, RpcLimits, WRITER_DRAIN_TIMEOUT,
+    DISPOSE_GRACEFUL_WAIT, DISPOSE_KILL_WAIT, HUB_SHUTDOWN_WINDOW, MAX_FRAME_BYTES, RpcLimits,
+    STDERR_LINE_MAX_BYTES, WRITER_DRAIN_TIMEOUT,
 };
 use tessik_agent::rpc::{DisposeOptions, DisposeOutcome, DisposeTiming};
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
+use tessik_core::redaction::Redactor;
+use tessik_core::secret::Secret;
 
 mod common;
 
-use common::{recv_one, scenario_connection};
-
-struct CaptureVisitor {
-    text: String,
-}
-
-impl Visit for CaptureVisitor {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        use std::fmt::Write as _;
-        let _ = write!(self.text, "{}={:?} ", field.name(), value);
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        use std::fmt::Write as _;
-        let _ = write!(self.text, "{}={} ", field.name(), value);
-    }
-}
-
-struct CaptureSubscriber;
-
-static CAPTURED: OnceLock<Mutex<String>> = OnceLock::new();
-static CAPTURE_INSTALL: OnceLock<()> = OnceLock::new();
-
-fn captured_log() -> &'static Mutex<String> {
-    CAPTURED.get_or_init(|| Mutex::new(String::new()))
-}
-
-fn install_trace_capture() {
-    CAPTURE_INSTALL.get_or_init(|| {
-        let _ = tracing::subscriber::set_global_default(CaptureSubscriber);
-    });
-}
-
-impl Subscriber for CaptureSubscriber {
-    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _span: &Attributes<'_>) -> Id {
-        Id::from_u64(1)
-    }
-
-    fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let mut visitor = CaptureVisitor {
-            text: String::new(),
-        };
-        event.record(&mut visitor);
-        if let Ok(mut captured) = captured_log().lock() {
-            captured.push_str(&visitor.text);
-            captured.push('\n');
-        }
-    }
-
-    fn enter(&self, _span: &Id) {}
-
-    fn exit(&self, _span: &Id) {}
-}
+use common::{
+    captured_log, install_trace_capture, recv_one, scenario_connection,
+    wait_for_captured_log_contains,
+};
 
 #[test]
 fn control_handshake_commands_and_host_tool_flow() {
@@ -694,6 +636,207 @@ fn crash_reports_process_exited_with_code_after_ready() {
     );
 }
 
+struct BrokenPipeWriter;
+
+impl Write for BrokenPipeWriter {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "child exited"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn child_exit_racing_with_host_write_reports_process_exited_not_io() {
+    let gate = new_gate();
+    let stdin_state = Arc::new(Mutex::new(FakeStdinState::default()));
+    let kills = Arc::new(AtomicUsize::new(0));
+    let connection = RpcConnection::from_parts(
+        BrokenPipeWriter,
+        BlockingReader {
+            gate: Arc::clone(&gate),
+        },
+        FakeChild::new(
+            FakeBehavior::Exited(7),
+            Arc::clone(&stdin_state),
+            Arc::clone(&kills),
+        ),
+        RpcLimits::default(),
+    )
+    .expect("build connection");
+
+    connection
+        .send_command("prompt", json!({"prompt": "write fails after child exit"}))
+        .expect("enqueue command");
+    assert_eq!(
+        connection.recv_frame_timeout(Duration::from_secs(2)),
+        Err(RpcFailure::ProcessExited { code: Some(7) }),
+        "a host write racing a real child exit must surface ProcessExited"
+    );
+    assert!(connection.is_disposed());
+    release_gate(&gate);
+}
+
+#[test]
+fn stderr_lines_are_bounded_redacted_and_logged_through_tracing() {
+    install_trace_capture();
+    const LOADED_KEY: &str = "sk-stderr-loaded-key-sentinel-91bc44d2";
+    const BEARER: &str = "stderr-bearer-token-5f31";
+    const API_KEY: &str = "stderr-api-key-value-9a72";
+    const OVERLONG_HEAD: &str = "STDERR_OVERLONG_HEAD_d0f2";
+    const OVERLONG_TAIL: &str = "STDERR_OVERLONG_TAIL_MUST_NOT_LOG_c4a1";
+    const OVERLONG_MARKER: &str = "[overlong stderr line dropped]";
+    const AFTER_OVERLONG: &str = "STDERR_AFTER_OVERLONG_LINE_72de";
+
+    let overlong = format!(
+        "{OVERLONG_HEAD}{}{OVERLONG_TAIL}",
+        "x".repeat(STDERR_LINE_MAX_BYTES + 4 * 1024)
+    );
+    let scenario = json!({
+        "readStdin": false,
+        "steps": [
+            {"op": "emitStderr", "line": format!("provider key {LOADED_KEY} rejected")},
+            {"op": "emitStderr", "line": format!("Authorization: Bearer {BEARER} api-key={API_KEY}")},
+            {"op": "emitStderr", "line": overlong},
+            {"op": "emitStderrBytes", "bytes": [0xff, 0xfe, b'\n']},
+            {"op": "emitStderr", "line": AFTER_OVERLONG},
+        ],
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("scenario.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&scenario).expect("serialize scenario"),
+    )
+    .expect("write scenario");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessik-omp-standin"));
+    command.arg(&path).env_remove("TESSIK_OMP_STANDIN_SCENARIO");
+    let mut redactor = Redactor::default();
+    redactor.register_secret(Secret::new(LOADED_KEY));
+    let connection =
+        RpcConnection::spawn(command, RpcLimits::default(), redactor).expect("spawn connection");
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            captured_log()
+                .lock()
+                .map(|captured| captured.contains(AFTER_OVERLONG))
+                .unwrap_or(false)
+        }),
+        "stderr after overlong line was not logged or drained"
+    );
+    let captured = captured_log().lock().expect("captured log lock").clone();
+
+    assert!(
+        captured.contains("provider key [redacted] rejected"),
+        "loaded key line was not logged redacted: {captured}"
+    );
+    assert!(
+        !captured.contains(LOADED_KEY),
+        "loaded key leaked: {captured}"
+    );
+    assert!(
+        !captured.contains(BEARER),
+        "bearer token leaked: {captured}"
+    );
+    assert!(!captured.contains(API_KEY), "api key leaked: {captured}");
+    assert!(
+        captured.contains("Bearer [redacted]") && captured.contains("api-key=[redacted]"),
+        "credential header patterns were not redacted: {captured}"
+    );
+    assert!(
+        !captured.contains(OVERLONG_HEAD),
+        "overlong stderr line content was partially logged: {captured}"
+    );
+    assert!(
+        !captured.contains(OVERLONG_TAIL),
+        "overlong stderr tail beyond 16 KiB was logged: {captured}"
+    );
+    assert!(
+        captured.contains(OVERLONG_MARKER),
+        "overlong stderr line drop marker was not logged: {captured}"
+    );
+    assert!(
+        captured.contains('\u{FFFD}'),
+        "invalid UTF-8 stderr line was not logged lossily: {captured}"
+    );
+
+    connection.dispose();
+}
+
+#[test]
+fn stderr_secret_crossing_16_kib_boundary_does_not_log_prefix_and_pipe_drains() {
+    install_trace_capture();
+    const LOADED_KEY: &str = "BNDSECRET_7c9d2e4f_loaded_provider_key";
+    const LOADED_PREFIX: &str = "BNDSECRE";
+    const BEARER: &str = "BEARPRFX_91a2c3d4_bearer_value";
+    const BEARER_PREFIX: &str = "BEARPRFX";
+    const API_KEY: &str = "APIKEYPRFX_55e8f1_api_key_value";
+    const API_KEY_PREFIX: &str = "APIKEYPR";
+    const AFTER: &str = "STDERR_AFTER_BOUNDARY_DRAIN_6ad3";
+
+    let loaded_line = format!("{}{LOADED_KEY}", "l".repeat(STDERR_LINE_MAX_BYTES - 20));
+    let bearer_header = format!("Authorization: Bearer {BEARER}");
+    let bearer_line = format!(
+        "{}{bearer_header}",
+        "b".repeat(STDERR_LINE_MAX_BYTES - 22 - 20)
+    );
+    let api_header = format!("api-key={API_KEY}");
+    let api_line = format!("{}{api_header}", "a".repeat(STDERR_LINE_MAX_BYTES - 8 - 20));
+    let scenario = json!({
+        "readStdin": false,
+        "steps": [
+            {"op": "emitStderr", "line": loaded_line},
+            {"op": "emitStderr", "line": bearer_line},
+            {"op": "emitStderr", "line": api_line},
+            {"op": "emitStderr", "line": AFTER},
+            {"op": "crash", "code": 0},
+        ],
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("scenario.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&scenario).expect("serialize scenario"),
+    )
+    .expect("write scenario");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tessik-omp-standin"));
+    command.arg(&path).env_remove("TESSIK_OMP_STANDIN_SCENARIO");
+    let mut redactor = Redactor::default();
+    redactor.register_secret(Secret::new(LOADED_KEY));
+    let connection =
+        RpcConnection::spawn(command, RpcLimits::default(), redactor).expect("spawn connection");
+
+    let captured = wait_for_captured_log_contains(Duration::from_secs(5), AFTER);
+    for forbidden in [
+        LOADED_KEY,
+        LOADED_PREFIX,
+        BEARER,
+        BEARER_PREFIX,
+        API_KEY,
+        API_KEY_PREFIX,
+    ] {
+        assert!(
+            !captured.contains(forbidden),
+            "boundary-truncated credential `{forbidden}` leaked into trace logs: {captured}"
+        );
+    }
+    assert!(
+        captured.contains(AFTER),
+        "stderr line after boundary-truncated lines was not logged: {captured}"
+    );
+    assert_eq!(
+        connection
+            .wait_for_exit(Duration::from_secs(2))
+            .and_then(|status| status.code()),
+        Some(0),
+        "stderr pipe did not drain to child exit"
+    );
+    connection.dispose();
+}
+
 #[test]
 fn spawn_with_missing_scenario_path_exits_with_code_2_and_drains_stderr() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -702,7 +845,8 @@ fn spawn_with_missing_scenario_path_exits_with_code_2_and_drains_stderr() {
     command
         .arg(&missing)
         .env_remove("TESSIK_OMP_STANDIN_SCENARIO");
-    let connection = RpcConnection::spawn(command, RpcLimits::default()).expect("spawn connection");
+    let connection = RpcConnection::spawn(command, RpcLimits::default(), Redactor::default())
+        .expect("spawn connection");
 
     let started = Instant::now();
     assert_eq!(
@@ -1002,6 +1146,7 @@ enum FakeBehavior {
     ExitOnStdinClose,
     ExitAfterKill,
     NeverExits,
+    Exited(i32),
 }
 
 struct FakeChild {
@@ -1059,6 +1204,11 @@ impl RpcChildHandle for FakeChild {
     }
 
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let FakeBehavior::Exited(code) = self.behavior {
+            let status = fake_exit_status(code);
+            self.status = Some(status);
+            return Ok(Some(status));
+        }
         if let Some(status) = self.status {
             return Ok(Some(status));
         }
@@ -1348,6 +1498,15 @@ fn dispose_defaults_match_adr_0004_timing() {
         WRITER_DRAIN_TIMEOUT.min(short_graceful_wait),
         short_graceful_wait
     );
+    // The shutdown window must bound every additive dispose phase: writer
+    // drain, graceful wait, forced-kill wait, and post-kill thread join.
+    let writer_drain = WRITER_DRAIN_TIMEOUT.min(timing.graceful_wait);
+    let post_kill_join = WRITER_DRAIN_TIMEOUT.min(timing.kill_wait);
+    assert_eq!(
+        timing.graceful_wait + timing.kill_wait + writer_drain + post_kill_join,
+        HUB_SHUTDOWN_WINDOW
+    );
+    assert_eq!(HUB_SHUTDOWN_WINDOW, Duration::from_secs(8));
 }
 
 #[test]
@@ -1795,7 +1954,8 @@ fn dispose_gracefully_graceful_exit_removes_surviving_descendants() {
     command
         .arg(&scenario_path)
         .env_remove("TESSIK_OMP_STANDIN_SCENARIO");
-    let connection = RpcConnection::spawn(command, RpcLimits::default()).expect("spawn");
+    let connection =
+        RpcConnection::spawn(command, RpcLimits::default(), Redactor::default()).expect("spawn");
     assert_eq!(recv_one(&connection)["type"], "ready");
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1864,4 +2024,241 @@ fn dispose_gracefully_graceful_exit_removes_surviving_descendants() {
         );
     }
     drop(guard);
+}
+
+fn assert_absent_fields(entry: &Value, fields: &[&str]) {
+    let object = entry.as_object().expect("control command object");
+    for field in fields {
+        assert!(
+            !object.contains_key(*field),
+            "unexpected `{field}` field in {entry}"
+        );
+    }
+}
+
+#[test]
+fn typed_session_commands_send_exact_payloads_and_correlate_results() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let observation_path = dir.path().join("observation.json");
+    let scenario = json!({
+        "observationPath": observation_path.to_string_lossy(),
+        "onCommand": {
+            "prompt": [{
+                "op": "emit",
+                "frame": {"type": "prompt_result", "success": true},
+            }],
+        },
+    });
+    let (connection, _scenario_dir) = scenario_connection(&scenario, RpcLimits::default());
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    let steer = connection.steer("steer now").expect("steer");
+    assert_eq!(steer["type"], "steer_result");
+    assert_eq!(steer["id"], 1);
+    assert_eq!(steer["success"], true);
+
+    let follow_up = connection.follow_up("later").expect("follow_up");
+    assert_eq!(follow_up["type"], "follow_up_result");
+    assert_eq!(follow_up["id"], 2);
+    assert_eq!(follow_up["success"], true);
+
+    let compact = connection.compact(None).expect("compact");
+    assert_eq!(compact["type"], "compact_result");
+    assert_eq!(compact["id"], 3);
+    assert_eq!(compact["success"], true);
+
+    let compact_custom = connection
+        .compact(Some("keep tests"))
+        .expect("compact custom");
+    assert_eq!(compact_custom["type"], "compact_result");
+    assert_eq!(compact_custom["id"], 4);
+    assert_eq!(compact_custom["success"], true);
+
+    let set_model = connection
+        .set_model("deepseek", "deepseek-chat")
+        .expect("set_model");
+    assert_eq!(set_model["type"], "set_model_result");
+    assert_eq!(set_model["id"], 5);
+    assert_eq!(set_model["success"], true);
+
+    let thinking = connection
+        .set_thinking_level("high")
+        .expect("set_thinking_level");
+    assert_eq!(thinking["type"], "set_thinking_level_result");
+    assert_eq!(thinking["id"], 6);
+    assert_eq!(thinking["success"], true);
+
+    let prompt_id = connection.send_prompt("hello prompt").expect("prompt");
+    assert_eq!(prompt_id, 7);
+
+    let prompt_result = recv_one(&connection);
+    assert_eq!(prompt_result["type"], "prompt_result");
+    assert_eq!(prompt_result["success"], true);
+
+    // The stand-in persists each control command before writing its response
+    // frame, so the observation file is complete once the last result arrives.
+    let bytes = fs::read(&observation_path).expect("observation file");
+    let observation: Value = serde_json::from_slice(&bytes).expect("observation JSON");
+    let commands = observation["lifecycle"]["controlCommands"]
+        .as_array()
+        .expect("controlCommands array");
+    let find = |id: u64| {
+        commands
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .unwrap_or_else(|| panic!("missing observed command id {id}"))
+    };
+
+    let steer = find(1);
+    assert_eq!(steer["type"], "steer");
+    assert_eq!(steer["message"], "steer now");
+    assert_absent_fields(
+        steer,
+        &[
+            "images",
+            "streamingBehavior",
+            "customInstructions",
+            "provider",
+            "modelId",
+            "level",
+            "tools",
+        ],
+    );
+
+    let follow_up = find(2);
+    assert_eq!(follow_up["type"], "follow_up");
+    assert_eq!(follow_up["message"], "later");
+    assert_absent_fields(
+        follow_up,
+        &[
+            "images",
+            "streamingBehavior",
+            "customInstructions",
+            "provider",
+            "modelId",
+            "level",
+        ],
+    );
+
+    let compact = find(3);
+    assert_eq!(compact["type"], "compact");
+    assert_absent_fields(compact, &["customInstructions", "message"]);
+
+    let compact_custom = find(4);
+    assert_eq!(compact_custom["type"], "compact");
+    assert_eq!(compact_custom["customInstructions"], "keep tests");
+    assert_absent_fields(compact_custom, &["message"]);
+
+    let set_model = find(5);
+    assert_eq!(set_model["type"], "set_model");
+    assert_eq!(set_model["provider"], "deepseek");
+    assert_eq!(set_model["modelId"], "deepseek-chat");
+    assert_absent_fields(set_model, &["level", "message"]);
+
+    let thinking = find(6);
+    assert_eq!(thinking["type"], "set_thinking_level");
+    assert_eq!(thinking["level"], "high");
+    assert_absent_fields(thinking, &["provider", "modelId", "message"]);
+
+    let prompt = find(7);
+    assert_eq!(prompt["type"], "prompt");
+    assert_eq!(prompt["message"], "hello prompt");
+    assert_absent_fields(prompt, &["prompt", "customInstructions", "modelId"]);
+
+    connection.dispose();
+}
+
+#[test]
+fn typed_session_command_refusals_return_flat_result_frames() {
+    let scenario = json!({
+        "steer": {"reply": "refuse"},
+        "followUp": {"reply": "refuse"},
+        "compact": {"reply": "refuse"},
+        "setModel": {"reply": "refuse"},
+        "setThinkingLevel": {"reply": "refuse"},
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    let cases = [
+        (connection.steer("m").expect("steer"), "steer_result", 1),
+        (
+            connection.follow_up("m").expect("follow_up"),
+            "follow_up_result",
+            2,
+        ),
+        (
+            connection.compact(None).expect("compact"),
+            "compact_result",
+            3,
+        ),
+        (
+            connection.set_model("p", "m").expect("set_model"),
+            "set_model_result",
+            4,
+        ),
+        (
+            connection.set_thinking_level("l").expect("thinking"),
+            "set_thinking_level_result",
+            5,
+        ),
+    ];
+    for (response, frame_type, id) in cases {
+        assert_eq!(response["type"], frame_type);
+        assert_eq!(response["id"], id);
+        assert_eq!(response["success"], false);
+        assert_eq!(response["error"], "refused");
+    }
+
+    connection.dispose();
+}
+
+#[test]
+fn typed_session_command_timeouts_are_typed_and_ignore_returns_no_response() {
+    let control_timeout = Duration::from_millis(30);
+    let limits = RpcLimits {
+        control_command_timeout: control_timeout,
+        ..Default::default()
+    };
+    let scenario = json!({
+        "steer": {"reply": "ignore"},
+        "followUp": {"reply": "ignore"},
+        "compact": {"reply": "ignore"},
+        "setModel": {"reply": "ignore"},
+        "setThinkingLevel": {"reply": "ignore"},
+    });
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    let checks: Vec<(&str, Result<Value, RpcFailure>, CommandKind)> = vec![
+        ("steer", connection.steer("m"), CommandKind::Steer),
+        (
+            "follow_up",
+            connection.follow_up("m"),
+            CommandKind::FollowUp,
+        ),
+        ("compact", connection.compact(None), CommandKind::Compact),
+        (
+            "set_model",
+            connection.set_model("p", "m"),
+            CommandKind::SetModel,
+        ),
+        (
+            "set_thinking_level",
+            connection.set_thinking_level("high"),
+            CommandKind::SetThinkingLevel,
+        ),
+    ];
+    for (label, result, kind) in checks {
+        assert_eq!(
+            result,
+            Err(RpcFailure::CommandTimeout {
+                command: kind,
+                timeout: control_timeout,
+            }),
+            "{label}"
+        );
+    }
+
+    connection.dispose();
 }

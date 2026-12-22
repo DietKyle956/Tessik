@@ -16,6 +16,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tessik_store::Store;
+
+mod common;
+
+use common::{
+    SENTINELS, Sentinels, assert_error_object, assert_log_files_sanitized, contains_bytes,
+    log_file_entries, parse_structured_log_lines,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
 const OWNED_DIRS: &[&str] = &[
@@ -486,14 +494,6 @@ fn header(name: &str, value: &str) -> Header {
     (name.to_string(), value.to_string())
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack.len() >= needle.len()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
-}
-
 fn assert_response_has_no_secret(response: &HttpResponse, secret: &str, context: &str) {
     let needle = secret.as_bytes();
     assert!(
@@ -541,29 +541,47 @@ fn assert_error_envelope(
         !body_text.to_ascii_lowercase().contains("<html"),
         "{context}: error response must not be HTML: {body_text}"
     );
+    let _error = assert_error_object(&value, expected_code, context);
+    let lower_body = body_text.to_ascii_lowercase();
+    for forbidden in [
+        "hub.db", "sqlite", "bearer ", "select ", "insert ", "pragma ", "/tmp/",
+    ] {
+        assert!(
+            !lower_body.contains(forbidden),
+            "{context}: error envelope leaked forbidden detail {forbidden:?}: {body_text}"
+        );
+    }
+    value
+}
+
+fn assert_sanitized_error_response(
+    response: &HttpResponse,
+    expected_status: u16,
+    expected_code: &str,
+    expected_message: &str,
+    context: &str,
+) -> String {
+    let value = assert_error_envelope(response, expected_status, expected_code, context);
     let error = value
         .get("error")
         .and_then(Value::as_object)
-        .unwrap_or_else(|| panic!("{context}: missing error object: {body_text}"));
+        .unwrap_or_else(|| {
+            panic!(
+                "{context}: missing error object in envelope: {}",
+                response.body_text()
+            )
+        });
     assert_eq!(
-        error.get("code").and_then(Value::as_str),
-        Some(expected_code),
-        "{context}: unexpected error code: {body_text}"
+        error.get("message").and_then(Value::as_str),
+        Some(expected_message),
+        "{context}: unexpected error message: {}",
+        response.body_text()
     );
-    assert_eq!(
-        error.get("retryable").and_then(Value::as_bool),
-        Some(false),
-        "{context}: unexpected retryable field: {body_text}"
-    );
-    let request_id = error
+    error
         .get("requestId")
         .and_then(Value::as_str)
-        .unwrap_or_else(|| panic!("{context}: missing requestId in error envelope: {body_text}"));
-    assert!(
-        !request_id.is_empty(),
-        "{context}: error envelope requestId must be non-empty"
-    );
-    value
+        .unwrap_or_else(|| panic!("{context}: missing requestId"))
+        .to_string()
 }
 
 fn error_request_id(value: &Value, context: &str) -> String {
@@ -689,51 +707,6 @@ fn relative_display(root: &Path, path: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
-}
-
-fn log_file_entries(logs_dir: &Path) -> Vec<(String, PathBuf)> {
-    let mut entries = Vec::new();
-    let read_dir = match fs::read_dir(logs_dir) {
-        Ok(read_dir) => read_dir,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return entries,
-        Err(err) => panic!("list {}: {err}", logs_dir.display()),
-    };
-    for entry in read_dir {
-        let entry = entry.unwrap_or_else(|err| panic!("read entry in logs: {err}"));
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let is_log = name == "hub.log"
-            || name.strip_prefix("hub.log.").is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
-            });
-        if is_log {
-            entries.push((name, entry.path()));
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries
-}
-
-fn parse_structured_log_lines(text: &str, context: &str) -> Vec<Value> {
-    let mut values = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let value: Value = serde_json::from_str(trimmed).unwrap_or_else(|err| {
-            panic!(
-                "{context}: log line {} is not structured JSON: {err}: {line:?}",
-                index + 1
-            )
-        });
-        assert!(
-            value.is_object(),
-            "{context}: log line {} must be a JSON object: {line:?}",
-            index + 1
-        );
-        values.push(value);
-    }
-    values
 }
 
 fn request_ids_from_active_log(home: &Path) -> Vec<String> {
@@ -1805,6 +1778,407 @@ fn log_rotation_does_not_rotate_below_ten_mib_threshold() {
         contains_bytes(&contents, marker.as_bytes()),
         "under-threshold active log must retain its existing contents"
     );
+}
+
+#[test]
+fn error_envelopes_and_logs_never_leak_sentinels_or_secrets() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+    let (_guard, info) = spawn_hub(sandbox.command(), home);
+
+    let Sentinels {
+        internal_path,
+        sql_select,
+        sql_insert,
+        sql_pragma,
+        omp_stderr,
+        prompt,
+        tool_args,
+        tool_result,
+        transcript,
+        raw_frame,
+        bearer_token,
+        api_key,
+        sk_token,
+        query_key,
+        query_value,
+    } = SENTINELS;
+
+    let payload_sentinels = SENTINELS.all(info.token.as_str());
+
+    let check = |response: &HttpResponse,
+                 expected_status: u16,
+                 expected_code: &str,
+                 expected_message: &str,
+                 context: &str|
+     -> String {
+        for sentinel in payload_sentinels.iter().copied() {
+            assert_response_has_no_secret(response, sentinel, context);
+        }
+        assert_sanitized_error_response(
+            response,
+            expected_status,
+            expected_code,
+            expected_message,
+            context,
+        )
+    };
+
+    let debug_header = format!(
+        "{internal_path} {sql_select} {sql_insert} {sql_pragma} {omp_stderr} {prompt} {tool_args} {tool_result} {transcript} {raw_frame}"
+    );
+    let sensitive_query = |path: &str| {
+        format!(
+            "{path}?{query_key}={query_value}&prompt={prompt}&toolArgs={tool_args}&toolResult={tool_result}&transcript={transcript}&raw={raw_frame}&omp={omp_stderr}&apiKey={api_key}&bearer={bearer_token}"
+        )
+    };
+    let authenticated_headers = |extra: Vec<Header>| {
+        let mut headers = vec![
+            host_header(&info),
+            auth_header(&info),
+            header("X-Api-Key", api_key),
+            header("X-Debug", &debug_header),
+        ];
+        headers.extend(extra);
+        headers
+    };
+
+    let mut request_ids = Vec::new();
+
+    // Secret-like values in the request path are redacted in logs.
+    let secret_path = format!(
+        "/api/snapshot/{}/{}/x-api-key:{}/token={}",
+        info.token, sk_token, api_key, api_key
+    );
+    let response = http_request(info.port, "GET", &secret_path, &[host_header(&info)], &[]);
+    let request_id = check(
+        &response,
+        401,
+        "unauthorized",
+        "unauthorized",
+        "secret markers in request path",
+    );
+    request_ids.push(request_id);
+
+    // Unauthenticated request carrying sentinels in query, headers, and body.
+    let response = http_request(
+        info.port,
+        "GET",
+        &sensitive_query("/api/snapshot"),
+        &[
+            host_header(&info),
+            header("Authorization", &format!("Bearer {bearer_token}")),
+            header("X-Api-Key", api_key),
+            header("X-Debug", &debug_header),
+        ],
+        &[],
+    );
+    let request_id = check(
+        &response,
+        401,
+        "unauthorized",
+        "unauthorized",
+        "unauthenticated request with sentinels",
+    );
+    request_ids.push(request_id);
+
+    // A successful request with query and header sentinels is not logged with
+    // either query string or headers.
+    let meta = http_request(
+        info.port,
+        "GET",
+        &sensitive_query("/api/meta"),
+        &[
+            host_header(&info),
+            header("X-Api-Key", api_key),
+            header("X-Debug", &debug_header),
+        ],
+        &[],
+    );
+    assert_eq!(meta.status, 200, "meta body: {}", meta.body_text());
+    meta.assert_safe_headers("meta with sentinel query and headers");
+    for sentinel in payload_sentinels.iter().copied() {
+        assert_response_has_no_secret(&meta, sentinel, "meta with sentinels");
+    }
+
+    let response = http_request(
+        info.port,
+        "GET",
+        &sensitive_query("/api/events"),
+        &authenticated_headers(Vec::new()),
+        &[],
+    );
+    let request_id = check(
+        &response,
+        400,
+        "invalid_command",
+        "invalid query",
+        "events unknown query parameter",
+    );
+    request_ids.push(request_id);
+
+    let response = http_request(
+        info.port,
+        "GET",
+        &format!("/api/events?limit={prompt}"),
+        &authenticated_headers(Vec::new()),
+        &[],
+    );
+    let request_id = check(
+        &response,
+        400,
+        "invalid_command",
+        "invalid limit",
+        "events invalid limit",
+    );
+    request_ids.push(request_id);
+
+    let response = http_request(
+        info.port,
+        "GET",
+        &format!("/api/events?afterSeq={raw_frame}"),
+        &authenticated_headers(Vec::new()),
+        &[],
+    );
+    let request_id = check(
+        &response,
+        400,
+        "invalid_command",
+        "invalid query",
+        "events invalid sequence",
+    );
+    request_ids.push(request_id);
+
+    let response = http_request(
+        info.port,
+        "GET",
+        &format!("/api/cards/card-1/messages?limit={prompt}"),
+        &authenticated_headers(Vec::new()),
+        &[],
+    );
+    let request_id = check(
+        &response,
+        400,
+        "invalid_command",
+        "invalid limit",
+        "card messages invalid limit",
+    );
+    request_ids.push(request_id);
+
+    let response = http_request(
+        info.port,
+        "GET",
+        &format!("/api/cards/card-1/messages?after={transcript}"),
+        &authenticated_headers(Vec::new()),
+        &[],
+    );
+    let request_id = check(
+        &response,
+        404,
+        "not_found",
+        "not found",
+        "card messages unknown card",
+    );
+    request_ids.push(request_id);
+
+    // Malformed JSON body carrying sentinels.
+    let malformed_body = json!({
+        "commandId": "cmd-malformed",
+        "internalPath": internal_path,
+        "sqlSelect": sql_select,
+        "sqlInsert": sql_insert,
+        "sqlPragma": sql_pragma,
+        "ompStderr": omp_stderr,
+        "prompt": prompt,
+        "toolArgs": tool_args,
+        "toolResult": tool_result,
+        "transcript": transcript,
+        "rawFrame": raw_frame,
+        "bearer": bearer_token,
+        "apiKey": api_key,
+        "skToken": sk_token,
+    })
+    .to_string();
+    let response = http_request(
+        info.port,
+        "POST",
+        &sensitive_query("/api/commands"),
+        &authenticated_headers(vec![header("Content-Type", "application/json")]),
+        malformed_body.as_bytes(),
+    );
+    let request_id = check(
+        &response,
+        400,
+        "invalid_command",
+        "invalid command request",
+        "malformed command body with sentinels",
+    );
+    request_ids.push(request_id);
+
+    // Validation failure with sentinels in a command field.
+    let blank_command_id_body = json!({
+        "commandId": "   ",
+        "command": {
+            "type": "set_hub_name",
+            "content": {
+                "hubName": format!("{prompt} {tool_args} {tool_result} {transcript} {raw_frame} {omp_stderr} {internal_path} {sql_select} {sql_insert} {sql_pragma}")
+            }
+        }
+    })
+    .to_string();
+    let response = http_request(
+        info.port,
+        "POST",
+        &sensitive_query("/api/commands"),
+        &authenticated_headers(vec![header("Content-Type", "application/json")]),
+        blank_command_id_body.as_bytes(),
+    );
+    let request_id = check(
+        &response,
+        400,
+        "invalid_command",
+        "commandId must not be empty",
+        "blank commandId with sentinel hub name",
+    );
+    request_ids.push(request_id);
+
+    let blank_hub_name_body = json!({
+        "commandId": "cmd-blank-hub-name",
+        "command": {"type": "set_hub_name", "content": {"hubName": "   "}}
+    })
+    .to_string();
+    let response = http_request(
+        info.port,
+        "POST",
+        &sensitive_query("/api/commands"),
+        &authenticated_headers(vec![header("Content-Type", "application/json")]),
+        blank_hub_name_body.as_bytes(),
+    );
+    let request_id = check(
+        &response,
+        400,
+        "invalid_command",
+        "hub name must not be empty",
+        "blank hubName with sentinel query and headers",
+    );
+    request_ids.push(request_id);
+
+    // Command against missing state with sentinels in the command payload.
+    let missing_card_body = json!({
+        "commandId": "0190d8f0-0000-7000-8000-000000000777",
+        "command": {
+            "type": "answer_card",
+            "content": {
+                "cardId": format!("{prompt}-{raw_frame}"),
+                "actionId": format!("{tool_args}-{tool_result}"),
+                "answers": [{"name": transcript, "value": omp_stderr}]
+            }
+        }
+    })
+    .to_string();
+    let response = http_request(
+        info.port,
+        "POST",
+        &sensitive_query("/api/commands"),
+        &authenticated_headers(vec![header("Content-Type", "application/json")]),
+        missing_card_body.as_bytes(),
+    );
+    let request_id = check(
+        &response,
+        404,
+        "not_found",
+        "not found",
+        "missing card command with sentinels",
+    );
+    request_ids.push(request_id);
+
+    wait_for_request_ids(home, &request_ids);
+
+    let logs_dir = home.join("logs");
+    let combined_logs = assert_log_files_sanitized(
+        &logs_dir,
+        &payload_sentinels,
+        &["X-Api-Key", "X-Debug", "Authorization"],
+        "error envelope request logs",
+    );
+    assert!(
+        combined_logs.contains("[redacted]"),
+        "logs must show redaction of secret-like request path values"
+    );
+}
+
+#[test]
+fn internal_error_envelope_never_leaks_server_side_or_persistent_details() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+    let Sentinels {
+        internal_path,
+        sql_select,
+        sql_insert,
+        sql_pragma,
+        omp_stderr,
+        prompt,
+        tool_args,
+        tool_result,
+        transcript,
+        raw_frame,
+        bearer_token,
+        api_key,
+        sk_token,
+        query_key,
+        query_value,
+    } = SENTINELS;
+    let persistent_detail = format!(
+        "PERSISTENT_SETTING_SENTINEL_1f7c {internal_path} {sql_select} {sql_insert} {sql_pragma} {omp_stderr} {prompt} {tool_args} {tool_result} {transcript} {raw_frame} {bearer_token} {api_key} {sk_token} {query_key} {query_value}"
+    );
+
+    // A wrong-typed persisted setting makes the Hub fail an otherwise valid
+    // snapshot/meta request in its server-side settings mapping.
+    fs::create_dir_all(home).expect("create temp home");
+    let store = Store::open(&home.join("hub.db")).expect("open store for invalid setting seed");
+    let bad_setting = json!({ "detail": persistent_detail });
+    store
+        .set_setting("hub_name", &bad_setting.to_string(), 1_797_439_820_617)
+        .expect("seed wrong-type hub_name setting");
+    store.close_clean().expect("close seeded store");
+
+    let (guard, info) = spawn_hub(sandbox.command(), home);
+    let home_display = home.display().to_string();
+    let mut sentinels = SENTINELS.all(info.token.as_str());
+    sentinels.push(persistent_detail.as_str());
+    sentinels.push(home_display.as_str());
+
+    let mut request_ids = Vec::new();
+    for path in ["/api/snapshot", "/api/meta"] {
+        let headers = vec![host_header(&info), auth_header(&info)];
+        let response = http_request(info.port, "GET", path, &headers, &[]);
+        for sentinel in sentinels.iter().copied() {
+            assert_response_has_no_secret(&response, sentinel, path);
+        }
+        let body = response.body_text();
+        for forbidden in ["hub.db", "SQL", "sqlite", "setting"] {
+            assert!(
+                !body.contains(forbidden),
+                "{path}: internal error leaked {forbidden:?}: {body}"
+            );
+        }
+        let context = format!("{path} internal error envelope");
+        let request_id =
+            assert_sanitized_error_response(&response, 500, "internal", "internal error", &context);
+        request_ids.push(request_id);
+    }
+
+    wait_for_request_ids(home, &request_ids);
+    assert_log_files_sanitized(
+        &home.join("logs"),
+        &sentinels,
+        &["Authorization", "X-Api-Key"],
+        "internal error logs",
+    );
+
+    drop(guard);
 }
 
 #[cfg(target_os = "linux")]

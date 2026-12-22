@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tessik_agent::rpc::connection::{RpcChildHandle, RpcConnection};
 use tessik_agent::rpc::limits::RpcLimits;
 use tessik_agent::rpc::{DisposeOptions, DisposeOutcome, DisposeTiming};
+use tessik_core::redaction::Redactor;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -61,7 +62,7 @@ impl StandinWorld {
         command
             .arg(&self.scenario_path)
             .env_remove("TESSIK_OMP_STANDIN_SCENARIO");
-        RpcConnection::spawn(command, limits).expect("spawn connection")
+        RpcConnection::spawn(command, limits, Redactor::default()).expect("spawn connection")
     }
 
     fn try_read_observation(&self) -> Option<Value> {

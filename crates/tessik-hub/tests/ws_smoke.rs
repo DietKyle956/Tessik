@@ -26,6 +26,12 @@ use tessik_core::{
 };
 use tessik_store::{NewEvent, Store};
 
+mod common;
+
+use common::{
+    SENTINELS, Sentinels, assert_error_object, assert_log_files_sanitized, log_file_entries,
+};
+
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -806,27 +812,11 @@ fn assert_error_frame(
     assert_no_secrets(text, token, home);
     assert_keys(value, &["error", "kind"]);
     assert_eq!(value["kind"], json!("error"), "unexpected frame: {text}");
-    let error = value["error"]
-        .as_object()
-        .unwrap_or_else(|| panic!("error frame body must be an object: {text}"));
-    assert_eq!(
-        error.get("code").and_then(Value::as_str),
-        Some(expected_code),
-        "unexpected error code in {text}"
-    );
+    let error = assert_error_object(value, expected_code, text);
     let message = error
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or_else(|| panic!("error frame missing message: {text}"));
-    assert!(
-        !message.is_empty(),
-        "error message must not be empty: {text}"
-    );
-    assert_eq!(
-        error.get("retryable").and_then(Value::as_bool),
-        Some(false),
-        "error frame retryable must be false: {text}"
-    );
     assert_no_secrets(message, token, home);
     message.to_string()
 }
@@ -897,6 +887,44 @@ fn expect_error_frame(ws: &mut WsClient, expected_code: &str, token: &str, home:
     let _ = assert_error_frame(&text, &value, expected_code, token, home);
 }
 
+fn ws_closed_log_present(home: &Path, request_id: &str) -> bool {
+    for (_name, path) in log_file_entries(&home.join("logs")) {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if value.get("requestId").and_then(Value::as_str) == Some(request_id)
+                && value.get("event").and_then(Value::as_str) == Some("ws_closed")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Waits until the server has closed the WebSocket transport.
+///
+/// The hub writes its `ws_closed` log line before dropping the upgraded
+/// connection, so observing EOF on the client socket is a deterministic,
+/// platform-independent signal that the log write has completed.
+fn wait_for_ws_transport_close(ws: &mut WsClient) {
+    loop {
+        match ws.read_event(WS_TIMEOUT) {
+            WsRead::Eof => return,
+            WsRead::Timeout => panic!("timed out waiting for WebSocket transport close"),
+            WsRead::Frame(WsFrame::Ping(payload)) => ws.send_pong(&payload),
+            WsRead::Frame(WsFrame::Pong | WsFrame::Close { .. }) => {}
+            WsRead::Frame(other) => {
+                panic!("unexpected frame before WebSocket transport close: {other:?}")
+            }
+        }
+    }
+}
+
 fn expect_resync_frame(ws: &mut WsClient, expected_reason: &str, token: &str, home: &Path) {
     let (text, value) = ws.read_json_frame(WS_TIMEOUT);
     assert_resync_frame(&text, &value, expected_reason, token, home);
@@ -927,7 +955,7 @@ struct WsUpgrade {
     client: Option<WsClient>,
 }
 
-fn connect_ws(port: u16, headers: &[Header]) -> WsUpgrade {
+fn connect_ws_with_target(port: u16, target: &str, headers: &[Header]) -> WsUpgrade {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
         .unwrap_or_else(|err| panic!("connect 127.0.0.1:{port}: {err}"));
@@ -939,7 +967,7 @@ fn connect_ws(port: u16, headers: &[Header]) -> WsUpgrade {
         .expect("set write timeout");
 
     let ws_nonce = base64_encode(b"Tessik-WS-Smoke!");
-    let mut request = String::from("GET /ws HTTP/1.1\r\n");
+    let mut request = format!("GET {target} HTTP/1.1\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -1015,7 +1043,11 @@ fn connect_ws(port: u16, headers: &[Header]) -> WsUpgrade {
 }
 
 fn open_ws(port: u16, headers: &[Header]) -> WsClient {
-    let upgrade = connect_ws(port, headers);
+    open_ws_with_target(port, "/ws", headers)
+}
+
+fn open_ws_with_target(port: u16, target: &str, headers: &[Header]) -> WsClient {
+    let upgrade = connect_ws_with_target(port, target, headers);
     assert_eq!(
         upgrade.status, 101,
         "expected 101 Switching Protocols, got {} with headers {:?}",
@@ -2159,6 +2191,270 @@ fn card_reply_and_read_events_stream_live_with_compact_payloads() {
 
     ws.expect_no_frame_for(Duration::from_millis(150));
     ws.send_close(WS_CLOSE_NORMAL, "done").expect("send close");
+
+    drop(guard);
+}
+
+#[test]
+fn error_frames_and_logs_never_leak_ws_sentinels_or_secrets() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+    let (guard, info) = spawn_hub(sandbox.command(), home);
+    let (record_id, seq) = fetch_snapshot_identity(&info);
+
+    let Sentinels {
+        internal_path,
+        sql_select,
+        sql_insert,
+        sql_pragma,
+        omp_stderr,
+        prompt,
+        tool_args,
+        tool_result,
+        transcript,
+        raw_frame,
+        bearer_token,
+        api_key,
+        sk_token,
+        query_key,
+        query_value,
+    } = SENTINELS;
+
+    let sentinels = SENTINELS.all(info.token.as_str());
+
+    let debug_header = format!(
+        "{internal_path} {sql_select} {sql_insert} {sql_pragma} {omp_stderr} {prompt} {tool_args} {tool_result} {transcript} {raw_frame}"
+    );
+    let headers = vec![
+        host_header(&info),
+        auth_header(&info),
+        header("Origin", "tauri://localhost"),
+        header("X-Api-Key", api_key),
+        header("X-Debug", &debug_header),
+        header(
+            "X-Forwarded-Authorization",
+            &format!("Bearer {bearer_token}"),
+        ),
+    ];
+    let target = format!(
+        "/ws?{query_key}={query_value}&prompt={prompt}&toolArgs={tool_args}&toolResult={tool_result}&transcript={transcript}&raw={raw_frame}&omp={omp_stderr}&apiKey={api_key}&sk={sk_token}"
+    );
+
+    let mut request_ids = BTreeSet::new();
+    let expect_error =
+        |ws: &mut WsClient, code: &str, expected_message: &str, context: &str| -> String {
+            let (text, value) = ws.read_json_frame(WS_TIMEOUT);
+            let message = assert_error_frame(&text, &value, code, &info.token, home);
+            assert_eq!(
+                message, expected_message,
+                "{context}: unexpected error message in {text}"
+            );
+            for sentinel in sentinels.iter().copied() {
+                assert!(
+                    !text.contains(sentinel),
+                    "{context}: error frame leaked sentinel {sentinel:?}: {text}"
+                );
+            }
+            value["error"]["requestId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{context}: missing requestId in {text}"))
+                .to_string()
+        };
+
+    let mut ws = open_ws_with_target(info.port, &target, &headers);
+
+    // Pre-handshake frames carrying sentinels never echo into error frames.
+    ws.send_text(&json!({
+        "kind": "prompt",
+        "prompt": prompt,
+        "raw": raw_frame,
+        "toolArgs": tool_args,
+        "toolResult": tool_result,
+        "transcript": transcript,
+        "ompStderr": omp_stderr,
+        "internalPath": internal_path,
+        "sql": format!("{sql_select}; {sql_insert}; {sql_pragma}"),
+        "bearer": bearer_token,
+        "apiKey": api_key,
+        "sk": sk_token,
+    }));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "invalid_command",
+        "expected hello frame",
+        "pre-handshake unknown kind",
+    ));
+
+    ws.send_text_str(&format!("not-json {prompt} {raw_frame} {sql_select}"));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "invalid_command",
+        "invalid frame",
+        "pre-handshake invalid json",
+    ));
+
+    ws.write_frame(0x2, format!("{prompt} {raw_frame}").as_bytes())
+        .expect("send binary frame with sentinels");
+    request_ids.insert(expect_error(
+        &mut ws,
+        "invalid_command",
+        "invalid frame",
+        "pre-handshake binary frame",
+    ));
+
+    ws.send_text_str(&format!("\"{prompt} {transcript}\""));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "invalid_command",
+        "invalid frame",
+        "pre-handshake non-object json",
+    ));
+
+    ws.send_text(&hello_frame(&record_id, seq, PROTOCOL_VERSION));
+    let (text, welcome) = ws.read_json_frame(WS_TIMEOUT);
+    assert_welcome_frame(&text, &welcome, &record_id, seq, &info.token, home);
+
+    // Post-handshake frames carrying sentinels never echo into error frames.
+    ws.send_text(&hello_frame(&record_id, seq, PROTOCOL_VERSION));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "invalid_command",
+        "unexpected hello frame",
+        "post-handshake duplicate hello",
+    ));
+
+    ws.send_text(&json!({
+        "kind": prompt,
+        "streamId": transcript,
+        "raw": raw_frame,
+        "sql": sql_insert,
+    }));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "invalid_command",
+        "unknown client frame kind",
+        "post-handshake unknown kind",
+    ));
+
+    ws.send_text_str(&format!("{{not-json {prompt} {raw_frame} {sql_pragma}"));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "invalid_command",
+        "invalid frame",
+        "post-handshake invalid json",
+    ));
+
+    ws.send_text(&json!({
+        "kind": "unsubscribe_stream",
+        "streamId": format!("{prompt}-{tool_result}"),
+    }));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "not_found",
+        "stream subscription not found",
+        "unsubscribe unknown stream",
+    ));
+
+    ws.send_text(&json!({
+        "kind": "subscribe_stream",
+        "streamId": prompt,
+        "topic": {"kind": raw_frame, "sessionId": transcript},
+    }));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "unsupported_topic",
+        "unsupported stream topic",
+        "subscribe unsupported topic",
+    ));
+
+    ws.send_text(&json!({
+        "kind": "subscribe_stream",
+        "streamId": "   ",
+        "topic": {"kind": "session", "sessionId": transcript},
+    }));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "invalid_command",
+        "streamId must not be empty",
+        "subscribe empty streamId",
+    ));
+
+    // Subscribe with a sentinel stream id, then duplicate it and unsubscribe.
+    ws.send_text(&json!({
+        "kind": "subscribe_stream",
+        "streamId": prompt,
+        "topic": {"kind": "session", "sessionId": transcript},
+    }));
+    ws.send_text(&json!({
+        "kind": "subscribe_stream",
+        "streamId": prompt,
+        "topic": {"kind": "session", "sessionId": transcript},
+    }));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "conflict",
+        "streamId already subscribed",
+        "duplicate sentinel stream subscription",
+    ));
+    ws.send_text(&json!({
+        "kind": "unsubscribe_stream",
+        "streamId": prompt,
+    }));
+    ws.send_text(&json!({
+        "kind": "unsubscribe_stream",
+        "streamId": prompt,
+    }));
+    request_ids.insert(expect_error(
+        &mut ws,
+        "not_found",
+        "stream subscription not found",
+        "unsubscribe sentinel stream twice",
+    ));
+
+    ws.send_close(WS_CLOSE_NORMAL, "done").expect("send close");
+
+    // A sentinel-laden protocol version still yields only the fixed envelope.
+    let mut ws_protocol = open_ws_with_target(info.port, &target, &headers);
+    ws_protocol.send_text(&hello_frame(
+        &record_id,
+        seq,
+        &format!("bad-{prompt}-{raw_frame}"),
+    ));
+    request_ids.insert(expect_error(
+        &mut ws_protocol,
+        "protocol_incompatible",
+        &format!("protocol version incompatible; Hub protocol version is {PROTOCOL_VERSION}"),
+        "sentinel protocol version",
+    ));
+    let _ = expect_close_frame(
+        &mut ws_protocol,
+        WS_CLOSE_PROTOCOL_INCOMPATIBLE,
+        &info.token,
+        home,
+    );
+
+    wait_for_ws_transport_close(&mut ws);
+    wait_for_ws_transport_close(&mut ws_protocol);
+    for request_id in &request_ids {
+        assert!(
+            ws_closed_log_present(home, request_id),
+            "missing ws_closed log line for {request_id}"
+        );
+    }
+
+    let logs_dir = home.join("logs");
+    assert_log_files_sanitized(
+        &logs_dir,
+        &sentinels,
+        &[
+            "Authorization",
+            "X-Api-Key",
+            "X-Debug",
+            "X-Forwarded-Authorization",
+        ],
+        "ws error envelope logs",
+    );
 
     drop(guard);
 }

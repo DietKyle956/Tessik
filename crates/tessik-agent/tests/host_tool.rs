@@ -18,7 +18,7 @@ mod unix {
     use tessik_agent::SessionEventError;
     use tessik_agent::host_tool::{HostToolCancelReason, HostToolFailure};
     use tessik_agent::launch::{HostEnvironment, SessionModel, SessionProfile, SessionRequest};
-    use tessik_agent::omp::VerifiedOmpBinary;
+    use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_agent::session::Session;
     use tessik_contract::{Provider, SessionEvent};
@@ -115,6 +115,9 @@ mod unix {
                 VerifiedOmpBinary {
                     path: PathBuf::from(STANDIN_PATH),
                     version: OMP_VERSION.to_string(),
+                    capabilities: OmpCapabilities {
+                        native_mid_turn_steering: true,
+                    },
                 },
                 &self.keychain,
                 Vec::new(),
@@ -269,7 +272,14 @@ mod unix {
             .collect()
     }
 
+    fn ensure_started(session: &mut Session<'_>) {
+        if !session.is_spawned() {
+            session.prompt("start").expect("started");
+        }
+    }
+
     fn wait_for_notice(session: &mut Session<'_>, expected: &str) {
+        ensure_started(session);
         loop {
             match session.next_event(EVENT_TIMEOUT) {
                 Ok(SessionEvent::Notice(notice)) if notice.message == expected => return,
@@ -281,6 +291,7 @@ mod unix {
     }
 
     fn wait_for_result_notices(session: &mut Session<'_>, count: usize) {
+        ensure_started(session);
         let mut seen = 0usize;
         while seen < count {
             match session.next_event(EVENT_TIMEOUT) {
@@ -761,7 +772,7 @@ mod unix {
         ]);
         scenario["onCommand"] = json!({
             "host_tool_result": [notice_step(RESULT_MARKER)],
-            "emit_cancel": [
+            "steer": [
                 emit(json!({
                     "type": "host_tool_cancel",
                     "id": "call-cancel",
@@ -776,11 +787,7 @@ mod unix {
         assert_eq!(wait_started(&started, 1), vec!["call-cancel".to_string()]);
         assert_eq!(session.pending_host_tool_calls(), 1);
 
-        session
-            .connection()
-            .expect("connection")
-            .send_command("emit_cancel", json!({}))
-            .expect("trigger cancel");
+        session.steer("trigger cancel").expect("trigger cancel");
         wait_for_notice(&mut session, CANCEL_PROCESSED);
         assert_eq!(session.pending_host_tool_calls(), 0);
         assert_eq!(
@@ -876,21 +883,23 @@ mod unix {
             notice_step(CALLS_EMITTED),
         ]);
         scenario["onCommand"] = json!({
-            "emit_crash": [{"op": "crash", "code": 9}],
+            "steer": [{"op": "crash", "code": 9}],
         });
         write_scenario(&session, &scenario);
 
         wait_for_notice(&mut session, CALLS_EMITTED);
         assert_eq!(wait_started(&started, 1), vec!["call-exit".to_string()]);
-        session
-            .connection()
-            .expect("connection")
-            .send_command("emit_crash", json!({}))
-            .expect("trigger crash");
+        let _ = session.steer("trigger crash");
         assert!(matches!(
             session.next_event(EVENT_TIMEOUT),
             Ok(SessionEvent::SessionStatus(_))
         ));
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Ok(SessionEvent::ProcessExited(
+                tessik_contract::SessionProcessExited { exit_code: Some(9) }
+            ))
+        );
         assert!(matches!(
             session.next_event(EVENT_TIMEOUT),
             Err(SessionEventError::Rpc(

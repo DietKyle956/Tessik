@@ -17,11 +17,14 @@ use serde_json::{Value, json};
 use tessik_agent::omp::sha256_hex;
 use tessik_agent::rpc::limits::{MAX_CHUNK_BYTES, MAX_FRAME_BYTES, MAX_REASSEMBLED_BYTES};
 use tessik_agent::rpc::protocol::{
-    ABORT_FRAME_TYPE, ABORT_RESULT_FRAME_TYPE, GET_STATE_FRAME_TYPE, GET_STATE_RESULT_FRAME_TYPE,
-    HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE, NEGOTIATE_PROTOCOL_FRAME_TYPE,
-    NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE,
-    READY_PROTOCOL_VERSION, SET_HOST_TOOLS_FRAME_TYPE, SET_HOST_TOOLS_RESULT_FRAME_TYPE,
-    chunk_frames,
+    ABORT_FRAME_TYPE, ABORT_RESULT_FRAME_TYPE, COMPACT_FRAME_TYPE, COMPACT_RESULT_FRAME_TYPE,
+    FOLLOW_UP_FRAME_TYPE, FOLLOW_UP_RESULT_FRAME_TYPE, GET_STATE_FRAME_TYPE,
+    GET_STATE_RESULT_FRAME_TYPE, HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE,
+    NEGOTIATE_PROTOCOL_FRAME_TYPE, NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE,
+    NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE, READY_PROTOCOL_VERSION,
+    SET_HOST_TOOLS_FRAME_TYPE, SET_HOST_TOOLS_RESULT_FRAME_TYPE, SET_MODEL_FRAME_TYPE,
+    SET_MODEL_RESULT_FRAME_TYPE, SET_THINKING_LEVEL_FRAME_TYPE,
+    SET_THINKING_LEVEL_RESULT_FRAME_TYPE, STEER_FRAME_TYPE, STEER_RESULT_FRAME_TYPE, chunk_frames,
 };
 use tessik_agent::rpc::schema::canonical_schema_hash;
 
@@ -66,11 +69,17 @@ struct Scenario {
     get_state: GetStateConfig,
     set_host_tools: SetHostToolsConfig,
     abort: AbortConfig,
+    steer: CommandReplyConfig,
+    follow_up: CommandReplyConfig,
+    compact: CommandReplyConfig,
+    set_model: CommandReplyConfig,
+    set_thinking_level: CommandReplyConfig,
     steps: Vec<Step>,
     on_command: HashMap<String, Vec<Step>>,
     observation_path: Option<String>,
     observation_history_path: Option<String>,
     observe_paths: Vec<ObservePathConfig>,
+    write_home_log: bool,
     fail_resume: bool,
     omit_session_file: bool,
     spawn_descendant: bool,
@@ -92,11 +101,17 @@ impl Default for Scenario {
             get_state: GetStateConfig::default(),
             set_host_tools: SetHostToolsConfig::default(),
             abort: AbortConfig::default(),
+            steer: CommandReplyConfig::default(),
+            follow_up: CommandReplyConfig::default(),
+            compact: CommandReplyConfig::default(),
+            set_model: CommandReplyConfig::default(),
+            set_thinking_level: CommandReplyConfig::default(),
             steps: Vec::new(),
             on_command: HashMap::new(),
             observation_path: None,
             observation_history_path: None,
             observe_paths: Vec::new(),
+            write_home_log: false,
             fail_resume: false,
             omit_session_file: false,
             spawn_descendant: false,
@@ -170,6 +185,13 @@ struct AbortConfig {
     delay_ms: u64,
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+struct CommandReplyConfig {
+    reply: ReplyMode,
+    delay_ms: u64,
+}
+
 /// Stateful installed host tool map used by `statefulTools` get_state mode.
 #[derive(Default)]
 struct ToolSurface {
@@ -237,6 +259,12 @@ enum Step {
     EmitOversize {
         bytes: usize,
     },
+    EmitStderr {
+        line: String,
+    },
+    EmitStderrBytes {
+        bytes: Vec<u8>,
+    },
     EmitChunks {
         chunk_id: String,
         frame: Value,
@@ -279,6 +307,9 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
         std::process::exit(1);
     }
     let native_session = prepare_native_session(&observer.flags)?;
+    if scenario.write_home_log {
+        write_home_log()?;
+    }
     if scenario.spawn_descendant {
         sleep_ms(scenario.descendant_delay_ms);
         let depth = scenario.descendant_depth.max(1);
@@ -288,6 +319,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
     observer.persist()?;
 
     let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
     let mut surface = ToolSurface::default();
 
     sleep_ms(scenario.ready_delay_ms);
@@ -300,7 +332,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
         write_frame(&mut stdout, &ready)?;
         observer.persist()?;
     }
-    execute_steps(&mut stdout, &scenario.steps, &mut observer)?;
+    execute_steps(&mut stdout, &mut stderr, &scenario.steps, &mut observer)?;
 
     if !scenario.read_stdin {
         loop {
@@ -318,12 +350,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
         let frame_type = command.get("type").and_then(Value::as_str);
         if let Some(frame_type) = frame_type {
             let id = command.get("id").filter(|value| value.is_number()).cloned();
-            let tools = if frame_type == SET_HOST_TOOLS_FRAME_TYPE {
-                command.get("tools").cloned()
-            } else {
-                None
-            };
-            observer.record_control_command(frame_type, id, tools);
+            observer.record_control_command(frame_type, id, &command);
             if frame_type == HOST_TOOL_RESULT_FRAME_TYPE {
                 observer.record_host_tool_result(command.clone());
             }
@@ -337,7 +364,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
         if let Some(frame_type) = frame_type
             && let Some(steps) = scenario.on_command.get(frame_type)
         {
-            execute_steps(&mut stdout, steps, &mut observer)?;
+            execute_steps(&mut stdout, &mut stderr, steps, &mut observer)?;
         }
     }
 
@@ -506,6 +533,14 @@ fn control_response(
                 }),
             }
         }
+        STEER_FRAME_TYPE => command_reply(&scenario.steer, STEER_RESULT_FRAME_TYPE)?,
+        FOLLOW_UP_FRAME_TYPE => command_reply(&scenario.follow_up, FOLLOW_UP_RESULT_FRAME_TYPE)?,
+        COMPACT_FRAME_TYPE => command_reply(&scenario.compact, COMPACT_RESULT_FRAME_TYPE)?,
+        SET_MODEL_FRAME_TYPE => command_reply(&scenario.set_model, SET_MODEL_RESULT_FRAME_TYPE)?,
+        SET_THINKING_LEVEL_FRAME_TYPE => command_reply(
+            &scenario.set_thinking_level,
+            SET_THINKING_LEVEL_RESULT_FRAME_TYPE,
+        )?,
         _ => return None,
     };
     if let Some(id) = id {
@@ -514,11 +549,29 @@ fn control_response(
     Some(response)
 }
 
+fn command_reply(config: &CommandReplyConfig, result_frame_type: &str) -> Option<Value> {
+    sleep_ms(config.delay_ms);
+    match config.reply {
+        ReplyMode::Ignore => None,
+        ReplyMode::Success => Some(json!({
+            "type": result_frame_type,
+            "success": true,
+        })),
+        ReplyMode::Refuse => Some(json!({
+            "type": result_frame_type,
+            "success": false,
+            "error": "refused",
+        })),
+    }
+}
+
 fn step_op(step: &Step) -> &'static str {
     match step {
         Step::Emit { .. } => "emit",
         Step::EmitLine { .. } => "emitLine",
         Step::EmitOversize { .. } => "emitOversize",
+        Step::EmitStderr { .. } => "emitStderr",
+        Step::EmitStderrBytes { .. } => "emitStderrBytes",
         Step::EmitChunks { .. } => "emitChunks",
         Step::EmitHostToolCall { .. } => "emitHostToolCall",
         Step::Delay { .. } => "delay",
@@ -528,6 +581,7 @@ fn step_op(step: &Step) -> &'static str {
 
 fn execute_steps(
     stdout: &mut impl Write,
+    stderr: &mut impl Write,
     steps: &[Step],
     observer: &mut Observer,
 ) -> Result<(), String> {
@@ -539,6 +593,13 @@ fn execute_steps(
             Step::EmitOversize { bytes } => {
                 let line = oversize_line(*bytes)?;
                 write_line(stdout, &line)?;
+            }
+            Step::EmitStderr { line } => write_stderr_line(stderr, line)?,
+            Step::EmitStderrBytes { bytes } => {
+                stderr
+                    .write_all(bytes)
+                    .and_then(|()| stderr.flush())
+                    .map_err(|error| format!("write stderr: {error}"))?;
             }
             Step::EmitChunks {
                 chunk_id,
@@ -628,6 +689,14 @@ fn write_line(stdout: &mut impl Write, line: &str) -> Result<(), String> {
         .and_then(|()| stdout.write_all(b"\n"))
         .and_then(|()| stdout.flush())
         .map_err(|error| format!("write stdout: {error}"))
+}
+
+fn write_stderr_line(stderr: &mut impl Write, line: &str) -> Result<(), String> {
+    stderr
+        .write_all(line.as_bytes())
+        .and_then(|()| stderr.write_all(b"\n"))
+        .and_then(|()| stderr.flush())
+        .map_err(|error| format!("write stderr: {error}"))
 }
 
 fn helper_depth(raw_args: &[OsString]) -> Option<u32> {
@@ -1004,6 +1073,37 @@ struct NativeSession {
     id: String,
 }
 
+fn write_home_log() -> Result<(), String> {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "HOME is unset for home log write".to_string())?;
+    let dir = PathBuf::from(home).join(".omp").join("logs");
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|error| format!("failed to create home log dir {}: {error}", dir.display()))?;
+    let path = dir.join("omp.log");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|error| format!("failed to open home log {}: {error}", path.display()))?;
+    file.write_all(b"tessik-standin-omp-log\n")
+        .and_then(|()| file.flush())
+        .map_err(|error| format!("failed to write home log {}: {error}", path.display()))
+}
+
 fn prepare_native_session(flags: &ParsedFlags) -> Result<Option<NativeSession>, String> {
     let Some(session_dir) = flags.session_dir.as_deref() else {
         return Ok(None);
@@ -1132,6 +1232,20 @@ struct ControlCommandEvent {
     id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    images: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    streaming_behavior: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_instructions: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_id: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1309,16 +1423,17 @@ impl Observer {
         }
     }
 
-    fn record_control_command(
-        &mut self,
-        command_type: &str,
-        id: Option<Value>,
-        tools: Option<Value>,
-    ) {
+    fn record_control_command(&mut self, command_type: &str, id: Option<Value>, command: &Value) {
         let Some(seq) = self.alloc_seq() else {
             return;
         };
         if let Some(observation) = self.observation.as_mut() {
+            let tools = if command_type == SET_HOST_TOOLS_FRAME_TYPE {
+                command.get("tools").cloned()
+            } else {
+                None
+            };
+            let field = |name: &str| command.get(name).cloned();
             observation
                 .lifecycle
                 .control_commands
@@ -1328,6 +1443,13 @@ impl Observer {
                     command_type: command_type.to_string(),
                     id,
                     tools,
+                    message: field("message"),
+                    images: field("images"),
+                    streaming_behavior: field("streamingBehavior"),
+                    custom_instructions: field("customInstructions"),
+                    provider: field("provider"),
+                    model_id: field("modelId"),
+                    level: field("level"),
                 });
         }
     }

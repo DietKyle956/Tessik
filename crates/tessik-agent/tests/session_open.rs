@@ -20,14 +20,14 @@ mod unix {
     use tessik_agent::launch::{
         HostEnvironment, LaunchError, SessionModel, SessionProfile, SessionRequest,
     };
-    use tessik_agent::omp::VerifiedOmpBinary;
+    use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::error::{
         CapabilityMismatchDetail, HandshakeStage, InvalidToolDefinitionReason, ProtocolFailure,
         RpcFailure,
     };
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_agent::rpc::schema::canonical_schema_hash;
-    use tessik_agent::session::{Session, SessionState};
+    use tessik_agent::session::{Session, SessionCommandError, SessionState};
     use tessik_contract::Provider;
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
@@ -146,6 +146,9 @@ mod unix {
         VerifiedOmpBinary {
             path: PathBuf::from(STANDIN_PATH),
             version: OMP_VERSION.to_string(),
+            capabilities: OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
         }
     }
 
@@ -323,7 +326,7 @@ mod unix {
             .unwrap_or(false)
     }
 
-    fn assert_disposed_without_prompt(session: &Session<'_>, obs_path: &Path) -> Value {
+    fn assert_disposed(session: &Session<'_>, obs_path: &Path) -> Value {
         assert!(!session.is_spawned());
         assert_eq!(session.state(), SessionState::Prepared);
         let observation = read_observation(obs_path);
@@ -333,6 +336,11 @@ mod unix {
             !pid_alive(pid),
             "child pid {pid} stayed alive after fail-closed disposal"
         );
+        observation
+    }
+
+    fn assert_disposed_without_prompt(session: &Session<'_>, obs_path: &Path) -> Value {
+        let observation = assert_disposed(session, obs_path);
         assert!(
             control_commands(&observation)
                 .iter()
@@ -348,11 +356,13 @@ mod unix {
         expected: RpcFailure,
     ) -> Value {
         let error = session
-            .ensure_started()
+            .prompt("start")
             .expect_err("open handshake must fail closed");
         let actual = match error {
-            LaunchError::Rpc(failure) => failure,
-            other => panic!("expected LaunchError::Rpc, got {other:?}"),
+            SessionCommandError::Launch(LaunchError::Rpc(failure)) => failure,
+            other => {
+                panic!("expected SessionCommandError::Launch(LaunchError::Rpc), got {other:?}")
+            }
         };
         assert_eq!(actual, expected);
         assert_disposed_without_prompt(session, obs_path)
@@ -360,11 +370,13 @@ mod unix {
 
     fn expect_open_timeout(session: &mut Session<'_>, expected: RpcFailure) {
         let error = session
-            .ensure_started()
+            .prompt("start")
             .expect_err("open handshake must time out");
         let actual = match error {
-            LaunchError::Rpc(failure) => failure,
-            other => panic!("expected LaunchError::Rpc, got {other:?}"),
+            SessionCommandError::Launch(LaunchError::Rpc(failure)) => failure,
+            other => {
+                panic!("expected SessionCommandError::Launch(LaunchError::Rpc), got {other:?}")
+            }
         };
         assert_eq!(actual, expected);
         assert!(!session.is_spawned());
@@ -382,7 +394,6 @@ mod unix {
         // Opening or consulting the Session must not spawn a child.
         assert_eq!(session.state(), SessionState::Prepared);
         assert!(!session.is_spawned());
-        assert!(session.connection().is_none());
         assert_eq!(session.host_tools(), tools.as_slice());
         assert!(
             !obs_path.exists(),
@@ -391,7 +402,7 @@ mod unix {
 
         write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
         session
-            .ensure_started()
+            .prompt("start")
             .expect("mind open handshake succeeds");
         assert!(session.is_spawned());
         assert_eq!(session.state(), SessionState::Started);
@@ -401,6 +412,7 @@ mod unix {
         let types: Vec<&str> = commands
             .iter()
             .filter_map(|command| command["type"].as_str())
+            .filter(|command_type| *command_type != "prompt")
             .collect();
         assert_eq!(
             types,
@@ -416,10 +428,6 @@ mod unix {
             .find(|command| command["type"] == "set_host_tools")
             .expect("set_host_tools recorded");
         assert_eq!(set_command["tools"], Value::Array(tools));
-        assert!(
-            commands.iter().all(|command| command["type"] != "prompt"),
-            "no prompt command may be sent during TES-65 open"
-        );
 
         session.dispose();
         assert!(!session.is_spawned());
@@ -437,7 +445,7 @@ mod unix {
 
         write_scenario(&session, &stateful_scenario(SessionProfile::drone()));
         session
-            .ensure_started()
+            .prompt("start")
             .expect("drone open handshake succeeds");
         assert!(session.is_spawned());
 
@@ -791,7 +799,7 @@ mod unix {
     }
 
     #[test]
-    fn repeated_ensure_started_reuses_one_verified_child_without_respawning() {
+    fn repeated_prompts_reuse_one_verified_child_without_respawning() {
         let world = TestWorld::new();
         let mut session = world.open_session(
             SessionProfile::mind(),
@@ -801,15 +809,29 @@ mod unix {
         let obs_path = observation_path(&session);
         write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
 
-        session.ensure_started().expect("first call starts session");
-        let first = session.connection().expect("connection") as *const _;
         session
-            .ensure_started()
-            .expect("second call reuses connection");
-        let second = session.connection().expect("connection") as *const _;
-        assert_eq!(first, second);
+            .prompt("first")
+            .expect("first prompt starts session");
+        let first_observation = read_observation(&obs_path);
+        let first_pid = first_observation["pid"]
+            .as_u64()
+            .expect("first observation pid");
+        let first_started = first_observation["lifecycle"]["started"].clone();
+        assert!(first_started.is_object(), "first start must be observed");
+        session
+            .prompt("second")
+            .expect("second prompt reuses connection");
 
         let observation = read_observation(&obs_path);
+        assert_eq!(
+            observation["pid"].as_u64(),
+            Some(first_pid),
+            "second prompt must reuse the spawned child"
+        );
+        assert_eq!(
+            observation["lifecycle"]["started"], first_started,
+            "second prompt must not record another child start"
+        );
         let commands = control_commands(&observation);
         let count = |command_type: &str| {
             commands
@@ -820,7 +842,6 @@ mod unix {
         assert_eq!(count("negotiate_protocol"), 1);
         assert_eq!(count("get_state"), 2);
         assert_eq!(count("set_host_tools"), 1);
-        assert_eq!(count("prompt"), 0);
 
         session.dispose();
         assert!(!session.is_spawned());
@@ -846,7 +867,7 @@ mod unix {
 
         write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
         session
-            .ensure_started()
+            .prompt("start")
             .expect("handshake sends replacement set");
         let observation = read_observation(&obs_path);
         let set_command = control_commands(&observation)
@@ -908,7 +929,7 @@ mod unix {
         let obs_path = observation_path(&session);
         write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
 
-        session.ensure_started().expect("initial open succeeds");
+        session.prompt("start").expect("initial open succeeds");
         session
             .set_host_tools(tools_b.clone())
             .expect("replacement install succeeds");
@@ -944,7 +965,7 @@ mod unix {
         );
         let obs_path = observation_path(&session);
         write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
-        session.ensure_started().expect("initial open succeeds");
+        session.prompt("start").expect("initial open succeeds");
 
         let error = session
             .set_host_tools(vec![json!({
@@ -1002,7 +1023,7 @@ mod unix {
         );
 
         session
-            .ensure_started()
+            .prompt("start")
             .expect("initial open succeeds without ghost tool");
         let error = session
             .set_host_tools(tools_c.clone())
@@ -1019,7 +1040,7 @@ mod unix {
                 },
             }
         );
-        let observation = assert_disposed_without_prompt(&session, &obs_path);
+        let observation = assert_disposed(&session, &obs_path);
         let set_commands: Vec<&Value> = control_commands(&observation)
             .iter()
             .filter(|command| command["type"] == "set_host_tools")

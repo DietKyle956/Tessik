@@ -14,6 +14,8 @@ pub const MAX_IN_FLIGHT_REASSEMBLIES: usize = 64;
 pub const MAX_HOST_COMMAND_BYTES: usize = 1_048_576;
 /// Maximum base64 payload carried by one chunk frame (256 KiB).
 pub const MAX_CHUNK_BYTES: usize = 262_144;
+/// Maximum child stderr line length processed and logged (16 KiB).
+pub const STDERR_LINE_MAX_BYTES: usize = 16 * 1024;
 /// Maximum queued outbound host commands.
 pub const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 /// Inbound queue high-water mark in bytes.
@@ -41,10 +43,26 @@ pub const DISPOSE_GRACEFUL_WAIT: Duration = Duration::from_secs(5);
 /// Graceful dispose wait for the process tree to exit after a forced kill
 /// (ADR-0004).
 pub const DISPOSE_KILL_WAIT: Duration = Duration::from_secs(2);
+/// One bounded window for Hub shutdown child disposal (ADR-0004).
+///
+/// Every live child is disposed concurrently, so the total shutdown wait is
+/// bounded by one disposal window rather than the sum over children. Derived
+/// from the disposal limits so the constants have one source of truth: a
+/// child's worst case is the bounded writer drain, the graceful wait, the
+/// forced-kill wait, and the bounded post-kill thread join.
+pub const HUB_SHUTDOWN_WINDOW: Duration = DISPOSE_GRACEFUL_WAIT
+    .saturating_add(DISPOSE_KILL_WAIT)
+    .saturating_add(min_duration(WRITER_DRAIN_TIMEOUT, DISPOSE_GRACEFUL_WAIT))
+    .saturating_add(min_duration(WRITER_DRAIN_TIMEOUT, DISPOSE_KILL_WAIT));
 /// Upper bound on waiting for the writer thread to drain queued commands and
-/// close child stdin during graceful disposal before detaching it and moving
-/// on to the bounded child-exit waits.
+/// close child stdin during graceful disposal, and for joining transport
+/// threads after a clean exit; disposal detaches wedged threads rather than
+/// blocking.
 pub const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+const fn min_duration(a: Duration, b: Duration) -> Duration {
+    if a.as_nanos() <= b.as_nanos() { a } else { b }
+}
 
 /// Injectable RPC limits. Production uses [`RpcLimits::default`]; tests
 /// override individual fields to keep framing and backpressure tests fast and

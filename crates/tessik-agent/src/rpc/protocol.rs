@@ -17,6 +17,17 @@ pub const SET_HOST_TOOLS_FRAME_TYPE: &str = "set_host_tools";
 pub const SET_HOST_TOOLS_RESULT_FRAME_TYPE: &str = "set_host_tools_result";
 pub const ABORT_FRAME_TYPE: &str = "abort";
 pub const ABORT_RESULT_FRAME_TYPE: &str = "abort_result";
+pub const PROMPT_FRAME_TYPE: &str = "prompt";
+pub const STEER_FRAME_TYPE: &str = "steer";
+pub const STEER_RESULT_FRAME_TYPE: &str = "steer_result";
+pub const FOLLOW_UP_FRAME_TYPE: &str = "follow_up";
+pub const FOLLOW_UP_RESULT_FRAME_TYPE: &str = "follow_up_result";
+pub const COMPACT_FRAME_TYPE: &str = "compact";
+pub const COMPACT_RESULT_FRAME_TYPE: &str = "compact_result";
+pub const SET_MODEL_FRAME_TYPE: &str = "set_model";
+pub const SET_MODEL_RESULT_FRAME_TYPE: &str = "set_model_result";
+pub const SET_THINKING_LEVEL_FRAME_TYPE: &str = "set_thinking_level";
+pub const SET_THINKING_LEVEL_RESULT_FRAME_TYPE: &str = "set_thinking_level_result";
 pub const RPC_CHUNK_FRAME_TYPE: &str = "rpc_chunk";
 pub const RPC_FRAME_ERROR_FRAME_TYPE: &str = "rpc_frame_error";
 pub const HOST_TOOL_CALL_FRAME_TYPE: &str = "host_tool_call";
@@ -24,7 +35,11 @@ pub const HOST_TOOL_RESULT_FRAME_TYPE: &str = "host_tool_result";
 pub const HOST_TOOL_UPDATE_FRAME_TYPE: &str = "host_tool_update";
 pub const HOST_TOOL_CANCEL_FRAME_TYPE: &str = "host_tool_cancel";
 pub const PROMPT_RESULT_FRAME_TYPE: &str = "prompt_result";
+pub const TURN_END_FRAME_TYPE: &str = "turn_end";
+pub const AGENT_END_FRAME_TYPE: &str = "agent_end";
 pub const SESSION_SETTLED_FRAME_TYPE: &str = "session_settled";
+/// Boolean field on `prompt_result` reporting whether the Session settled.
+pub const SESSION_SETTLED_FIELD: &str = "sessionSettled";
 
 /// Protocol version advertised by the child's `ready` frame.
 pub const READY_PROTOCOL_VERSION: u32 = 1;
@@ -48,9 +63,9 @@ pub const KNOWN_INBOUND_EVENT_FRAME_TYPES: &[&str] = &[
     PROMPT_RESULT_FRAME_TYPE,
     SESSION_SETTLED_FRAME_TYPE,
     "agent_start",
-    "agent_end",
+    AGENT_END_FRAME_TYPE,
     "turn_start",
-    "turn_end",
+    TURN_END_FRAME_TYPE,
     "message_start",
     "message_update",
     "message_end",
@@ -78,6 +93,11 @@ pub const CONTROL_RESULT_FRAME_TYPES: &[&str] = &[
     GET_STATE_RESULT_FRAME_TYPE,
     SET_HOST_TOOLS_RESULT_FRAME_TYPE,
     ABORT_RESULT_FRAME_TYPE,
+    STEER_RESULT_FRAME_TYPE,
+    FOLLOW_UP_RESULT_FRAME_TYPE,
+    COMPACT_RESULT_FRAME_TYPE,
+    SET_MODEL_RESULT_FRAME_TYPE,
+    SET_THINKING_LEVEL_RESULT_FRAME_TYPE,
 ];
 
 /// Returns whether `frame_type` acknowledges a control command.

@@ -21,14 +21,15 @@ mod unix {
     use sha2::{Digest, Sha256};
     use tessik_agent::launch::{
         ExtraExtensionHook, HostEnvironment, LaunchContext, LaunchError, LaunchPlan,
-        NO_EXTRA_EXTENSION_HOOK, NoExtraExtensionHook, PreparedSession, SessionModel, SessionPaths,
-        SessionProfile, SessionRequest, prepare_session,
+        NO_EXTRA_EXTENSION_HOOK, NoExtraExtensionHook, PreparedSession, SessionLiveness,
+        SessionModel, SessionPaths, SessionProfile, SessionRequest, prepare_session,
     };
-    use tessik_agent::omp::VerifiedOmpBinary;
+    use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_agent::rpc::{DisposeOptions, DisposeTiming};
     use tessik_contract::{Provider, SessionKind};
     use tessik_core::keychain::{Keychain, KeychainError};
+    use tessik_core::redaction::Redactor;
     use tessik_core::secret::Secret;
 
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
@@ -142,6 +143,9 @@ mod unix {
         VerifiedOmpBinary {
             path: PathBuf::from(STANDIN_PATH),
             version: OMP_VERSION.to_string(),
+            capabilities: OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
         }
     }
 
@@ -346,7 +350,12 @@ mod unix {
         paths: &SessionPaths,
     ) -> Value {
         let connection = plan
-            .spawn(&standin_binary(), keychain, RpcLimits::default())
+            .spawn(
+                &standin_binary(),
+                keychain,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .expect("spawn stand-in child");
         let outcome = connection.dispose_gracefully(DisposeOptions {
             send_abort: false,
@@ -911,6 +920,197 @@ mod unix {
     }
 
     #[test]
+    fn omp_logs_stay_only_under_isolated_session_home() {
+        let (_guard, base) = canonical_tempdir();
+        let tessik_home = base.join("tessik-home-logs");
+        let ambient_home = base.join("ambient-home");
+        let ambient_tmp = base.join("ambient-tmp");
+        let ambient_xdg_config = base.join("ambient-xdg-config");
+        let ambient_xdg_state = base.join("ambient-xdg-state");
+        let ambient_xdg_data = base.join("ambient-xdg-data");
+        let ambient_xdg_cache = base.join("ambient-xdg-cache");
+        let ambient_omp = base.join("ambient-omp");
+        let worktree = base.join("worktree-logs");
+        for dir in [
+            &ambient_home,
+            &ambient_tmp,
+            &ambient_xdg_config,
+            &ambient_xdg_state,
+            &ambient_xdg_data,
+            &ambient_xdg_cache,
+            &ambient_omp,
+            &worktree,
+        ] {
+            fs::create_dir_all(dir).expect("create ambient dir");
+        }
+        let session_id = "drone-log-confinement";
+        let request = SessionRequest::new(
+            &tessik_home,
+            session_id,
+            SessionProfile::drone(),
+            deepseek_model(),
+            "# Log confinement prompt\n",
+            Some(&worktree),
+        );
+        let prepared = prepare_session(&request).expect("prepare session");
+        let paths = prepared.paths();
+        write_scenario(paths, json!({"writeHomeLog": true}));
+
+        let mut ambient = minimal_ambient();
+        ambient.insert(
+            OsString::from("HOME"),
+            OsString::from(path_string(&ambient_home)),
+        );
+        ambient.insert(
+            OsString::from("TMPDIR"),
+            OsString::from(path_string(&ambient_tmp)),
+        );
+        for (name, dir) in [
+            ("XDG_CONFIG_HOME", &ambient_xdg_config),
+            ("XDG_STATE_HOME", &ambient_xdg_state),
+            ("XDG_DATA_HOME", &ambient_xdg_data),
+            ("XDG_CACHE_HOME", &ambient_xdg_cache),
+            ("OMP_HOME", &ambient_omp),
+        ] {
+            ambient.insert(OsString::from(name), OsString::from(path_string(dir)));
+        }
+        let mut host = test_host();
+        // Under cargo llvm-cov the instrumented stand-in writes a default
+        // profile into its cwd when LLVM_PROFILE_FILE is absent. The launcher
+        // drops ambient variables by design, so pass the profile path through
+        // the host delivery allowlist to keep coverage output out of the
+        // worktree confinement check.
+        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+            let profile_file = PathBuf::from(profile_file);
+            let profile_file = if profile_file.is_absolute() {
+                profile_file
+            } else {
+                std::env::current_dir()
+                    .expect("read test cwd")
+                    .join(profile_file)
+            };
+            host = host.with_delivery_env("LLVM_PROFILE_FILE", profile_file);
+        }
+        let keychain = FakeKeychain::new().with_key("deepseek", DEEPSEEK_SENTINEL);
+        let plan = LaunchPlan::with_defaults(&prepared, &host).with_ambient(ambient);
+        let observation = spawn_observed(&plan, &keychain, paths);
+
+        assert_eq!(
+            paths.home,
+            tessik_home
+                .join("omp")
+                .join("sessions")
+                .join(session_id)
+                .join("home")
+        );
+        assert!(
+            paths
+                .home
+                .starts_with(tessik_home.join("omp").join("sessions")),
+            "isolated home escaped session root: {}",
+            paths.home.display()
+        );
+        assert!(
+            !paths.home.starts_with(&ambient_home) && !paths.home.starts_with(&worktree),
+            "isolated home must not live under ambient home or worktree"
+        );
+        assert_eq!(
+            observation["envValues"]["HOME"].as_str(),
+            Some(path_string(&paths.home).as_str())
+        );
+        assert_eq!(
+            observation["envValues"]["PI_CODING_AGENT_DIR"].as_str(),
+            Some(path_string(&paths.coding_agent_dir).as_str())
+        );
+        assert_eq!(
+            observation["envValues"]["PI_CONFIG_DIR"].as_str(),
+            Some(".omp")
+        );
+        // ADR 0011 refines ADR 0004: TMPDIR stays in the minimal preserved
+        // environment while SSH_AUTH_SOCK and XDG/config roots are removed.
+        assert_eq!(
+            observation["envValues"]["TMPDIR"].as_str(),
+            Some(path_string(&ambient_tmp).as_str())
+        );
+        assert!(
+            paths.coding_agent_dir.starts_with(&paths.home),
+            "OMP agent dir escaped isolated home: {}",
+            paths.coding_agent_dir.display()
+        );
+        let observed_env = observation_env_keys(&observation);
+        for forbidden in [
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "OMP_HOME",
+        ] {
+            assert!(
+                !observed_env.iter().any(|key| key == forbidden),
+                "ambient log/config root {forbidden} reached child environment"
+            );
+        }
+
+        let log_path = paths.home.join(".omp").join("logs").join("omp.log");
+        assert_eq!(
+            fs::read_to_string(&log_path).expect("read isolated OMP log"),
+            "tessik-standin-omp-log\n"
+        );
+        assert_dir_mode(&paths.home.join(".omp").join("logs"), 0o700);
+        assert_file_mode(&log_path, 0o600);
+        assert!(
+            paths.home.join("standin-observation.json").is_file(),
+            "stand-in observation must live in the isolated home"
+        );
+
+        let mut omp_logs = Vec::new();
+        let mut pending_dirs = vec![base.clone()];
+        while let Some(dir) = pending_dirs.pop() {
+            for entry in fs::read_dir(&dir).expect("walk log confinement tree") {
+                let entry = entry.expect("walk entry");
+                let path = entry.path();
+                if entry.file_type().expect("walk file type").is_dir() {
+                    pending_dirs.push(path);
+                } else if path.file_name().and_then(|name| name.to_str()) == Some("omp.log") {
+                    omp_logs.push(path);
+                }
+            }
+        }
+        assert_eq!(
+            omp_logs,
+            vec![log_path.clone()],
+            "OMP logs must exist only under the isolated session home"
+        );
+
+        for empty_dir in [
+            &ambient_home,
+            &ambient_tmp,
+            &ambient_xdg_config,
+            &ambient_xdg_state,
+            &ambient_xdg_data,
+            &ambient_xdg_cache,
+            &ambient_omp,
+            &worktree,
+        ] {
+            assert!(
+                fs::read_dir(empty_dir)
+                    .expect("read ambient dir")
+                    .next()
+                    .is_none(),
+                "ambient location received OMP files: {}",
+                empty_dir.display()
+            );
+        }
+        assert!(
+            !tessik_home.join("logs").exists(),
+            "OMP child wrote to the Hub log directory"
+        );
+        assert_absent_in_tree(&paths.home, DEEPSEEK_SENTINEL);
+        assert_absent_in_tree(&tessik_home, DEEPSEEK_SENTINEL);
+        assert_managed_modes(&tessik_home, &prepared);
+    }
+
+    #[test]
     fn drone_filesystem_layout_modes_and_spawn() {
         let (_guard, base) = canonical_tempdir();
         let tessik_home = base.join("tessik-home-drone");
@@ -1022,6 +1222,23 @@ mod unix {
             true,
             "0700",
         );
+    }
+
+    #[test]
+    fn profile_liveness_policies_are_typed_and_preserve_tools_and_compaction() {
+        let mind = SessionProfile::mind();
+        assert_eq!(mind.liveness(), SessionLiveness::HubLifetime);
+        assert!(mind.is_mind());
+        assert!(!mind.is_drone());
+        assert_eq!(mind.tool_args(), &["--no-tools"]);
+        assert_eq!(mind.compaction().threshold_tokens, 250_000);
+
+        let drone = SessionProfile::drone();
+        assert_eq!(drone.liveness(), SessionLiveness::DroneActive);
+        assert!(drone.is_drone());
+        assert!(!drone.is_mind());
+        assert_eq!(drone.tool_args(), &["--tools", "read,bash,edit,write"]);
+        assert_eq!(drone.compaction(), mind.compaction());
     }
 
     #[test]
@@ -1399,7 +1616,12 @@ mod unix {
         let missing_keychain = FakeKeychain::new().with_key("zai", ZAI_SENTINEL);
         let plan = LaunchPlan::with_defaults(&prepared, &host).with_ambient(minimal_ambient());
         let missing = plan
-            .spawn(&binary, &missing_keychain, RpcLimits::default())
+            .spawn(
+                &binary,
+                &missing_keychain,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .err()
             .expect("missing provider key must fail");
         assert_eq!(
@@ -1427,7 +1649,12 @@ mod unix {
             .with_key("deepseek", DEEPSEEK_SENTINEL)
             .with_load_error(KeychainError::Unavailable);
         let unavailable = plan
-            .spawn(&binary, &unavailable_keychain, RpcLimits::default())
+            .spawn(
+                &binary,
+                &unavailable_keychain,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .err()
             .expect("unavailable keychain must fail");
         assert_eq!(

@@ -12,12 +12,20 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use serde::Serialize;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
+
+use crate::omp::sha256_hex;
 
 /// Repository and bundle path of the pinned OMP manifest.
 pub const OMP_MANIFEST_PATH: &str = "resources/omp/manifest.json";
+
+/// Exact raw bytes of the pinned manifest embedded at build time.
+pub const PINNED_OMP_MANIFEST_BYTES: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../resources/omp/manifest.json"
+));
 
 /// Supported OMP standalone binary target triples.
 pub const SUPPORTED_TARGETS: [&str; 5] = [
@@ -57,7 +65,8 @@ pub struct OmpTarget {
 }
 
 /// Probed capability flags for the pinned binary.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OmpCapabilities {
     /// Whether the pinned binary supports native mid-turn steering.
     pub native_mid_turn_steering: bool,
@@ -145,6 +154,16 @@ impl fmt::Display for OmpManifestError {
 
 impl std::error::Error for OmpManifestError {}
 
+/// Validated pinned manifest together with the lowercase hex SHA-256 of the
+/// exact raw manifest bytes that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedOmpManifest {
+    /// Parsed and strictly validated manifest.
+    pub manifest: OmpManifest,
+    /// Lowercase hex SHA-256 over the exact raw manifest bytes.
+    pub sha256: String,
+}
+
 impl OmpManifest {
     /// Parse and strictly validate manifest JSON.
     pub fn parse_json(json: &str) -> Result<Self, OmpManifestError> {
@@ -163,6 +182,33 @@ impl OmpManifest {
         })?;
         Self::parse_json(&text)
     }
+}
+
+/// Parse raw manifest bytes and return the manifest plus the SHA-256 of the
+/// exact bytes as supplied.
+pub fn load_manifest_bytes(bytes: &[u8]) -> Result<LoadedOmpManifest, OmpManifestError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| OmpManifestError::InvalidJson("manifest is not valid UTF-8".to_string()))?;
+    let manifest = OmpManifest::parse_json(text)?;
+    Ok(LoadedOmpManifest {
+        manifest,
+        sha256: sha256_hex(bytes),
+    })
+}
+
+/// Load raw manifest bytes from `path`, parse, validate, and hash the exact
+/// bytes read.
+pub fn load_manifest_file(path: &Path) -> Result<LoadedOmpManifest, OmpManifestError> {
+    let bytes = std::fs::read(path).map_err(|error| OmpManifestError::Read {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    load_manifest_bytes(&bytes)
+}
+
+/// Load and validate the build-embedded pinned manifest.
+pub fn load_pinned_manifest() -> Result<LoadedOmpManifest, OmpManifestError> {
+    load_manifest_bytes(PINNED_OMP_MANIFEST_BYTES)
 }
 
 const ROOT_FIELDS: [&str; 4] = ["version", "protocol", "targets", "capabilities"];

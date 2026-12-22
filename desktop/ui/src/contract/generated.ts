@@ -762,6 +762,7 @@ export enum ErrorCode {
 	SubscriptionLimit = "subscription_limit",
 	RangeNotSatisfiable = "range_not_satisfiable",
 	Internal = "internal",
+	RuntimeUnavailable = "runtime_unavailable",
 }
 
 /** Error detail carried inside [`ErrorEnvelope`]. */
@@ -1378,6 +1379,17 @@ export interface SessionStatusPayload {
 	state: SessionStatusState;
 }
 
+/**
+ * Live-only `process_exited` payload.
+ * 
+ * `exitCode` is omitted when the child terminated without an exit code, such
+ * as signal termination; absent codes are never defaulted to zero.
+ */
+export interface SessionProcessExited {
+	/** Process exit code when the child reported one. */
+	exitCode?: number;
+}
+
 /** In-flight assistant message carried by a live Session snapshot. */
 export interface SessionActiveMessage {
 	/** Message id of the active assistant message. */
@@ -1475,7 +1487,9 @@ export type SessionEvent =
 	/** Live-only Session status transition. */
 	| { type: "session_status", content: SessionStatusPayload }
 	/** First live payload after subscribing to a Session stream. */
-	| { type: "session_snapshot", content: SessionSnapshotPayload };
+	| { type: "session_snapshot", content: SessionSnapshotPayload }
+	/** Live-only child process exit notification. */
+	| { type: "process_exited", content: SessionProcessExited };
 
 
 // MARK: - Generated runtime decoders, encoders, and tag dispatch
@@ -1734,7 +1748,7 @@ export function encodeClientFrameKind(value: ClientFrameKind): string {
 	return canonicalJson(decodeClientFrameKindValue(value, "ClientFrameKind")) + "\n";
 }
 
-const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal"]);
+const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable"]);
 
 function decodeErrorCodeValue(input: unknown, path: string): ErrorCode {
 	const value = expectString(input, path);
@@ -3812,6 +3826,24 @@ function decodeSessionPendingToolValue(input: unknown, path: string): SessionPen
 	return result as unknown as SessionPendingTool;
 }
 
+export function decodeSessionProcessExited(input: unknown): SessionProcessExited {
+	return decodeSessionProcessExitedValue(parseJsonInput(input), "SessionProcessExited");
+}
+
+export function encodeSessionProcessExited(value: SessionProcessExited): string {
+	return canonicalJson(decodeSessionProcessExitedValue(value, "SessionProcessExited")) + "\n";
+}
+
+function decodeSessionProcessExitedValue(input: unknown, path: string): SessionProcessExited {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["exitCode"];
+	if (raw0 !== undefined && raw0 !== null) {
+		result["exitCode"] = expectNumber(raw0, fieldPath(path, "exitCode"));
+	}
+	return result as unknown as SessionProcessExited;
+}
+
 export function decodeSessionRenewedEvent(input: unknown): SessionRenewedEvent {
 	return decodeSessionRenewedEventValue(parseJsonInput(input), "SessionRenewedEvent");
 }
@@ -4670,6 +4702,10 @@ function decodeSessionEventValue(input: unknown, path: string): SessionEvent {
 		case "session_snapshot": {
 			const content = decodeSessionSnapshotPayloadValue(value["content"], fieldPath(path, "content"));
 			return { "type": "session_snapshot", "content": content } as unknown as SessionEvent;
+		}
+		case "process_exited": {
+			const content = decodeSessionProcessExitedValue(value["content"], fieldPath(path, "content"));
+			return { "type": "process_exited", "content": content } as unknown as SessionEvent;
 		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown SessionEvent tag ${JSON.stringify(tag)}`);

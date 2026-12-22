@@ -7,15 +7,72 @@ use std::path::Path;
 use std::process::Command;
 
 use tessik_core::keychain::{Keychain, KeychainError};
+use tessik_core::redaction::Redactor;
 use tessik_core::secret::Secret;
 
 use crate::launch::LaunchError;
 use crate::launch::environment::{HostEnvironment, build_child_environment};
 use crate::launch::hook::{ExtraExtensionHook, LaunchContext, NO_EXTRA_EXTENSION_HOOK};
+use crate::launch::profile::{SessionModel, SessionProfile};
 use crate::launch::session::PreparedSession;
 use crate::omp::VerifiedOmpBinary;
 use crate::rpc::connection::RpcConnection;
 use crate::rpc::limits::RpcLimits;
+
+/// Fixed ADR-0004 launch path and model inputs shared by Session launch and
+/// the startup capability probe.
+pub(crate) struct LaunchArgPaths<'a> {
+    pub cwd: &'a Path,
+    pub native_session_dir: &'a Path,
+    pub prompt_path: &'a Path,
+    pub overlay_path: &'a Path,
+    pub model: &'a SessionModel,
+    pub profile: SessionProfile,
+}
+
+/// Build the fixed ADR-0004 argument vector for one OMP launch, including the
+/// profile's built-in tool arguments and optional resume path.
+pub(crate) fn build_launch_args(
+    paths: &LaunchArgPaths<'_>,
+    resume: Option<&Path>,
+) -> Result<Vec<OsString>, LaunchError> {
+    paths.model.validate()?;
+    let mut args: Vec<OsString> = vec![
+        OsString::from("--mode"),
+        OsString::from("rpc"),
+        OsString::from("--no-ui"),
+        OsString::from("--cwd"),
+        paths.cwd.as_os_str().to_os_string(),
+        OsString::from("--session-dir"),
+        paths.native_session_dir.as_os_str().to_os_string(),
+        OsString::from("--system-prompt"),
+        paths.prompt_path.as_os_str().to_os_string(),
+        OsString::from("--model"),
+        OsString::from(paths.model.cli_model_arg()),
+        OsString::from("--thinking"),
+        OsString::from(paths.model.thinking_level.as_str()),
+        OsString::from("--approval-mode"),
+        OsString::from("yolo"),
+        OsString::from("--no-extensions"),
+        OsString::from("--no-skills"),
+        OsString::from("--no-rules"),
+        OsString::from("--no-lsp"),
+        OsString::from("--no-pty"),
+        OsString::from("--config"),
+        paths.overlay_path.as_os_str().to_os_string(),
+    ];
+
+    for tool_arg in paths.profile.tool_args() {
+        args.push(OsString::from(tool_arg));
+    }
+
+    if let Some(resume) = resume {
+        args.push(OsString::from("--resume"));
+        args.push(resume.as_os_str().to_os_string());
+    }
+
+    Ok(args)
+}
 
 /// Plan that turns a prepared Session into a sanitized child command and
 /// spawns its RPC connection with the selected provider key.
@@ -102,39 +159,17 @@ impl<'a> LaunchPlan<'a> {
         prepared.model().validate()?;
         let paths = prepared.paths();
 
-        let mut args: Vec<OsString> = vec![
-            OsString::from("--mode"),
-            OsString::from("rpc"),
-            OsString::from("--no-ui"),
-            OsString::from("--cwd"),
-            prepared.cwd().as_os_str().to_os_string(),
-            OsString::from("--session-dir"),
-            paths.native_session_dir.as_os_str().to_os_string(),
-            OsString::from("--system-prompt"),
-            paths.prompt_path.as_os_str().to_os_string(),
-            OsString::from("--model"),
-            OsString::from(prepared.model().cli_model_arg()),
-            OsString::from("--thinking"),
-            OsString::from(prepared.model().thinking_level.as_str()),
-            OsString::from("--approval-mode"),
-            OsString::from("yolo"),
-            OsString::from("--no-extensions"),
-            OsString::from("--no-skills"),
-            OsString::from("--no-rules"),
-            OsString::from("--no-lsp"),
-            OsString::from("--no-pty"),
-            OsString::from("--config"),
-            paths.overlay_path.as_os_str().to_os_string(),
-        ];
-
-        for tool_arg in prepared.profile().tool_args() {
-            args.push(OsString::from(tool_arg));
-        }
-
-        if let Some(resume) = self.resume {
-            args.push(OsString::from("--resume"));
-            args.push(resume.as_os_str().to_os_string());
-        }
+        let mut args = build_launch_args(
+            &LaunchArgPaths {
+                cwd: prepared.cwd(),
+                native_session_dir: &paths.native_session_dir,
+                prompt_path: &paths.prompt_path,
+                overlay_path: &paths.overlay_path,
+                model: prepared.model(),
+                profile: *prepared.profile(),
+            },
+            self.resume,
+        )?;
 
         let context = LaunchContext {
             paths,
@@ -176,13 +211,14 @@ impl<'a> LaunchPlan<'a> {
     /// Missing or unavailable keys map to typed redacted errors with no
     /// provider switch. The keychain backend is scoped to
     /// `KEYCHAIN_SERVICE`; the account is `model.provider_account()`. The
-    /// loaded [`Secret`] is dropped immediately after the command carries the
-    /// key into the child environment at the spawn boundary.
+    /// loaded [`Secret`] is registered with `redactor` so child stderr logs
+    /// replace it with `[redacted]`, and never reaches argv or diagnostics.
     pub fn spawn(
         &self,
         binary: &VerifiedOmpBinary,
         keychain: &dyn Keychain,
         limits: RpcLimits,
+        mut redactor: Redactor,
     ) -> Result<RpcConnection, LaunchError> {
         let model = self.prepared.model();
         model.validate()?;
@@ -202,8 +238,9 @@ impl<'a> LaunchPlan<'a> {
                     },
                 })?;
         let command = self.command(binary, &provider_key)?;
+        redactor.register_secret(provider_key.clone());
         drop(provider_key);
-        RpcConnection::spawn(command, limits).map_err(LaunchError::Rpc)
+        RpcConnection::spawn(command, limits, redactor).map_err(LaunchError::Rpc)
     }
 }
 
@@ -279,6 +316,9 @@ mod tests {
         VerifiedOmpBinary {
             path: PathBuf::from("/opt/omp/18.12.6/omp"),
             version: "18.12.6".to_string(),
+            capabilities: crate::omp::OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
         }
     }
 
@@ -646,7 +686,12 @@ mod tests {
             result: Err(KeychainError::Load),
         };
         let error = plan
-            .spawn(&binary(), &keychain, RpcLimits::default())
+            .spawn(
+                &binary(),
+                &keychain,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .err()
             .expect("missing key must fail before spawn");
         assert_eq!(
@@ -665,7 +710,12 @@ mod tests {
             result: Err(KeychainError::Unavailable),
         };
         let error = plan
-            .spawn(&binary(), &unavailable, RpcLimits::default())
+            .spawn(
+                &binary(),
+                &unavailable,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .err()
             .unwrap();
         assert_eq!(
@@ -696,7 +746,12 @@ mod tests {
             result: Err(KeychainError::Load),
         };
         let error = zai_plan
-            .spawn(&binary(), &zai_keychain, RpcLimits::default())
+            .spawn(
+                &binary(),
+                &zai_keychain,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .err()
             .unwrap();
         assert_eq!(
@@ -721,9 +776,17 @@ mod tests {
         let missing_binary = VerifiedOmpBinary {
             path: dir.path().join("does-not-exist-omp"),
             version: "18.12.6".to_string(),
+            capabilities: crate::omp::OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
         };
         let error = plan
-            .spawn(&missing_binary, &keychain, RpcLimits::default())
+            .spawn(
+                &missing_binary,
+                &keychain,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
             .err()
             .expect("missing binary must fail spawn");
         assert!(matches!(error, LaunchError::Rpc(_)));

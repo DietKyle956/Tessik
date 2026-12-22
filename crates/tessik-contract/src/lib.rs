@@ -145,6 +145,7 @@ pub enum ErrorCode {
     SubscriptionLimit,
     RangeNotSatisfiable,
     Internal,
+    RuntimeUnavailable,
 }
 
 /// Error detail carried inside [`ErrorEnvelope`].
