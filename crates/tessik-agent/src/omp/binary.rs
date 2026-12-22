@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::omp::manifest::{OmpManifest, SUPPORTED_TARGETS};
+use crate::omp::manifest::{OmpCapabilities, OmpManifest, SUPPORTED_TARGETS};
 use crate::omp::sha256_file;
 
 /// Explicit, hermetic inputs to binary resolution.
@@ -39,6 +39,8 @@ pub struct VerifiedOmpBinary {
     pub path: PathBuf,
     /// Pinned manifest version.
     pub version: String,
+    /// Probed capability flags from the pinned manifest.
+    pub capabilities: OmpCapabilities,
 }
 
 /// A verified OMP binary that passed the `--version` startup probe.
@@ -87,7 +89,12 @@ impl OmpBinary {
 
         if let Some(override_path) = inputs.override_path {
             let path = absolute(override_path)?;
-            return verify_binary(&path, &inputs.manifest.version, &expected.sha256);
+            return verify_binary(
+                &path,
+                &inputs.manifest.version,
+                &expected.sha256,
+                &inputs.manifest.capabilities,
+            );
         }
 
         let mut candidates = Vec::with_capacity(2);
@@ -103,7 +110,12 @@ impl OmpBinary {
         }
 
         for (index, candidate) in candidates.iter().enumerate() {
-            match verify_binary(candidate, &inputs.manifest.version, &expected.sha256) {
+            match verify_binary(
+                candidate,
+                &inputs.manifest.version,
+                &expected.sha256,
+                &inputs.manifest.capabilities,
+            ) {
                 Ok(binary) => return Ok(binary),
                 Err(OmpBinaryError::Missing { path }) if index + 1 < candidates.len() => {
                     let _ = path;
@@ -302,6 +314,7 @@ fn verify_binary(
     path: &Path,
     version: &str,
     expected_sha256: &str,
+    capabilities: &OmpCapabilities,
 ) -> Result<VerifiedOmpBinary, OmpBinaryError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -345,6 +358,7 @@ fn verify_binary(
     Ok(VerifiedOmpBinary {
         path: path.to_path_buf(),
         version: version.to_string(),
+        capabilities: capabilities.clone(),
     })
 }
 

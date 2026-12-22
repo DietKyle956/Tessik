@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tessik_contract::{
-    SessionEvent, SessionRenewedReason, SessionRenewedResumeFailure, SessionStatusState,
+    Provider, SessionEvent, SessionRenewedReason, SessionRenewedResumeFailure, SessionStatusState,
 };
 use tessik_core::keychain::Keychain;
 use tessik_core::redaction::Redactor;
@@ -27,17 +27,17 @@ use tessik_core::{
 use crate::host_tool::{HostToolBridge, HostToolCancelReason, HostToolFailure};
 use crate::launch::{
     HostEnvironment, LaunchError, LaunchPlan, NativeFileRefError, NativeFileStatus,
-    PreparedSession, ResumeStamp, SessionProfile, SessionRequest, StoredResumeState,
+    PreparedSession, ResumeStamp, SessionModel, SessionProfile, SessionRequest, StoredResumeState,
     append_transcript_events, classify_renewal, compute_resume_stamp, inspect_native_session_file,
     prepare_session_for_dir_key, resolve_native_session_file, stored_native_file_ref,
     validate_session_id,
 };
 use crate::normalize::{SessionNormalizer, ToolAuditEntry, UsageFact};
 use crate::omp::VerifiedOmpBinary;
-use crate::rpc::connection::RpcConnection;
+use crate::rpc::connection::{DisposeOptions, DisposeOutcome, RpcConnection};
 use crate::rpc::error::{
-    CapabilityMismatchDetail, HandshakeStage, InvalidToolDefinitionReason, ProtocolFailure,
-    RpcFailure,
+    CapabilityMismatchDetail, CommandKind, HandshakeStage, InvalidToolDefinitionReason,
+    ProtocolFailure, RpcFailure,
 };
 use crate::rpc::limits::RpcLimits;
 use crate::rpc::protocol::{
@@ -245,6 +245,105 @@ impl From<LaunchError> for SessionEventError {
     }
 }
 
+/// Outcome of steering an active Session turn.
+///
+/// Native mid-turn steering is capability-gated by the verified OMP binary.
+/// When the capability is absent the message is queued as a follow-up and
+/// reported back as undelivered so the caller can account for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerOutcome {
+    /// Native mid-turn steering sent the message to the live turn.
+    LiveSteered,
+    /// Native steering is unavailable; the message was queued as a follow-up
+    /// and remains undelivered until the turn ends.
+    QueuedFollowUp {
+        /// The queued message, echoed without raw wire payloads.
+        undelivered: String,
+    },
+}
+
+/// Typed failure from a [`Session`] command method.
+///
+/// `Display` messages are payload-free: they never include prompt bodies,
+/// custom instructions, raw frames, paths, or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCommandError {
+    /// Lazy startup or another launch-time operation failed, including model
+    /// validation failures without a dedicated variant.
+    Launch(LaunchError),
+    /// The RPC transport failed or the child connection was disposed.
+    Rpc(RpcFailure),
+    /// The message was empty or whitespace-only.
+    InvalidMessage,
+    /// The target model id is empty or contains whitespace or control
+    /// characters.
+    InvalidModel,
+    /// The target thinking level is empty or contains whitespace or control
+    /// characters.
+    InvalidThinkingLevel,
+    /// The requested provider differs from the Session's current provider.
+    /// The caller owns disposing and respawning the Session with the new
+    /// provider key; no wire command was sent and no state changed.
+    ProviderChangeRequiresRespawn {
+        /// Provider currently launched for this Session.
+        current: Provider,
+        /// Provider requested by `set_model`.
+        requested: Provider,
+    },
+    /// Model and thinking changes apply only while the Session is idle. The
+    /// Session sent no wire command and changed no state.
+    NotIdle {
+        /// Observed non-idle lifecycle status.
+        status: SessionStatusState,
+    },
+    /// The child answered the command with `success: false`.
+    CommandRefused {
+        /// Command the child refused.
+        command: CommandKind,
+    },
+}
+
+impl fmt::Display for SessionCommandError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Launch(_) => formatter.write_str("session command could not start the session"),
+            Self::Rpc(failure) => write!(formatter, "session command RPC failure: {failure}"),
+            Self::InvalidMessage => formatter.write_str("session message must not be empty"),
+            Self::InvalidModel => formatter.write_str("invalid session model id"),
+            Self::InvalidThinkingLevel => formatter.write_str("invalid session thinking level"),
+            Self::ProviderChangeRequiresRespawn { .. } => {
+                formatter.write_str("changing provider requires respawning the session")
+            }
+            Self::NotIdle { .. } => formatter.write_str("session must be idle for this command"),
+            Self::CommandRefused { command } => {
+                write!(formatter, "session command {command} was refused")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionCommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Launch(error) => Some(error),
+            Self::Rpc(failure) => Some(failure),
+            _ => None,
+        }
+    }
+}
+
+impl From<LaunchError> for SessionCommandError {
+    fn from(error: LaunchError) -> Self {
+        Self::Launch(error)
+    }
+}
+
+impl From<RpcFailure> for SessionCommandError {
+    fn from(failure: RpcFailure) -> Self {
+        Self::Rpc(failure)
+    }
+}
+
 /// An open OMP Session whose child spawns lazily on the first prompt or
 /// dispatch.
 ///
@@ -255,6 +354,7 @@ impl From<LaunchError> for SessionEventError {
 /// the whole map on every call.
 pub struct Session<'a> {
     prepared: PreparedSession,
+    model: SessionModel,
     host: HostEnvironment,
     binary: VerifiedOmpBinary,
     keychain: &'a dyn Keychain,
@@ -349,8 +449,10 @@ impl<'a> Session<'a> {
             prepared.profile().kind(),
             &limits,
         ));
+        let model = prepared.model().clone();
         Ok(Self {
             prepared,
+            model,
             host,
             binary,
             keychain,
@@ -381,6 +483,15 @@ impl<'a> Session<'a> {
         &self.prepared
     }
 
+    /// Current validated model selection for the Session.
+    ///
+    /// Initialized from the prepared request model and updated only after a
+    /// same-provider [`Session::set_model`] or [`Session::set_thinking_level`]
+    /// command succeeds. A provider change requires caller-owned respawn.
+    pub fn model(&self) -> &SessionModel {
+        &self.model
+    }
+
     /// Complete host tool definitions currently supplied by core.
     pub fn host_tools(&self) -> &[Value] {
         &self.host_tools
@@ -400,11 +511,6 @@ impl<'a> Session<'a> {
     /// Consulting this never spawns a child.
     pub fn is_spawned(&self) -> bool {
         self.connection.is_some()
-    }
-
-    /// The live verified connection, when the Session has started.
-    pub fn connection(&self) -> Option<&RpcConnection> {
-        self.connection.as_ref()
     }
 
     /// Active Session row id, updated when a renewal opens a new row.
@@ -860,19 +966,215 @@ impl<'a> Session<'a> {
         self.host_tool_bridge.take_failures()
     }
 
+    /// Send a user prompt to the Session.
+    ///
+    /// Empty or whitespace-only messages are rejected before any spawn or wire
+    /// traffic. The Session starts lazily if needed and enqueues `prompt`
+    /// fire-and-forget; completion and normalized events flow through
+    /// [`Session::next_event`] and [`Session::subscribe`].
+    pub fn prompt(&mut self, message: &str) -> Result<(), SessionCommandError> {
+        validate_message(message)?;
+        self.ensure_started()?;
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
+        connection.send_prompt(message)?;
+        Ok(())
+    }
+
+    /// Steer the active Session turn.
+    ///
+    /// Empty or whitespace-only messages are rejected before any spawn or wire
+    /// traffic. When the verified OMP binary advertises native mid-turn
+    /// steering this sends `steer`; otherwise it sends `follow_up` only and
+    /// reports the queued message as undelivered. A `success: false` reply is
+    /// reported as the command the child actually received. `steering_updated`
+    /// arrives only from normalized OMP `queue_update` events.
+    pub fn steer(&mut self, message: &str) -> Result<SteerOutcome, SessionCommandError> {
+        validate_message(message)?;
+        self.ensure_started()?;
+        let native_steering = self.binary.capabilities.native_mid_turn_steering;
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
+        if native_steering {
+            let result = connection.steer(message)?;
+            if !command_succeeded(&result) {
+                return Err(SessionCommandError::CommandRefused {
+                    command: CommandKind::Steer,
+                });
+            }
+            Ok(SteerOutcome::LiveSteered)
+        } else {
+            let result = connection.follow_up(message)?;
+            if !command_succeeded(&result) {
+                return Err(SessionCommandError::CommandRefused {
+                    command: CommandKind::FollowUp,
+                });
+            }
+            Ok(SteerOutcome::QueuedFollowUp {
+                undelivered: message.to_owned(),
+            })
+        }
+    }
+
+    /// Queue a follow-up message for the current turn.
+    ///
+    /// Empty or whitespace-only messages are rejected before any spawn or wire
+    /// traffic. The Session starts lazily if needed and checks the command
+    /// acknowledgement, refusing with [`SessionCommandError::CommandRefused`]
+    /// when the child answers `success: false`.
+    pub fn follow_up(&mut self, message: &str) -> Result<(), SessionCommandError> {
+        validate_message(message)?;
+        self.ensure_started()?;
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
+        let result = connection.follow_up(message)?;
+        if !command_succeeded(&result) {
+            return Err(SessionCommandError::CommandRefused {
+                command: CommandKind::FollowUp,
+            });
+        }
+        Ok(())
+    }
+
+    /// Request a manual compaction with optional custom instructions.
+    ///
+    /// The Session starts lazily if needed and checks the command
+    /// acknowledgement. Lifecycle `compacting`/`idle` status and
+    /// `context_compacted` come from normalized `auto_compaction_*` events, not
+    /// synthetic events.
+    pub fn compact(
+        &mut self,
+        custom_instructions: Option<&str>,
+    ) -> Result<(), SessionCommandError> {
+        self.ensure_started()?;
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
+        let result = connection.compact(custom_instructions)?;
+        if !command_succeeded(&result) {
+            return Err(SessionCommandError::CommandRefused {
+                command: CommandKind::Compact,
+            });
+        }
+        Ok(())
+    }
+
+    /// Change the model within the Session's current provider.
+    ///
+    /// The target is validated with [`SessionModel::validate`]. A target
+    /// provider different from the current provider returns
+    /// [`SessionCommandError::ProviderChangeRequiresRespawn`] before spawning
+    /// or sending any wire command because the provider key is fixed at child
+    /// launch; the caller owns disposing and respawning the Session. Same
+    /// provider changes require an idle Session, send `set_model`, and update
+    /// [`Session::model`] only after the child acknowledges success.
+    pub fn set_model(
+        &mut self,
+        provider: Provider,
+        model_id: &str,
+    ) -> Result<(), SessionCommandError> {
+        let target = SessionModel {
+            provider,
+            model_id: model_id.to_owned(),
+            thinking_level: self.model.thinking_level.clone(),
+        };
+        target.validate().map_err(map_model_validation)?;
+        if target.provider != self.model.provider {
+            return Err(SessionCommandError::ProviderChangeRequiresRespawn {
+                current: self.model.provider,
+                requested: target.provider,
+            });
+        }
+        self.ensure_started()?;
+        self.require_idle()?;
+        let result = {
+            let connection = self
+                .connection
+                .as_ref()
+                .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
+            connection.set_model(target.provider_cli_id(), &target.model_id)?
+        };
+        if !command_succeeded(&result) {
+            return Err(SessionCommandError::CommandRefused {
+                command: CommandKind::SetModel,
+            });
+        }
+        self.model = target;
+        Ok(())
+    }
+
+    /// Change the thinking level within the Session's current provider and
+    /// model.
+    ///
+    /// The target is validated with [`SessionModel::validate`]. The Session
+    /// starts lazily if needed and must be idle before any wire command is
+    /// sent. [`Session::model`] updates only after the child acknowledges
+    /// success.
+    pub fn set_thinking_level(&mut self, level: &str) -> Result<(), SessionCommandError> {
+        let target = SessionModel {
+            provider: self.model.provider,
+            model_id: self.model.model_id.clone(),
+            thinking_level: level.to_owned(),
+        };
+        target.validate().map_err(map_model_validation)?;
+        self.ensure_started()?;
+        self.require_idle()?;
+        let result = {
+            let connection = self
+                .connection
+                .as_ref()
+                .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
+            connection.set_thinking_level(&target.thinking_level)?
+        };
+        if !command_succeeded(&result) {
+            return Err(SessionCommandError::CommandRefused {
+                command: CommandKind::SetThinkingLevel,
+            });
+        }
+        self.model = target;
+        Ok(())
+    }
+
+    fn require_idle(&self) -> Result<(), SessionCommandError> {
+        let status = self.status();
+        if status == SessionStatusState::Idle {
+            Ok(())
+        } else {
+            Err(SessionCommandError::NotIdle { status })
+        }
+    }
+
     /// Cancel pending host tool calls for a turn abort and send `abort`.
     ///
-    /// Pending calls are dropped with [`HostToolCancelReason::TurnAbort`]
-    /// before the connection's abort command is sent; no host tool result is
-    /// sent for a dropped call.
-    pub fn abort(&mut self) -> Result<(), RpcFailure> {
+    /// When the Session has not started this is a no-op. Pending host tool
+    /// calls are dropped with [`HostToolCancelReason::TurnAbort`] before the
+    /// connection's abort command is sent; no host tool result is sent for a
+    /// dropped call. Lifecycle status transitions remain driven by normalized
+    /// events.
+    pub fn abort(&mut self) -> Result<(), SessionCommandError> {
+        if self.connection.is_none() {
+            return Ok(());
+        }
         self.host_tool_bridge
             .cancel_all(HostToolCancelReason::TurnAbort);
-        if let Some(connection) = self.connection.as_ref() {
-            connection.abort().map(|_| ())
-        } else {
-            Ok(())
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
+        let result = connection.abort()?;
+        if !command_succeeded(&result) {
+            return Err(SessionCommandError::CommandRefused {
+                command: CommandKind::Abort,
+            });
         }
+        Ok(())
     }
 
     /// Immediately dispose the child process tree, if any.
@@ -884,6 +1186,34 @@ impl<'a> Session<'a> {
                 connection.dispose();
                 self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
             }
+        }
+    }
+
+    /// Gracefully dispose the child process tree, if any, and return the
+    /// bounded teardown outcome.
+    ///
+    /// Pending host tool calls are cancelled with
+    /// [`HostToolCancelReason::Disposed`], the child connection performs its
+    /// bounded graceful teardown, and the Session queues exited status plus
+    /// the terminal disposed error through the same path as [`Session::dispose`].
+    /// Without a live child no teardown runs and the returned outcome reports
+    /// no confirmed exit.
+    pub fn dispose_gracefully(&mut self, options: DisposeOptions) -> DisposeOutcome {
+        self.host_tool_bridge
+            .cancel_all(HostToolCancelReason::Disposed);
+        match self.connection.take() {
+            Some(connection) => {
+                let outcome = connection.dispose_gracefully(options);
+                self.handle_terminal(TerminalFailure::Rpc(RpcFailure::Disposed));
+                outcome
+            }
+            None => DisposeOutcome {
+                exited_before_kill: false,
+                forced_kill: false,
+                exited: false,
+                leftover_warning: false,
+                status_code: None,
+            },
         }
     }
 
@@ -909,6 +1239,26 @@ impl<'a> Session<'a> {
                 self.terminal = Some(TerminalFailure::Launch(error));
             }
         }
+    }
+}
+
+fn validate_message(message: &str) -> Result<(), SessionCommandError> {
+    if message.trim().is_empty() {
+        Err(SessionCommandError::InvalidMessage)
+    } else {
+        Ok(())
+    }
+}
+
+fn command_succeeded(result: &Value) -> bool {
+    result.get("success").and_then(Value::as_bool) == Some(true)
+}
+
+fn map_model_validation(error: LaunchError) -> SessionCommandError {
+    match error {
+        LaunchError::InvalidModel => SessionCommandError::InvalidModel,
+        LaunchError::InvalidThinkingLevel => SessionCommandError::InvalidThinkingLevel,
+        other => SessionCommandError::Launch(other),
     }
 }
 

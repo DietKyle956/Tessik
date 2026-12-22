@@ -20,7 +20,7 @@ mod unix {
     use tessik_agent::launch::{
         HostEnvironment, LaunchError, SessionModel, SessionProfile, SessionRequest,
     };
-    use tessik_agent::omp::VerifiedOmpBinary;
+    use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::error::{
         CapabilityMismatchDetail, HandshakeStage, InvalidToolDefinitionReason, ProtocolFailure,
         RpcFailure,
@@ -146,6 +146,9 @@ mod unix {
         VerifiedOmpBinary {
             path: PathBuf::from(STANDIN_PATH),
             version: OMP_VERSION.to_string(),
+            capabilities: OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
         }
     }
 
@@ -382,7 +385,6 @@ mod unix {
         // Opening or consulting the Session must not spawn a child.
         assert_eq!(session.state(), SessionState::Prepared);
         assert!(!session.is_spawned());
-        assert!(session.connection().is_none());
         assert_eq!(session.host_tools(), tools.as_slice());
         assert!(
             !obs_path.exists(),
@@ -802,14 +804,26 @@ mod unix {
         write_scenario(&session, &stateful_scenario(SessionProfile::mind()));
 
         session.ensure_started().expect("first call starts session");
-        let first = session.connection().expect("connection") as *const _;
+        let first_observation = read_observation(&obs_path);
+        let first_pid = first_observation["pid"]
+            .as_u64()
+            .expect("first observation pid");
+        let first_started = first_observation["lifecycle"]["started"].clone();
+        assert!(first_started.is_object(), "first start must be observed");
         session
             .ensure_started()
             .expect("second call reuses connection");
-        let second = session.connection().expect("connection") as *const _;
-        assert_eq!(first, second);
 
         let observation = read_observation(&obs_path);
+        assert_eq!(
+            observation["pid"].as_u64(),
+            Some(first_pid),
+            "second ensure_started must reuse the spawned child"
+        );
+        assert_eq!(
+            observation["lifecycle"]["started"], first_started,
+            "second ensure_started must not record another child start"
+        );
         let commands = control_commands(&observation);
         let count = |command_type: &str| {
             commands

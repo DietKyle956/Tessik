@@ -19,7 +19,7 @@ mod unix {
     use tessik_agent::SessionEventError;
     use tessik_agent::launch::{HostEnvironment, SessionModel, SessionProfile, SessionRequest};
     use tessik_agent::normalize::{ToolAuditEntry, ToolAuditPhase, UsageFact};
-    use tessik_agent::omp::VerifiedOmpBinary;
+    use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::error::RpcFailure;
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_agent::session::Session;
@@ -113,6 +113,9 @@ mod unix {
                 VerifiedOmpBinary {
                     path: PathBuf::from(STANDIN_PATH),
                     version: OMP_VERSION.to_string(),
+                    capabilities: OmpCapabilities {
+                        native_mid_turn_steering: true,
+                    },
                 },
                 &self.keychain,
                 Vec::new(),
@@ -1848,9 +1851,7 @@ mod unix {
         );
         session.ensure_started().expect("started");
         session
-            .connection()
-            .expect("live connection")
-            .send_command("prompt", json!({}))
+            .prompt("before crash")
             .expect("scripted prompt command");
 
         assert_eq!(

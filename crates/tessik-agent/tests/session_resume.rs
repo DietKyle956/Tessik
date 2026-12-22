@@ -18,7 +18,7 @@ mod unix {
         HostEnvironment, LaunchError, SessionModel, SessionPaths, SessionProfile, SessionRequest,
         compute_resume_stamp,
     };
-    use tessik_agent::omp::VerifiedOmpBinary;
+    use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::connection::{DisposeOptions, DisposeTiming};
     use tessik_agent::rpc::error::{CapabilityMismatchDetail, RpcFailure};
     use tessik_agent::rpc::limits::RpcLimits;
@@ -266,6 +266,9 @@ mod unix {
         VerifiedOmpBinary {
             path: PathBuf::from(STANDIN_PATH),
             version: OMP_VERSION.to_string(),
+            capabilities: OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
         }
     }
 
@@ -304,8 +307,8 @@ mod unix {
     }
 
     fn stop_session(session: &mut Session<'_>) {
-        if let Some(connection) = session.connection() {
-            let outcome = connection.dispose_gracefully(DisposeOptions {
+        if session.is_spawned() {
+            let outcome = session.dispose_gracefully(DisposeOptions {
                 send_abort: false,
                 timing: DisposeTiming::default(),
             });

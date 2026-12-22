@@ -23,6 +23,6 @@ pub mod session;
 
 pub use host_tool::{HostToolCancelReason, HostToolErrorCode, HostToolFailure};
 pub use session::{
-    Session, SessionClock, SessionClockError, SessionEventError, SessionState, SessionSubscription,
-    SystemClock, UsageRecorder,
+    Session, SessionClock, SessionClockError, SessionCommandError, SessionEventError, SessionState,
+    SessionSubscription, SteerOutcome, SystemClock, UsageRecorder,
 };

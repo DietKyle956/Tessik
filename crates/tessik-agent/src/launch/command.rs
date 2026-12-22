@@ -279,6 +279,9 @@ mod tests {
         VerifiedOmpBinary {
             path: PathBuf::from("/opt/omp/18.12.6/omp"),
             version: "18.12.6".to_string(),
+            capabilities: crate::omp::OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
         }
     }
 
@@ -721,6 +724,9 @@ mod tests {
         let missing_binary = VerifiedOmpBinary {
             path: dir.path().join("does-not-exist-omp"),
             version: "18.12.6".to_string(),
+            capabilities: crate::omp::OmpCapabilities {
+                native_mid_turn_steering: true,
+            },
         };
         let error = plan
             .spawn(&missing_binary, &keychain, RpcLimits::default())

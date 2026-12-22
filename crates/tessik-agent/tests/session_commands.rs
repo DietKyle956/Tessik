@@ -1,0 +1,1111 @@
+//! End-to-end Session command surface tests through the real
+//! `tessik-omp-standin` child over pipes.
+//!
+//! Every test drives only the public `Session` handle: prompt, steer,
+//! follow_up, abort, compact, set_model, set_thinking_level, subscribe,
+//! next_event, status, model, and dispose/dispose_gracefully.
+
+mod common;
+
+#[cfg(unix)]
+mod unix {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::common::{CONTRACT_EVENT_TYPES, NoopHandler, RAW_ONLY_FRAME_TYPES};
+    use serde_json::{Value, json};
+    use tessik_agent::launch::{
+        HostEnvironment, LaunchError, SessionModel, SessionProfile, SessionRequest,
+    };
+    use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
+    use tessik_agent::rpc::connection::{DisposeOptions, DisposeTiming};
+    use tessik_agent::rpc::error::CommandKind;
+    use tessik_agent::rpc::limits::RpcLimits;
+    use tessik_agent::session::{Session, SessionCommandError, SessionState, SteerOutcome};
+    use tessik_contract::{Provider, SessionEvent, SessionStatusState};
+    use tessik_core::HostToolScope;
+    use tessik_core::keychain::{Keychain, KeychainError};
+    use tessik_core::secret::Secret;
+
+    const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
+    const OMP_VERSION: &str = "18.12.6";
+    const SENTINEL_KEY: &str = "sk-session-commands-sentinel-7a3f9c2e";
+    const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct FakeKeychain {
+        entries: BTreeMap<String, Secret>,
+    }
+
+    impl FakeKeychain {
+        fn new() -> Self {
+            let mut entries = BTreeMap::new();
+            entries.insert("deepseek".to_string(), Secret::new(SENTINEL_KEY));
+            entries.insert(
+                "zai".to_string(),
+                Secret::new("sk-zai-session-commands-sentinel"),
+            );
+            Self { entries }
+        }
+    }
+
+    impl Keychain for FakeKeychain {
+        fn store(&self, _account: &str, _secret: &Secret) -> Result<(), KeychainError> {
+            Ok(())
+        }
+
+        fn load(&self, account: &str) -> Result<Secret, KeychainError> {
+            self.entries
+                .get(account)
+                .cloned()
+                .ok_or(KeychainError::Load)
+        }
+
+        fn delete(&self, _account: &str) -> Result<(), KeychainError> {
+            Ok(())
+        }
+    }
+
+    struct TestWorld {
+        dir: tempfile::TempDir,
+        keychain: FakeKeychain,
+        store: Arc<tessik_store::Store>,
+    }
+
+    impl TestWorld {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store =
+                Arc::new(tessik_store::Store::open(&dir.path().join("hub.db")).expect("store"));
+            Self {
+                dir,
+                keychain: FakeKeychain::new(),
+                store,
+            }
+        }
+
+        fn tessik_home(&self) -> PathBuf {
+            self.dir.path().join("tessik-state")
+        }
+
+        fn open(&self, native_mid_turn_steering: bool) -> Session<'_> {
+            let tessik_home = self.tessik_home();
+            let request = SessionRequest::new(
+                &tessik_home,
+                "session-commands",
+                SessionProfile::mind(),
+                SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").expect("model"),
+                "system prompt",
+                None,
+            );
+            Session::open(
+                request,
+                HostEnvironment::new(
+                    "Command Author",
+                    "command@example.test",
+                    "Command Committer",
+                ),
+                VerifiedOmpBinary {
+                    path: PathBuf::from(STANDIN_PATH),
+                    version: OMP_VERSION.to_string(),
+                    capabilities: OmpCapabilities {
+                        native_mid_turn_steering,
+                    },
+                },
+                &self.keychain,
+                Vec::new(),
+                Arc::new(NoopHandler {
+                    scope: HostToolScope::Mind,
+                }),
+                self.store.clone(),
+                RpcLimits::default(),
+            )
+            .expect("open session")
+        }
+    }
+
+    fn base_scenario() -> Value {
+        json!({
+            "getState": {
+                "statefulTools": true,
+                "builtinTools": [],
+            },
+        })
+    }
+
+    fn write_scenario(session: &Session<'_>, scenario: &Value) {
+        let path = session
+            .prepared()
+            .paths()
+            .home
+            .join("standin-scenario.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(scenario).expect("serialize scenario"),
+        )
+        .expect("write scenario");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("scenario mode");
+    }
+
+    fn observation_path(session: &Session<'_>) -> PathBuf {
+        session
+            .prepared()
+            .paths()
+            .home
+            .join("standin-observation.json")
+    }
+
+    fn read_observation(path: &Path) -> Value {
+        let bytes = fs::read(path).unwrap_or_else(|error| {
+            panic!("failed to read observation {}: {error}", path.display());
+        });
+        serde_json::from_slice(&bytes).expect("observation is valid JSON")
+    }
+
+    fn control_commands(observation: &Value) -> &Vec<Value> {
+        observation["lifecycle"]["controlCommands"]
+            .as_array()
+            .expect("controlCommands array")
+    }
+
+    fn command_types(observation: &Value) -> Vec<String> {
+        control_commands(observation)
+            .iter()
+            .filter_map(|command| command["type"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn emit(frame: Value) -> Value {
+        json!({"op": "emit", "frame": frame})
+    }
+
+    fn expected(value: Value) -> SessionEvent {
+        serde_json::from_value(value).expect("expected contract event literal")
+    }
+
+    fn assert_clean_event(event: &SessionEvent) {
+        let value = serde_json::to_value(event).expect("serialize event");
+        let event_type = value
+            .get("type")
+            .and_then(Value::as_str)
+            .expect("event type string");
+        assert!(
+            CONTRACT_EVENT_TYPES.contains(&event_type),
+            "unexpected event type: {event_type}"
+        );
+        assert!(
+            event_type == "session_snapshot" || !RAW_ONLY_FRAME_TYPES.contains(&event_type),
+            "raw frame type leaked into event: {event_type}"
+        );
+    }
+
+    fn next_checked(session: &mut Session<'_>) -> SessionEvent {
+        let event = session.next_event(EVENT_TIMEOUT).expect("next event");
+        assert_clean_event(&event);
+        event
+    }
+
+    fn busy_event() -> SessionEvent {
+        expected(json!({
+            "type": "session_status",
+            "content": {"state": "busy"},
+        }))
+    }
+
+    fn idle_event() -> SessionEvent {
+        expected(json!({
+            "type": "session_status",
+            "content": {"state": "idle"},
+        }))
+    }
+
+    fn status_event(state: &str) -> SessionEvent {
+        expected(json!({
+            "type": "session_status",
+            "content": {"state": state},
+        }))
+    }
+
+    #[test]
+    fn prompt_sends_message_and_streams_typed_normalized_events() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({
+                    "type": "message_end",
+                    "messageId": "msg-user-1",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "Please inspect the repo"}],
+                    },
+                })),
+                emit(json!({
+                    "type": "message_end",
+                    "messageId": "msg-assistant-1",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Inspecting now."}],
+                        "stopReason": "stop",
+                    },
+                })),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        session
+            .prompt("Please inspect the repo")
+            .expect("prompt is accepted");
+        assert_eq!(session.status(), SessionStatusState::Idle);
+
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(session.status(), SessionStatusState::Busy);
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "user_message",
+                "content": {
+                    "messageId": "msg-user-1",
+                    "text": "Please inspect the repo",
+                    "steering": false,
+                },
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "assistant_message",
+                "content": {
+                    "messageId": "msg-assistant-1",
+                    "blocks": [
+                        {"type": "text", "content": {"text": "Inspecting now."}},
+                    ],
+                    "stopReason": "stop",
+                },
+            }))
+        );
+        assert_eq!(next_checked(&mut session), idle_event());
+        assert_eq!(session.status(), SessionStatusState::Idle);
+
+        let observation = read_observation(&obs_path);
+        let prompts: Vec<&Value> = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "prompt")
+            .collect();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["message"], "Please inspect the repo");
+        assert!(observation["lifecycle"]["ready"].is_object());
+
+        session.dispose();
+    }
+
+    #[test]
+    fn empty_or_whitespace_messages_are_rejected_before_spawn() {
+        for message in ["", "   ", "\t\n"] {
+            let world = TestWorld::new();
+            let mut session = world.open(true);
+            let obs_path = observation_path(&session);
+
+            assert_eq!(
+                session.prompt(message),
+                Err(SessionCommandError::InvalidMessage)
+            );
+            assert_eq!(
+                session.steer(message),
+                Err(SessionCommandError::InvalidMessage)
+            );
+            assert_eq!(
+                session.follow_up(message),
+                Err(SessionCommandError::InvalidMessage)
+            );
+            assert!(!session.is_spawned());
+            assert_eq!(session.state(), SessionState::Prepared);
+            assert!(!obs_path.exists());
+        }
+    }
+
+    #[test]
+    fn steer_with_native_capability_sends_steer_and_returns_live_steered() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["steer"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "steer": [
+                emit(json!({
+                    "type": "queue_update",
+                    "steering": [],
+                    "followUp": [],
+                    "liveSteered": 1,
+                })),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        assert_eq!(
+            session.steer("live steer message"),
+            Ok(SteerOutcome::LiveSteered)
+        );
+
+        let observation = read_observation(&obs_path);
+        let commands = control_commands(&observation);
+        let steers: Vec<&Value> = commands
+            .iter()
+            .filter(|command| command["type"] == "steer")
+            .collect();
+        assert_eq!(steers.len(), 1);
+        assert_eq!(steers[0]["message"], "live steer message");
+        assert!(
+            commands
+                .iter()
+                .all(|command| command["type"] != "follow_up"),
+            "native steer must not send follow_up"
+        );
+
+        let steering = next_checked(&mut session);
+        assert_eq!(
+            steering,
+            expected(json!({
+                "type": "steering_updated",
+                "content": {
+                    "queuedSteering": 0,
+                    "queuedFollowUp": 0,
+                    "liveSteered": 1,
+                },
+            }))
+        );
+        assert!(
+            !serde_json::to_string(&steering)
+                .expect("serialize steering")
+                .contains("live steer message")
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn steer_without_native_capability_sends_follow_up_only() {
+        let world = TestWorld::new();
+        let mut session = world.open(false);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["followUp"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "follow_up": [
+                emit(json!({
+                    "type": "queue_update",
+                    "steering": [],
+                    "followUp": [{"text": "queued steer message"}],
+                    "liveSteered": 0,
+                })),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        assert_eq!(
+            session.steer("queued steer message"),
+            Ok(SteerOutcome::QueuedFollowUp {
+                undelivered: "queued steer message".to_string(),
+            })
+        );
+
+        let observation = read_observation(&obs_path);
+        let commands = control_commands(&observation);
+        let follow_ups: Vec<&Value> = commands
+            .iter()
+            .filter(|command| command["type"] == "follow_up")
+            .collect();
+        assert_eq!(follow_ups.len(), 1);
+        assert_eq!(follow_ups[0]["message"], "queued steer message");
+        assert!(
+            commands.iter().all(|command| command["type"] != "steer"),
+            "native steer must never be sent when capability is false"
+        );
+
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "steering_updated",
+                "content": {
+                    "queuedSteering": 0,
+                    "queuedFollowUp": 1,
+                    "liveSteered": 0,
+                },
+            }))
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn explicit_follow_up_sends_follow_up_command() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["followUp"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "follow_up": [
+                emit(json!({
+                    "type": "queue_update",
+                    "steering": [],
+                    "followUp": [{"text": "explicit follow up"}],
+                    "liveSteered": 0,
+                })),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        session
+            .follow_up("explicit follow up")
+            .expect("follow_up is accepted");
+
+        let observation = read_observation(&obs_path);
+        let follow_ups: Vec<&Value> = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "follow_up")
+            .collect();
+        assert_eq!(follow_ups.len(), 1);
+        assert_eq!(follow_ups[0]["message"], "explicit follow up");
+
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "steering_updated",
+                "content": {
+                    "queuedSteering": 0,
+                    "queuedFollowUp": 1,
+                    "liveSteered": 0,
+                },
+            }))
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn steer_and_follow_up_refusals_are_typed_command_refusals() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["steer"] = json!({"reply": "refuse"});
+        scenario["followUp"] = json!({"reply": "refuse"});
+        write_scenario(&session, &scenario);
+
+        let error = session
+            .steer("secret-steer-body-never-display")
+            .expect_err("native steer refusal is typed");
+        assert_eq!(
+            error,
+            SessionCommandError::CommandRefused {
+                command: CommandKind::Steer
+            }
+        );
+        assert!(
+            !error
+                .to_string()
+                .contains("secret-steer-body-never-display")
+        );
+
+        let error = session
+            .follow_up("secret-follow-up-body-never-display")
+            .expect_err("follow_up refusal is typed");
+        assert_eq!(
+            error,
+            SessionCommandError::CommandRefused {
+                command: CommandKind::FollowUp
+            }
+        );
+        assert!(
+            !error
+                .to_string()
+                .contains("secret-follow-up-body-never-display")
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn steer_without_capability_maps_follow_up_refusal_to_follow_up_command() {
+        let world = TestWorld::new();
+        let mut session = world.open(false);
+        let mut scenario = base_scenario();
+        scenario["followUp"] = json!({"reply": "refuse"});
+        write_scenario(&session, &scenario);
+
+        let error = session
+            .steer("secret-queued-body-never-display")
+            .expect_err("follow_up refusal is typed");
+        assert_eq!(
+            error,
+            SessionCommandError::CommandRefused {
+                command: CommandKind::FollowUp
+            }
+        );
+        assert!(
+            !error
+                .to_string()
+                .contains("secret-queued-body-never-display")
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn abort_success_returns_to_idle_through_normalized_lifecycle_events() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["abort"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "prompt": [emit(json!({"type": "turn_start"}))],
+            "abort": [emit(json!({"type": "prompt_result", "sessionSettled": true}))],
+        });
+        write_scenario(&session, &scenario);
+
+        session.prompt("start a turn").expect("prompt accepted");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(session.status(), SessionStatusState::Busy);
+
+        session.abort().expect("abort succeeds");
+        assert_eq!(next_checked(&mut session), idle_event());
+        assert_eq!(session.status(), SessionStatusState::Idle);
+
+        let observation = read_observation(&obs_path);
+        assert_eq!(
+            command_types(&observation)
+                .iter()
+                .filter(|command| command.as_str() == "abort")
+                .count(),
+            1
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn abort_before_start_is_a_no_op() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+
+        session.abort().expect("abort before start is a no-op");
+        assert!(!session.is_spawned());
+        assert!(!obs_path.exists());
+    }
+
+    #[test]
+    fn abort_refusal_is_a_typed_command_refusal() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["abort"] = json!({"reply": "refuse"});
+        write_scenario(&session, &scenario);
+
+        session.ensure_started().expect("started");
+        let error = session.abort().expect_err("abort refusal is typed");
+        assert_eq!(
+            error,
+            SessionCommandError::CommandRefused {
+                command: CommandKind::Abort
+            }
+        );
+
+        let observation = read_observation(&obs_path);
+        assert_eq!(
+            command_types(&observation)
+                .iter()
+                .filter(|command| command.as_str() == "abort")
+                .count(),
+            1
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn compact_drives_compacting_compacted_and_idle_status_with_optional_instructions() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["compact"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "compact": [
+                emit(json!({
+                    "type": "auto_compaction_start",
+                    "reason": "threshold",
+                    "action": "compact",
+                })),
+                emit(json!({
+                    "type": "auto_compaction_end",
+                    "action": "compact",
+                    "result": {"tokensBefore": 500, "tokensAfter": 200},
+                })),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        session.compact(None).expect("compact accepted");
+        assert_eq!(next_checked(&mut session), status_event("compacting"));
+        assert_eq!(session.status(), SessionStatusState::Compacting);
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "context_compacted",
+                "content": {
+                    "reason": "threshold",
+                    "action": "compact",
+                    "tokensBefore": 500,
+                    "tokensAfter": 200,
+                },
+            }))
+        );
+        assert_eq!(next_checked(&mut session), idle_event());
+        assert_eq!(session.status(), SessionStatusState::Idle);
+
+        let observation = read_observation(&obs_path);
+        let compacts: Vec<&Value> = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "compact")
+            .collect();
+        assert_eq!(compacts.len(), 1);
+        assert!(compacts[0].get("customInstructions").is_none());
+
+        session
+            .compact(Some("Keep the failing test output"))
+            .expect("compact with custom instructions accepted");
+        assert_eq!(next_checked(&mut session), status_event("compacting"));
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "context_compacted",
+                "content": {
+                    "reason": "threshold",
+                    "action": "compact",
+                    "tokensBefore": 500,
+                    "tokensAfter": 200,
+                },
+            }))
+        );
+        assert_eq!(next_checked(&mut session), idle_event());
+        assert_eq!(session.status(), SessionStatusState::Idle);
+
+        let observation = read_observation(&obs_path);
+        let compacts: Vec<&Value> = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "compact")
+            .collect();
+        assert_eq!(compacts.len(), 2);
+        assert_eq!(
+            compacts[1]["customInstructions"],
+            "Keep the failing test output"
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn compact_refusal_is_a_typed_command_refusal() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["compact"] = json!({"reply": "refuse"});
+        write_scenario(&session, &scenario);
+
+        let error = session
+            .compact(Some("secret-custom-instructions-never-display"))
+            .expect_err("compact refusal is typed");
+        assert_eq!(
+            error,
+            SessionCommandError::CommandRefused {
+                command: CommandKind::Compact
+            }
+        );
+        assert!(
+            !error
+                .to_string()
+                .contains("secret-custom-instructions-never-display")
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn same_provider_model_and_thinking_changes_apply_at_idle_and_stream_model_changed() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial = SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high")
+            .expect("initial model");
+        assert_eq!(session.model(), &initial);
+
+        let mut scenario = base_scenario();
+        scenario["setModel"] = json!({"reply": "success"});
+        scenario["setThinkingLevel"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "set_model": [
+                emit(json!({
+                    "type": "model_changed",
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                })),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect("same-provider model change applies");
+        assert_eq!(
+            session.model(),
+            &SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "high")
+                .expect("updated model")
+        );
+
+        let observation = read_observation(&obs_path);
+        let set_models: Vec<&Value> = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "set_model")
+            .collect();
+        assert_eq!(set_models.len(), 1);
+        assert_eq!(set_models[0]["provider"], "deepseek");
+        assert_eq!(set_models[0]["modelId"], "deepseek-v4-pro");
+
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "model_changed",
+                "content": {"provider": "deepseek", "modelId": "deepseek-v4-pro"},
+            }))
+        );
+
+        session
+            .set_thinking_level("low")
+            .expect("same-provider thinking change applies");
+        assert_eq!(
+            session.model(),
+            &SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "low")
+                .expect("updated thinking model")
+        );
+
+        let observation = read_observation(&obs_path);
+        let thinking: Vec<&Value> = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "set_thinking_level")
+            .collect();
+        assert_eq!(thinking.len(), 1);
+        assert_eq!(thinking[0]["level"], "low");
+
+        session.dispose();
+    }
+
+    #[test]
+    fn busy_session_rejects_model_and_thinking_changes_without_wire_commands() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial = session.model().clone();
+        let mut scenario = base_scenario();
+        scenario["onCommand"] = json!({
+            "prompt": [emit(json!({"type": "turn_start"}))],
+        });
+        write_scenario(&session, &scenario);
+
+        session
+            .prompt("hold the turn open")
+            .expect("prompt accepted");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(session.status(), SessionStatusState::Busy);
+
+        let error = session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect_err("model change is refused while busy");
+        assert_eq!(
+            error,
+            SessionCommandError::NotIdle {
+                status: SessionStatusState::Busy
+            }
+        );
+        assert_eq!(session.model(), &initial);
+
+        let error = session
+            .set_thinking_level("low")
+            .expect_err("thinking change is refused while busy");
+        assert_eq!(
+            error,
+            SessionCommandError::NotIdle {
+                status: SessionStatusState::Busy
+            }
+        );
+        assert_eq!(session.model(), &initial);
+
+        let observation = read_observation(&obs_path);
+        let types = command_types(&observation);
+        assert!(
+            types.iter().all(|kind| kind != "set_model"),
+            "busy refusal must not send set_model"
+        );
+        assert!(
+            types.iter().all(|kind| kind != "set_thinking_level"),
+            "busy refusal must not send set_thinking_level"
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn provider_change_requires_respawn_without_spawn_command_or_state_mutation() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial = session.model().clone();
+
+        let error = session
+            .set_model(Provider::Zai, "glm-5.3-flashx")
+            .expect_err("provider change is refused");
+        assert_eq!(
+            error,
+            SessionCommandError::ProviderChangeRequiresRespawn {
+                current: Provider::Deepseek,
+                requested: Provider::Zai,
+            }
+        );
+        assert!(!session.is_spawned());
+        assert_eq!(session.model(), &initial);
+        assert!(!obs_path.exists());
+
+        write_scenario(&session, &base_scenario());
+        session.ensure_started().expect("started");
+        let error = session
+            .set_model(Provider::Zai, "glm-5.3-flashx")
+            .expect_err("provider change is refused after start");
+        assert_eq!(
+            error,
+            SessionCommandError::ProviderChangeRequiresRespawn {
+                current: Provider::Deepseek,
+                requested: Provider::Zai,
+            }
+        );
+        assert_eq!(session.model(), &initial);
+
+        let observation = read_observation(&obs_path);
+        assert!(
+            command_types(&observation)
+                .iter()
+                .all(|kind| kind != "set_model"),
+            "provider change must not send set_model"
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn invalid_model_and_thinking_targets_are_rejected_before_spawn() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial = session.model().clone();
+
+        for model_id in ["", " ", "deepseek v4", "deepseek\nv4"] {
+            assert_eq!(
+                session.set_model(Provider::Deepseek, model_id),
+                Err(SessionCommandError::InvalidModel)
+            );
+        }
+        for level in ["", " ", "high level", "high\n"] {
+            assert_eq!(
+                session.set_thinking_level(level),
+                Err(SessionCommandError::InvalidThinkingLevel)
+            );
+        }
+        assert_eq!(
+            session.set_model(Provider::LocalJev, "jev-1.14"),
+            Err(SessionCommandError::Launch(
+                LaunchError::UnsupportedProvider(Provider::LocalJev)
+            ))
+        );
+
+        assert!(!session.is_spawned());
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert_eq!(session.model(), &initial);
+        assert!(!obs_path.exists());
+    }
+
+    #[test]
+    fn refused_model_and_thinking_commands_are_typed_and_leave_state_unchanged() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial = session.model().clone();
+        let mut scenario = base_scenario();
+        scenario["setModel"] = json!({"reply": "refuse"});
+        scenario["setThinkingLevel"] = json!({"reply": "refuse"});
+        write_scenario(&session, &scenario);
+        session.ensure_started().expect("started");
+
+        let error = session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect_err("model refusal is typed");
+        assert_eq!(
+            error,
+            SessionCommandError::CommandRefused {
+                command: CommandKind::SetModel
+            }
+        );
+        assert_eq!(session.model(), &initial);
+
+        let error = session
+            .set_thinking_level("low")
+            .expect_err("thinking refusal is typed");
+        assert_eq!(
+            error,
+            SessionCommandError::CommandRefused {
+                command: CommandKind::SetThinkingLevel
+            }
+        );
+        assert_eq!(session.model(), &initial);
+
+        let observation = read_observation(&obs_path);
+        let types = command_types(&observation);
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "set_model")
+                .count(),
+            1
+        );
+        assert_eq!(
+            types
+                .iter()
+                .filter(|kind| kind.as_str() == "set_thinking_level")
+                .count(),
+            1
+        );
+
+        session.dispose();
+    }
+
+    #[test]
+    fn subscribe_emits_snapshot_first_then_live_typed_deltas_and_status() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["steps"] = json!([
+            emit(json!({"type": "turn_start"})),
+            emit(json!({
+                "type": "message_start",
+                "messageId": "msg-sub",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Hel"}],
+                },
+            })),
+            emit(json!({
+                "type": "message_update",
+                "messageId": "msg-sub",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Hello"}],
+                },
+                "assistantMessageEvent": {
+                    "type": "text_delta",
+                    "contentIndex": 0,
+                    "delta": "lo",
+                },
+            })),
+            emit(json!({"type": "turn_end"})),
+        ]);
+        write_scenario(&session, &scenario);
+
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(session.status(), SessionStatusState::Busy);
+
+        let delivered: Vec<SessionEvent> = {
+            let mut subscription = session.subscribe();
+            let mut delivered = Vec::new();
+            for _ in 0..3 {
+                let event = subscription
+                    .next_event(EVENT_TIMEOUT)
+                    .expect("subscription event");
+                assert_clean_event(&event);
+                delivered.push(event);
+            }
+            delivered
+        };
+
+        assert_eq!(
+            delivered[0],
+            expected(json!({
+                "type": "session_snapshot",
+                "content": {"state": "busy", "pendingTools": []},
+            }))
+        );
+        assert_eq!(
+            delivered[1],
+            expected(json!({
+                "type": "assistant_delta",
+                "content": {"messageId": "msg-sub", "delta": "lo"},
+            }))
+        );
+        assert_eq!(delivered[2], idle_event());
+        assert_eq!(session.status(), SessionStatusState::Idle);
+
+        session.dispose();
+    }
+
+    #[test]
+    fn dispose_gracefully_returns_outcome_and_exits_with_status_events() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+
+        assert_eq!(session.status(), SessionStatusState::Idle);
+        session.prompt("finish quickly").expect("prompt accepted");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(session.status(), SessionStatusState::Busy);
+        assert_eq!(next_checked(&mut session), idle_event());
+        assert_eq!(session.status(), SessionStatusState::Idle);
+
+        let outcome = session.dispose_gracefully(DisposeOptions {
+            send_abort: false,
+            timing: DisposeTiming::default(),
+        });
+        assert!(outcome.exited, "stand-in must exit on stdin close");
+        assert!(!session.is_spawned());
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert_eq!(session.status(), SessionStatusState::Exited);
+
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "session_status",
+                "content": {"state": "exited"},
+            }))
+        );
+        let error = session
+            .next_event(EVENT_TIMEOUT)
+            .expect_err("disposed terminal error follows exited status");
+        assert!(matches!(
+            error,
+            tessik_agent::SessionEventError::Rpc(tessik_agent::rpc::error::RpcFailure::Disposed)
+        ));
+    }
+}

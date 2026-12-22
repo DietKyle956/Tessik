@@ -1814,3 +1814,281 @@ fn omp_failed_resume_writes_observation_history_and_exits_before_ready() {
     assert_eq!(success["lifecycle"]["exited"]["code"], 0);
     assert!(success["lifecycle"]["ready"].is_object());
 }
+
+#[test]
+fn default_session_command_acks_echo_ids() {
+    let mut standin = Standin::spawn_with_args(&[]);
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    let cases = [
+        (
+            json!({"type": "steer", "id": 1, "message": "steer"}),
+            json!({"type": "steer_result", "id": 1, "success": true}),
+        ),
+        (
+            json!({"type": "follow_up", "id": 2, "message": "later"}),
+            json!({"type": "follow_up_result", "id": 2, "success": true}),
+        ),
+        (
+            json!({"type": "compact", "id": 3}),
+            json!({"type": "compact_result", "id": 3, "success": true}),
+        ),
+        (
+            json!({"type": "set_model", "id": 4, "provider": "deepseek", "modelId": "deepseek-chat"}),
+            json!({"type": "set_model_result", "id": 4, "success": true}),
+        ),
+        (
+            json!({"type": "set_thinking_level", "id": 5, "level": "high"}),
+            json!({"type": "set_thinking_level_result", "id": 5, "success": true}),
+        ),
+    ];
+    for (command, expected) in cases {
+        standin.send_json(&command);
+        assert_eq!(standin.recv_json(), expected);
+    }
+
+    standin.send_json(&json!({"type": "prompt", "id": 6, "message": "hello"}));
+    standin.expect_no_line(Duration::from_millis(60));
+
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn session_command_scenarios_support_refusal() {
+    let mut standin = Standin::spawn_scenario(&json!({
+        "steer": {"reply": "refuse"},
+        "followUp": {"reply": "refuse"},
+        "compact": {"reply": "refuse"},
+        "setModel": {"reply": "refuse"},
+        "setThinkingLevel": {"reply": "refuse"},
+    }));
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    let cases = [
+        (
+            json!({"type": "steer", "id": 1, "message": "m"}),
+            "steer_result",
+        ),
+        (
+            json!({"type": "follow_up", "id": 2, "message": "m"}),
+            "follow_up_result",
+        ),
+        (json!({"type": "compact", "id": 3}), "compact_result"),
+        (
+            json!({"type": "set_model", "id": 4, "provider": "p", "modelId": "m"}),
+            "set_model_result",
+        ),
+        (
+            json!({"type": "set_thinking_level", "id": 5, "level": "l"}),
+            "set_thinking_level_result",
+        ),
+    ];
+    for (command, frame_type) in cases {
+        standin.send_json(&command);
+        let response = standin.recv_json();
+        let id = command["id"].clone();
+        assert_eq!(
+            response,
+            json!({"type": frame_type, "id": id, "success": false, "error": "refused"})
+        );
+    }
+
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn session_command_scenarios_support_ignore() {
+    let mut standin = Standin::spawn_scenario(&json!({
+        "steer": {"reply": "ignore"},
+        "followUp": {"reply": "ignore"},
+        "compact": {"reply": "ignore"},
+        "setModel": {"reply": "ignore"},
+        "setThinkingLevel": {"reply": "ignore"},
+    }));
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    standin.send_json(&json!({"type": "steer", "id": 1, "message": "m"}));
+    standin.send_json(&json!({"type": "follow_up", "id": 2, "message": "m"}));
+    standin.send_json(&json!({"type": "compact", "id": 3}));
+    standin.send_json(&json!({"type": "set_model", "id": 4, "provider": "p", "modelId": "m"}));
+    standin.send_json(&json!({"type": "set_thinking_level", "id": 5, "level": "l"}));
+    standin.send_json(&json!({"type": "abort", "id": 6}));
+
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "abort_result", "id": 6, "success": true})
+    );
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn session_command_scenarios_support_delay() {
+    let mut standin = Standin::spawn_scenario(&json!({
+        "steer": {"delayMs": 80},
+        "followUp": {"delayMs": 80},
+        "compact": {"delayMs": 80},
+        "setModel": {"delayMs": 80},
+        "setThinkingLevel": {"delayMs": 80},
+    }));
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    let cases = [
+        (
+            json!({"type": "steer", "id": 1, "message": "m"}),
+            "steer_result",
+            1,
+        ),
+        (
+            json!({"type": "follow_up", "id": 2, "message": "m"}),
+            "follow_up_result",
+            2,
+        ),
+        (json!({"type": "compact", "id": 3}), "compact_result", 3),
+        (
+            json!({"type": "set_model", "id": 4, "provider": "p", "modelId": "m"}),
+            "set_model_result",
+            4,
+        ),
+        (
+            json!({"type": "set_thinking_level", "id": 5, "level": "l"}),
+            "set_thinking_level_result",
+            5,
+        ),
+    ];
+    for (command, frame_type, id) in cases {
+        standin.send_json(&command);
+        standin.expect_no_line(Duration::from_millis(25));
+        assert_eq!(
+            standin.recv_json(),
+            json!({"type": frame_type, "id": id, "success": true})
+        );
+    }
+
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn observation_records_session_command_payload_fields() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let observation_path = dir.path().join("observation.json");
+    let mut standin = Standin::spawn_scenario(&json!({
+        "observationPath": observation_path.to_string_lossy(),
+    }));
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    standin.send_json(&json!({
+        "type": "prompt",
+        "id": 1,
+        "message": "hello",
+        "images": [{"url": "https://example.invalid/image.png"}],
+        "streamingBehavior": "steer",
+    }));
+    standin.send_json(&json!({"type": "steer", "id": 2, "message": "steer now"}));
+    standin.send_json(&json!({"type": "follow_up", "id": 3, "message": "later"}));
+    standin.send_json(&json!({
+        "type": "compact",
+        "id": 4,
+        "customInstructions": "focus on tests",
+    }));
+    standin.send_json(&json!({
+        "type": "set_model",
+        "id": 5,
+        "provider": "deepseek",
+        "modelId": "deepseek-chat",
+    }));
+    standin.send_json(&json!({
+        "type": "set_thinking_level",
+        "id": 6,
+        "level": "high",
+    }));
+    for _ in 0..5 {
+        standin.recv_json();
+    }
+
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let bytes = fs::read(&observation_path).expect("observation file");
+    let observation: Value = serde_json::from_slice(&bytes).expect("observation JSON");
+    let commands = observation["lifecycle"]["controlCommands"]
+        .as_array()
+        .expect("controlCommands array");
+    assert_eq!(commands.len(), 6);
+    let find = |id: u64| {
+        commands
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .unwrap_or_else(|| panic!("missing observed command id {id}"))
+    };
+    let assert_absent = |entry: &Value, fields: &[&str]| {
+        let object = entry.as_object().expect("control command object");
+        for field in fields {
+            assert!(
+                !object.contains_key(*field),
+                "unexpected `{field}` field in {entry}"
+            );
+        }
+    };
+
+    let prompt = find(1);
+    assert_eq!(prompt["type"], "prompt");
+    assert_eq!(prompt["message"], "hello");
+    assert_eq!(
+        prompt["images"],
+        json!([{"url": "https://example.invalid/image.png"}])
+    );
+    assert_eq!(prompt["streamingBehavior"], "steer");
+    assert_absent(
+        prompt,
+        &[
+            "customInstructions",
+            "provider",
+            "modelId",
+            "level",
+            "tools",
+        ],
+    );
+
+    let steer = find(2);
+    assert_eq!(steer["type"], "steer");
+    assert_eq!(steer["message"], "steer now");
+    assert_absent(
+        steer,
+        &[
+            "images",
+            "streamingBehavior",
+            "customInstructions",
+            "provider",
+            "modelId",
+            "level",
+        ],
+    );
+
+    let follow_up = find(3);
+    assert_eq!(follow_up["type"], "follow_up");
+    assert_eq!(follow_up["message"], "later");
+    assert_absent(follow_up, &["images", "customInstructions", "modelId"]);
+
+    let compact = find(4);
+    assert_eq!(compact["type"], "compact");
+    assert_eq!(compact["customInstructions"], "focus on tests");
+    assert_absent(
+        compact,
+        &["message", "images", "provider", "modelId", "level"],
+    );
+
+    let set_model = find(5);
+    assert_eq!(set_model["type"], "set_model");
+    assert_eq!(set_model["provider"], "deepseek");
+    assert_eq!(set_model["modelId"], "deepseek-chat");
+    assert_absent(set_model, &["message", "level", "customInstructions"]);
+
+    let thinking = find(6);
+    assert_eq!(thinking["type"], "set_thinking_level");
+    assert_eq!(thinking["level"], "high");
+    assert_absent(thinking, &["provider", "modelId", "message"]);
+}

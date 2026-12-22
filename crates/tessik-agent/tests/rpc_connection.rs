@@ -1,6 +1,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -1864,4 +1865,257 @@ fn dispose_gracefully_graceful_exit_removes_surviving_descendants() {
         );
     }
     drop(guard);
+}
+
+fn wait_for_observation_commands(path: &Path, expected: usize) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(bytes) = fs::read(path)
+            && let Ok(observation) = serde_json::from_slice::<Value>(&bytes)
+            && observation["lifecycle"]["controlCommands"]
+                .as_array()
+                .is_some_and(|commands| commands.len() >= expected)
+        {
+            return observation;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {expected} observed control commands"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn assert_absent_fields(entry: &Value, fields: &[&str]) {
+    let object = entry.as_object().expect("control command object");
+    for field in fields {
+        assert!(
+            !object.contains_key(*field),
+            "unexpected `{field}` field in {entry}"
+        );
+    }
+}
+
+#[test]
+fn typed_session_commands_send_exact_payloads_and_correlate_results() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let observation_path = dir.path().join("observation.json");
+    let scenario = json!({
+        "observationPath": observation_path.to_string_lossy(),
+        "onCommand": {
+            "prompt": [{
+                "op": "emit",
+                "frame": {"type": "prompt_result", "success": true},
+            }],
+        },
+    });
+    let (connection, _scenario_dir) = scenario_connection(&scenario, RpcLimits::default());
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    let steer = connection.steer("steer now").expect("steer");
+    assert_eq!(steer["type"], "steer_result");
+    assert_eq!(steer["id"], 1);
+    assert_eq!(steer["success"], true);
+
+    let follow_up = connection.follow_up("later").expect("follow_up");
+    assert_eq!(follow_up["type"], "follow_up_result");
+    assert_eq!(follow_up["id"], 2);
+    assert_eq!(follow_up["success"], true);
+
+    let compact = connection.compact(None).expect("compact");
+    assert_eq!(compact["type"], "compact_result");
+    assert_eq!(compact["id"], 3);
+    assert_eq!(compact["success"], true);
+
+    let compact_custom = connection
+        .compact(Some("keep tests"))
+        .expect("compact custom");
+    assert_eq!(compact_custom["type"], "compact_result");
+    assert_eq!(compact_custom["id"], 4);
+    assert_eq!(compact_custom["success"], true);
+
+    let set_model = connection
+        .set_model("deepseek", "deepseek-chat")
+        .expect("set_model");
+    assert_eq!(set_model["type"], "set_model_result");
+    assert_eq!(set_model["id"], 5);
+    assert_eq!(set_model["success"], true);
+
+    let thinking = connection
+        .set_thinking_level("high")
+        .expect("set_thinking_level");
+    assert_eq!(thinking["type"], "set_thinking_level_result");
+    assert_eq!(thinking["id"], 6);
+    assert_eq!(thinking["success"], true);
+
+    let prompt_id = connection.send_prompt("hello prompt").expect("prompt");
+    assert_eq!(prompt_id, 7);
+
+    let prompt_result = recv_one(&connection);
+    assert_eq!(prompt_result["type"], "prompt_result");
+    assert_eq!(prompt_result["success"], true);
+
+    let observation = wait_for_observation_commands(&observation_path, 7);
+    let commands = observation["lifecycle"]["controlCommands"]
+        .as_array()
+        .expect("controlCommands array");
+    let find = |id: u64| {
+        commands
+            .iter()
+            .find(|entry| entry["id"] == id)
+            .unwrap_or_else(|| panic!("missing observed command id {id}"))
+    };
+
+    let steer = find(1);
+    assert_eq!(steer["type"], "steer");
+    assert_eq!(steer["message"], "steer now");
+    assert_absent_fields(
+        steer,
+        &[
+            "images",
+            "streamingBehavior",
+            "customInstructions",
+            "provider",
+            "modelId",
+            "level",
+            "tools",
+        ],
+    );
+
+    let follow_up = find(2);
+    assert_eq!(follow_up["type"], "follow_up");
+    assert_eq!(follow_up["message"], "later");
+    assert_absent_fields(
+        follow_up,
+        &[
+            "images",
+            "streamingBehavior",
+            "customInstructions",
+            "provider",
+            "modelId",
+            "level",
+        ],
+    );
+
+    let compact = find(3);
+    assert_eq!(compact["type"], "compact");
+    assert_absent_fields(compact, &["customInstructions", "message"]);
+
+    let compact_custom = find(4);
+    assert_eq!(compact_custom["type"], "compact");
+    assert_eq!(compact_custom["customInstructions"], "keep tests");
+    assert_absent_fields(compact_custom, &["message"]);
+
+    let set_model = find(5);
+    assert_eq!(set_model["type"], "set_model");
+    assert_eq!(set_model["provider"], "deepseek");
+    assert_eq!(set_model["modelId"], "deepseek-chat");
+    assert_absent_fields(set_model, &["level", "message"]);
+
+    let thinking = find(6);
+    assert_eq!(thinking["type"], "set_thinking_level");
+    assert_eq!(thinking["level"], "high");
+    assert_absent_fields(thinking, &["provider", "modelId", "message"]);
+
+    let prompt = find(7);
+    assert_eq!(prompt["type"], "prompt");
+    assert_eq!(prompt["message"], "hello prompt");
+    assert_absent_fields(prompt, &["prompt", "customInstructions", "modelId"]);
+
+    connection.dispose();
+}
+
+#[test]
+fn typed_session_command_refusals_return_flat_result_frames() {
+    let scenario = json!({
+        "steer": {"reply": "refuse"},
+        "followUp": {"reply": "refuse"},
+        "compact": {"reply": "refuse"},
+        "setModel": {"reply": "refuse"},
+        "setThinkingLevel": {"reply": "refuse"},
+    });
+    let (connection, _dir) = scenario_connection(&scenario, RpcLimits::default());
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    let cases = [
+        (connection.steer("m").expect("steer"), "steer_result", 1),
+        (
+            connection.follow_up("m").expect("follow_up"),
+            "follow_up_result",
+            2,
+        ),
+        (
+            connection.compact(None).expect("compact"),
+            "compact_result",
+            3,
+        ),
+        (
+            connection.set_model("p", "m").expect("set_model"),
+            "set_model_result",
+            4,
+        ),
+        (
+            connection.set_thinking_level("l").expect("thinking"),
+            "set_thinking_level_result",
+            5,
+        ),
+    ];
+    for (response, frame_type, id) in cases {
+        assert_eq!(response["type"], frame_type);
+        assert_eq!(response["id"], id);
+        assert_eq!(response["success"], false);
+        assert_eq!(response["error"], "refused");
+    }
+
+    connection.dispose();
+}
+
+#[test]
+fn typed_session_command_timeouts_are_typed_and_ignore_returns_no_response() {
+    let control_timeout = Duration::from_millis(30);
+    let limits = RpcLimits {
+        control_command_timeout: control_timeout,
+        ..Default::default()
+    };
+    let scenario = json!({
+        "steer": {"delayMs": 300},
+        "followUp": {"delayMs": 300},
+        "compact": {"delayMs": 300},
+        "setModel": {"delayMs": 300},
+        "setThinkingLevel": {"reply": "ignore"},
+    });
+    let (connection, _dir) = scenario_connection(&scenario, limits);
+    assert_eq!(recv_one(&connection)["type"], "ready");
+
+    let checks: Vec<(&str, Result<Value, RpcFailure>, CommandKind)> = vec![
+        ("steer", connection.steer("m"), CommandKind::Steer),
+        (
+            "follow_up",
+            connection.follow_up("m"),
+            CommandKind::FollowUp,
+        ),
+        ("compact", connection.compact(None), CommandKind::Compact),
+        (
+            "set_model",
+            connection.set_model("p", "m"),
+            CommandKind::SetModel,
+        ),
+        (
+            "set_thinking_level",
+            connection.set_thinking_level("high"),
+            CommandKind::SetThinkingLevel,
+        ),
+    ];
+    for (label, result, kind) in checks {
+        assert_eq!(
+            result,
+            Err(RpcFailure::CommandTimeout {
+                command: kind,
+                timeout: control_timeout,
+            }),
+            "{label}"
+        );
+    }
+
+    connection.dispose();
 }

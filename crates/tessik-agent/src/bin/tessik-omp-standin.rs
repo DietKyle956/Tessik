@@ -17,11 +17,14 @@ use serde_json::{Value, json};
 use tessik_agent::omp::sha256_hex;
 use tessik_agent::rpc::limits::{MAX_CHUNK_BYTES, MAX_FRAME_BYTES, MAX_REASSEMBLED_BYTES};
 use tessik_agent::rpc::protocol::{
-    ABORT_FRAME_TYPE, ABORT_RESULT_FRAME_TYPE, GET_STATE_FRAME_TYPE, GET_STATE_RESULT_FRAME_TYPE,
-    HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE, NEGOTIATE_PROTOCOL_FRAME_TYPE,
-    NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE, NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE,
-    READY_PROTOCOL_VERSION, SET_HOST_TOOLS_FRAME_TYPE, SET_HOST_TOOLS_RESULT_FRAME_TYPE,
-    chunk_frames,
+    ABORT_FRAME_TYPE, ABORT_RESULT_FRAME_TYPE, COMPACT_FRAME_TYPE, COMPACT_RESULT_FRAME_TYPE,
+    FOLLOW_UP_FRAME_TYPE, FOLLOW_UP_RESULT_FRAME_TYPE, GET_STATE_FRAME_TYPE,
+    GET_STATE_RESULT_FRAME_TYPE, HOST_TOOL_CALL_FRAME_TYPE, HOST_TOOL_RESULT_FRAME_TYPE,
+    NEGOTIATE_PROTOCOL_FRAME_TYPE, NEGOTIATE_PROTOCOL_RESULT_FRAME_TYPE,
+    NEGOTIATED_PROTOCOL_VERSION, READY_FRAME_TYPE, READY_PROTOCOL_VERSION,
+    SET_HOST_TOOLS_FRAME_TYPE, SET_HOST_TOOLS_RESULT_FRAME_TYPE, SET_MODEL_FRAME_TYPE,
+    SET_MODEL_RESULT_FRAME_TYPE, SET_THINKING_LEVEL_FRAME_TYPE,
+    SET_THINKING_LEVEL_RESULT_FRAME_TYPE, STEER_FRAME_TYPE, STEER_RESULT_FRAME_TYPE, chunk_frames,
 };
 use tessik_agent::rpc::schema::canonical_schema_hash;
 
@@ -66,6 +69,11 @@ struct Scenario {
     get_state: GetStateConfig,
     set_host_tools: SetHostToolsConfig,
     abort: AbortConfig,
+    steer: CommandReplyConfig,
+    follow_up: CommandReplyConfig,
+    compact: CommandReplyConfig,
+    set_model: CommandReplyConfig,
+    set_thinking_level: CommandReplyConfig,
     steps: Vec<Step>,
     on_command: HashMap<String, Vec<Step>>,
     observation_path: Option<String>,
@@ -92,6 +100,11 @@ impl Default for Scenario {
             get_state: GetStateConfig::default(),
             set_host_tools: SetHostToolsConfig::default(),
             abort: AbortConfig::default(),
+            steer: CommandReplyConfig::default(),
+            follow_up: CommandReplyConfig::default(),
+            compact: CommandReplyConfig::default(),
+            set_model: CommandReplyConfig::default(),
+            set_thinking_level: CommandReplyConfig::default(),
             steps: Vec::new(),
             on_command: HashMap::new(),
             observation_path: None,
@@ -166,6 +179,13 @@ struct SetHostToolsConfig {
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 struct AbortConfig {
+    reply: ReplyMode,
+    delay_ms: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+struct CommandReplyConfig {
     reply: ReplyMode,
     delay_ms: u64,
 }
@@ -318,12 +338,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
         let frame_type = command.get("type").and_then(Value::as_str);
         if let Some(frame_type) = frame_type {
             let id = command.get("id").filter(|value| value.is_number()).cloned();
-            let tools = if frame_type == SET_HOST_TOOLS_FRAME_TYPE {
-                command.get("tools").cloned()
-            } else {
-                None
-            };
-            observer.record_control_command(frame_type, id, tools);
+            observer.record_control_command(frame_type, id, &command);
             if frame_type == HOST_TOOL_RESULT_FRAME_TYPE {
                 observer.record_host_tool_result(command.clone());
             }
@@ -506,12 +521,36 @@ fn control_response(
                 }),
             }
         }
+        STEER_FRAME_TYPE => command_reply(&scenario.steer, STEER_RESULT_FRAME_TYPE)?,
+        FOLLOW_UP_FRAME_TYPE => command_reply(&scenario.follow_up, FOLLOW_UP_RESULT_FRAME_TYPE)?,
+        COMPACT_FRAME_TYPE => command_reply(&scenario.compact, COMPACT_RESULT_FRAME_TYPE)?,
+        SET_MODEL_FRAME_TYPE => command_reply(&scenario.set_model, SET_MODEL_RESULT_FRAME_TYPE)?,
+        SET_THINKING_LEVEL_FRAME_TYPE => command_reply(
+            &scenario.set_thinking_level,
+            SET_THINKING_LEVEL_RESULT_FRAME_TYPE,
+        )?,
         _ => return None,
     };
     if let Some(id) = id {
         response["id"] = id;
     }
     Some(response)
+}
+
+fn command_reply(config: &CommandReplyConfig, result_frame_type: &str) -> Option<Value> {
+    sleep_ms(config.delay_ms);
+    match config.reply {
+        ReplyMode::Ignore => None,
+        ReplyMode::Success => Some(json!({
+            "type": result_frame_type,
+            "success": true,
+        })),
+        ReplyMode::Refuse => Some(json!({
+            "type": result_frame_type,
+            "success": false,
+            "error": "refused",
+        })),
+    }
 }
 
 fn step_op(step: &Step) -> &'static str {
@@ -1132,6 +1171,20 @@ struct ControlCommandEvent {
     id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    images: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    streaming_behavior: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_instructions: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_id: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1309,16 +1362,17 @@ impl Observer {
         }
     }
 
-    fn record_control_command(
-        &mut self,
-        command_type: &str,
-        id: Option<Value>,
-        tools: Option<Value>,
-    ) {
+    fn record_control_command(&mut self, command_type: &str, id: Option<Value>, command: &Value) {
         let Some(seq) = self.alloc_seq() else {
             return;
         };
         if let Some(observation) = self.observation.as_mut() {
+            let tools = if command_type == SET_HOST_TOOLS_FRAME_TYPE {
+                command.get("tools").cloned()
+            } else {
+                None
+            };
+            let field = |name: &str| command.get(name).cloned();
             observation
                 .lifecycle
                 .control_commands
@@ -1328,6 +1382,13 @@ impl Observer {
                     command_type: command_type.to_string(),
                     id,
                     tools,
+                    message: field("message"),
+                    images: field("images"),
+                    streaming_behavior: field("streamingBehavior"),
+                    custom_instructions: field("customInstructions"),
+                    provider: field("provider"),
+                    model_id: field("modelId"),
+                    level: field("level"),
                 });
         }
     }
