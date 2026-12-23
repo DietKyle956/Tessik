@@ -111,6 +111,53 @@ fn backtick_tokens(contents: &str) -> Vec<String> {
     tokens
 }
 
+/// Runtime-generated directories are absent on clean checkouts: installed
+/// dependencies (`node_modules`), the `dist` build output directory, and hidden
+/// tool build caches (`.build`, `.git`, and similar dot-directories).
+fn is_runtime_or_build_path(token: &str) -> bool {
+    token.split('/').any(|component| {
+        component == "node_modules"
+            || component == "dist"
+            || (component.starts_with('.') && component.len() > 1)
+    })
+}
+
+/// Directories of the application's runtime home layout (Tessik's home tree)
+/// are created on demand and never tracked in the repository.
+fn is_runtime_data_path(token: &str) -> bool {
+    let first = token.split('/').next().unwrap_or(token);
+    matches!(first, "artifacts" | "keys" | "logs" | "omp" | "sessions")
+}
+
+/// Remote-tracking git refs such as `origin/main` are VCS references, not
+/// repository paths.
+fn is_git_ref(token: &str) -> bool {
+    matches!(token.split('/').next(), Some("origin") | Some("upstream"))
+}
+
+/// MIME media types such as `application/json` are protocol tokens, not
+/// repository paths.
+fn is_media_type(token: &str) -> bool {
+    let Some((type_, subtype)) = token.split_once('/') else {
+        return false;
+    };
+    matches!(
+        type_,
+        "application"
+            | "audio"
+            | "font"
+            | "image"
+            | "message"
+            | "model"
+            | "multipart"
+            | "text"
+            | "video"
+    ) && !subtype.is_empty()
+        && subtype
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '+' | '-' | '_'))
+}
+
 fn is_repo_rooted_missing(repo_root: &Path, token: &str) -> bool {
     let token = token.trim();
     if token.is_empty()
@@ -124,6 +171,10 @@ fn is_repo_rooted_missing(repo_root: &Path, token: &str) -> bool {
         || token.contains("mailto:")
         || token.contains("...")
         || token.contains(['*', '?', '<', '>', '{', '}'])
+        || is_runtime_or_build_path(token)
+        || is_runtime_data_path(token)
+        || is_git_ref(token)
+        || is_media_type(token)
     {
         return false;
     }
@@ -131,9 +182,6 @@ fn is_repo_rooted_missing(repo_root: &Path, token: &str) -> bool {
         return false;
     };
     if first.is_empty() || first == "." || first == ".." {
-        return false;
-    }
-    if !repo_root.join(first).exists() {
         return false;
     }
     !repo_root.join(token).exists()
@@ -145,32 +193,21 @@ fn discover_living_pages(repo_root: &Path) -> io::Result<BTreeSet<PathBuf>> {
     if !docs_root.is_dir() {
         return Ok(pages);
     }
-    walk_docs(repo_root, &docs_root, &mut pages)?;
-    Ok(pages)
-}
-
-fn walk_docs(repo_root: &Path, dir: &Path, pages: &mut BTreeSet<PathBuf>) -> io::Result<()> {
-    let mut entries = fs::read_dir(dir)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<Vec<_>>>()?;
-    entries.sort();
-    for path in entries {
-        let Ok(relative) = path.strip_prefix(repo_root) else {
+    let mut files = Vec::new();
+    collect_markdown_files(&docs_root, &mut files)?;
+    for path in files {
+        let Ok(docs_relative) = path.strip_prefix(&docs_root) else {
             continue;
         };
-        let docs_relative = relative.strip_prefix("docs").unwrap_or(relative);
-        if path.is_dir() {
-            if docs_relative == Path::new("adr") || docs_relative == Path::new("research") {
-                continue;
-            }
-            walk_docs(repo_root, &path, pages)?;
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("md")
-            && docs_relative != Path::new("README.md")
+        if docs_relative.starts_with("adr")
+            || docs_relative.starts_with("research")
+            || docs_relative == Path::new("README.md")
         {
-            pages.insert(docs_relative.to_path_buf());
+            continue;
         }
+        pages.insert(docs_relative.to_path_buf());
     }
-    Ok(())
+    Ok(pages)
 }
 
 fn index_entries(index_path: &Path) -> io::Result<BTreeSet<PathBuf>> {

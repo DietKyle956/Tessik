@@ -260,7 +260,10 @@ fn ignored_backticked_token_classes_pass() {
          - urls: `https://example.com/crates/missing`, `mailto:team/crates@example.com`\n\
          - absolute and routes: `/crates/missing`, `/api/crates/missing`\n\
          - runtime filenames: `missing.md`, `crates`\n\
-         - unknown top-level segment: `nonexistent-root/crates/missing`\n\
+         - build output: `web/dist`\n\
+         - runtime data layout: `sessions/`, `omp/sessions/`, `logs/hub.log`\n\
+         - git refs: `origin/main`\n\
+         - media types: `application/json`\n\
          - existing path: `crates/existing/lib.rs`\n",
     );
 
@@ -268,6 +271,44 @@ fn ignored_backticked_token_classes_pass() {
     assert!(
         output.status.success(),
         "ignored token classes must not fail: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn missing_repo_rooted_path_with_unknown_top_level_segment_fails() {
+    let repo = clean_fixture();
+    let root = repo.path();
+    write_file(
+        root,
+        "docs/agents/domain.md",
+        "# Domain\n\nLegacy tools live in `nonexistent-root/crates/missing`.\n",
+    );
+
+    let output = run_xtask(root, &["check-docs"]);
+    assert_failure(
+        &output,
+        "missing repo-rooted path: docs/agents/domain.md -> nonexistent-root/crates/missing",
+    );
+}
+
+#[test]
+fn runtime_and_build_directories_are_ignored() {
+    let repo = clean_fixture();
+    let root = repo.path();
+    fs::create_dir_all(root.join("desktop/ui")).expect("create desktop/ui dir");
+    fs::create_dir_all(root.join("ios")).expect("create ios dir");
+    write_file(
+        root,
+        "docs/agents/domain.md",
+        "# Domain\n\n\
+         Dependencies live in `desktop/ui/node_modules/` and iOS build output in `ios/.build/`.\n",
+    );
+
+    let output = run_xtask(root, &["check-docs"]);
+    assert!(
+        output.status.success(),
+        "runtime and build directories must not fail: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
