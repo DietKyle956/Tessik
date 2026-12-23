@@ -1115,15 +1115,42 @@ fn ignored_control_commands_emit_no_response() {
 
 #[test]
 fn control_delay_waits_before_acknowledging() {
+    const ABORT_DELAY_MS: u64 = 150;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let observation_path = dir.path().join("observation.json");
     let mut standin = Standin::spawn_scenario(&json!({
-        "abort": {"delayMs": 150},
+        "observationPath": observation_path.to_string_lossy(),
+        "abort": {"delayMs": ABORT_DELAY_MS},
+        "onCommand": {
+            "abort": [{"op": "emit", "frame": {"type": "notice", "message": "after-abort"}}],
+        },
     }));
-    standin.recv_json();
+    assert_eq!(standin.recv_json()["type"], "ready");
 
     standin.send_json(&json!({"type": "abort", "id": 1}));
-    standin.expect_no_line(Duration::from_millis(50));
     let response = standin.recv_json();
     assert_eq!(response["type"], "abort_result");
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "notice", "message": "after-abort"})
+    );
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+
+    let observation = wait_for_observation_file(&observation_path, |observation| {
+        observation["lifecycle"]["exited"].is_object()
+    });
+    let command_at = observation["lifecycle"]["controlCommands"][0]["atMs"]
+        .as_u64()
+        .expect("abort command atMs");
+    let step_at = observation["lifecycle"]["steps"][0]["atMs"]
+        .as_u64()
+        .expect("post-abort step atMs");
+    let elapsed = step_at.saturating_sub(command_at);
+    assert!(
+        elapsed >= ABORT_DELAY_MS,
+        "abort acknowledged in {elapsed}ms, expected at least {ABORT_DELAY_MS}ms"
+    );
 }
 
 #[test]

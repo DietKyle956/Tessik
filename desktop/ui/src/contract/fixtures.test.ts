@@ -7,12 +7,15 @@ import {
   CheckSource,
   CheckStatus,
   ErrorCode,
+  ModelRole,
   NoticeLevel,
   Provider,
+  ProviderVerification,
   SessionKind,
   SessionRenewedReason,
   SessionRenewedResumeFailure,
   SessionStatusState,
+  ThinkingLevel,
   ToolOrigin,
   decodeBridgeEnvelope,
   decodeBridgeOpenerKind,
@@ -50,9 +53,17 @@ import {
   decodeHelloFrame,
   decodeHubNameSetEvent,
   decodeMetaResponse,
+  decodeModelRole,
+  decodeModelRoleAssignments,
+  decodeModelRoleChangedEvent,
+  decodeModelRoleOverrides,
   decodeNoticeLevel,
   decodeProvider,
+  decodeProviderStatus,
+  decodeProviderStatusChangedEvent,
+  decodeProviderVerification,
   decodeResyncRequiredFrame,
+  decodeRoleAssignment,
   decodeSessionEvent,
   decodeSessionKind,
   decodeSessionRenewedEvent,
@@ -60,9 +71,11 @@ import {
   decodeSessionRenewedResumeFailure,
   decodeSessionStatusState,
   decodeSessionTruncationMarker,
+  decodeSettings,
   decodeSnapshot,
   decodeStreamFrame,
   decodeSubscribeStreamFrame,
+  decodeThinkingLevel,
   decodeToolOrigin,
   decodeUnsubscribeStreamFrame,
   decodeWake,
@@ -101,9 +114,17 @@ import {
   encodeHelloFrame,
   encodeHubNameSetEvent,
   encodeMetaResponse,
+  encodeModelRole,
+  encodeModelRoleAssignments,
+  encodeModelRoleChangedEvent,
+  encodeModelRoleOverrides,
   encodeNoticeLevel,
   encodeProvider,
+  encodeProviderStatus,
+  encodeProviderStatusChangedEvent,
+  encodeProviderVerification,
   encodeResyncRequiredFrame,
+  encodeRoleAssignment,
   encodeSessionEvent,
   encodeSessionKind,
   encodeSessionRenewedEvent,
@@ -113,6 +134,7 @@ import {
   encodeSnapshot,
   encodeStreamFrame,
   encodeSubscribeStreamFrame,
+  encodeThinkingLevel,
   encodeToolOrigin,
   encodeUnsubscribeStreamFrame,
   encodeWake,
@@ -750,6 +772,225 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "model_role_assignments.json",
+    "model-roles",
+    decodeModelRoleAssignments,
+    encodeModelRoleAssignments,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "mind"));
+      addUnknownField(objectAt(root, "drone"));
+      addUnknownField(objectAt(root, "specialCircumstances"));
+    },
+  ),
+  defineFixture(
+    "model_role_overrides.json",
+    "model-roles",
+    decodeModelRoleOverrides,
+    encodeModelRoleOverrides,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "drone"));
+    },
+  ),
+  defineFixture(
+    "set_role_override_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "clear_role_override_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "role_override_set_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      const content = objectAt(result, "content");
+      addUnknownField(content);
+      addUnknownField(objectAt(content, "assignment"));
+    },
+  ),
+  defineFixture(
+    "role_override_cleared_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "model_role_changed_event.json",
+    "event",
+    decodeModelRoleChangedEvent,
+    encodeModelRoleChangedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "model_role_changed_cleared_event.json",
+    "event",
+    decodeModelRoleChangedEvent,
+    encodeModelRoleChangedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "provider_status.json",
+    "provider-status",
+    decodeProviderStatus,
+    encodeProviderStatus,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "provider_status_changed_event.json",
+    "event",
+    decodeProviderStatusChangedEvent,
+    encodeProviderStatusChangedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "provider_status_changed_removed_event.json",
+    "event",
+    decodeProviderStatusChangedEvent,
+    encodeProviderStatusChangedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "provider_key_removed_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "provider_key_saved_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "provider_key_verified_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "remove_provider_key_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "save_provider_key_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "verify_provider_key_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "role_assignment.json",
+    "role-assignment",
+    decodeRoleAssignment,
+    encodeRoleAssignment,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "role_assignment_sub_mind.json",
+    "role-assignment",
+    decodeRoleAssignment,
+    encodeRoleAssignment,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
     "snapshot.json",
     "snapshot",
     decodeSnapshot,
@@ -1206,7 +1447,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 91 fixture files and every contract category", () => {
+  test("cover all 110 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -1255,6 +1496,7 @@ describe("canonical fixtures", () => {
       "card_withdrawn_response.json",
       "check_fact_github.json",
       "check_fact_local.json",
+      "clear_role_override_command.json",
       "command.json",
       "command_response.json",
       "error.json",
@@ -1263,7 +1505,23 @@ describe("canonical fixtures", () => {
       "hub_name_set_event.json",
       "mark_card_read_command.json",
       "meta.json",
+      "model_role_assignments.json",
+      "model_role_changed_cleared_event.json",
+      "model_role_changed_event.json",
+      "model_role_overrides.json",
+      "provider_key_removed_response.json",
+      "provider_key_saved_response.json",
+      "provider_key_verified_response.json",
+      "provider_status.json",
+      "provider_status_changed_event.json",
+      "provider_status_changed_removed_event.json",
+      "remove_provider_key_command.json",
       "reply_to_card_command.json",
+      "role_assignment.json",
+      "role_assignment_sub_mind.json",
+      "role_override_cleared_response.json",
+      "role_override_set_response.json",
+      "save_provider_key_command.json",
       "session_assistant_delta.json",
       "session_assistant_message.json",
       "session_assistant_message_usage_without_cost.json",
@@ -1288,7 +1546,9 @@ describe("canonical fixtures", () => {
       "session_turn_failed.json",
       "session_turn_failed_minimal.json",
       "session_user_message.json",
+      "set_role_override_command.json",
       "snapshot.json",
+      "verify_provider_key_command.json",
       "wake_card_answered.json",
       "wake_card_replied.json",
       "withdraw_card_command.json",
@@ -1344,6 +1604,16 @@ describe("canonical fixtures", () => {
       "command",
       "command",
       "command",
+      "command",
+      "command",
+      "command",
+      "command",
+      "command",
+      "command-result",
+      "command-result",
+      "command-result",
+      "command-result",
+      "command-result",
       "command-result",
       "command-result",
       "command-result",
@@ -1351,6 +1621,10 @@ describe("canonical fixtures", () => {
       "command-result",
       "error",
       "error",
+      "event",
+      "event",
+      "event",
+      "event",
       "event",
       "event",
       "event",
@@ -1362,6 +1636,11 @@ describe("canonical fixtures", () => {
       "event",
       "events",
       "meta",
+      "model-roles",
+      "model-roles",
+      "provider-status",
+      "role-assignment",
+      "role-assignment",
       "session",
       "session",
       "session",
@@ -1429,6 +1708,265 @@ describe("canonical fixtures", () => {
       expect(fixture.roundTrip(mutatedJson)).toBe(raw);
     });
   }
+
+  test("role override fixtures decode typed commands, results, and events", async () => {
+    const setCommand = decodeCommandRequest(
+      await readFixture("set_role_override_command.json"),
+    );
+    expect(setCommand.command).toEqual({
+      type: "set_role_override",
+      content: {
+        role: "special_circumstances",
+        provider: "zai",
+        modelId: "glm-5.3-flashx",
+        thinkingLevel: "high",
+      },
+    });
+
+    const clearCommand = decodeCommandRequest(
+      await readFixture("clear_role_override_command.json"),
+    );
+    expect(clearCommand.command).toEqual({
+      type: "clear_role_override",
+      content: { role: "mind" },
+    });
+
+    const setResponse = decodeCommandResponse(
+      await readFixture("role_override_set_response.json"),
+    );
+    expect(setResponse.result).toEqual({
+      type: "role_override_set",
+      content: {
+        role: "special_circumstances",
+        assignment: {
+          provider: "zai",
+          modelId: "glm-5.3-flashx",
+          thinkingLevel: "high",
+        },
+      },
+    });
+
+    const clearedResponse = decodeCommandResponse(
+      await readFixture("role_override_cleared_response.json"),
+    );
+    expect(clearedResponse.result).toEqual({
+      type: "role_override_cleared",
+      content: { role: "mind" },
+    });
+
+    const changed = decodeModelRoleChangedEvent(
+      await readFixture("model_role_changed_event.json"),
+    );
+    expect(changed).toEqual({
+      seq: 1,
+      type: "model_role_changed",
+      actor: { kind: "host" },
+      createdAt: "2026-12-16T16:50:20.617Z",
+      refs: {
+        projectId: null,
+        taskId: null,
+        droneId: null,
+        cardId: null,
+        sessionId: null,
+      },
+      payload: {
+        role: "special_circumstances",
+        provider: "zai",
+        modelId: "glm-5.3-flashx",
+        thinkingLevel: "high",
+      },
+    });
+
+    const cleared = decodeModelRoleChangedEvent(
+      await readFixture("model_role_changed_cleared_event.json"),
+    );
+    expect(cleared.payload).toEqual({ role: "mind" });
+  });
+
+  test("provider key fixtures decode typed commands, results, and events", async () => {
+    const saveCommand = decodeCommandRequest(
+      await readFixture("save_provider_key_command.json"),
+    );
+    expect(saveCommand.command).toEqual({
+      type: "save_provider_key",
+      content: {
+        provider: "deepseek",
+        key: "fixture-provider-key-value",
+      },
+    });
+
+    const removeCommand = decodeCommandRequest(
+      await readFixture("remove_provider_key_command.json"),
+    );
+    expect(removeCommand.command).toEqual({
+      type: "remove_provider_key",
+      content: { provider: "zai" },
+    });
+
+    const verifyCommand = decodeCommandRequest(
+      await readFixture("verify_provider_key_command.json"),
+    );
+    expect(verifyCommand.command).toEqual({
+      type: "verify_provider_key",
+      content: { provider: "deepseek" },
+    });
+
+    const savedResponse = decodeCommandResponse(
+      await readFixture("provider_key_saved_response.json"),
+    );
+    expect(savedResponse.result).toEqual({
+      type: "provider_key_saved",
+      content: {
+        provider: "deepseek",
+        configured: true,
+        verification: "verified",
+      },
+    });
+
+    const removedResponse = decodeCommandResponse(
+      await readFixture("provider_key_removed_response.json"),
+    );
+    expect(removedResponse.result).toEqual({
+      type: "provider_key_removed",
+      content: {
+        provider: "zai",
+        configured: false,
+        verification: "unverified",
+      },
+    });
+
+    const verifiedResponse = decodeCommandResponse(
+      await readFixture("provider_key_verified_response.json"),
+    );
+    expect(verifiedResponse.result).toEqual({
+      type: "provider_key_verified",
+      content: {
+        provider: "zai",
+        configured: true,
+        verification: "verified",
+      },
+    });
+
+    const changed = decodeProviderStatusChangedEvent(
+      await readFixture("provider_status_changed_event.json"),
+    );
+    expect(changed).toEqual({
+      seq: 3,
+      type: "provider_status_changed",
+      actor: { kind: "host" },
+      createdAt: "2026-12-16T16:54:00.000Z",
+      refs: {
+        projectId: null,
+        taskId: null,
+        droneId: null,
+        cardId: null,
+        sessionId: null,
+      },
+      payload: {
+        provider: "deepseek",
+        configured: true,
+        verification: "verified",
+      },
+    });
+
+    const removed = decodeProviderStatusChangedEvent(
+      await readFixture("provider_status_changed_removed_event.json"),
+    );
+    expect(removed.payload).toEqual({
+      provider: "zai",
+      configured: false,
+      verification: "unverified",
+    });
+  });
+
+  test("snapshot settings carry resolved defaults and unconfigured providers", async () => {
+    const snapshot = decodeSnapshot(await readFixture("snapshot.json"));
+    expect(snapshot.settings.modelRoles).toBeDefined();
+    expect(snapshot.settings).toEqual({
+      modelRoleOverrides: {},
+      modelRoles: {
+        mind: {
+          provider: Provider.Deepseek,
+          modelId: "deepseek-v4-flash",
+          thinkingLevel: ThinkingLevel.High,
+        },
+        drone: {
+          provider: Provider.Deepseek,
+          modelId: "deepseek-v4-flash",
+          thinkingLevel: ThinkingLevel.High,
+        },
+        specialCircumstances: {
+          provider: Provider.Zai,
+          modelId: "glm-5.3-flashx",
+          thinkingLevel: ThinkingLevel.High,
+        },
+      },
+      providerStatus: [
+        {
+          provider: Provider.Deepseek,
+          configured: false,
+          verification: ProviderVerification.Unverified,
+        },
+        {
+          provider: Provider.Zai,
+          configured: false,
+          verification: ProviderVerification.Unverified,
+        },
+      ],
+    });
+  });
+
+  test("settings omit absent additive fields", () => {
+    const settings = decodeSettings(
+      JSON.stringify({ modelRoleOverrides: {}, providerStatus: [] }),
+    );
+    expect(settings.modelRoles).toBeUndefined();
+  });
+
+  test("ModelRole, ThinkingLevel, and ProviderVerification wire values round-trip", () => {
+    const roles: readonly [ModelRole, string][] = [
+      [ModelRole.Mind, "mind"],
+      [ModelRole.Drone, "drone"],
+      [ModelRole.SpecialCircumstances, "special_circumstances"],
+      [ModelRole.SubMind, "sub_mind"],
+    ];
+    for (const [value, wire] of roles) {
+      expect(decodeModelRole(JSON.stringify(wire))).toBe(value);
+      expect(encodeModelRole(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeModelRole(JSON.stringify("future_role"))).toThrow();
+
+    const levels: readonly [ThinkingLevel, string][] = [
+      [ThinkingLevel.Off, "off"],
+      [ThinkingLevel.Minimal, "minimal"],
+      [ThinkingLevel.Low, "low"],
+      [ThinkingLevel.Medium, "medium"],
+      [ThinkingLevel.High, "high"],
+      [ThinkingLevel.Xhigh, "xhigh"],
+      [ThinkingLevel.Max, "max"],
+      [ThinkingLevel.Auto, "auto"],
+    ];
+    for (const [value, wire] of levels) {
+      expect(decodeThinkingLevel(JSON.stringify(wire))).toBe(value);
+      expect(encodeThinkingLevel(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeThinkingLevel(JSON.stringify("future_level"))).toThrow();
+
+    const verifications: readonly [ProviderVerification, string][] = [
+      [ProviderVerification.Verified, "verified"],
+      [ProviderVerification.Rejected, "rejected"],
+      [ProviderVerification.Unverified, "unverified"],
+    ];
+    for (const [value, wire] of verifications) {
+      expect(decodeProviderVerification(JSON.stringify(wire))).toBe(value);
+      expect(encodeProviderVerification(value)).toBe(
+        `${JSON.stringify(wire)}\n`,
+      );
+    }
+    expect(() =>
+      decodeProviderVerification(JSON.stringify("future_verification")),
+    ).toThrow();
+  });
 });
 
 describe("card contract coverage", () => {
@@ -1821,6 +2359,8 @@ describe("error contract coverage", () => {
       [ErrorCode.RangeNotSatisfiable, "range_not_satisfiable"],
       [ErrorCode.Internal, "internal"],
       [ErrorCode.RuntimeUnavailable, "runtime_unavailable"],
+      [ErrorCode.KeychainUnavailable, "keychain_unavailable"],
+      [ErrorCode.KeychainFailure, "keychain_failure"],
     ];
     for (const [value, wire] of cases) {
       expect(decodeErrorCode(JSON.stringify(wire))).toBe(value);

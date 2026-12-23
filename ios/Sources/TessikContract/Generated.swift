@@ -1473,6 +1473,8 @@ public enum ErrorCode: String, Codable {
 	case rangeNotSatisfiable = "range_not_satisfiable"
 	case `internal`
 	case runtimeUnavailable = "runtime_unavailable"
+	case keychainUnavailable = "keychain_unavailable"
+	case keychainFailure = "keychain_failure"
 }
 
 /// Error detail carried inside [`ErrorEnvelope`].
@@ -1499,12 +1501,129 @@ public struct ErrorEnvelope: Codable {
 	}
 }
 
+/// Provider that can serve a Session model or Sub-Mind request (ADR 0005).
+public enum Provider: String, Codable {
+	/// DeepSeek API provider.
+	case deepseek
+	/// z.AI API provider.
+	case zai
+	/// Optional local System One/JEV provider for Sub-Mind calls.
+	case localJev = "local_jev"
+}
+
+/// Reasoning effort level requested from a chat provider (ADR 0005).
+public enum ThinkingLevel: String, Codable {
+	/// Reasoning disabled.
+	case off
+	/// Minimal reasoning effort.
+	case minimal
+	/// Low reasoning effort.
+	case low
+	/// Medium reasoning effort.
+	case medium
+	/// High reasoning effort.
+	case high
+	/// Extra-high reasoning effort.
+	case xhigh
+	/// Maximum reasoning effort.
+	case max
+	/// Provider-selected reasoning effort.
+	case auto
+}
+
+/// Assignment of one model role to a provider model and thinking level.
+public struct RoleAssignment: Codable {
+	/// Provider serving this role.
+	public let provider: Provider
+	/// Provider model id.
+	public let modelId: String
+	/// Thinking level for chat roles; absent for `sub_mind`.
+	public let thinkingLevel: ThinkingLevel?
+
+	public init(provider: Provider, modelId: String, thinkingLevel: ThinkingLevel?) {
+		self.provider = provider
+		self.modelId = modelId
+		self.thinkingLevel = thinkingLevel
+	}
+}
+
+/// Resolved assignments for the chat model roles.
+public struct ModelRoleAssignments: Codable {
+	/// Mind role assignment.
+	public let mind: RoleAssignment
+	/// Drone role assignment.
+	public let drone: RoleAssignment
+	/// Independent reviewer role assignment.
+	public let specialCircumstances: RoleAssignment
+
+	public init(mind: RoleAssignment, drone: RoleAssignment, specialCircumstances: RoleAssignment) {
+		self.mind = mind
+		self.drone = drone
+		self.specialCircumstances = specialCircumstances
+	}
+}
+
+/// Sparse per-role overrides stored in Record settings.
+public struct ModelRoleOverrides: Codable {
+	/// Mind override when the Citizen changed it.
+	public let mind: RoleAssignment?
+	/// Drone override when the Citizen changed it.
+	public let drone: RoleAssignment?
+	/// Reviewer override when the Citizen changed it.
+	public let specialCircumstances: RoleAssignment?
+
+	public init(mind: RoleAssignment?, drone: RoleAssignment?, specialCircumstances: RoleAssignment?) {
+		self.mind = mind
+		self.drone = drone
+		self.specialCircumstances = specialCircumstances
+	}
+}
+
+/// Last recorded verification result for a provider key (ADR 0005).
+public enum ProviderVerification: String, Codable {
+	/// Provider accepted the saved key.
+	case verified
+	/// Provider rejected the saved key.
+	case rejected
+	/// Key verification was not conclusive.
+	case unverified
+}
+
+/// View-safe provider key status (ADR 0005).
+/// 
+/// Key values never appear on the wire; `configured` is derived from keychain
+/// presence and `verification` is the last recorded verification result.
+public struct ProviderStatus: Codable {
+	/// Provider described by this status entry.
+	public let provider: Provider
+	/// Whether a key is present in the OS keychain.
+	public let configured: Bool
+	/// Last recorded verification result.
+	public let verification: ProviderVerification
+
+	public init(provider: Provider, configured: Bool, verification: ProviderVerification) {
+		self.provider = provider
+		self.configured = configured
+		self.verification = verification
+	}
+}
+
 /// Hub-level settings included in an authenticated snapshot.
+/// 
+/// New fields stay optional and defaulted on decode so older `"settings": {}`
+/// payloads remain compatible (ADR 0003); snapshot projection still emits the
+/// resolved roles, overrides, and provider status entries.
 public struct Settings: Codable {
 	public let hubName: String?
+	public let modelRoles: ModelRoleAssignments?
+	public let modelRoleOverrides: ModelRoleOverrides?
+	public let providerStatus: [ProviderStatus]?
 
-	public init(hubName: String?) {
+	public init(hubName: String?, modelRoles: ModelRoleAssignments?, modelRoleOverrides: ModelRoleOverrides?, providerStatus: [ProviderStatus]?) {
 		self.hubName = hubName
+		self.modelRoles = modelRoles
+		self.modelRoleOverrides = modelRoleOverrides
+		self.providerStatus = providerStatus
 	}
 }
 
@@ -1750,13 +1869,23 @@ public enum Command: Codable {
 	case withdrawCard(WithdrawCard)
 	case replyToCard(ReplyToCard)
 	case markCardRead(MarkCardRead)
+	case setRoleOverride(SetRoleOverride)
+	case clearRoleOverride(ClearRoleOverride)
+	case saveProviderKey(SaveProviderKey)
+	case removeProviderKey(RemoveProviderKey)
+	case verifyProviderKey(VerifyProviderKey)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case setHubName = "set_hub_name",
 			answerCard = "answer_card",
 			withdrawCard = "withdraw_card",
 			replyToCard = "reply_to_card",
-			markCardRead = "mark_card_read"
+			markCardRead = "mark_card_read",
+			setRoleOverride = "set_role_override",
+			clearRoleOverride = "clear_role_override",
+			saveProviderKey = "save_provider_key",
+			removeProviderKey = "remove_provider_key",
+			verifyProviderKey = "verify_provider_key"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -1792,6 +1921,31 @@ public enum Command: Codable {
 					self = .markCardRead(content)
 					return
 				}
+			case .setRoleOverride:
+				if let content = try? container.decode(SetRoleOverride.self, forKey: .content) {
+					self = .setRoleOverride(content)
+					return
+				}
+			case .clearRoleOverride:
+				if let content = try? container.decode(ClearRoleOverride.self, forKey: .content) {
+					self = .clearRoleOverride(content)
+					return
+				}
+			case .saveProviderKey:
+				if let content = try? container.decode(SaveProviderKey.self, forKey: .content) {
+					self = .saveProviderKey(content)
+					return
+				}
+			case .removeProviderKey:
+				if let content = try? container.decode(RemoveProviderKey.self, forKey: .content) {
+					self = .removeProviderKey(content)
+					return
+				}
+			case .verifyProviderKey:
+				if let content = try? container.decode(VerifyProviderKey.self, forKey: .content) {
+					self = .verifyProviderKey(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(Command.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for Command"))
@@ -1814,6 +1968,21 @@ public enum Command: Codable {
 			try container.encode(content, forKey: .content)
 		case .markCardRead(let content):
 			try container.encode(CodingKeys.markCardRead, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .setRoleOverride(let content):
+			try container.encode(CodingKeys.setRoleOverride, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .clearRoleOverride(let content):
+			try container.encode(CodingKeys.clearRoleOverride, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .saveProviderKey(let content):
+			try container.encode(CodingKeys.saveProviderKey, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .removeProviderKey(let content):
+			try container.encode(CodingKeys.removeProviderKey, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .verifyProviderKey(let content):
+			try container.encode(CodingKeys.verifyProviderKey, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -1842,6 +2011,74 @@ public struct HubNameSet: Codable {
 	}
 }
 
+/// Payload for setting a per-role model override.
+/// 
+/// Wire fields stay raw strings so `tessik-core` validation returns typed
+/// refusals for unknown roles, providers, and thinking levels.
+public struct SetRoleOverride: Codable {
+	/// Canonical role label.
+	public let role: String
+	/// Canonical provider label.
+	public let provider: String
+	/// Optional provider model id.
+	public let modelId: String?
+	/// Optional thinking level label.
+	public let thinkingLevel: String?
+
+	public init(role: String, provider: String, modelId: String?, thinkingLevel: String?) {
+		self.role = role
+		self.provider = provider
+		self.modelId = modelId
+		self.thinkingLevel = thinkingLevel
+	}
+}
+
+/// Payload for clearing a per-role model override.
+public struct ClearRoleOverride: Codable {
+	/// Canonical role label.
+	public let role: String
+
+	public init(role: String) {
+		self.role = role
+	}
+}
+
+/// Payload for saving a provider API key.
+/// 
+/// The key is write-only request data: it is serialized on the request wire
+/// but redacted from `Debug` output.
+public struct SaveProviderKey: Codable {
+	/// Provider the key belongs to.
+	public let provider: Provider
+	/// Raw API key value sent once to the Hub and stored in the OS keychain.
+	public let key: String
+
+	public init(provider: Provider, key: String) {
+		self.provider = provider
+		self.key = key
+	}
+}
+
+/// Payload for removing a saved provider API key.
+public struct RemoveProviderKey: Codable {
+	/// Provider whose key is removed.
+	public let provider: Provider
+
+	public init(provider: Provider) {
+		self.provider = provider
+	}
+}
+
+/// Payload for re-verifying a saved provider API key.
+public struct VerifyProviderKey: Codable {
+	/// Provider whose saved key is verified.
+	public let provider: Provider
+
+	public init(provider: Provider) {
+		self.provider = provider
+	}
+}
+
 /// Host command result union.
 /// 
 /// Tagged adjacently with `type` (snake_case) and `content`.
@@ -1851,13 +2088,23 @@ public enum CommandResult: Codable {
 	case cardWithdrawn(CardWithdrawn)
 	case cardReplied(CardReplied)
 	case cardRead(CardRead)
+	case roleOverrideSet(RoleOverrideSet)
+	case roleOverrideCleared(RoleOverrideCleared)
+	case providerKeySaved(ProviderStatus)
+	case providerKeyRemoved(ProviderStatus)
+	case providerKeyVerified(ProviderStatus)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case hubNameSet = "hub_name_set",
 			cardAnswered = "card_answered",
 			cardWithdrawn = "card_withdrawn",
 			cardReplied = "card_replied",
-			cardRead = "card_read"
+			cardRead = "card_read",
+			roleOverrideSet = "role_override_set",
+			roleOverrideCleared = "role_override_cleared",
+			providerKeySaved = "provider_key_saved",
+			providerKeyRemoved = "provider_key_removed",
+			providerKeyVerified = "provider_key_verified"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -1893,6 +2140,31 @@ public enum CommandResult: Codable {
 					self = .cardRead(content)
 					return
 				}
+			case .roleOverrideSet:
+				if let content = try? container.decode(RoleOverrideSet.self, forKey: .content) {
+					self = .roleOverrideSet(content)
+					return
+				}
+			case .roleOverrideCleared:
+				if let content = try? container.decode(RoleOverrideCleared.self, forKey: .content) {
+					self = .roleOverrideCleared(content)
+					return
+				}
+			case .providerKeySaved:
+				if let content = try? container.decode(ProviderStatus.self, forKey: .content) {
+					self = .providerKeySaved(content)
+					return
+				}
+			case .providerKeyRemoved:
+				if let content = try? container.decode(ProviderStatus.self, forKey: .content) {
+					self = .providerKeyRemoved(content)
+					return
+				}
+			case .providerKeyVerified:
+				if let content = try? container.decode(ProviderStatus.self, forKey: .content) {
+					self = .providerKeyVerified(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(CommandResult.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for CommandResult"))
@@ -1916,6 +2188,21 @@ public enum CommandResult: Codable {
 		case .cardRead(let content):
 			try container.encode(CodingKeys.cardRead, forKey: .type)
 			try container.encode(content, forKey: .content)
+		case .roleOverrideSet(let content):
+			try container.encode(CodingKeys.roleOverrideSet, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .roleOverrideCleared(let content):
+			try container.encode(CodingKeys.roleOverrideCleared, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .providerKeySaved(let content):
+			try container.encode(CodingKeys.providerKeySaved, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .providerKeyRemoved(let content):
+			try container.encode(CodingKeys.providerKeyRemoved, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .providerKeyVerified(let content):
+			try container.encode(CodingKeys.providerKeyVerified, forKey: .type)
+			try container.encode(content, forKey: .content)
 		}
 	}
 }
@@ -1928,6 +2215,41 @@ public struct CommandResponse: Codable {
 	public init(commandId: EntityId, result: CommandResult) {
 		self.commandId = commandId
 		self.result = result
+	}
+}
+
+/// Fixed model role slot (ADR 0005).
+public enum ModelRole: String, Codable {
+	/// Mind's persistent OMP Session.
+	case mind
+	/// Drone OMP Sessions carrying out build and do work.
+	case drone
+	/// Independent reviewer role dispatched to review another Drone.
+	case specialCircumstances = "special_circumstances"
+	/// Bounded one-shot decision role.
+	case subMind = "sub_mind"
+}
+
+/// Result of setting a per-role model override.
+public struct RoleOverrideSet: Codable {
+	/// Resolved role slot that was set.
+	public let role: ModelRole
+	/// Assignment applied to the role.
+	public let assignment: RoleAssignment
+
+	public init(role: ModelRole, assignment: RoleAssignment) {
+		self.role = role
+		self.assignment = assignment
+	}
+}
+
+/// Result of clearing a per-role model override.
+public struct RoleOverrideCleared: Codable {
+	/// Resolved role slot that was cleared.
+	public let role: ModelRole
+
+	public init(role: ModelRole) {
+		self.role = role
 	}
 }
 
@@ -1945,6 +2267,92 @@ public struct HubNameSetEvent: Codable {
 	public let payload: HubNameSet
 
 	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: HubNameSet) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Payload for the durable `model_role_changed` event.
+/// 
+/// A set override carries the resolved provider, model id, and thinking
+/// level; a cleared override carries only the role.
+public struct ModelRoleChangedPayload: Codable {
+	/// Role slot whose override changed.
+	public let role: ModelRole
+	/// Provider for a set override.
+	public let provider: Provider?
+	/// Model id for a set override.
+	public let modelId: String?
+	/// Thinking level for a set override.
+	public let thinkingLevel: ThinkingLevel?
+
+	public init(role: ModelRole, provider: Provider?, modelId: String?, thinkingLevel: ThinkingLevel?) {
+		self.role = role
+		self.provider = provider
+		self.modelId = modelId
+		self.thinkingLevel = thinkingLevel
+	}
+}
+
+/// Wire shape of the durable `model_role_changed` event.
+/// 
+/// The generic [`Event`] wire envelope carries the same flat payload fields;
+/// this specialized type makes the event schema explicit for clients and
+/// fixtures.
+public struct ModelRoleChangedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: ModelRoleChangedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: ModelRoleChangedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Payload for the durable `provider_status_changed` event.
+/// 
+/// Carries only sanitized provider status fields; key values never appear.
+public struct ProviderStatusChangedPayload: Codable {
+	/// Provider whose key status changed.
+	public let provider: Provider
+	/// Whether a key is present in the OS keychain.
+	public let configured: Bool
+	/// Last recorded verification result.
+	public let verification: ProviderVerification
+
+	public init(provider: Provider, configured: Bool, verification: ProviderVerification) {
+		self.provider = provider
+		self.configured = configured
+		self.verification = verification
+	}
+}
+
+/// Wire shape of the durable `provider_status_changed` event.
+/// 
+/// The generic [`Event`] wire envelope carries the same flat payload fields;
+/// this specialized type makes the event schema explicit for clients and
+/// fixtures.
+public struct ProviderStatusChangedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: ProviderStatusChangedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: ProviderStatusChangedPayload) {
 		self.seq = seq
 		self.type = type
 		self.actor = actor
@@ -2349,16 +2757,6 @@ public struct SessionContextCompacted: Codable {
 		self.tokensBefore = tokensBefore
 		self.tokensAfter = tokensAfter
 	}
-}
-
-/// Provider that can serve a Session model or Sub-Mind request (ADR 0005).
-public enum Provider: String, Codable {
-	/// DeepSeek API provider.
-	case deepseek
-	/// z.AI API provider.
-	case zai
-	/// Optional local System One/JEV provider for Sub-Mind calls.
-	case localJev = "local_jev"
 }
 
 /// Persisted `model_changed` payload.
@@ -3106,6 +3504,22 @@ public func encodeErrorCodeJSON(_ value: ErrorCode) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeModelRole(_ data: Data) throws -> ModelRole {
+	try ContractWire.decode(ModelRole.self, from: data)
+}
+
+public func decodeModelRole(_ json: String) throws -> ModelRole {
+	try ContractWire.decode(ModelRole.self, from: json)
+}
+
+public func encodeModelRole(_ value: ModelRole) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeModelRoleJSON(_ value: ModelRole) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeNoticeLevel(_ data: Data) throws -> NoticeLevel {
 	try ContractWire.decode(NoticeLevel.self, from: data)
 }
@@ -3135,6 +3549,22 @@ public func encodeProvider(_ value: Provider) throws -> Data {
 }
 
 public func encodeProviderJSON(_ value: Provider) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProviderVerification(_ data: Data) throws -> ProviderVerification {
+	try ContractWire.decode(ProviderVerification.self, from: data)
+}
+
+public func decodeProviderVerification(_ json: String) throws -> ProviderVerification {
+	try ContractWire.decode(ProviderVerification.self, from: json)
+}
+
+public func encodeProviderVerification(_ value: ProviderVerification) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProviderVerificationJSON(_ value: ProviderVerification) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -3247,6 +3677,22 @@ public func encodeStreamTopicKind(_ value: StreamTopicKind) throws -> Data {
 }
 
 public func encodeStreamTopicKindJSON(_ value: StreamTopicKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeThinkingLevel(_ data: Data) throws -> ThinkingLevel {
+	try ContractWire.decode(ThinkingLevel.self, from: data)
+}
+
+public func decodeThinkingLevel(_ json: String) throws -> ThinkingLevel {
+	try ContractWire.decode(ThinkingLevel.self, from: json)
+}
+
+public func encodeThinkingLevel(_ value: ThinkingLevel) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeThinkingLevelJSON(_ value: ThinkingLevel) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -4178,6 +4624,22 @@ public func encodeCheckFactJSON(_ value: CheckFact) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeClearRoleOverride(_ data: Data) throws -> ClearRoleOverride {
+	try ContractWire.decode(ClearRoleOverride.self, from: data)
+}
+
+public func decodeClearRoleOverride(_ json: String) throws -> ClearRoleOverride {
+	try ContractWire.decode(ClearRoleOverride.self, from: json)
+}
+
+public func encodeClearRoleOverride(_ value: ClearRoleOverride) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeClearRoleOverrideJSON(_ value: ClearRoleOverride) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeCommandRequest(_ data: Data) throws -> CommandRequest {
 	try ContractWire.decode(CommandRequest.self, from: data)
 }
@@ -4466,6 +4928,70 @@ public func encodeMetaResponseJSON(_ value: MetaResponse) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeModelRoleAssignments(_ data: Data) throws -> ModelRoleAssignments {
+	try ContractWire.decode(ModelRoleAssignments.self, from: data)
+}
+
+public func decodeModelRoleAssignments(_ json: String) throws -> ModelRoleAssignments {
+	try ContractWire.decode(ModelRoleAssignments.self, from: json)
+}
+
+public func encodeModelRoleAssignments(_ value: ModelRoleAssignments) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeModelRoleAssignmentsJSON(_ value: ModelRoleAssignments) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeModelRoleChangedEvent(_ data: Data) throws -> ModelRoleChangedEvent {
+	try ContractWire.decode(ModelRoleChangedEvent.self, from: data)
+}
+
+public func decodeModelRoleChangedEvent(_ json: String) throws -> ModelRoleChangedEvent {
+	try ContractWire.decode(ModelRoleChangedEvent.self, from: json)
+}
+
+public func encodeModelRoleChangedEvent(_ value: ModelRoleChangedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeModelRoleChangedEventJSON(_ value: ModelRoleChangedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeModelRoleChangedPayload(_ data: Data) throws -> ModelRoleChangedPayload {
+	try ContractWire.decode(ModelRoleChangedPayload.self, from: data)
+}
+
+public func decodeModelRoleChangedPayload(_ json: String) throws -> ModelRoleChangedPayload {
+	try ContractWire.decode(ModelRoleChangedPayload.self, from: json)
+}
+
+public func encodeModelRoleChangedPayload(_ value: ModelRoleChangedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeModelRoleChangedPayloadJSON(_ value: ModelRoleChangedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeModelRoleOverrides(_ data: Data) throws -> ModelRoleOverrides {
+	try ContractWire.decode(ModelRoleOverrides.self, from: data)
+}
+
+public func decodeModelRoleOverrides(_ json: String) throws -> ModelRoleOverrides {
+	try ContractWire.decode(ModelRoleOverrides.self, from: json)
+}
+
+public func encodeModelRoleOverrides(_ value: ModelRoleOverrides) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeModelRoleOverridesJSON(_ value: ModelRoleOverrides) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeProjectSnapshot(_ data: Data) throws -> ProjectSnapshot {
 	try ContractWire.decode(ProjectSnapshot.self, from: data)
 }
@@ -4479,6 +5005,70 @@ public func encodeProjectSnapshot(_ value: ProjectSnapshot) throws -> Data {
 }
 
 public func encodeProjectSnapshotJSON(_ value: ProjectSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProviderStatus(_ data: Data) throws -> ProviderStatus {
+	try ContractWire.decode(ProviderStatus.self, from: data)
+}
+
+public func decodeProviderStatus(_ json: String) throws -> ProviderStatus {
+	try ContractWire.decode(ProviderStatus.self, from: json)
+}
+
+public func encodeProviderStatus(_ value: ProviderStatus) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProviderStatusJSON(_ value: ProviderStatus) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProviderStatusChangedEvent(_ data: Data) throws -> ProviderStatusChangedEvent {
+	try ContractWire.decode(ProviderStatusChangedEvent.self, from: data)
+}
+
+public func decodeProviderStatusChangedEvent(_ json: String) throws -> ProviderStatusChangedEvent {
+	try ContractWire.decode(ProviderStatusChangedEvent.self, from: json)
+}
+
+public func encodeProviderStatusChangedEvent(_ value: ProviderStatusChangedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProviderStatusChangedEventJSON(_ value: ProviderStatusChangedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProviderStatusChangedPayload(_ data: Data) throws -> ProviderStatusChangedPayload {
+	try ContractWire.decode(ProviderStatusChangedPayload.self, from: data)
+}
+
+public func decodeProviderStatusChangedPayload(_ json: String) throws -> ProviderStatusChangedPayload {
+	try ContractWire.decode(ProviderStatusChangedPayload.self, from: json)
+}
+
+public func encodeProviderStatusChangedPayload(_ value: ProviderStatusChangedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProviderStatusChangedPayloadJSON(_ value: ProviderStatusChangedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRemoveProviderKey(_ data: Data) throws -> RemoveProviderKey {
+	try ContractWire.decode(RemoveProviderKey.self, from: data)
+}
+
+public func decodeRemoveProviderKey(_ json: String) throws -> RemoveProviderKey {
+	try ContractWire.decode(RemoveProviderKey.self, from: json)
+}
+
+public func encodeRemoveProviderKey(_ value: RemoveProviderKey) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRemoveProviderKeyJSON(_ value: RemoveProviderKey) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -4511,6 +5101,70 @@ public func encodeResyncRequiredFrame(_ value: ResyncRequiredFrame) throws -> Da
 }
 
 public func encodeResyncRequiredFrameJSON(_ value: ResyncRequiredFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRoleAssignment(_ data: Data) throws -> RoleAssignment {
+	try ContractWire.decode(RoleAssignment.self, from: data)
+}
+
+public func decodeRoleAssignment(_ json: String) throws -> RoleAssignment {
+	try ContractWire.decode(RoleAssignment.self, from: json)
+}
+
+public func encodeRoleAssignment(_ value: RoleAssignment) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRoleAssignmentJSON(_ value: RoleAssignment) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRoleOverrideCleared(_ data: Data) throws -> RoleOverrideCleared {
+	try ContractWire.decode(RoleOverrideCleared.self, from: data)
+}
+
+public func decodeRoleOverrideCleared(_ json: String) throws -> RoleOverrideCleared {
+	try ContractWire.decode(RoleOverrideCleared.self, from: json)
+}
+
+public func encodeRoleOverrideCleared(_ value: RoleOverrideCleared) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRoleOverrideClearedJSON(_ value: RoleOverrideCleared) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRoleOverrideSet(_ data: Data) throws -> RoleOverrideSet {
+	try ContractWire.decode(RoleOverrideSet.self, from: data)
+}
+
+public func decodeRoleOverrideSet(_ json: String) throws -> RoleOverrideSet {
+	try ContractWire.decode(RoleOverrideSet.self, from: json)
+}
+
+public func encodeRoleOverrideSet(_ value: RoleOverrideSet) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRoleOverrideSetJSON(_ value: RoleOverrideSet) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSaveProviderKey(_ data: Data) throws -> SaveProviderKey {
+	try ContractWire.decode(SaveProviderKey.self, from: data)
+}
+
+public func decodeSaveProviderKey(_ json: String) throws -> SaveProviderKey {
+	try ContractWire.decode(SaveProviderKey.self, from: json)
+}
+
+public func encodeSaveProviderKey(_ value: SaveProviderKey) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSaveProviderKeyJSON(_ value: SaveProviderKey) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -4866,6 +5520,22 @@ public func encodeSessionUserMessageJSON(_ value: SessionUserMessage) throws -> 
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeSetRoleOverride(_ data: Data) throws -> SetRoleOverride {
+	try ContractWire.decode(SetRoleOverride.self, from: data)
+}
+
+public func decodeSetRoleOverride(_ json: String) throws -> SetRoleOverride {
+	try ContractWire.decode(SetRoleOverride.self, from: json)
+}
+
+public func encodeSetRoleOverride(_ value: SetRoleOverride) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSetRoleOverrideJSON(_ value: SetRoleOverride) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeSettings(_ data: Data) throws -> Settings {
 	try ContractWire.decode(Settings.self, from: data)
 }
@@ -4991,6 +5661,22 @@ public func encodeUnsubscribeStreamFrame(_ value: UnsubscribeStreamFrame) throws
 }
 
 public func encodeUnsubscribeStreamFrameJSON(_ value: UnsubscribeStreamFrame) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeVerifyProviderKey(_ data: Data) throws -> VerifyProviderKey {
+	try ContractWire.decode(VerifyProviderKey.self, from: data)
+}
+
+public func decodeVerifyProviderKey(_ json: String) throws -> VerifyProviderKey {
+	try ContractWire.decode(VerifyProviderKey.self, from: json)
+}
+
+public func encodeVerifyProviderKey(_ value: VerifyProviderKey) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeVerifyProviderKeyJSON(_ value: VerifyProviderKey) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -5230,6 +5916,8 @@ public enum ContractEventOutcome {
 	case cardRevised(CardRevisedEvent)
 	case cardWithdrawn(CardWithdrawnEvent)
 	case hubNameSet(HubNameSetEvent)
+	case modelRoleChanged(ModelRoleChangedEvent)
+	case providerStatusChanged(ProviderStatusChangedEvent)
 	case sessionRenewed(SessionRenewedEvent)
 	case snapshotResync(reason: String)
 
@@ -5249,6 +5937,10 @@ public enum ContractEventOutcome {
 			return "card_withdrawn"
 		case .hubNameSet:
 			return "hub_name_set"
+		case .modelRoleChanged:
+			return "model_role_changed"
+		case .providerStatusChanged:
+			return "provider_status_changed"
 		case .sessionRenewed:
 			return "session_renewed"
 		case .snapshotResync:
@@ -5322,6 +6014,20 @@ public func dispatchEventObject(_ object: [String: Any]) -> ContractEventOutcome
 			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
 		}
 		return .hubNameSet(event)
+	case "model_role_changed":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(ModelRoleChangedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .modelRoleChanged(event)
+	case "provider_status_changed":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(ProviderStatusChangedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .providerStatusChanged(event)
 	case "session_renewed":
 		guard let eventData = ContractWire.data(from: object),
 			let event = try? ContractWire.decode(SessionRenewedEvent.self, from: eventData)
@@ -5481,6 +6187,31 @@ public func dispatchCommand(_ data: Data) -> ContractCommandOutcome {
 			return .failure(reason: "command_decode_failed:\(tag)")
 		}
 		return .command(decoded)
+	case "set_role_override":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "clear_role_override":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "save_provider_key":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "remove_provider_key":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "verify_provider_key":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
 	default:
 		return .failure(reason: "unknown_command_type:\(tag)")
 	}
@@ -5524,6 +6255,31 @@ public func dispatchCommandResult(_ data: Data) -> ContractCommandResultOutcome 
 		}
 		return .result(decoded)
 	case "card_read":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "role_override_set":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "role_override_cleared":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "provider_key_saved":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "provider_key_removed":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "provider_key_verified":
 		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
 			return .failure(reason: "commandResult_decode_failed:\(tag)")
 		}

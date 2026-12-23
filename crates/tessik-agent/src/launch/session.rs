@@ -801,7 +801,7 @@ mod tests {
         let invalid = SessionModel {
             provider: Provider::Deepseek,
             model_id: "deepseek v4".to_string(),
-            thinking_level: "low".to_string(),
+            thinking_level: tessik_contract::ThinkingLevel::Low,
         };
         assert_eq!(
             prepared.update_model(invalid),

@@ -307,7 +307,7 @@ mod unix {
                 .expect("lock entries")
                 .get(account)
                 .cloned()
-                .ok_or(KeychainError::Load)
+                .ok_or(KeychainError::NotFound)
         }
 
         fn delete(&self, account: &str) -> Result<(), KeychainError> {
@@ -316,7 +316,7 @@ mod unix {
                 .expect("lock entries")
                 .remove(account)
                 .map(|_| ())
-                .ok_or(KeychainError::Delete)
+                .ok_or(KeychainError::NotFound)
         }
     }
 
@@ -1693,7 +1693,7 @@ mod unix {
         let direct_local = SessionModel {
             provider: Provider::LocalJev,
             model_id: "jev-1.14".to_string(),
-            thinking_level: "high".to_string(),
+            thinking_level: tessik_contract::ThinkingLevel::High,
         };
         assert_eq!(
             direct_local.validate(),

@@ -96,13 +96,15 @@ impl Keychain for OsKeychain {
 /// Map a `keyring-core` error to the core seam.
 ///
 /// Missing storage access, a missing default store, and unsupported stores
-/// mean the backend is unavailable; every other error (including `NoEntry`
-/// for missing accounts) maps to the original operation's error variant.
+/// mean the backend is unavailable; a missing account (`NoEntry`) maps to
+/// [`KeychainError::NotFound`]; every other error maps to the original
+/// operation's error variant.
 fn map_error(error: keyring_core::Error, operation: KeychainError) -> KeychainError {
     match error {
         keyring_core::Error::NoStorageAccess(_)
         | keyring_core::Error::NoDefaultStore
         | keyring_core::Error::NotSupportedByStore(_) => KeychainError::Unavailable,
+        keyring_core::Error::NoEntry => KeychainError::NotFound,
         _ => operation,
     }
 }
@@ -204,10 +206,6 @@ mod tests {
     #[test]
     fn other_errors_map_to_operation_error() {
         assert_eq!(
-            map_error(keyring_core::Error::NoEntry, KeychainError::Store),
-            KeychainError::Store
-        );
-        assert_eq!(
             map_error(
                 keyring_core::Error::PlatformFailure(platform_error()),
                 KeychainError::Load,
@@ -228,5 +226,22 @@ mod tests {
             ),
             KeychainError::Load
         );
+    }
+
+    #[test]
+    fn no_entry_maps_to_not_found_for_every_operation() {
+        for operation in [
+            KeychainError::Store,
+            KeychainError::Load,
+            KeychainError::Delete,
+            KeychainError::NotFound,
+            KeychainError::Unavailable,
+        ] {
+            assert_eq!(
+                map_error(keyring_core::Error::NoEntry, operation),
+                KeychainError::NotFound,
+                "NoEntry with {operation:?}"
+            );
+        }
     }
 }

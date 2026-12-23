@@ -129,6 +129,8 @@ final class ContractFixtureTests: XCTestCase {
             "range_not_satisfiable",
             "internal",
             "runtime_unavailable",
+            "keychain_unavailable",
+            "keychain_failure",
         ]
 
         for rawValue in rawValues {
@@ -171,8 +173,138 @@ final class ContractFixtureTests: XCTestCase {
 
         let settings: Settings = snapshot.settings
         XCTAssertNil(settings.hubName)
+        let modelRoles = try XCTUnwrap(settings.modelRoles)
+        XCTAssertEqual(modelRoles.mind.provider, .deepseek)
+        XCTAssertEqual(modelRoles.mind.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(modelRoles.mind.thinkingLevel, .high)
+        XCTAssertEqual(modelRoles.drone.provider, .deepseek)
+        XCTAssertEqual(modelRoles.drone.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(modelRoles.drone.thinkingLevel, .high)
+        XCTAssertEqual(modelRoles.specialCircumstances.provider, .zai)
+        XCTAssertEqual(modelRoles.specialCircumstances.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(modelRoles.specialCircumstances.thinkingLevel, .high)
+        let overrides = try XCTUnwrap(settings.modelRoleOverrides)
+        XCTAssertNil(overrides.mind)
+        XCTAssertNil(overrides.drone)
+        XCTAssertNil(overrides.specialCircumstances)
+        let providerStatus = try XCTUnwrap(settings.providerStatus)
+        XCTAssertEqual(providerStatus.count, 2)
+        XCTAssertEqual(providerStatus[0].provider, .deepseek)
+        XCTAssertFalse(providerStatus[0].configured)
+        XCTAssertEqual(providerStatus[0].verification, .unverified)
+        XCTAssertEqual(providerStatus[1].provider, .zai)
+        XCTAssertFalse(providerStatus[1].configured)
+        XCTAssertEqual(providerStatus[1].verification, .unverified)
 
         assertFixtureBytes(try encodeSnapshotJSON(snapshot), equalsFixture: fixtureText)
+    }
+
+    func testRoleAssignmentFixturesRoundTrip() throws {
+        let text = try loadFixture("role_assignment.json")
+        let assignment = try decodeRoleAssignment(text)
+        XCTAssertEqual(assignment.provider, .deepseek)
+        XCTAssertEqual(assignment.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(assignment.thinkingLevel, .high)
+        assertFixtureBytes(try encodeRoleAssignmentJSON(assignment), equalsFixture: text)
+
+        let subMindText = try loadFixture("role_assignment_sub_mind.json")
+        let subMind = try decodeRoleAssignment(subMindText)
+        XCTAssertEqual(subMind.provider, .localJev)
+        XCTAssertEqual(subMind.modelId, "jev-1.14")
+        XCTAssertNil(subMind.thinkingLevel)
+        let encoded = try encodeRoleAssignmentJSON(subMind)
+        XCTAssertFalse(encoded.contains("thinkingLevel"))
+        assertFixtureBytes(encoded, equalsFixture: subMindText)
+    }
+
+    func testModelRoleAssignmentsFixtureRoundTrip() throws {
+        let text = try loadFixture("model_role_assignments.json")
+        let assignments = try decodeModelRoleAssignments(text)
+        XCTAssertEqual(assignments.mind.provider, .deepseek)
+        XCTAssertEqual(assignments.mind.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(assignments.mind.thinkingLevel, .high)
+        XCTAssertEqual(assignments.drone.provider, .deepseek)
+        XCTAssertEqual(assignments.drone.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(assignments.drone.thinkingLevel, .high)
+        XCTAssertEqual(assignments.specialCircumstances.provider, .zai)
+        XCTAssertEqual(assignments.specialCircumstances.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(assignments.specialCircumstances.thinkingLevel, .high)
+        assertFixtureBytes(try encodeModelRoleAssignmentsJSON(assignments), equalsFixture: text)
+    }
+
+    func testModelRoleOverridesFixtureRoundTrip() throws {
+        let text = try loadFixture("model_role_overrides.json")
+        let overrides = try decodeModelRoleOverrides(text)
+        XCTAssertNil(overrides.mind)
+        XCTAssertNil(overrides.specialCircumstances)
+        XCTAssertEqual(overrides.drone?.provider, .zai)
+        XCTAssertEqual(overrides.drone?.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(overrides.drone?.thinkingLevel, .high)
+        assertFixtureBytes(try encodeModelRoleOverridesJSON(overrides), equalsFixture: text)
+    }
+
+    func testProviderStatusFixtureRoundTrip() throws {
+        let text = try loadFixture("provider_status.json")
+        let status = try decodeProviderStatus(text)
+        XCTAssertEqual(status.provider, .deepseek)
+        XCTAssertTrue(status.configured)
+        XCTAssertEqual(status.verification, .verified)
+        assertFixtureBytes(try encodeProviderStatusJSON(status), equalsFixture: text)
+    }
+
+    func testRoleEnumsWireValues() throws {
+        let roles: [(ModelRole, String)] = [
+            (.mind, "mind"),
+            (.drone, "drone"),
+            (.specialCircumstances, "special_circumstances"),
+            (.subMind, "sub_mind"),
+        ]
+        for (role, wire) in roles {
+            XCTAssertEqual(role.rawValue, wire)
+            XCTAssertEqual(try encodeModelRoleJSON(role), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeModelRole("\"\(wire)\""), role)
+        }
+        XCTAssertNil(ModelRole(rawValue: "future_role"))
+
+        let levels: [(ThinkingLevel, String)] = [
+            (.off, "off"),
+            (.minimal, "minimal"),
+            (.low, "low"),
+            (.medium, "medium"),
+            (.high, "high"),
+            (.xhigh, "xhigh"),
+            (.max, "max"),
+            (.auto, "auto"),
+        ]
+        for (level, wire) in levels {
+            XCTAssertEqual(level.rawValue, wire)
+            XCTAssertEqual(try encodeThinkingLevelJSON(level), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeThinkingLevel("\"\(wire)\""), level)
+        }
+        XCTAssertNil(ThinkingLevel(rawValue: "future_level"))
+
+        let verifications: [(ProviderVerification, String)] = [
+            (.verified, "verified"),
+            (.rejected, "rejected"),
+            (.unverified, "unverified"),
+        ]
+        for (verification, wire) in verifications {
+            XCTAssertEqual(verification.rawValue, wire)
+            XCTAssertEqual(try encodeProviderVerificationJSON(verification), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeProviderVerification("\"\(wire)\""), verification)
+        }
+        XCTAssertNil(ProviderVerification(rawValue: "future_verification"))
+
+        let providers: [(Provider, String)] = [
+            (.deepseek, "deepseek"),
+            (.zai, "zai"),
+            (.localJev, "local_jev"),
+        ]
+        for (provider, wire) in providers {
+            XCTAssertEqual(provider.rawValue, wire)
+            XCTAssertEqual(try encodeProviderJSON(provider), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeProvider("\"\(wire)\""), provider)
+        }
     }
 
     func testEventsFixtureRoundTrip() throws {
@@ -222,7 +354,8 @@ final class ContractFixtureTests: XCTestCase {
         switch request.command {
         case .setHubName(let payload):
             XCTAssertEqual(payload.hubName, "Studio")
-        case .answerCard, .withdrawCard, .replyToCard, .markCardRead:
+        case .answerCard, .withdrawCard, .replyToCard, .markCardRead, .setRoleOverride,
+            .clearRoleOverride, .saveProviderKey, .removeProviderKey, .verifyProviderKey:
             XCTFail("expected set_hub_name command fixture")
         }
 
@@ -284,7 +417,9 @@ final class ContractFixtureTests: XCTestCase {
         switch response.result {
         case .hubNameSet(let payload):
             XCTAssertEqual(payload.hubName, "Studio")
-        case .cardAnswered, .cardWithdrawn, .cardReplied, .cardRead:
+        case .cardAnswered, .cardWithdrawn, .cardReplied, .cardRead, .roleOverrideSet,
+            .roleOverrideCleared, .providerKeySaved, .providerKeyRemoved,
+            .providerKeyVerified:
             XCTFail("expected hub_name_set result fixture")
         }
 
@@ -378,6 +513,68 @@ final class ContractFixtureTests: XCTestCase {
         assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
     }
 
+    func testSetRoleOverrideCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("set_role_override_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .setRoleOverride(let payload) = request.command else {
+            XCTFail("expected set_role_override command")
+            return
+        }
+        XCTAssertEqual(payload.role, "special_circumstances")
+        XCTAssertEqual(payload.provider, "zai")
+        XCTAssertEqual(payload.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(payload.thinkingLevel, "high")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testClearRoleOverrideCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("clear_role_override_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .clearRoleOverride(let payload) = request.command else {
+            XCTFail("expected clear_role_override command")
+            return
+        }
+        XCTAssertEqual(payload.role, "mind")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testRoleOverrideSetResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("role_override_set_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .roleOverrideSet(let payload) = response.result else {
+            XCTFail("expected role_override_set result")
+            return
+        }
+        XCTAssertEqual(payload.role, .specialCircumstances)
+        XCTAssertEqual(payload.assignment.provider, .zai)
+        XCTAssertEqual(payload.assignment.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(payload.assignment.thinkingLevel, .high)
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testRoleOverrideClearedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("role_override_cleared_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .roleOverrideCleared(let payload) = response.result else {
+            XCTFail("expected role_override_cleared result")
+            return
+        }
+        XCTAssertEqual(payload.role, .mind)
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
     func testHubNameSetEventFixtureRoundTrip() throws {
         let fixtureText = try loadFixture("hub_name_set_event.json")
         let event = try decodeHubNameSetEvent(fixtureText)
@@ -394,6 +591,179 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertEqual(event.payload.hubName, "Studio")
 
         assertFixtureBytes(try encodeHubNameSetEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testModelRoleChangedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("model_role_changed_event.json")
+        let event = try decodeModelRoleChangedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 1)
+        XCTAssertEqual(event.type, "model_role_changed")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:50:20.617Z")
+        XCTAssertNil(event.refs.projectId)
+        XCTAssertNil(event.refs.taskId)
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertNil(event.refs.sessionId)
+        XCTAssertEqual(event.payload.role, .specialCircumstances)
+        XCTAssertEqual(event.payload.provider, .zai)
+        XCTAssertEqual(event.payload.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(event.payload.thinkingLevel, .high)
+
+        assertFixtureBytes(try encodeModelRoleChangedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testModelRoleChangedClearedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("model_role_changed_cleared_event.json")
+        let event = try decodeModelRoleChangedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 2)
+        XCTAssertEqual(event.type, "model_role_changed")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:51:00.000Z")
+        XCTAssertNil(event.refs.projectId)
+        XCTAssertNil(event.refs.taskId)
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertNil(event.refs.sessionId)
+        XCTAssertEqual(event.payload.role, .mind)
+        XCTAssertNil(event.payload.provider)
+        XCTAssertNil(event.payload.modelId)
+        XCTAssertNil(event.payload.thinkingLevel)
+
+        assertFixtureBytes(try encodeModelRoleChangedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testSaveProviderKeyCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("save_provider_key_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .saveProviderKey(let payload) = request.command else {
+            XCTFail("expected save_provider_key command")
+            return
+        }
+        XCTAssertEqual(payload.provider, .deepseek)
+        XCTAssertEqual(payload.key, "fixture-provider-key-value")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testRemoveProviderKeyCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("remove_provider_key_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .removeProviderKey(let payload) = request.command else {
+            XCTFail("expected remove_provider_key command")
+            return
+        }
+        XCTAssertEqual(payload.provider, .zai)
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testVerifyProviderKeyCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("verify_provider_key_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .verifyProviderKey(let payload) = request.command else {
+            XCTFail("expected verify_provider_key command")
+            return
+        }
+        XCTAssertEqual(payload.provider, .deepseek)
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testProviderKeySavedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("provider_key_saved_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .providerKeySaved(let payload) = response.result else {
+            XCTFail("expected provider_key_saved result")
+            return
+        }
+        XCTAssertEqual(payload.provider, .deepseek)
+        XCTAssertTrue(payload.configured)
+        XCTAssertEqual(payload.verification, .verified)
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testProviderKeyRemovedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("provider_key_removed_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .providerKeyRemoved(let payload) = response.result else {
+            XCTFail("expected provider_key_removed result")
+            return
+        }
+        XCTAssertEqual(payload.provider, .zai)
+        XCTAssertFalse(payload.configured)
+        XCTAssertEqual(payload.verification, .unverified)
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testProviderKeyVerifiedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("provider_key_verified_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .providerKeyVerified(let payload) = response.result else {
+            XCTFail("expected provider_key_verified result")
+            return
+        }
+        XCTAssertEqual(payload.provider, .zai)
+        XCTAssertTrue(payload.configured)
+        XCTAssertEqual(payload.verification, .verified)
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testProviderStatusChangedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("provider_status_changed_event.json")
+        let event = try decodeProviderStatusChangedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 3)
+        XCTAssertEqual(event.type, "provider_status_changed")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:54:00.000Z")
+        XCTAssertNil(event.refs.projectId)
+        XCTAssertNil(event.refs.taskId)
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertNil(event.refs.sessionId)
+        XCTAssertEqual(event.payload.provider, .deepseek)
+        XCTAssertTrue(event.payload.configured)
+        XCTAssertEqual(event.payload.verification, .verified)
+
+        assertFixtureBytes(try encodeProviderStatusChangedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testProviderStatusChangedRemovedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("provider_status_changed_removed_event.json")
+        let event = try decodeProviderStatusChangedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 4)
+        XCTAssertEqual(event.type, "provider_status_changed")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:55:00.000Z")
+        XCTAssertNil(event.refs.projectId)
+        XCTAssertNil(event.refs.taskId)
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertNil(event.refs.sessionId)
+        XCTAssertEqual(event.payload.provider, .zai)
+        XCTAssertFalse(event.payload.configured)
+        XCTAssertEqual(event.payload.verification, .unverified)
+
+        assertFixtureBytes(try encodeProviderStatusChangedEventJSON(event), equalsFixture: fixtureText)
     }
 
     func testSessionRenewedEventFixtureRoundTrip() throws {
@@ -933,6 +1303,180 @@ final class ContractFixtureTests: XCTestCase {
             var refs = try XCTUnwrap(root["refs"] as? [String: Any])
             refs["futureRefId"] = "0190d8f0-0000-7000-8000-000000000099"
             root["refs"] = refs
+        }
+    }
+
+    func testRoleOverrideCommandAndResponseUnknownFieldsIgnored() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "set_role_override_command.json",
+            decode: { try decodeCommandRequest($0) },
+            encode: { try encodeCommandRequestJSON($0) }
+        ) { root in
+            root["futureRequestField"] = true
+            var command = try XCTUnwrap(root["command"] as? [String: Any])
+            command["futureCommandField"] = "ignored"
+            var content = try XCTUnwrap(command["content"] as? [String: Any])
+            content["futureContentField"] = 1
+            command["content"] = content
+            root["command"] = command
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "clear_role_override_command.json",
+            decode: { try decodeCommandRequest($0) },
+            encode: { try encodeCommandRequestJSON($0) }
+        ) { root in
+            root["futureRequestField"] = true
+            var command = try XCTUnwrap(root["command"] as? [String: Any])
+            var content = try XCTUnwrap(command["content"] as? [String: Any])
+            content["futureContentField"] = 1
+            command["content"] = content
+            root["command"] = command
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "role_override_set_response.json",
+            decode: { try decodeCommandResponse($0) },
+            encode: { try encodeCommandResponseJSON($0) }
+        ) { root in
+            root["futureResponseField"] = true
+            var result = try XCTUnwrap(root["result"] as? [String: Any])
+            result["futureResultField"] = true
+            var content = try XCTUnwrap(result["content"] as? [String: Any])
+            content["futureContentField"] = true
+            var assignment = try XCTUnwrap(content["assignment"] as? [String: Any])
+            assignment["futureAssignmentField"] = true
+            content["assignment"] = assignment
+            result["content"] = content
+            root["result"] = result
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "role_override_cleared_response.json",
+            decode: { try decodeCommandResponse($0) },
+            encode: { try encodeCommandResponseJSON($0) }
+        ) { root in
+            root["futureResponseField"] = true
+            var result = try XCTUnwrap(root["result"] as? [String: Any])
+            result["futureResultField"] = true
+            var content = try XCTUnwrap(result["content"] as? [String: Any])
+            content["futureContentField"] = true
+            result["content"] = content
+            root["result"] = result
+        }
+    }
+
+    func testModelRoleChangedEventUnknownFieldsIgnored() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "model_role_changed_event.json",
+            decode: { try decodeModelRoleChangedEvent($0) },
+            encode: { try encodeModelRoleChangedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var actor = try XCTUnwrap(root["actor"] as? [String: Any])
+            actor["futureActorField"] = true
+            root["actor"] = actor
+            var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+            refs["futureRefId"] = "ignored"
+            root["refs"] = refs
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "model_role_changed_cleared_event.json",
+            decode: { try decodeModelRoleChangedEvent($0) },
+            encode: { try encodeModelRoleChangedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+    }
+
+    func testProviderKeyCommandResponseAndEventUnknownFieldsIgnored() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "save_provider_key_command.json",
+            decode: { try decodeCommandRequest($0) },
+            encode: { try encodeCommandRequestJSON($0) }
+        ) { root in
+            root["futureRequestField"] = true
+            var command = try XCTUnwrap(root["command"] as? [String: Any])
+            command["futureCommandField"] = "ignored"
+            var content = try XCTUnwrap(command["content"] as? [String: Any])
+            content["futureContentField"] = 1
+            command["content"] = content
+            root["command"] = command
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "remove_provider_key_command.json",
+            decode: { try decodeCommandRequest($0) },
+            encode: { try encodeCommandRequestJSON($0) }
+        ) { root in
+            root["futureRequestField"] = true
+            var command = try XCTUnwrap(root["command"] as? [String: Any])
+            var content = try XCTUnwrap(command["content"] as? [String: Any])
+            content["futureContentField"] = 1
+            command["content"] = content
+            root["command"] = command
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "verify_provider_key_command.json",
+            decode: { try decodeCommandRequest($0) },
+            encode: { try encodeCommandRequestJSON($0) }
+        ) { root in
+            root["futureRequestField"] = true
+            var command = try XCTUnwrap(root["command"] as? [String: Any])
+            var content = try XCTUnwrap(command["content"] as? [String: Any])
+            content["futureContentField"] = 1
+            command["content"] = content
+            root["command"] = command
+        }
+
+        for fixture in [
+            "provider_key_saved_response.json",
+            "provider_key_removed_response.json",
+            "provider_key_verified_response.json",
+        ] {
+            try assertUnknownFieldsIgnored(
+                fixture: fixture,
+                decode: { try decodeCommandResponse($0) },
+                encode: { try encodeCommandResponseJSON($0) }
+            ) { root in
+                root["futureResponseField"] = true
+                var result = try XCTUnwrap(root["result"] as? [String: Any])
+                result["futureResultField"] = true
+                var content = try XCTUnwrap(result["content"] as? [String: Any])
+                content["futureContentField"] = true
+                result["content"] = content
+                root["result"] = result
+            }
+        }
+
+        for fixture in [
+            "provider_status_changed_event.json",
+            "provider_status_changed_removed_event.json",
+        ] {
+            try assertUnknownFieldsIgnored(
+                fixture: fixture,
+                decode: { try decodeProviderStatusChangedEvent($0) },
+                encode: { try encodeProviderStatusChangedEventJSON($0) }
+            ) { root in
+                root["futureEventField"] = true
+                var actor = try XCTUnwrap(root["actor"] as? [String: Any])
+                actor["futureActorField"] = true
+                root["actor"] = actor
+                var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+                refs["futureRefId"] = "ignored"
+                root["refs"] = refs
+                var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+                payload["futurePayloadField"] = true
+                root["payload"] = payload
+            }
         }
     }
 

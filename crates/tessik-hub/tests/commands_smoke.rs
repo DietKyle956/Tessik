@@ -3,6 +3,7 @@
 //! Spawns the compiled `tessik-hub` binary against an isolated temporary
 //! `TESSIK_HOME` and talks to it over raw loopback TCP using exact wire JSON.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -16,9 +17,12 @@ use nix::sys::signal::Signal;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
-    ActorKind, Command as HubCommand, CommandRequest, CommandResponse, CommandResult,
-    EVENT_HUB_NAME_SET, ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs,
-    EventsResponse, HubNameSet, MetaResponse, PROTOCOL_VERSION, Sequence, Settings, Snapshot,
+    ActorKind, ClearRoleOverride, Command as HubCommand, CommandRequest, CommandResponse,
+    CommandResult, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED, ErrorCode, ErrorEnvelope, Event,
+    EventActor, EventPayload, EventRefs, EventsResponse, HubNameSet, MetaResponse, ModelRole,
+    ModelRoleAssignments, ModelRoleOverrides, PROTOCOL_VERSION, Provider, ProviderStatus,
+    ProviderVerification, RoleAssignment, RoleOverrideCleared, RoleOverrideSet, Sequence,
+    SetRoleOverride, Settings, Snapshot, ThinkingLevel,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
@@ -71,6 +75,7 @@ impl Sandbox {
             "TESSIK_HUB_NAME",
             "TESSIK_PORT",
             "TESSIK_DEV_ORIGIN",
+            "TESSIK_TEST_KEYCHAIN_UNAVAILABLE",
             "XDG_DATA_HOME",
             "LOCALAPPDATA",
         ] {
@@ -79,6 +84,7 @@ impl Sandbox {
         cmd.env_remove("TESSIK_HOME");
         cmd.env("TESSIK_HOME", &self.home);
         cmd.env("HOME", &self.fake_home);
+        cmd.env("TESSIK_TEST_KEYCHAIN_UNAVAILABLE", "1");
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -621,6 +627,64 @@ fn assert_meta(info: &HubInfo, expected_hub_name: &str) -> MetaResponse {
     meta
 }
 
+fn default_settings(hub_name: Option<&str>) -> Settings {
+    Settings {
+        hub_name: hub_name.map(str::to_string),
+        model_roles: Some(ModelRoleAssignments {
+            mind: RoleAssignment {
+                provider: Provider::Deepseek,
+                model_id: "deepseek-v4-flash".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+            drone: RoleAssignment {
+                provider: Provider::Deepseek,
+                model_id: "deepseek-v4-flash".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+            special_circumstances: RoleAssignment {
+                provider: Provider::Zai,
+                model_id: "glm-5.3-flashx".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+        }),
+        model_role_overrides: ModelRoleOverrides::default(),
+        provider_status: vec![
+            ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            },
+            ProviderStatus {
+                provider: Provider::Zai,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            },
+        ],
+    }
+}
+
+fn default_settings_json(hub_name: Option<&str>) -> Value {
+    let mut value = json!({
+        "modelRoleOverrides": {},
+        "modelRoles": {
+            "drone": {"modelId": "deepseek-v4-flash", "provider": "deepseek", "thinkingLevel": "high"},
+            "mind": {"modelId": "deepseek-v4-flash", "provider": "deepseek", "thinkingLevel": "high"},
+            "specialCircumstances": {"modelId": "glm-5.3-flashx", "provider": "zai", "thinkingLevel": "high"}
+        },
+        "providerStatus": [
+            {"configured": false, "provider": "deepseek", "verification": "unverified"},
+            {"configured": false, "provider": "zai", "verification": "unverified"}
+        ]
+    });
+    if let Some(name) = hub_name {
+        value
+            .as_object_mut()
+            .expect("settings object")
+            .insert("hubName".to_string(), json!(name));
+    }
+    value
+}
+
 fn assert_snapshot(
     info: &HubInfo,
     expected_hub_name: &str,
@@ -659,11 +723,10 @@ fn assert_snapshot(
     assert_eq!(raw["hubName"], json!(expected_hub_name));
     assert_eq!(raw["seq"], json!(expected_seq));
     assert_eq!(raw["protocolVersion"], json!(PROTOCOL_VERSION));
-    let expected_settings = match expected_settings_hub_name {
-        Some(name) => json!({ "hubName": name }),
-        None => json!({}),
-    };
-    assert_eq!(raw["settings"], expected_settings);
+    assert_eq!(
+        raw["settings"],
+        default_settings_json(expected_settings_hub_name)
+    );
     assert_eq!(raw["cards"], json!([]));
     assert_eq!(raw["devices"], json!([]));
     assert_eq!(raw["drones"], json!([]));
@@ -682,9 +745,7 @@ fn assert_snapshot(
     );
     assert_eq!(
         snapshot.settings,
-        Settings {
-            hub_name: expected_settings_hub_name.map(str::to_string),
-        }
+        default_settings(expected_settings_hub_name)
     );
     assert_uuid_shape(&snapshot.record_id);
     if let Some(record_id) = expected_record_id {
@@ -775,6 +836,181 @@ fn assert_events(info: &HubInfo, expected: &[(u64, &str)]) {
     }
 }
 
+fn command_body(command_id: &str, command: HubCommand) -> String {
+    serde_json::to_string(&CommandRequest {
+        command_id: command_id.to_string(),
+        command,
+    })
+    .expect("encode CommandRequest")
+}
+
+fn settings_with_overrides(hub_name: Option<&str>, overrides: ModelRoleOverrides) -> Settings {
+    let mut settings = default_settings(hub_name);
+    let defaults = settings.model_roles.clone().expect("default roles");
+    settings.model_role_overrides = overrides.clone();
+    settings.model_roles = Some(ModelRoleAssignments {
+        mind: overrides.mind.clone().unwrap_or(defaults.mind),
+        drone: overrides.drone.clone().unwrap_or(defaults.drone),
+        special_circumstances: overrides
+            .special_circumstances
+            .clone()
+            .unwrap_or(defaults.special_circumstances),
+    });
+    settings
+}
+
+fn snapshot_response(info: &HubInfo) -> (Value, Snapshot) {
+    let response = http_request(info.port, "GET", "/api/snapshot", &base_headers(info), &[]);
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from /api/snapshot, body: {}",
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(&info.token);
+    let raw = response.json();
+    let snapshot: Snapshot =
+        serde_json::from_slice(&response.body).expect("Snapshot contract decode");
+    (raw, snapshot)
+}
+
+fn events_page(info: &HubInfo) -> (Value, EventsResponse) {
+    let response = http_request(
+        info.port,
+        "GET",
+        "/api/events?afterSeq=0",
+        &base_headers(info),
+        &[],
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from /api/events?afterSeq=0, body: {}",
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(&info.token);
+    let raw = response.json();
+    let page: EventsResponse =
+        serde_json::from_slice(&response.body).expect("EventsResponse contract decode");
+    (raw, page)
+}
+
+fn assert_role_changed_event(
+    raw_events: &[Value],
+    page: &EventsResponse,
+    index: usize,
+    expected_seq: u64,
+    expected_payload: Value,
+) {
+    let raw_event = &raw_events[index];
+    assert_keys(
+        raw_event,
+        &["actor", "createdAt", "payload", "refs", "seq", "type"],
+    );
+    assert_eq!(raw_event["seq"], json!(expected_seq));
+    assert_eq!(raw_event["type"], json!(EVENT_MODEL_ROLE_CHANGED));
+    assert_eq!(raw_event["actor"], json!({ "kind": "host" }));
+    assert_eq!(
+        raw_event["refs"],
+        json!({
+            "projectId": null,
+            "taskId": null,
+            "droneId": null,
+            "cardId": null,
+            "sessionId": null,
+        })
+    );
+    assert_eq!(raw_event["payload"], expected_payload);
+    let created_at = raw_event["createdAt"]
+        .as_str()
+        .expect("createdAt must be a string");
+    assert_valid_rfc3339_utc(created_at);
+
+    let mut fields = BTreeMap::new();
+    for (key, value) in expected_payload
+        .as_object()
+        .expect("expected payload object")
+    {
+        fields.insert(key.clone(), value.clone());
+    }
+    let expected_event = Event {
+        seq: Sequence::try_from(expected_seq).expect("event seq fits U53"),
+        event_type: EVENT_MODEL_ROLE_CHANGED.to_string(),
+        actor: EventActor {
+            kind: ActorKind::Host,
+        },
+        created_at: created_at.to_string(),
+        refs: EventRefs::default(),
+        payload: EventPayload::from_fields(fields),
+    };
+    assert_eq!(
+        page.events[index], expected_event,
+        "unexpected typed role event at index {index}"
+    );
+}
+
+fn assert_role_override_set_response(
+    response: &HttpResponse,
+    command_id: &str,
+    role: ModelRole,
+    assignment: &RoleAssignment,
+    token: &str,
+) -> CommandResponse {
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from role override set, body: {}",
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(token);
+    let raw = response.json();
+    assert_keys(&raw, &["commandId", "result"]);
+    assert_eq!(raw["commandId"], json!(command_id));
+    assert_eq!(raw["result"]["type"], json!("role_override_set"));
+    let decoded: CommandResponse =
+        serde_json::from_slice(&response.body).expect("CommandResponse contract decode");
+    let expected = CommandResponse {
+        command_id: command_id.to_string(),
+        result: CommandResult::RoleOverrideSet(RoleOverrideSet {
+            role,
+            assignment: assignment.clone(),
+        }),
+    };
+    assert_eq!(decoded, expected);
+    decoded
+}
+
+fn assert_role_override_cleared_response(
+    response: &HttpResponse,
+    command_id: &str,
+    role: ModelRole,
+    token: &str,
+) -> CommandResponse {
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from role override clear, body: {}",
+        response.body_text()
+    );
+    response.assert_safe_headers();
+    response.assert_no_secret(token);
+    let raw = response.json();
+    assert_keys(&raw, &["commandId", "result"]);
+    assert_eq!(raw["commandId"], json!(command_id));
+    assert_eq!(raw["result"]["type"], json!("role_override_cleared"));
+    let decoded: CommandResponse =
+        serde_json::from_slice(&response.body).expect("CommandResponse contract decode");
+    let expected = CommandResponse {
+        command_id: command_id.to_string(),
+        result: CommandResult::RoleOverrideCleared(RoleOverrideCleared { role }),
+    };
+    assert_eq!(decoded, expected);
+    decoded
+}
+
 fn post_command(info: &HubInfo, authenticated: bool, body: &str) -> HttpResponse {
     let headers = if authenticated {
         json_headers(info)
@@ -857,6 +1093,8 @@ fn error_code_str(code: &ErrorCode) -> &'static str {
         ErrorCode::RangeNotSatisfiable => "range_not_satisfiable",
         ErrorCode::Internal => "internal",
         ErrorCode::RuntimeUnavailable => "runtime_unavailable",
+        ErrorCode::KeychainUnavailable => "keychain_unavailable",
+        ErrorCode::KeychainFailure => "keychain_failure",
     }
 }
 
@@ -1079,6 +1317,777 @@ fn command_flow_and_restart_survival() {
         output.status.code(),
         Some(0),
         "expected clean exit 0 on final SIGTERM, stderr: {}",
+        output.stderr_str()
+    );
+}
+
+fn role_test_command_id(n: u64) -> String {
+    format!("0190d8f0-0000-7000-8000-{n:012x}")
+}
+
+fn assert_role_snapshot(
+    info: &HubInfo,
+    expected_seq: u64,
+    record_id: &str,
+    overrides: ModelRoleOverrides,
+    expected_overrides_json: Value,
+    expected_roles_json: Value,
+) -> Snapshot {
+    let (raw, snapshot) = snapshot_response(info);
+    assert_eq!(raw["seq"], json!(expected_seq));
+    assert_eq!(raw["recordId"], json!(record_id));
+    assert_eq!(raw["hubName"], json!("Tessik"));
+    assert_keys(
+        &raw["settings"],
+        &["modelRoleOverrides", "modelRoles", "providerStatus"],
+    );
+    assert_eq!(
+        raw["settings"]["modelRoleOverrides"],
+        expected_overrides_json
+    );
+    assert_eq!(raw["settings"]["modelRoles"], expected_roles_json);
+    assert_eq!(
+        raw["settings"]["providerStatus"],
+        json!([
+            {"configured": false, "provider": "deepseek", "verification": "unverified"},
+            {"configured": false, "provider": "zai", "verification": "unverified"}
+        ]),
+        "role overrides must not change provider status"
+    );
+    assert_eq!(snapshot.settings, settings_with_overrides(None, overrides));
+    assert_eq!(
+        snapshot.seq,
+        Sequence::try_from(expected_seq).expect("seq fits")
+    );
+    snapshot
+}
+
+#[test]
+fn role_override_commands_round_trip_project_and_survive_restart() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+
+    assert_meta(&info, "Tessik");
+    let initial = assert_snapshot(&info, "Tessik", None, 0, None);
+    let record_id = initial.record_id.clone();
+
+    let mind_id = role_test_command_id(0x101);
+    let drone_id = role_test_command_id(0x102);
+    let clear_mind_id = role_test_command_id(0x103);
+    let clear_drone_id = role_test_command_id(0x104);
+    let clear_special_id = role_test_command_id(0x105);
+    let mind_override = RoleAssignment {
+        provider: Provider::Zai,
+        model_id: "glm-5.3-flashx".to_string(),
+        thinking_level: Some(ThinkingLevel::High),
+    };
+    let drone_override = RoleAssignment {
+        provider: Provider::Deepseek,
+        model_id: "deepseek-v4-flash-preview".to_string(),
+        thinking_level: Some(ThinkingLevel::Xhigh),
+    };
+
+    // 1. Provider-only set re-pins to the provider default model and `high`.
+    let set_mind_body = command_body(
+        &mind_id,
+        HubCommand::SetRoleOverride(SetRoleOverride {
+            role: "mind".to_string(),
+            provider: "zai".to_string(),
+            model_id: None,
+            thinking_level: None,
+        }),
+    );
+    let set_mind_response = post_command(&info, true, &set_mind_body);
+    let set_mind_decoded = assert_role_override_set_response(
+        &set_mind_response,
+        &mind_id,
+        ModelRole::Mind,
+        &mind_override,
+        &info.token,
+    );
+
+    let mind_overrides = ModelRoleOverrides {
+        mind: Some(mind_override.clone()),
+        ..Default::default()
+    };
+    assert_role_snapshot(
+        &info,
+        1,
+        &record_id,
+        mind_overrides.clone(),
+        json!({
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high",
+            },
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            },
+            "specialCircumstances": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+    );
+    let (raw_events, page) = events_page(&info);
+    assert_eq!(page.events.len(), 1);
+    assert_role_changed_event(
+        raw_events["events"].as_array().expect("events array"),
+        &page,
+        0,
+        1,
+        json!({
+            "role": "mind",
+            "provider": "zai",
+            "modelId": "glm-5.3-flashx",
+            "thinkingLevel": "high",
+        }),
+    );
+
+    // 2. Replay returns the stored result and emits no second event.
+    let replay_mind = post_command(&info, true, &set_mind_body);
+    let replay_decoded = assert_role_override_set_response(
+        &replay_mind,
+        &mind_id,
+        ModelRole::Mind,
+        &mind_override,
+        &info.token,
+    );
+    assert_eq!(replay_decoded, set_mind_decoded);
+    assert_role_snapshot(
+        &info,
+        1,
+        &record_id,
+        mind_overrides.clone(),
+        json!({
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high",
+            },
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            },
+            "specialCircumstances": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+    );
+    let (_, page) = events_page(&info);
+    assert_eq!(page.events.len(), 1);
+
+    // 3. Reusing the command id with a different payload conflicts without writes.
+    let conflict_body = command_body(
+        &mind_id,
+        HubCommand::SetRoleOverride(SetRoleOverride {
+            role: "mind".to_string(),
+            provider: "deepseek".to_string(),
+            model_id: None,
+            thinking_level: None,
+        }),
+    );
+    let conflict = post_command(&info, true, &conflict_body);
+    assert_conflict_error(&conflict, &info.token);
+    assert_role_snapshot(
+        &info,
+        1,
+        &record_id,
+        mind_overrides.clone(),
+        json!({
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high",
+            },
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            },
+            "specialCircumstances": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+    );
+    let (_, page) = events_page(&info);
+    assert_eq!(page.events.len(), 1);
+
+    // 4. Explicit model id and thinking level are accepted for another role.
+    let set_drone_body = command_body(
+        &drone_id,
+        HubCommand::SetRoleOverride(SetRoleOverride {
+            role: "drone".to_string(),
+            provider: "deepseek".to_string(),
+            model_id: Some("deepseek-v4-flash-preview".to_string()),
+            thinking_level: Some("xhigh".to_string()),
+        }),
+    );
+    let set_drone_response = post_command(&info, true, &set_drone_body);
+    let set_drone_decoded = assert_role_override_set_response(
+        &set_drone_response,
+        &drone_id,
+        ModelRole::Drone,
+        &drone_override,
+        &info.token,
+    );
+    let both_overrides = ModelRoleOverrides {
+        mind: Some(mind_override.clone()),
+        drone: Some(drone_override.clone()),
+        special_circumstances: None,
+    };
+    assert_role_snapshot(
+        &info,
+        2,
+        &record_id,
+        both_overrides.clone(),
+        json!({
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            },
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash-preview",
+                "thinkingLevel": "xhigh",
+            }
+        }),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash-preview",
+                "thinkingLevel": "xhigh",
+            },
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            },
+            "specialCircumstances": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+    );
+    let (raw_events, page) = events_page(&info);
+    assert_eq!(page.events.len(), 2);
+    assert_role_changed_event(
+        raw_events["events"].as_array().expect("events array"),
+        &page,
+        1,
+        2,
+        json!({
+            "role": "drone",
+            "provider": "deepseek",
+            "modelId": "deepseek-v4-flash-preview",
+            "thinkingLevel": "xhigh",
+        }),
+    );
+
+    // 5. Clearing one role removes only that override and restores its default.
+    let clear_mind_body = command_body(
+        &clear_mind_id,
+        HubCommand::ClearRoleOverride(ClearRoleOverride {
+            role: "mind".to_string(),
+        }),
+    );
+    let clear_mind_response = post_command(&info, true, &clear_mind_body);
+    assert_role_override_cleared_response(
+        &clear_mind_response,
+        &clear_mind_id,
+        ModelRole::Mind,
+        &info.token,
+    );
+    let drone_only_overrides = ModelRoleOverrides {
+        mind: None,
+        drone: Some(drone_override.clone()),
+        special_circumstances: None,
+    };
+    assert_role_snapshot(
+        &info,
+        3,
+        &record_id,
+        drone_only_overrides.clone(),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash-preview",
+                "thinkingLevel": "xhigh",
+            }
+        }),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash-preview",
+                "thinkingLevel": "xhigh",
+            },
+            "mind": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high",
+            },
+            "specialCircumstances": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+    );
+    let (raw_events, page) = events_page(&info);
+    assert_eq!(page.events.len(), 3);
+    assert_role_changed_event(
+        raw_events["events"].as_array().expect("events array"),
+        &page,
+        2,
+        3,
+        json!({"role": "mind"}),
+    );
+
+    // 6. Sparse overrides and receipts survive a restart; replay stays idempotent.
+    let previous_token = info.token.clone();
+    let output = shutdown_process(guard);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected clean exit 0 on SIGTERM, stderr: {}",
+        output.stderr_str()
+    );
+    let (restarted_guard, restarted) = spawn_hub(sandbox.command(), &sandbox.home);
+    assert_ne!(restarted.token, previous_token);
+    assert_role_snapshot(
+        &restarted,
+        3,
+        &record_id,
+        drone_only_overrides.clone(),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash-preview",
+                "thinkingLevel": "xhigh",
+            }
+        }),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash-preview",
+                "thinkingLevel": "xhigh",
+            },
+            "mind": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high",
+            },
+            "specialCircumstances": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+    );
+
+    let replay_after_restart = post_command(&restarted, true, &set_mind_body);
+    let replay_after_restart_decoded = assert_role_override_set_response(
+        &replay_after_restart,
+        &mind_id,
+        ModelRole::Mind,
+        &mind_override,
+        &restarted.token,
+    );
+    assert_eq!(replay_after_restart_decoded, set_mind_decoded);
+    let replay_drone_after_restart = post_command(&restarted, true, &set_drone_body);
+    let replay_drone_decoded = assert_role_override_set_response(
+        &replay_drone_after_restart,
+        &drone_id,
+        ModelRole::Drone,
+        &drone_override,
+        &restarted.token,
+    );
+    assert_eq!(replay_drone_decoded, set_drone_decoded);
+    assert_role_snapshot(
+        &restarted,
+        3,
+        &record_id,
+        drone_only_overrides,
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash-preview",
+                "thinkingLevel": "xhigh",
+            }
+        }),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash-preview",
+                "thinkingLevel": "xhigh",
+            },
+            "mind": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high",
+            },
+            "specialCircumstances": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+    );
+    let (_, page) = events_page(&restarted);
+    assert_eq!(page.events.len(), 3);
+
+    // 7. Clearing the last override yields an empty sparse overrides map.
+    let clear_drone_body = command_body(
+        &clear_drone_id,
+        HubCommand::ClearRoleOverride(ClearRoleOverride {
+            role: "drone".to_string(),
+        }),
+    );
+    let clear_drone_response = post_command(&restarted, true, &clear_drone_body);
+    assert_role_override_cleared_response(
+        &clear_drone_response,
+        &clear_drone_id,
+        ModelRole::Drone,
+        &restarted.token,
+    );
+    assert_role_snapshot(
+        &restarted,
+        4,
+        &record_id,
+        ModelRoleOverrides::default(),
+        json!({}),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high",
+            },
+            "mind": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high",
+            },
+            "specialCircumstances": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+    );
+
+    // 8. Clearing an unset role succeeds as a no-op: the receipt is stored and
+    // replay returns its result, but no settings or event are written.
+    let clear_special_body = command_body(
+        &clear_special_id,
+        HubCommand::ClearRoleOverride(ClearRoleOverride {
+            role: "special_circumstances".to_string(),
+        }),
+    );
+    let clear_special_response = post_command(&restarted, true, &clear_special_body);
+    let clear_special_decoded = assert_role_override_cleared_response(
+        &clear_special_response,
+        &clear_special_id,
+        ModelRole::SpecialCircumstances,
+        &restarted.token,
+    );
+    assert_eq!(
+        clear_special_decoded.result,
+        CommandResult::RoleOverrideCleared(RoleOverrideCleared {
+            role: ModelRole::SpecialCircumstances,
+        })
+    );
+    let default_roles = json!({
+        "drone": {
+            "provider": "deepseek",
+            "modelId": "deepseek-v4-flash",
+            "thinkingLevel": "high",
+        },
+        "mind": {
+            "provider": "deepseek",
+            "modelId": "deepseek-v4-flash",
+            "thinkingLevel": "high",
+        },
+        "specialCircumstances": {
+            "provider": "zai",
+            "modelId": "glm-5.3-flashx",
+            "thinkingLevel": "high",
+        }
+    });
+    assert_role_snapshot(
+        &restarted,
+        4,
+        &record_id,
+        ModelRoleOverrides::default(),
+        json!({}),
+        default_roles.clone(),
+    );
+    let (_, page) = events_page(&restarted);
+    assert_eq!(page.events.len(), 4);
+
+    let replay_clear_special = post_command(&restarted, true, &clear_special_body);
+    let replay_clear_special_decoded = assert_role_override_cleared_response(
+        &replay_clear_special,
+        &clear_special_id,
+        ModelRole::SpecialCircumstances,
+        &restarted.token,
+    );
+    assert_eq!(replay_clear_special_decoded, clear_special_decoded);
+    let conflict_clear_special_body = command_body(
+        &clear_special_id,
+        HubCommand::ClearRoleOverride(ClearRoleOverride {
+            role: "mind".to_string(),
+        }),
+    );
+    let conflict_clear_special = post_command(&restarted, true, &conflict_clear_special_body);
+    assert_conflict_error(&conflict_clear_special, &restarted.token);
+    assert_role_snapshot(
+        &restarted,
+        4,
+        &record_id,
+        ModelRoleOverrides::default(),
+        json!({}),
+        default_roles,
+    );
+
+    let (raw_events, page) = events_page(&restarted);
+    assert_eq!(page.events.len(), 4);
+    let raw_events = raw_events["events"].as_array().expect("events array");
+    assert_role_changed_event(raw_events, &page, 2, 3, json!({"role": "mind"}));
+    assert_role_changed_event(raw_events, &page, 3, 4, json!({"role": "drone"}));
+
+    let output = shutdown_process(restarted_guard);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected clean exit 0 on final SIGTERM, stderr: {}",
+        output.stderr_str()
+    );
+}
+
+#[test]
+fn role_override_validation_refuses_invalid_commands_without_writes() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+    let initial = assert_snapshot(&info, "Tessik", None, 0, None);
+    let record_id = initial.record_id.clone();
+
+    let oversized_model_id = "m".repeat(129);
+    let make = |n: u64, command: HubCommand| {
+        let id = role_test_command_id(n);
+        (id.clone(), command_body(&id, command))
+    };
+    let set = |role: &str, provider: &str, model_id: Option<&str>, thinking: Option<&str>| {
+        HubCommand::SetRoleOverride(SetRoleOverride {
+            role: role.to_string(),
+            provider: provider.to_string(),
+            model_id: model_id.map(str::to_string),
+            thinking_level: thinking.map(str::to_string),
+        })
+    };
+    let mut cases: Vec<(String, String, &'static str)> = Vec::new();
+    let mut add = |n: u64, command: HubCommand, message: &'static str| {
+        let (id, body) = make(n, command);
+        cases.push((id, body, message));
+    };
+    add(
+        0x201,
+        set("bogus", "deepseek", None, None),
+        "unknown model role",
+    );
+    add(
+        0x202,
+        set("mind", "bogus", None, None),
+        "unknown model provider",
+    );
+    add(
+        0x203,
+        set("mind", "deepseek", None, Some("bogus")),
+        "invalid thinking level",
+    );
+    add(
+        0x204,
+        set("mind", "local_jev", None, None),
+        "chat model roles require provider deepseek or zai",
+    );
+    add(
+        0x205,
+        set("special_circumstances", "local_jev", None, None),
+        "chat model roles require provider deepseek or zai",
+    );
+    add(
+        0x206,
+        set("mind", "deepseek", Some(""), None),
+        "modelId must not be empty",
+    );
+    add(
+        0x207,
+        set("mind", "deepseek", Some(&oversized_model_id), None),
+        "modelId must be at most 128 bytes",
+    );
+    add(
+        0x208,
+        set("mind", "deepseek", Some("bad model"), None),
+        "modelId must be a string without whitespace or control characters",
+    );
+    add(
+        0x209,
+        set("sub_mind", "local_jev", None, None),
+        "sub_mind overrides are not supported in V1",
+    );
+    add(
+        0x20a,
+        HubCommand::ClearRoleOverride(ClearRoleOverride {
+            role: "sub_mind".to_string(),
+        }),
+        "sub_mind overrides are not supported in V1",
+    );
+    add(
+        0x20b,
+        HubCommand::ClearRoleOverride(ClearRoleOverride {
+            role: "bogus".to_string(),
+        }),
+        "unknown model role",
+    );
+
+    for (command_id, body, message) in &cases {
+        let response = post_command(&info, true, body);
+        assert_error(
+            &response,
+            400,
+            ErrorCode::InvalidCommand,
+            message,
+            &info.token,
+        );
+        assert_role_snapshot(
+            &info,
+            0,
+            &record_id,
+            ModelRoleOverrides::default(),
+            json!({}),
+            json!({
+                "drone": {
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-flash",
+                    "thinkingLevel": "high",
+                },
+                "mind": {
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-flash",
+                    "thinkingLevel": "high",
+                },
+                "specialCircumstances": {
+                    "provider": "zai",
+                    "modelId": "glm-5.3-flashx",
+                    "thinkingLevel": "high",
+                }
+            }),
+        );
+        let message = format!("invalid command {command_id} wrote state");
+        let (_, page) = events_page(&info);
+        assert!(page.events.is_empty(), "{message}");
+    }
+
+    // Validation failures wrote no receipt: the first failed command id is
+    // still reusable with a valid payload.
+    let (first_id, _, _) = &cases[0];
+    let valid_body = command_body(
+        first_id,
+        HubCommand::SetRoleOverride(SetRoleOverride {
+            role: "mind".to_string(),
+            provider: "zai".to_string(),
+            model_id: None,
+            thinking_level: None,
+        }),
+    );
+    let response = post_command(&info, true, &valid_body);
+    assert_role_override_set_response(
+        &response,
+        first_id,
+        ModelRole::Mind,
+        &RoleAssignment {
+            provider: Provider::Zai,
+            model_id: "glm-5.3-flashx".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        },
+        &info.token,
+    );
+    assert_role_snapshot(
+        &info,
+        1,
+        &record_id,
+        ModelRoleOverrides {
+            mind: Some(RoleAssignment {
+                provider: Provider::Zai,
+                model_id: "glm-5.3-flashx".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            }),
+            ..Default::default()
+        },
+        json!({
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+        json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high",
+            },
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            },
+            "specialCircumstances": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            }
+        }),
+    );
+
+    let output = shutdown_process(guard);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected clean exit 0 on SIGTERM, stderr: {}",
         output.stderr_str()
     );
 }

@@ -16,6 +16,7 @@ pub mod error;
 pub mod home;
 pub mod keychain;
 pub mod logging;
+pub mod provider_keys;
 pub mod publisher;
 pub mod runtime;
 pub mod server;

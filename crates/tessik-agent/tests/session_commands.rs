@@ -28,7 +28,7 @@ mod unix {
     use tessik_agent::session::{
         Session, SessionCommandError, SessionEventError, SessionState, SteerOutcome,
     };
-    use tessik_contract::{Provider, SessionEvent, SessionStatusState};
+    use tessik_contract::{Provider, SessionEvent, SessionStatusState, ThinkingLevel};
     use tessik_core::HostToolScope;
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
@@ -63,7 +63,7 @@ mod unix {
             self.entries
                 .get(account)
                 .cloned()
-                .ok_or(KeychainError::Load)
+                .ok_or(KeychainError::NotFound)
         }
 
         fn delete(&self, _account: &str) -> Result<(), KeychainError> {
@@ -1107,6 +1107,74 @@ mod unix {
     }
 
     #[test]
+    fn live_thinking_level_accepts_closed_set_and_rejects_unknown_levels() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["setThinkingLevel"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+
+        let levels = [
+            ThinkingLevel::Off,
+            ThinkingLevel::Minimal,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::Xhigh,
+            ThinkingLevel::Max,
+            ThinkingLevel::Auto,
+        ];
+        for level in levels {
+            session
+                .set_thinking_level(level.as_str())
+                .expect("closed thinking level applies");
+            assert_eq!(session.model().thinking_level, level);
+        }
+
+        let model_before_invalid = session.model().clone();
+        for level in [
+            "",
+            " ",
+            "\t",
+            "high level",
+            "high\n",
+            "high\0",
+            "turbo",
+            "HIGH",
+            "auto ",
+        ] {
+            assert_eq!(
+                session.set_thinking_level(level),
+                Err(SessionCommandError::InvalidThinkingLevel)
+            );
+        }
+        assert_eq!(session.model(), &model_before_invalid);
+
+        let observation = read_observation(&obs_path);
+        let thinking: Vec<&Value> = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "set_thinking_level")
+            .collect();
+        let expected: Vec<&str> = levels.iter().map(|level| level.as_str()).collect();
+        assert_eq!(thinking.len(), expected.len());
+        for (command, level) in thinking.iter().zip(expected) {
+            assert_eq!(command["level"], level);
+        }
+
+        session.dispose();
+    }
+
+    #[test]
     fn unstarted_model_and_thinking_changes_update_prepared_without_spawning_or_wire_commands() {
         let world = TestWorld::new();
         let mut session = world.open(true);
@@ -1461,7 +1529,17 @@ mod unix {
                 Err(SessionCommandError::InvalidModel)
             );
         }
-        for level in ["", " ", "high level", "high\n"] {
+        for level in [
+            "",
+            " ",
+            "\t",
+            "high level",
+            "high\n",
+            "high\0",
+            "turbo",
+            "HIGH",
+            "auto ",
+        ] {
             assert_eq!(
                 session.set_thinking_level(level),
                 Err(SessionCommandError::InvalidThinkingLevel)

@@ -78,6 +78,7 @@ impl Sandbox {
             "TESSIK_HUB_NAME",
             "TESSIK_PORT",
             "TESSIK_DEV_ORIGIN",
+            "TESSIK_TEST_KEYCHAIN_UNAVAILABLE",
             "XDG_DATA_HOME",
             "LOCALAPPDATA",
         ] {
@@ -86,6 +87,7 @@ impl Sandbox {
         cmd.env_remove("TESSIK_HOME");
         cmd.env("TESSIK_HOME", &self.home);
         cmd.env("HOME", &self.fake_home);
+        cmd.env("TESSIK_TEST_KEYCHAIN_UNAVAILABLE", "1");
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -801,6 +803,29 @@ fn assert_meta(info: &HubInfo, expected_hub_name: &str) {
 }
 
 #[cfg(unix)]
+fn default_settings_json(hub_name: Option<&str>) -> Value {
+    let mut value = json!({
+        "modelRoleOverrides": {},
+        "modelRoles": {
+            "drone": {"modelId": "deepseek-v4-flash", "provider": "deepseek", "thinkingLevel": "high"},
+            "mind": {"modelId": "deepseek-v4-flash", "provider": "deepseek", "thinkingLevel": "high"},
+            "specialCircumstances": {"modelId": "glm-5.3-flashx", "provider": "zai", "thinkingLevel": "high"}
+        },
+        "providerStatus": [
+            {"configured": false, "provider": "deepseek", "verification": "unverified"},
+            {"configured": false, "provider": "zai", "verification": "unverified"}
+        ]
+    });
+    if let Some(name) = hub_name {
+        value
+            .as_object_mut()
+            .expect("settings object")
+            .insert("hubName".to_string(), json!(name));
+    }
+    value
+}
+
+#[cfg(unix)]
 fn assert_snapshot(
     info: &HubInfo,
     expected_hub_name: &str,
@@ -820,13 +845,9 @@ fn assert_snapshot(
     let raw = response.json();
     assert_eq!(raw["hubName"], json!(expected_hub_name));
     assert_eq!(raw["seq"], json!(expected_seq));
-    let expected_settings = match expected_settings_hub_name {
-        Some(name) => json!({ "hubName": name }),
-        None => json!({}),
-    };
     assert_eq!(
         raw["settings"],
-        expected_settings,
+        default_settings_json(expected_settings_hub_name),
         "unexpected snapshot settings: {}",
         response.body_text()
     );

@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, LazyLock};
 
+use crate::provider_keys::ProviderKeyVerificationTransport;
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Extension, Path, RawQuery, Request, State};
@@ -27,19 +28,25 @@ use subtle::ConstantTimeEq;
 use tessik_contract::{
     AnswerCard, CARD_EFFECT_ERROR_MAX_BYTES, Card, CardAnswer, CardEffect, CardEffectFailure,
     CardEffectSucceeded, CardMessage, CardMessagesResponse, CardResolutionResult, CardRevision,
-    CardSnapshot, Command, CommandRequest, CommandResponse, ErrorBody, ErrorCode, ErrorEnvelope,
-    Event, EventsResponse, HubNameSet, MarkCardRead, MetaResponse, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_HEADER, ReplyToCard, Sequence, Settings, Snapshot, WithdrawCard,
-    protocol_major_matches,
+    CardSnapshot, ClearRoleOverride, Command, CommandRequest, CommandResponse, CommandResult,
+    ErrorBody, ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet, MarkCardRead,
+    MetaResponse, ModelRole, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider, ProviderStatus,
+    ProviderVerification, RemoveProviderKey, ReplyToCard, RoleAssignment, Sequence,
+    SetRoleOverride, Settings, Snapshot, VerifyProviderKey, WithdrawCard, protocol_major_matches,
 };
+use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
     Artifact, CardActionSource, DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT,
-    MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, validate_command_id,
-    validate_hub_name,
+    MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, PROVIDER_KEY_ACCOUNTS, Secret,
+    VerificationRequest, VerificationTransportFailure, parse_model_role_overrides,
+    provider_key_account, provider_status_for, resolve_model_roles, validate_command_id,
+    validate_hub_name, validate_provider_key, validate_role_override, validate_role_override_role,
+    verification_for_result,
 };
 use tessik_store::{
-    AnswerCardInput, AnswerCardPreparation, CardMessagesQuery, EventsQuery, MarkCardReadInput,
-    ReplyCardInput, Store, StoreError, StoredCard, StoredCardMessage, StoredCardRevision,
+    AnswerCardInput, AnswerCardPreparation, CardMessagesQuery, ClearRoleOverrideInput, EventsQuery,
+    MarkCardReadInput, ProviderKeyStatusInput, ProviderKeyStatusOutcome, ReplyCardInput,
+    SetRoleOverrideInput, Store, StoreError, StoredCard, StoredCardMessage, StoredCardRevision,
     StoredEvent, WithdrawCardInput,
 };
 use time::OffsetDateTime;
@@ -55,6 +62,9 @@ use crate::runtime::RuntimeState;
 /// Exact production Tauri origins accepted in addition to a configured dev
 /// origin.
 const PRODUCTION_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
+/// Chat providers in projection order together with their keychain accounts.
+const CHAT_PROVIDERS: [(Provider, &str); PROVIDER_KEY_ACCOUNTS.len()] = PROVIDER_KEY_ACCOUNTS;
+const CHAT_PROVIDER_COUNT: usize = CHAT_PROVIDERS.len();
 /// Broadcast channel capacity for committed event fan-out.
 const EVENT_PUBLISHER_CAPACITY: usize = 1024;
 /// Fixed UTC millisecond format for contract timestamps.
@@ -77,6 +87,9 @@ pub(crate) struct AppState {
     pub(crate) logger: Arc<HubLogger>,
     pub(crate) effect_handler: Arc<dyn HostEffectHandler>,
     pub(crate) runtime: RuntimeState,
+    pub(crate) keychain: Arc<dyn Keychain + Send + Sync>,
+    /// Injected provider key verification transport seam.
+    pub(crate) provider_keys: Arc<dyn ProviderKeyVerificationTransport>,
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
@@ -104,6 +117,10 @@ pub struct ServeParams {
     pub effect_handler: Arc<dyn HostEffectHandler>,
     /// OMP runtime availability resolved once from the cached startup probe.
     pub runtime: RuntimeState,
+    /// Keychain seam used to derive provider `configured` presence.
+    pub keychain: Arc<dyn Keychain + Send + Sync>,
+    /// Provider key verification transport seam.
+    pub provider_keys: Arc<dyn ProviderKeyVerificationTransport>,
 }
 
 /// Serve the Hub HTTP API on `listener` until `shutdown` resolves.
@@ -123,6 +140,8 @@ pub async fn serve(
         logger: params.logger,
         effect_handler: params.effect_handler,
         runtime: params.runtime,
+        keychain: params.keychain,
+        provider_keys: params.provider_keys,
         command_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     state
@@ -202,13 +221,14 @@ async fn meta(
         Ok(Ok(data)) => data,
         _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
-    let settings = match settings_from_raw(&data.settings) {
-        Ok(settings) => settings,
+    let hub_name = match stored_hub_name(&data.settings) {
+        Ok(Some(name)) => name,
+        Ok(None) => state.boot_hub_name.clone(),
         Err(()) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
 
     Json(MetaResponse {
-        hub_name: effective_hub_name(&state.boot_hub_name, &settings),
+        hub_name,
         protocol_version: PROTOCOL_VERSION.to_string(),
     })
     .into_response()
@@ -228,7 +248,7 @@ async fn snapshot(
         Ok(seq) => seq,
         Err(_) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
-    let settings = match settings_from_raw(&data.settings) {
+    let settings = match settings_for_state(&state, &data.settings).await {
         Ok(settings) => settings,
         Err(()) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
@@ -682,21 +702,79 @@ async fn execute_command(
     validate_command_id(&command_id)
         .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
 
+    let mut validated_role_override: Option<(ModelRole, RoleAssignment)> = None;
+    let mut validated_clear_role: Option<ModelRole> = None;
     match &request.command {
         Command::SetHubName(HubNameSet { hub_name }) => {
             validate_hub_name(hub_name)
                 .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
         }
+        Command::SetRoleOverride(SetRoleOverride {
+            role,
+            provider,
+            model_id,
+            thinking_level,
+        }) => {
+            validated_role_override = Some(
+                validate_role_override(
+                    role,
+                    provider,
+                    model_id.as_deref(),
+                    thinking_level.as_deref(),
+                )
+                .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?,
+            );
+        }
+        Command::ClearRoleOverride(ClearRoleOverride { role }) => {
+            validated_clear_role = Some(
+                validate_role_override_role(role)
+                    .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?,
+            );
+        }
         Command::AnswerCard(AnswerCard { .. }) => {}
         Command::WithdrawCard(WithdrawCard { .. }) => {}
         Command::ReplyToCard(ReplyToCard { .. }) => {}
         Command::MarkCardRead(MarkCardRead { .. }) => {}
+        Command::SaveProviderKey(payload) => {
+            validate_provider_key_provider(payload.provider)?;
+            validate_provider_key(payload.provider, &payload.key)
+                .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
+        }
+        Command::RemoveProviderKey(RemoveProviderKey { provider })
+        | Command::VerifyProviderKey(VerifyProviderKey { provider }) => {
+            validate_provider_key_provider(*provider)?;
+        }
+    }
+
+    // Provider key commands perform keychain and network work outside the
+    // global command lock; only their store commit and event publish take it.
+    if matches!(
+        &request.command,
+        Command::SaveProviderKey(_) | Command::RemoveProviderKey(_) | Command::VerifyProviderKey(_)
+    ) {
+        let payload_hash = payload_hash(&request.command)
+            .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+        return match request.command {
+            Command::SaveProviderKey(mut payload) => {
+                let provider = payload.provider;
+                let key = std::mem::take(&mut payload.key);
+                let secret = Secret::new(key);
+                drop(payload);
+                execute_save_provider_key(state, command_id, payload_hash, provider, secret).await
+            }
+            Command::RemoveProviderKey(RemoveProviderKey { provider }) => {
+                execute_remove_provider_key(state, command_id, payload_hash, provider).await
+            }
+            Command::VerifyProviderKey(VerifyProviderKey { provider }) => {
+                execute_verify_provider_key(state, command_id, payload_hash, provider).await
+            }
+            _ => Err((ErrorCode::Internal, "internal error".to_string())),
+        };
     }
 
     // Held across commit and publication so concurrent commands broadcast in
     // ascending sequence order, keeping WebSocket live handoff gap-free.
     let _command_guard = state.command_lock.lock().await;
-
     let payload_hash = payload_hash(&request.command)
         .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
     let created_at_ms =
@@ -705,6 +783,24 @@ async fn execute_command(
     match request.command {
         Command::SetHubName(HubNameSet { hub_name }) => {
             execute_set_hub_name(state, command_id, payload_hash, hub_name, created_at_ms).await
+        }
+        Command::SetRoleOverride(_) => {
+            let (role, assignment) = validated_role_override
+                .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+            execute_set_role_override(
+                state,
+                command_id,
+                payload_hash,
+                role,
+                assignment,
+                created_at_ms,
+            )
+            .await
+        }
+        Command::ClearRoleOverride(_) => {
+            let role =
+                validated_clear_role.ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+            execute_clear_role_override(state, command_id, payload_hash, role, created_at_ms).await
         }
         Command::AnswerCard(AnswerCard {
             card_id,
@@ -739,7 +835,252 @@ async fn execute_command(
         Command::MarkCardRead(MarkCardRead { card_id }) => {
             execute_mark_card_read(state, command_id, payload_hash, card_id, created_at_ms).await
         }
+        Command::SaveProviderKey(_)
+        | Command::RemoveProviderKey(_)
+        | Command::VerifyProviderKey(_) => Err((ErrorCode::Internal, "internal error".to_string())),
     }
+}
+
+const PROVIDER_KEY_PROVIDER_MESSAGE: &str =
+    "provider key commands require provider deepseek or zai";
+const PROVIDER_KEY_CONFLICT_MESSAGE: &str = "commandId already used with a different payload";
+
+fn validate_provider_key_provider(provider: Provider) -> Result<(), (ErrorCode, String)> {
+    if provider_key_account(provider).is_some() {
+        Ok(())
+    } else {
+        Err((
+            ErrorCode::InvalidCommand,
+            PROVIDER_KEY_PROVIDER_MESSAGE.to_string(),
+        ))
+    }
+}
+
+fn map_keychain_error(error: KeychainError) -> (ErrorCode, String) {
+    match error {
+        KeychainError::Unavailable => (ErrorCode::KeychainUnavailable, error.message().to_string()),
+        _ => (ErrorCode::KeychainFailure, error.message().to_string()),
+    }
+}
+
+async fn lookup_provider_key_receipt(
+    state: &AppState,
+    command_id: &str,
+    payload_hash: &str,
+) -> Result<Option<CommandResult>, (ErrorCode, String)> {
+    let store = state.store.clone();
+    let lookup_id = command_id.to_string();
+    let lookup_hash = payload_hash.to_string();
+    match tokio::task::spawn_blocking(move || {
+        store.lookup_command_receipt(&lookup_id, &lookup_hash)
+    })
+    .await
+    {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(StoreError::Conflict)) => Err((
+            ErrorCode::Conflict,
+            PROVIDER_KEY_CONFLICT_MESSAGE.to_string(),
+        )),
+        _ => Err((ErrorCode::Internal, "internal error".to_string())),
+    }
+}
+
+async fn commit_provider_key_status(
+    state: &AppState,
+    input: ProviderKeyStatusInput,
+    command_id: String,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    let store = state.store.clone();
+    // Acquire the global command lock only for the store commit and the
+    // post-commit publish; keychain and network work happen before this.
+    let outcome = {
+        let _command_guard = state.command_lock.lock().await;
+        let outcome =
+            match tokio::task::spawn_blocking(move || store.provider_key_status(input)).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(StoreError::Conflict)) => {
+                    return Err((
+                        ErrorCode::Conflict,
+                        PROVIDER_KEY_CONFLICT_MESSAGE.to_string(),
+                    ));
+                }
+                _ => return Err((ErrorCode::Internal, "internal error".to_string())),
+            };
+
+        let tessik_store::CommandOutcome {
+            result,
+            committed_events,
+        } = outcome;
+        publish_committed_events(state, committed_events)?;
+        result
+    };
+
+    Ok(CommandResponse {
+        command_id,
+        result: outcome,
+    })
+}
+
+enum ProviderKeyVerificationWork {
+    Save { secret: Secret },
+    Verify,
+}
+
+async fn execute_provider_key_verification(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    provider: Provider,
+    work: ProviderKeyVerificationWork,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    if let Some(result) = lookup_provider_key_receipt(state, &command_id, &payload_hash).await? {
+        return Ok(CommandResponse { command_id, result });
+    }
+
+    let account = provider_key_account(provider)
+        .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+
+    let (secret, is_save) = match work {
+        ProviderKeyVerificationWork::Save { secret } => {
+            let keychain = Arc::clone(&state.keychain);
+            let stored = tokio::task::spawn_blocking(move || {
+                let result = keychain.store(account, &secret);
+                result.map(|()| secret)
+            })
+            .await;
+            let secret = match stored {
+                Ok(Ok(secret)) => secret,
+                Ok(Err(error)) => return Err(map_keychain_error(error)),
+                Err(_) => {
+                    return Err((
+                        ErrorCode::KeychainFailure,
+                        "keychain store failed".to_string(),
+                    ));
+                }
+            };
+            (secret, true)
+        }
+        ProviderKeyVerificationWork::Verify => {
+            let keychain = Arc::clone(&state.keychain);
+            match tokio::task::spawn_blocking(move || keychain.load(account)).await {
+                Ok(Ok(secret)) => (secret, false),
+                Ok(Err(KeychainError::NotFound)) => {
+                    let completed_at_ms = current_epoch_ms()
+                        .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+                    let input = ProviderKeyStatusInput {
+                        command_id: command_id.clone(),
+                        payload_hash,
+                        provider,
+                        outcome: ProviderKeyStatusOutcome::MissingKey,
+                        completed_at_ms,
+                    };
+                    return commit_provider_key_status(state, input, command_id).await;
+                }
+                Ok(Err(error)) => return Err(map_keychain_error(error)),
+                Err(_) => {
+                    return Err((
+                        ErrorCode::KeychainFailure,
+                        "keychain load failed".to_string(),
+                    ));
+                }
+            }
+        }
+    };
+
+    state.logger.register_secret(secret.clone());
+    let request = VerificationRequest::new(provider, secret)
+        .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
+    let transport = Arc::clone(&state.provider_keys);
+    let verification_result =
+        match tokio::task::spawn_blocking(move || transport.verify(&request)).await {
+            Ok(result) => result,
+            Err(_) => Err(VerificationTransportFailure::Other),
+        };
+    let verification = verification_for_result(verification_result);
+    let completed_at_ms =
+        current_epoch_ms().ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+    let outcome = if is_save {
+        ProviderKeyStatusOutcome::Saved { verification }
+    } else {
+        ProviderKeyStatusOutcome::Verified { verification }
+    };
+    let input = ProviderKeyStatusInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        provider,
+        outcome,
+        completed_at_ms,
+    };
+    commit_provider_key_status(state, input, command_id).await
+}
+
+async fn execute_save_provider_key(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    provider: Provider,
+    secret: Secret,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    execute_provider_key_verification(
+        state,
+        command_id,
+        payload_hash,
+        provider,
+        ProviderKeyVerificationWork::Save { secret },
+    )
+    .await
+}
+
+async fn execute_verify_provider_key(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    provider: Provider,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    execute_provider_key_verification(
+        state,
+        command_id,
+        payload_hash,
+        provider,
+        ProviderKeyVerificationWork::Verify,
+    )
+    .await
+}
+
+async fn execute_remove_provider_key(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    provider: Provider,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    if let Some(result) = lookup_provider_key_receipt(state, &command_id, &payload_hash).await? {
+        return Ok(CommandResponse { command_id, result });
+    }
+
+    let account = provider_key_account(provider)
+        .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+    let keychain = Arc::clone(&state.keychain);
+    match tokio::task::spawn_blocking(move || keychain.delete(account)).await {
+        Ok(Ok(())) | Ok(Err(KeychainError::NotFound)) => {}
+        Ok(Err(error)) => return Err(map_keychain_error(error)),
+        Err(_) => {
+            return Err((
+                ErrorCode::KeychainFailure,
+                "keychain delete failed".to_string(),
+            ));
+        }
+    }
+
+    let completed_at_ms =
+        current_epoch_ms().ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+    let input = ProviderKeyStatusInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        provider,
+        outcome: ProviderKeyStatusOutcome::Removed,
+        completed_at_ms,
+    };
+    commit_provider_key_status(state, input, command_id).await
 }
 
 async fn execute_set_hub_name(
@@ -755,6 +1096,75 @@ async fn execute_set_hub_name(
         store.set_hub_name(&store_command_id, &payload_hash, &hub_name, created_at_ms)
     })
     .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(StoreError::Conflict)) => {
+            return Err((
+                ErrorCode::Conflict,
+                "commandId already used with a different payload".to_string(),
+            ));
+        }
+        _ => return Err((ErrorCode::Internal, "internal error".to_string())),
+    };
+
+    publish_committed_events(state, outcome.committed_events)?;
+
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+async fn execute_set_role_override(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    role: ModelRole,
+    assignment: RoleAssignment,
+    created_at_ms: i64,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    let input = SetRoleOverrideInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        role,
+        assignment,
+        created_at_ms,
+    };
+    let store = state.store.clone();
+    let outcome = match tokio::task::spawn_blocking(move || store.set_role_override(input)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(StoreError::Conflict)) => {
+            return Err((
+                ErrorCode::Conflict,
+                "commandId already used with a different payload".to_string(),
+            ));
+        }
+        _ => return Err((ErrorCode::Internal, "internal error".to_string())),
+    };
+
+    publish_committed_events(state, outcome.committed_events)?;
+
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+async fn execute_clear_role_override(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    role: ModelRole,
+    created_at_ms: i64,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    let input = ClearRoleOverrideInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        role,
+        created_at_ms,
+    };
+    let store = state.store.clone();
+    let outcome = match tokio::task::spawn_blocking(move || store.clear_role_override(input)).await
     {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(StoreError::Conflict)) => {
@@ -1004,8 +1414,9 @@ fn publish_committed_events(
 }
 
 fn payload_hash(command: &Command) -> Option<String> {
-    let canonical = serde_json::to_string(command).ok()?;
+    let mut canonical = serde_json::to_string(command).ok()?;
     let digest = Sha256::digest(canonical.as_bytes());
+    zeroize::Zeroize::zeroize(&mut canonical);
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -1021,12 +1432,159 @@ fn current_epoch_ms() -> Option<i64> {
     i64::try_from(millis).ok()
 }
 
-fn settings_from_raw(raw: &BTreeMap<String, serde_json::Value>) -> Result<Settings, ()> {
+/// Provider key presence derived from the injected keychain seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeychainPresence {
+    present: [bool; CHAT_PROVIDER_COUNT],
+    unavailable: bool,
+}
+
+impl Default for KeychainPresence {
+    fn default() -> Self {
+        Self {
+            present: [false; CHAT_PROVIDER_COUNT],
+            unavailable: false,
+        }
+    }
+}
+
+impl KeychainPresence {
+    fn unavailable() -> Self {
+        Self {
+            present: [false; CHAT_PROVIDER_COUNT],
+            unavailable: true,
+        }
+    }
+
+    fn configured(self, provider: Provider) -> bool {
+        if self.unavailable {
+            return false;
+        }
+        CHAT_PROVIDERS
+            .iter()
+            .position(|&(candidate, _)| candidate == provider)
+            .is_some_and(|index| self.present[index])
+    }
+}
+
+/// Probe keychain presence for the chat providers without blocking the async
+/// runtime or touching secret values beyond `load`. Loaded keys are registered
+/// with the Hub logger so they are redacted from any log line.
+fn probe_keychain(keychain: &(dyn Keychain + Send + Sync), logger: &HubLogger) -> KeychainPresence {
+    fn probe(
+        keychain: &(dyn Keychain + Send + Sync),
+        logger: &HubLogger,
+        account: &str,
+    ) -> (bool, bool) {
+        match keychain.load(account) {
+            Ok(secret) => {
+                logger.register_secret(secret);
+                (true, false)
+            }
+            Err(KeychainError::Unavailable) => (false, true),
+            Err(_) => (false, false),
+        }
+    }
+
+    let mut present = [false; CHAT_PROVIDER_COUNT];
+    let mut unavailable = false;
+    for (index, &(_, account)) in CHAT_PROVIDERS.iter().enumerate() {
+        let (found, probe_unavailable) = probe(keychain, logger, account);
+        present[index] = found;
+        unavailable |= probe_unavailable;
+    }
+    if unavailable {
+        KeychainPresence::unavailable()
+    } else {
+        KeychainPresence {
+            present,
+            unavailable: false,
+        }
+    }
+}
+
+/// Probe provider key presence off the async worker threads.
+///
+/// On Linux the OS keychain backend uses a blocking client that drives its own
+/// Tokio runtime; calling it from an async worker panics with a nested-runtime
+/// error, and a caught panic would silently project `configured = false`.
+async fn keychain_presence(
+    keychain: Arc<dyn Keychain + Send + Sync>,
+    logger: Arc<HubLogger>,
+) -> KeychainPresence {
+    match tokio::task::spawn_blocking(move || probe_keychain(keychain.as_ref(), logger.as_ref()))
+        .await
+    {
+        Ok(presence) => presence,
+        Err(_) => KeychainPresence::unavailable(),
+    }
+}
+
+async fn settings_for_state(
+    state: &AppState,
+    raw: &BTreeMap<String, serde_json::Value>,
+) -> Result<Settings, ()> {
+    let presence = keychain_presence(Arc::clone(&state.keychain), Arc::clone(&state.logger)).await;
+    settings_from_raw(raw, presence)
+}
+
+fn stored_hub_name(raw: &BTreeMap<String, serde_json::Value>) -> Result<Option<String>, ()> {
     match raw.get("hub_name") {
-        None => Ok(Settings::default()),
-        Some(serde_json::Value::String(value)) => Ok(Settings {
-            hub_name: Some(value.clone()),
-        }),
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(()),
+    }
+}
+
+fn settings_from_raw(
+    raw: &BTreeMap<String, serde_json::Value>,
+    presence: KeychainPresence,
+) -> Result<Settings, ()> {
+    let hub_name = stored_hub_name(raw)?;
+    let model_role_overrides =
+        parse_model_role_overrides(raw.get("model_roles")).map_err(|_| ())?;
+    let model_roles = resolve_model_roles(&model_role_overrides).map_err(|_| ())?;
+    let provider_status = project_provider_status(raw.get("provider_status"), presence)?;
+    Ok(Settings {
+        hub_name,
+        model_roles: Some(model_roles),
+        model_role_overrides,
+        provider_status,
+    })
+}
+
+fn project_provider_status(
+    raw: Option<&serde_json::Value>,
+    presence: KeychainPresence,
+) -> Result<Vec<ProviderStatus>, ()> {
+    let entries = match raw {
+        None => None,
+        Some(serde_json::Value::Object(entries)) => Some(entries),
+        Some(_) => return Err(()),
+    };
+    let mut statuses = Vec::with_capacity(CHAT_PROVIDER_COUNT);
+    for &(provider, account) in &CHAT_PROVIDERS {
+        let stored = match entries.and_then(|entries| entries.get(account)) {
+            None => ProviderVerification::Unverified,
+            Some(entry) => parse_provider_verification(entry)?,
+        };
+        statuses.push(provider_status_for(
+            provider,
+            presence.configured(provider),
+            presence.unavailable,
+            stored,
+        ));
+    }
+    Ok(statuses)
+}
+
+fn parse_provider_verification(entry: &serde_json::Value) -> Result<ProviderVerification, ()> {
+    let object = entry.as_object().ok_or(())?;
+    match object.get("verification") {
+        None | Some(serde_json::Value::Null) => Ok(ProviderVerification::Unverified),
+        Some(serde_json::Value::String(verification)) => {
+            ProviderVerification::parse(verification).ok_or(())
+        }
         Some(_) => Err(()),
     }
 }
@@ -1502,6 +2060,8 @@ fn status_for_code(code: &ErrorCode) -> StatusCode {
         ErrorCode::RangeNotSatisfiable => StatusCode::RANGE_NOT_SATISFIABLE,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         ErrorCode::RuntimeUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::KeychainUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::KeychainFailure => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -1514,11 +2074,89 @@ mod tests {
         ActorKind, CardActionAuthoring, CardAnswered, CardAnsweredPayload, CardAuthor,
         CardAuthoring, CardRead, CardReplied, CardRepliedWakePayload, CardStatus, CommandResult,
         EVENT_CARD_ANSWERED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_HUB_NAME_SET, EventActor,
-        EventPayload, WakeKind, WakePayload, WakeRecipient,
+        EventPayload, SaveProviderKey, WakeKind, WakePayload, WakeRecipient,
     };
     use tessik_core::{CardAuthorScope, CardIds};
 
     use crate::effects::UnavailableHostEffectHandler;
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct CapturedVerification {
+        method: String,
+        url: String,
+        auth_header_name: String,
+        auth_header_prefix: String,
+        auth_header_value: String,
+        non_secret_headers: Vec<(String, String)>,
+        timeout: std::time::Duration,
+        max_discarded_body_bytes: usize,
+        follows_redirects: bool,
+        validates_certificates: bool,
+        uses_proxy_override: bool,
+    }
+
+    struct ScriptedTransport {
+        captures: Mutex<Vec<CapturedVerification>>,
+        results: Mutex<std::collections::VecDeque<Result<u16, VerificationTransportFailure>>>,
+        default: Result<u16, VerificationTransportFailure>,
+    }
+
+    impl ScriptedTransport {
+        fn new() -> Self {
+            Self {
+                captures: Mutex::new(Vec::new()),
+                results: Mutex::new(std::collections::VecDeque::new()),
+                default: Ok(200),
+            }
+        }
+
+        fn with_default(default: Result<u16, VerificationTransportFailure>) -> Self {
+            Self {
+                captures: Mutex::new(Vec::new()),
+                results: Mutex::new(std::collections::VecDeque::new()),
+                default,
+            }
+        }
+
+        fn push_result(&self, result: Result<u16, VerificationTransportFailure>) {
+            self.results.lock().expect("lock results").push_back(result);
+        }
+
+        fn captures(&self) -> Vec<CapturedVerification> {
+            self.captures.lock().expect("lock captures").clone()
+        }
+    }
+
+    impl ProviderKeyVerificationTransport for ScriptedTransport {
+        fn verify(
+            &self,
+            request: &VerificationRequest,
+        ) -> Result<u16, VerificationTransportFailure> {
+            let auth = request.auth_header();
+            self.captures
+                .lock()
+                .expect("lock captures")
+                .push(CapturedVerification {
+                    method: request.method().to_string(),
+                    url: request.url().to_string(),
+                    auth_header_name: auth.0.to_string(),
+                    auth_header_prefix: request.auth_header_prefix().to_string(),
+                    auth_header_value: auth.1.expose_secret().to_string(),
+                    non_secret_headers: request
+                        .non_secret_headers()
+                        .iter()
+                        .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                        .collect(),
+                    timeout: request.timeout(),
+                    max_discarded_body_bytes: request.max_discarded_body_bytes(),
+                    follows_redirects: request.follows_redirects(),
+                    validates_certificates: request.validates_certificates(),
+                    uses_proxy_override: request.uses_proxy_override(),
+                });
+            let mut results = self.results.lock().expect("lock results");
+            results.pop_front().unwrap_or(self.default)
+        }
+    }
 
     fn test_command(command_id: &str, hub_name: &str) -> CommandRequest {
         CommandRequest {
@@ -1550,6 +2188,8 @@ mod tests {
             logger,
             effect_handler,
             runtime: test_runtime(),
+            keychain: Arc::new(crate::keychain::OsKeychain::unavailable()),
+            provider_keys: Arc::new(ScriptedTransport::new()),
             command_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         (state, store)
@@ -2751,5 +3391,1359 @@ mod tests {
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
         assert_eq!(store.snapshot().expect("snapshot after stale").seq, 2);
+    }
+
+    fn seeded_raw_settings(
+        dir: &tempfile::TempDir,
+        seeds: &[(&str, &str)],
+    ) -> BTreeMap<String, serde_json::Value> {
+        let store = Store::open(&dir.path().join("settings.db")).expect("open settings store");
+        for (key, value) in seeds {
+            store
+                .set_setting(key, value, 1_797_439_820_617)
+                .expect("seed setting");
+        }
+        let raw = store.snapshot().expect("snapshot seeded settings").settings;
+        store.close_clean().expect("close settings store");
+        raw
+    }
+
+    fn fake_provider_status_entries(kind: Provider) -> ProviderStatus {
+        ProviderStatus {
+            provider: kind,
+            configured: false,
+            verification: ProviderVerification::Unverified,
+        }
+    }
+
+    #[test]
+    fn settings_projection_always_resolves_default_roles_and_provider_entries() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(&dir, &[]);
+        let settings =
+            settings_from_raw(&raw, KeychainPresence::default()).expect("project defaults");
+
+        assert_eq!(settings.hub_name, None);
+        assert_eq!(
+            settings.model_role_overrides,
+            tessik_contract::ModelRoleOverrides::default()
+        );
+        let roles = settings
+            .model_roles
+            .as_ref()
+            .expect("model roles always resolved");
+        assert_eq!(roles.mind.provider, Provider::Deepseek);
+        assert_eq!(roles.mind.model_id, "deepseek-v4-flash");
+        assert_eq!(
+            roles.mind.thinking_level,
+            Some(tessik_contract::ThinkingLevel::High)
+        );
+        assert_eq!(roles.drone.provider, Provider::Deepseek);
+        assert_eq!(roles.drone.model_id, "deepseek-v4-flash");
+        assert_eq!(
+            roles.drone.thinking_level,
+            Some(tessik_contract::ThinkingLevel::High)
+        );
+        assert_eq!(roles.special_circumstances.provider, Provider::Zai);
+        assert_eq!(roles.special_circumstances.model_id, "glm-5.3-flashx");
+        assert_eq!(
+            roles.special_circumstances.thinking_level,
+            Some(tessik_contract::ThinkingLevel::High)
+        );
+        assert_eq!(
+            settings.provider_status,
+            vec![
+                fake_provider_status_entries(Provider::Deepseek),
+                fake_provider_status_entries(Provider::Zai),
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_projection_merges_sparse_overrides_with_defaults() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(
+            &dir,
+            &[(
+                "model_roles",
+                r#"{"mind":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"low"}}"#,
+            )],
+        );
+        let settings =
+            settings_from_raw(&raw, KeychainPresence::default()).expect("project override");
+        let roles = settings
+            .model_roles
+            .as_ref()
+            .expect("model roles always resolved");
+
+        assert_eq!(roles.mind.provider, Provider::Zai);
+        assert_eq!(roles.mind.model_id, "glm-5.3-flashx");
+        assert_eq!(
+            roles.mind.thinking_level,
+            Some(tessik_contract::ThinkingLevel::Low)
+        );
+        assert_eq!(roles.drone.provider, Provider::Deepseek);
+        assert_eq!(roles.drone.model_id, "deepseek-v4-flash");
+        assert_eq!(roles.special_circumstances.provider, Provider::Zai);
+        assert_eq!(
+            settings
+                .model_role_overrides
+                .mind
+                .as_ref()
+                .expect("mind override")
+                .provider,
+            Provider::Zai
+        );
+        assert!(settings.model_role_overrides.drone.is_none());
+        assert!(
+            settings
+                .model_role_overrides
+                .special_circumstances
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn settings_projection_sanitizes_provider_status_and_hides_internal_fields() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(
+            &dir,
+            &[(
+                "provider_status",
+                r#"{
+                    "deepseek":{"verification":"verified","checkedAt":1797439820617,"apiKey":"SECRET-KEY"},
+                    "zai":{"verification":"rejected","checkedAt":"2026-12-16T16:50:20.617Z"},
+                    "local_jev":{"verification":"verified","checkedAt":1},
+                    "unknown":{"verification":"malformed-is-ignored"}
+                }"#,
+            )],
+        );
+        let presence = KeychainPresence {
+            present: [true, false],
+            unavailable: false,
+        };
+        let settings = settings_from_raw(&raw, presence).expect("project provider status");
+
+        assert_eq!(settings.provider_status.len(), 2);
+        assert_eq!(
+            settings.provider_status[0],
+            ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: true,
+                verification: ProviderVerification::Verified,
+            }
+        );
+        assert_eq!(
+            settings.provider_status[1],
+            ProviderStatus {
+                provider: Provider::Zai,
+                configured: false,
+                verification: ProviderVerification::Rejected,
+            }
+        );
+
+        let projected = serde_json::to_string(&settings).expect("serialize settings");
+        for forbidden in [
+            "checkedAt",
+            "local_jev",
+            "sub_mind",
+            "apiKey",
+            "SECRET-KEY",
+            "unknown",
+        ] {
+            assert!(
+                !projected.contains(forbidden),
+                "projected settings leaked {forbidden}: {projected}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_projection_forces_unverified_when_keychain_unavailable() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(
+            &dir,
+            &[(
+                "provider_status",
+                r#"{"deepseek":{"verification":"verified","checkedAt":1},"zai":{"verification":"verified","checkedAt":2}}"#,
+            )],
+        );
+        let settings = settings_from_raw(&raw, KeychainPresence::unavailable())
+            .expect("project unavailable keychain");
+        assert_eq!(
+            settings.provider_status,
+            vec![
+                fake_provider_status_entries(Provider::Deepseek),
+                fake_provider_status_entries(Provider::Zai),
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_projection_defaults_missing_or_null_verification_to_unverified() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(
+            &dir,
+            &[(
+                "provider_status",
+                r#"{"deepseek":{},"zai":{"verification":null,"checkedAt":1}}"#,
+            )],
+        );
+        let settings = settings_from_raw(&raw, KeychainPresence::default())
+            .expect("missing verification defaults to unverified");
+        assert_eq!(
+            settings.provider_status,
+            vec![
+                fake_provider_status_entries(Provider::Deepseek),
+                fake_provider_status_entries(Provider::Zai),
+            ]
+        );
+    }
+
+    #[test]
+    fn stored_hub_name_ignores_unrelated_malformed_settings() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(
+            &dir,
+            &[
+                ("hub_name", "\"Meta Hub\""),
+                ("model_roles", r#""SENTINEL""#),
+                ("provider_status", r#"{"deepseek":"SENTINEL"}"#),
+            ],
+        );
+        assert_eq!(stored_hub_name(&raw), Ok(Some("Meta Hub".to_string())));
+
+        let absent = BTreeMap::new();
+        assert_eq!(stored_hub_name(&absent), Ok(None));
+
+        let mut wrong_type = BTreeMap::new();
+        wrong_type.insert("hub_name".to_string(), serde_json::json!(42));
+        assert_eq!(stored_hub_name(&wrong_type), Err(()));
+    }
+
+    #[test]
+    fn settings_projection_rejects_malformed_persisted_settings() {
+        let cases = [
+            ("model_roles", r#""SENTINEL""#),
+            (
+                "model_roles",
+                r#"{"mind":{"provider":"SENTINEL","modelId":"m","thinkingLevel":"high"}}"#,
+            ),
+            (
+                "model_roles",
+                r#"{"mind":{"provider":"deepseek","modelId":"SENTINEL","thinkingLevel":"bogus"}}"#,
+            ),
+            ("provider_status", r#""SENTINEL""#),
+            ("provider_status", r#"{"deepseek":"SENTINEL"}"#),
+            ("provider_status", r#"{"deepseek":{"verification":42}}"#),
+            (
+                "provider_status",
+                r#"{"deepseek":{"verification":"SENTINEL"}}"#,
+            ),
+            (
+                "provider_status",
+                r#"{"zai":{"verification":"SENTINEL","checkedAt":1}}"#,
+            ),
+        ];
+        for (key, value) in cases {
+            let dir = tempdir().expect("create tempdir");
+            let raw = seeded_raw_settings(&dir, &[(key, value)]);
+            assert_eq!(
+                settings_from_raw(&raw, KeychainPresence::default()),
+                Err(()),
+                "malformed {key} setting must fail projection"
+            );
+        }
+    }
+
+    struct FakeKeychain {
+        accounts: Vec<&'static str>,
+        unavailable: bool,
+    }
+
+    impl Keychain for FakeKeychain {
+        fn store(
+            &self,
+            _account: &str,
+            _secret: &tessik_core::Secret,
+        ) -> Result<(), KeychainError> {
+            Ok(())
+        }
+
+        fn load(&self, account: &str) -> Result<tessik_core::Secret, KeychainError> {
+            if self.unavailable {
+                return Err(KeychainError::Unavailable);
+            }
+            if self.accounts.contains(&account) {
+                Ok(tessik_core::Secret::new("present"))
+            } else {
+                Err(KeychainError::NotFound)
+            }
+        }
+
+        fn delete(&self, _account: &str) -> Result<(), KeychainError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn keychain_presence_probes_present_accounts_and_unavailable_seam() {
+        let dir = tempdir().expect("create tempdir");
+        let logger = Arc::new(HubLogger::open(dir.path()).expect("open test logger"));
+        let keychain: Arc<dyn Keychain + Send + Sync> = Arc::new(FakeKeychain {
+            accounts: vec!["deepseek"],
+            unavailable: false,
+        });
+        let presence = keychain_presence(keychain, Arc::clone(&logger)).await;
+        assert_eq!(
+            presence,
+            KeychainPresence {
+                present: [true, false],
+                unavailable: false,
+            }
+        );
+        let raw = BTreeMap::new();
+        let settings = settings_from_raw(&raw, presence).expect("project presence");
+        assert!(settings.provider_status[0].configured);
+        assert!(!settings.provider_status[1].configured);
+
+        let unavailable_keychain: Arc<dyn Keychain + Send + Sync> = Arc::new(FakeKeychain {
+            accounts: vec!["deepseek", "zai"],
+            unavailable: true,
+        });
+        let presence = keychain_presence(unavailable_keychain, logger).await;
+        assert_eq!(presence, KeychainPresence::unavailable());
+        let settings = settings_from_raw(&raw, presence).expect("project unavailable");
+        assert_eq!(
+            settings.provider_status,
+            vec![
+                fake_provider_status_entries(Provider::Deepseek),
+                fake_provider_status_entries(Provider::Zai),
+            ]
+        );
+    }
+
+    fn save_provider_key_command(
+        command_id: &str,
+        provider: Provider,
+        key: &str,
+    ) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::SaveProviderKey(SaveProviderKey {
+                provider,
+                key: key.to_string(),
+            }),
+        }
+    }
+
+    fn remove_provider_key_command(command_id: &str, provider: Provider) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::RemoveProviderKey(RemoveProviderKey { provider }),
+        }
+    }
+
+    fn verify_provider_key_command(command_id: &str, provider: Provider) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::VerifyProviderKey(VerifyProviderKey { provider }),
+        }
+    }
+
+    fn provider_state_with(
+        dir: &tempfile::TempDir,
+        keychain: Arc<dyn Keychain + Send + Sync>,
+        transport: Arc<ScriptedTransport>,
+    ) -> (AppState, Store) {
+        let (mut state, store) = test_state(dir);
+        state.keychain = keychain;
+        state.provider_keys = transport;
+        (state, store)
+    }
+
+    struct CountingKeychain {
+        inner: tessik_core::MemoryKeychain,
+        store_calls: Mutex<usize>,
+        load_calls: Mutex<usize>,
+        delete_calls: Mutex<usize>,
+    }
+
+    impl CountingKeychain {
+        fn new() -> Self {
+            Self {
+                inner: tessik_core::MemoryKeychain::new(),
+                store_calls: Mutex::new(0),
+                load_calls: Mutex::new(0),
+                delete_calls: Mutex::new(0),
+            }
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                *self.store_calls.lock().expect("store calls"),
+                *self.load_calls.lock().expect("load calls"),
+                *self.delete_calls.lock().expect("delete calls"),
+            )
+        }
+    }
+
+    impl Keychain for CountingKeychain {
+        fn store(&self, account: &str, secret: &Secret) -> Result<(), KeychainError> {
+            *self.store_calls.lock().expect("store calls") += 1;
+            self.inner.store(account, secret)
+        }
+
+        fn load(&self, account: &str) -> Result<Secret, KeychainError> {
+            *self.load_calls.lock().expect("load calls") += 1;
+            self.inner.load(account)
+        }
+
+        fn delete(&self, account: &str) -> Result<(), KeychainError> {
+            *self.delete_calls.lock().expect("delete calls") += 1;
+            self.inner.delete(account)
+        }
+    }
+
+    struct ErrorKeychain {
+        error: KeychainError,
+    }
+
+    impl Keychain for ErrorKeychain {
+        fn store(&self, _account: &str, _secret: &Secret) -> Result<(), KeychainError> {
+            Err(self.error)
+        }
+
+        fn load(&self, _account: &str) -> Result<Secret, KeychainError> {
+            Err(self.error)
+        }
+
+        fn delete(&self, _account: &str) -> Result<(), KeychainError> {
+            Err(self.error)
+        }
+    }
+
+    #[tokio::test]
+    async fn save_provider_key_sends_exact_requests_and_commits_sanitized_status() {
+        let dir = tempdir().expect("create tempdir");
+        let keychain = Arc::new(tessik_core::MemoryKeychain::new());
+        let transport = Arc::new(ScriptedTransport::new());
+        let (state, store) = provider_state_with(
+            &dir,
+            Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+            Arc::clone(&transport),
+        );
+        let deepseek_key = "notarealdeepseekkey";
+        let zai_key = "notarealzaikey";
+
+        let deepseek = execute_command(
+            &state,
+            save_provider_key_command("cmd-save-ds", Provider::Deepseek, deepseek_key),
+        )
+        .await
+        .expect("save deepseek");
+        assert_eq!(
+            deepseek.result,
+            CommandResult::ProviderKeySaved(ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: true,
+                verification: ProviderVerification::Verified,
+            })
+        );
+        let captures = transport.captures();
+        assert_eq!(captures.len(), 1);
+        let captured = &captures[0];
+        assert_eq!(captured.method, "GET");
+        assert_eq!(captured.url, "https://api.deepseek.com/models");
+        assert_eq!(captured.auth_header_name, "authorization");
+        assert_eq!(captured.auth_header_prefix, "Bearer ");
+        assert_eq!(captured.auth_header_value, format!("Bearer {deepseek_key}"));
+        assert!(captured.non_secret_headers.is_empty());
+        assert_eq!(captured.timeout, std::time::Duration::from_secs(10));
+        assert_eq!(captured.max_discarded_body_bytes, 16 * 1024);
+        assert!(!captured.follows_redirects);
+        assert!(captured.validates_certificates);
+        assert!(!captured.uses_proxy_override);
+        assert!(!captured.url.contains(deepseek_key));
+        assert!(
+            captured
+                .non_secret_headers
+                .iter()
+                .all(|(name, value)| !name.contains(deepseek_key) && !value.contains(deepseek_key))
+        );
+
+        let zai = execute_command(
+            &state,
+            save_provider_key_command("cmd-save-zai", Provider::Zai, zai_key),
+        )
+        .await
+        .expect("save zai");
+        assert_eq!(
+            zai.result,
+            CommandResult::ProviderKeySaved(ProviderStatus {
+                provider: Provider::Zai,
+                configured: true,
+                verification: ProviderVerification::Verified,
+            })
+        );
+        let captures = transport.captures();
+        assert_eq!(captures.len(), 2);
+        let captured = &captures[1];
+        assert_eq!(captured.method, "GET");
+        assert_eq!(captured.url, "https://api.z.ai/api/anthropic/v1/models");
+        assert_eq!(captured.auth_header_name, "x-api-key");
+        assert_eq!(captured.auth_header_prefix, "");
+        assert_eq!(captured.auth_header_value, zai_key);
+        assert_eq!(
+            captured.non_secret_headers,
+            vec![("anthropic-version".to_string(), "2023-06-01".to_string())]
+        );
+        assert_eq!(captured.timeout, std::time::Duration::from_secs(10));
+        assert_eq!(captured.max_discarded_body_bytes, 16 * 1024);
+        assert!(!captured.follows_redirects);
+        assert!(captured.validates_certificates);
+        assert!(!captured.uses_proxy_override);
+        assert!(!captured.url.contains(zai_key));
+
+        assert_eq!(
+            keychain
+                .load("deepseek")
+                .expect("deepseek key retained")
+                .expose_secret(),
+            deepseek_key
+        );
+        assert_eq!(
+            keychain
+                .load("zai")
+                .expect("zai key retained")
+                .expose_secret(),
+            zai_key
+        );
+
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(snapshot.seq, 2);
+        assert!(!snapshot.settings.contains_key("model_roles"));
+        let raw_status = snapshot
+            .settings
+            .get("provider_status")
+            .expect("provider status setting");
+        assert!(raw_status["deepseek"]["checkedAt"].is_i64());
+        assert!(raw_status["zai"]["checkedAt"].is_i64());
+        let serialized = serde_json::to_string(raw_status).expect("serialize raw status");
+        assert!(!serialized.contains(deepseek_key));
+        assert!(!serialized.contains(zai_key));
+
+        let settings = settings_from_raw(
+            &snapshot.settings,
+            KeychainPresence {
+                present: [true, true],
+                unavailable: false,
+            },
+        )
+        .expect("project status");
+        assert_eq!(
+            settings.provider_status,
+            vec![
+                ProviderStatus {
+                    provider: Provider::Deepseek,
+                    configured: true,
+                    verification: ProviderVerification::Verified,
+                },
+                ProviderStatus {
+                    provider: Provider::Zai,
+                    configured: true,
+                    verification: ProviderVerification::Verified,
+                },
+            ]
+        );
+        let events = store
+            .events(&EventsQuery {
+                limit: 10,
+                ..EventsQuery::default()
+            })
+            .expect("events");
+        assert_eq!(events.len(), 2);
+        for (event, provider) in events.iter().zip([Provider::Deepseek, Provider::Zai]) {
+            assert_eq!(event.event_type, "provider_status_changed");
+            assert_eq!(
+                event.payload,
+                EventPayload::from_provider_status_changed(
+                    &tessik_contract::ProviderStatusChangedPayload {
+                        provider,
+                        configured: true,
+                        verification: ProviderVerification::Verified,
+                    }
+                )
+            );
+            assert_eq!(
+                raw_status[provider.as_str()]["checkedAt"].as_i64(),
+                Some(event.created_at_ms),
+                "settings checkedAt must equal the committed event createdAt"
+            );
+            let wire_event = event_from_stored(event.clone()).expect("event wire");
+            let event_json = serde_json::to_string(&wire_event).expect("serialize event");
+            assert!(!event_json.contains(deepseek_key));
+            assert!(!event_json.contains(zai_key));
+            assert!(!event_json.contains("checkedAt"));
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_key_save_maps_statuses_and_retains_rejected_key() {
+        let dir = tempdir().expect("create tempdir");
+        let keychain = Arc::new(tessik_core::MemoryKeychain::new());
+        let transport = Arc::new(ScriptedTransport::with_default(Ok(401)));
+        let (state, store) = provider_state_with(
+            &dir,
+            Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+            Arc::clone(&transport),
+        );
+        let key = "notarealrejectedkey";
+
+        let rejected = execute_command(
+            &state,
+            save_provider_key_command("cmd-rejected", Provider::Deepseek, key),
+        )
+        .await
+        .expect("save rejected");
+        assert_eq!(
+            rejected.result,
+            CommandResult::ProviderKeySaved(ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: true,
+                verification: ProviderVerification::Rejected,
+            })
+        );
+        assert_eq!(
+            keychain
+                .load("deepseek")
+                .expect("key retained")
+                .expose_secret(),
+            key
+        );
+
+        let timeout_transport = Arc::new(ScriptedTransport::with_default(Err(
+            VerificationTransportFailure::Timeout,
+        )));
+        let mut state_timeout = state.clone();
+        state_timeout.provider_keys = timeout_transport;
+        let unverified = execute_command(
+            &state_timeout,
+            save_provider_key_command("cmd-timeout", Provider::Zai, "zai-timeout-key"),
+        )
+        .await
+        .expect("save timeout");
+        assert_eq!(
+            unverified.result,
+            CommandResult::ProviderKeySaved(ProviderStatus {
+                provider: Provider::Zai,
+                configured: true,
+                verification: ProviderVerification::Unverified,
+            })
+        );
+        assert_eq!(
+            keychain.load("zai").expect("zai retained").expose_secret(),
+            "zai-timeout-key"
+        );
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(
+            snapshot.settings.get("provider_status"),
+            Some(&serde_json::json!({
+                "deepseek": {"verification": "rejected", "checkedAt": snapshot_checked_at(&snapshot, "deepseek")},
+                "zai": {"verification": "unverified", "checkedAt": snapshot_checked_at(&snapshot, "zai")},
+            }))
+        );
+    }
+
+    fn snapshot_checked_at(snapshot: &tessik_store::SnapshotData, account: &str) -> i64 {
+        snapshot
+            .settings
+            .get("provider_status")
+            .and_then(|value| value.get(account))
+            .and_then(|entry| entry.get("checkedAt"))
+            .and_then(serde_json::Value::as_i64)
+            .expect("checkedAt integer")
+    }
+
+    #[tokio::test]
+    async fn provider_key_verify_missing_key_skips_network_and_commits_receipt_only() {
+        let dir = tempdir().expect("create tempdir");
+        let keychain = Arc::new(tessik_core::MemoryKeychain::new());
+        let transport = Arc::new(ScriptedTransport::new());
+        let (state, store) = provider_state_with(
+            &dir,
+            keychain as Arc<dyn Keychain + Send + Sync>,
+            Arc::clone(&transport),
+        );
+
+        let response = execute_command(
+            &state,
+            verify_provider_key_command("cmd-verify-missing", Provider::Deepseek),
+        )
+        .await
+        .expect("verify missing");
+        assert_eq!(
+            response.result,
+            CommandResult::ProviderKeyVerified(ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            })
+        );
+        assert!(transport.captures().is_empty());
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(snapshot.seq, 0);
+        assert!(!snapshot.settings.contains_key("provider_status"));
+        assert!(
+            store
+                .events(&EventsQuery {
+                    limit: 10,
+                    ..EventsQuery::default()
+                })
+                .expect("events")
+                .is_empty()
+        );
+
+        let replay = execute_command(
+            &state,
+            verify_provider_key_command("cmd-verify-missing", Provider::Deepseek),
+        )
+        .await
+        .expect("replay verify missing");
+        assert_eq!(replay.result, response.result);
+        assert!(transport.captures().is_empty());
+        assert_eq!(store.snapshot().expect("snapshot").seq, 0);
+
+        let conflict = execute_command(
+            &state,
+            verify_provider_key_command("cmd-verify-missing", Provider::Zai),
+        )
+        .await
+        .expect_err("conflicting payload");
+        assert_eq!(conflict.0, ErrorCode::Conflict);
+        assert_eq!(conflict.1, PROVIDER_KEY_CONFLICT_MESSAGE);
+        assert!(transport.captures().is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_key_verify_existing_verifies_and_remove_clears_checked_at() {
+        let dir = tempdir().expect("create tempdir");
+        let keychain = Arc::new(tessik_core::MemoryKeychain::new());
+        let transport = Arc::new(ScriptedTransport::new());
+        let (state, store) = provider_state_with(
+            &dir,
+            Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+            Arc::clone(&transport),
+        );
+        execute_command(
+            &state,
+            save_provider_key_command("cmd-save-existing", Provider::Deepseek, "sk-existing"),
+        )
+        .await
+        .expect("save");
+        assert_eq!(
+            store
+                .snapshot()
+                .expect("snapshot")
+                .settings
+                .get("provider_status")
+                .and_then(|v| v.get("deepseek"))
+                .and_then(|v| v.get("verification"))
+                .and_then(serde_json::Value::as_str),
+            Some("verified")
+        );
+
+        transport.push_result(Ok(403));
+        let verified = execute_command(
+            &state,
+            verify_provider_key_command("cmd-verify-existing", Provider::Deepseek),
+        )
+        .await
+        .expect("verify existing");
+        assert_eq!(
+            verified.result,
+            CommandResult::ProviderKeyVerified(ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: true,
+                verification: ProviderVerification::Rejected,
+            })
+        );
+        assert_eq!(transport.captures().len(), 2);
+        assert_eq!(
+            keychain
+                .load("deepseek")
+                .expect("key retained")
+                .expose_secret(),
+            "sk-existing"
+        );
+        assert_eq!(store.snapshot().expect("snapshot").seq, 2);
+
+        let removed = execute_command(
+            &state,
+            remove_provider_key_command("cmd-remove-existing", Provider::Deepseek),
+        )
+        .await
+        .expect("remove");
+        assert_eq!(
+            removed.result,
+            CommandResult::ProviderKeyRemoved(ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            })
+        );
+        assert!(matches!(
+            keychain.load("deepseek"),
+            Err(KeychainError::NotFound)
+        ));
+        let snapshot = store.snapshot().expect("snapshot after remove");
+        assert_eq!(snapshot.seq, 3);
+        assert_eq!(
+            snapshot.settings.get("provider_status"),
+            Some(&serde_json::json!({
+                "deepseek": {"verification": "unverified"}
+            }))
+        );
+        let events = store
+            .events(&EventsQuery {
+                limit: 10,
+                ..EventsQuery::default()
+            })
+            .expect("events");
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[2].payload,
+            EventPayload::from_provider_status_changed(
+                &tessik_contract::ProviderStatusChangedPayload {
+                    provider: Provider::Deepseek,
+                    configured: false,
+                    verification: ProviderVerification::Unverified,
+                }
+            )
+        );
+
+        let replay_remove = execute_command(
+            &state,
+            remove_provider_key_command("cmd-remove-existing", Provider::Deepseek),
+        )
+        .await
+        .expect("replay remove");
+        assert_eq!(replay_remove.result, removed.result);
+        assert_eq!(store.snapshot().expect("snapshot replay").seq, 3);
+        assert_eq!(transport.captures().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn provider_key_replay_skips_keychain_and_network_and_conflicts() {
+        let dir = tempdir().expect("create tempdir");
+        let keychain = Arc::new(CountingKeychain::new());
+        let transport = Arc::new(ScriptedTransport::new());
+        let (state, store) = provider_state_with(
+            &dir,
+            Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+            Arc::clone(&transport),
+        );
+
+        let first = execute_command(
+            &state,
+            save_provider_key_command("cmd-replay-save", Provider::Deepseek, "sk-first"),
+        )
+        .await
+        .expect("first save");
+        assert_eq!(keychain.counts(), (1, 0, 0));
+        assert_eq!(transport.captures().len(), 1);
+        assert_eq!(store.snapshot().expect("snapshot").seq, 1);
+
+        let replay = execute_command(
+            &state,
+            save_provider_key_command("cmd-replay-save", Provider::Deepseek, "sk-first"),
+        )
+        .await
+        .expect("replay save");
+        assert_eq!(replay.result, first.result);
+        assert_eq!(keychain.counts(), (1, 0, 0));
+        assert_eq!(transport.captures().len(), 1);
+        assert_eq!(store.snapshot().expect("snapshot").seq, 1);
+
+        let conflict = execute_command(
+            &state,
+            save_provider_key_command("cmd-replay-save", Provider::Deepseek, "sk-second"),
+        )
+        .await
+        .expect_err("conflicting payload");
+        assert_eq!(conflict.0, ErrorCode::Conflict);
+        assert_eq!(keychain.counts(), (1, 0, 0));
+        assert_eq!(transport.captures().len(), 1);
+        assert_eq!(store.snapshot().expect("snapshot").seq, 1);
+        assert_eq!(
+            keychain
+                .load("deepseek")
+                .expect("original key")
+                .expose_secret(),
+            "sk-first"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_key_commands_reject_non_chat_provider_and_invalid_keys() {
+        let dir = tempdir().expect("create tempdir");
+        let keychain = Arc::new(CountingKeychain::new());
+        let transport = Arc::new(ScriptedTransport::new());
+        let (state, store) = provider_state_with(
+            &dir,
+            Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+            Arc::clone(&transport),
+        );
+        let sentinel = "sk-invalid-sentinel-77";
+
+        for command in [
+            save_provider_key_command("cmd-local-save", Provider::LocalJev, sentinel),
+            remove_provider_key_command("cmd-local-remove", Provider::LocalJev),
+            verify_provider_key_command("cmd-local-verify", Provider::LocalJev),
+        ] {
+            let error = execute_command(&state, command)
+                .await
+                .expect_err("local_jev refused");
+            assert_eq!(error.0, ErrorCode::InvalidCommand);
+            assert_eq!(error.1, PROVIDER_KEY_PROVIDER_MESSAGE);
+            assert!(!error.1.contains(sentinel));
+        }
+
+        let oversized = "x".repeat(4097);
+        for key in ["", "   ", "bad\nkey", oversized.as_str()] {
+            let error = execute_command(
+                &state,
+                save_provider_key_command("cmd-bad-key", Provider::Deepseek, key),
+            )
+            .await
+            .expect_err("invalid key refused");
+            assert_eq!(error.0, ErrorCode::InvalidCommand);
+            assert!(!error.1.contains(sentinel));
+            if !key.is_empty() {
+                assert!(!error.1.contains(key));
+            }
+        }
+        assert_eq!(keychain.counts(), (0, 0, 0));
+        assert!(transport.captures().is_empty());
+        assert_eq!(store.snapshot().expect("snapshot").seq, 0);
+        assert!(
+            store
+                .events(&EventsQuery {
+                    limit: 10,
+                    ..EventsQuery::default()
+                })
+                .expect("events")
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .lookup_command_receipt("cmd-local-save", "anything")
+                .expect("no receipt"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_key_commands_surface_typed_keychain_errors() {
+        let dir = tempdir().expect("create tempdir");
+        let unavailable: Arc<dyn Keychain + Send + Sync> = Arc::new(ErrorKeychain {
+            error: KeychainError::Unavailable,
+        });
+        let transport = Arc::new(ScriptedTransport::new());
+        let (state, store) =
+            provider_state_with(&dir, Arc::clone(&unavailable), Arc::clone(&transport));
+
+        for command in [
+            save_provider_key_command("cmd-unavail-save", Provider::Deepseek, "sk-x"),
+            remove_provider_key_command("cmd-unavail-remove", Provider::Deepseek),
+            verify_provider_key_command("cmd-unavail-verify", Provider::Deepseek),
+        ] {
+            let error = execute_command(&state, command)
+                .await
+                .expect_err("keychain unavailable");
+            assert_eq!(error.0, ErrorCode::KeychainUnavailable);
+            assert_eq!(error.1, "keychain unavailable");
+        }
+        assert_eq!(store.snapshot().expect("snapshot").seq, 0);
+        assert!(transport.captures().is_empty());
+
+        let store_failure = Arc::new(ErrorKeychain {
+            error: KeychainError::Store,
+        });
+        let mut store_failure_state = state.clone();
+        store_failure_state.keychain = store_failure;
+        let save_error = execute_command(
+            &store_failure_state,
+            save_provider_key_command("cmd-fail-save", Provider::Deepseek, "sk-x"),
+        )
+        .await
+        .expect_err("store failure");
+        assert_eq!(save_error.0, ErrorCode::KeychainFailure);
+
+        let delete_failure = Arc::new(ErrorKeychain {
+            error: KeychainError::Delete,
+        });
+        let mut delete_failure_state = state.clone();
+        delete_failure_state.keychain = delete_failure;
+        let delete_error = execute_command(
+            &delete_failure_state,
+            remove_provider_key_command("cmd-fail-delete", Provider::Deepseek),
+        )
+        .await
+        .expect_err("delete failure");
+        assert_eq!(delete_error.0, ErrorCode::KeychainFailure);
+
+        let load_failure = Arc::new(ErrorKeychain {
+            error: KeychainError::Load,
+        });
+        let mut load_failure_state = state;
+        load_failure_state.keychain = load_failure;
+        let verify_error = execute_command(
+            &load_failure_state,
+            verify_provider_key_command("cmd-fail-load", Provider::Deepseek),
+        )
+        .await
+        .expect_err("load failure");
+        assert_eq!(verify_error.0, ErrorCode::KeychainFailure);
+        assert_eq!(store.snapshot().expect("snapshot").seq, 0);
+        assert!(transport.captures().is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_key_remove_missing_key_is_idempotent_success() {
+        let dir = tempdir().expect("create tempdir");
+        let keychain = Arc::new(tessik_core::MemoryKeychain::new());
+        let transport = Arc::new(ScriptedTransport::new());
+        let (state, store) = provider_state_with(
+            &dir,
+            keychain as Arc<dyn Keychain + Send + Sync>,
+            Arc::clone(&transport),
+        );
+
+        let removed = execute_command(
+            &state,
+            remove_provider_key_command("cmd-remove-missing", Provider::Deepseek),
+        )
+        .await
+        .expect("removing a missing key is idempotent");
+        assert_eq!(
+            removed.result,
+            CommandResult::ProviderKeyRemoved(ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            })
+        );
+        assert!(transport.captures().is_empty());
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(snapshot.seq, 1);
+        assert_eq!(
+            snapshot.settings.get("provider_status"),
+            Some(&serde_json::json!({
+                "deepseek": {"verification": "unverified"}
+            }))
+        );
+        let events = store
+            .events(&EventsQuery {
+                limit: 10,
+                ..EventsQuery::default()
+            })
+            .expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "provider_status_changed");
+
+        let replay = execute_command(
+            &state,
+            remove_provider_key_command("cmd-remove-missing", Provider::Deepseek),
+        )
+        .await
+        .expect("replay remove missing");
+        assert_eq!(replay.result, removed.result);
+        assert_eq!(store.snapshot().expect("snapshot replay").seq, 1);
+    }
+
+    #[tokio::test]
+    async fn provider_key_verify_missing_matches_snapshot_projection() {
+        let dir = tempdir().expect("create tempdir");
+        let keychain = Arc::new(tessik_core::MemoryKeychain::new());
+        let transport = Arc::new(ScriptedTransport::new());
+        let (state, store) = provider_state_with(
+            &dir,
+            keychain as Arc<dyn Keychain + Send + Sync>,
+            Arc::clone(&transport),
+        );
+        store
+            .set_setting(
+                "provider_status",
+                r#"{"zai":{"verification":"rejected","checkedAt":5}}"#,
+                5,
+            )
+            .expect("seed stored verification");
+
+        let response = execute_command(
+            &state,
+            verify_provider_key_command("cmd-verify-projected", Provider::Zai),
+        )
+        .await
+        .expect("verify missing");
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(snapshot.seq, 0);
+        assert_eq!(
+            snapshot.settings.get("provider_status"),
+            Some(&serde_json::json!({
+                "zai": {"verification": "rejected", "checkedAt": 5}
+            }))
+        );
+        let settings =
+            settings_from_raw(&snapshot.settings, KeychainPresence::default()).expect("project");
+        let projected = settings
+            .provider_status
+            .iter()
+            .find(|entry| entry.provider == Provider::Zai)
+            .expect("zai projection");
+        assert_eq!(
+            response.result,
+            CommandResult::ProviderKeyVerified(projected.clone())
+        );
+        assert_eq!(
+            projected,
+            &ProviderStatus {
+                provider: Provider::Zai,
+                configured: false,
+                verification: ProviderVerification::Rejected,
+            }
+        );
+        assert!(transport.captures().is_empty());
+        assert!(
+            store
+                .events(&EventsQuery {
+                    limit: 10,
+                    ..EventsQuery::default()
+                })
+                .expect("events")
+                .is_empty()
+        );
+    }
+
+    struct BlockingTransport {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl ProviderKeyVerificationTransport for BlockingTransport {
+        fn verify(
+            &self,
+            _request: &VerificationRequest,
+        ) -> Result<u16, VerificationTransportFailure> {
+            self.entered.send(()).expect("signal verification entered");
+            let (lock, condvar) = &*self.release;
+            let mut released = lock.lock().expect("lock release");
+            while !*released {
+                released = condvar.wait(released).expect("wait release");
+            }
+            Ok(200)
+        }
+    }
+
+    fn release_blocking_transport(release: &Arc<(Mutex<bool>, std::sync::Condvar)>) {
+        let (lock, condvar) = &**release;
+        let mut released = lock.lock().expect("lock release");
+        *released = true;
+        condvar.notify_all();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_key_verification_does_not_hold_global_command_lock() {
+        let dir = tempdir().expect("create tempdir");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let transport = Arc::new(BlockingTransport {
+            entered: entered_tx,
+            release: Arc::clone(&release),
+        });
+        let (mut state, store) = test_state(&dir);
+        state.keychain = Arc::new(tessik_core::MemoryKeychain::new());
+        state.provider_keys = transport;
+
+        let save_state = state.clone();
+        let save_handle = tokio::spawn(async move {
+            execute_command(
+                &save_state,
+                save_provider_key_command("cmd-lock-save", Provider::Deepseek, "sk-lock-key"),
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("verification entered")
+        })
+        .await
+        .expect("entered task");
+
+        let name_result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            execute_command(&state, test_command("cmd-lock-name", "Lock Independent")),
+        )
+        .await;
+        let before_release = current_epoch_ms().expect("clock");
+        release_blocking_transport(&release);
+        let save = save_handle
+            .await
+            .expect("join save")
+            .expect("save provider key");
+
+        let name = name_result
+            .expect("non-provider command must not wait on command_lock during verification")
+            .expect("set hub name");
+        assert_eq!(
+            name.result,
+            CommandResult::HubNameSet(HubNameSet {
+                hub_name: "Lock Independent".to_string(),
+            })
+        );
+        assert_eq!(
+            save.result,
+            CommandResult::ProviderKeySaved(ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: true,
+                verification: ProviderVerification::Verified,
+            })
+        );
+        let events = store
+            .events(&EventsQuery {
+                limit: 10,
+                ..EventsQuery::default()
+            })
+            .expect("events");
+        assert_eq!(events.len(), 2);
+        let save_event = events
+            .iter()
+            .find(|event| event.event_type == "provider_status_changed")
+            .expect("provider status event");
+        assert!(
+            save_event.created_at_ms >= before_release,
+            "checkedAt/event timestamp must be captured after verification work completes"
+        );
+        assert_eq!(
+            snapshot_checked_at(&store.snapshot().expect("snapshot"), "deepseek"),
+            save_event.created_at_ms
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_same_command_id_replay_returns_stored_result_and_publishes_one_event() {
+        let dir = tempdir().expect("create tempdir");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let transport = Arc::new(BlockingTransport {
+            entered: entered_tx,
+            release: Arc::clone(&release),
+        });
+        let (mut state, store) = test_state(&dir);
+        state.keychain = Arc::new(tessik_core::MemoryKeychain::new());
+        state.provider_keys = transport;
+        let mut publisher_rx = state.publisher.subscribe();
+
+        let first_state = state.clone();
+        let first_handle = tokio::spawn(async move {
+            execute_command(
+                &first_state,
+                save_provider_key_command("cmd-concurrent", Provider::Deepseek, "sk-concurrent"),
+            )
+            .await
+        });
+        let second_state = state.clone();
+        let second_handle = tokio::spawn(async move {
+            execute_command(
+                &second_state,
+                save_provider_key_command("cmd-concurrent", Provider::Deepseek, "sk-concurrent"),
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("first verification entered");
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("second verification entered");
+        })
+        .await
+        .expect("entered tasks");
+        release_blocking_transport(&release);
+
+        let first = first_handle.await.expect("join first").expect("first save");
+        let second = second_handle
+            .await
+            .expect("join second")
+            .expect("second save");
+        assert_eq!(first.result, second.result);
+        assert_eq!(
+            first.result,
+            CommandResult::ProviderKeySaved(ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: true,
+                verification: ProviderVerification::Verified,
+            })
+        );
+        let events = store
+            .events(&EventsQuery {
+                limit: 10,
+                ..EventsQuery::default()
+            })
+            .expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "provider_status_changed");
+        assert_eq!(store.snapshot().expect("snapshot").seq, 1);
+
+        let published = publisher_rx.try_recv().expect("one published event");
+        assert_eq!(published.event_type, "provider_status_changed");
+        assert!(matches!(
+            publisher_rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn keychain_presence_registers_loaded_secret_with_logger() {
+        let dir = tempdir().expect("create tempdir");
+        let logger = Arc::new(HubLogger::open(dir.path()).expect("open test logger"));
+        let sentinel = "sk-presence-redacted-sentinel";
+        struct StaticKeychain {
+            secret: String,
+        }
+        impl Keychain for StaticKeychain {
+            fn store(&self, _account: &str, _secret: &Secret) -> Result<(), KeychainError> {
+                Ok(())
+            }
+            fn load(&self, account: &str) -> Result<Secret, KeychainError> {
+                if account == "deepseek" {
+                    Ok(Secret::new(self.secret.clone()))
+                } else {
+                    Err(KeychainError::NotFound)
+                }
+            }
+            fn delete(&self, _account: &str) -> Result<(), KeychainError> {
+                Ok(())
+            }
+        }
+        let keychain: Arc<dyn Keychain + Send + Sync> = Arc::new(StaticKeychain {
+            secret: sentinel.to_string(),
+        });
+        let presence = keychain_presence(keychain, Arc::clone(&logger)).await;
+        assert!(presence.configured(Provider::Deepseek));
+        logger
+            .log_http_request(
+                &RequestId::generate(),
+                "GET",
+                &format!("/api/probe/{sentinel}"),
+                200,
+            )
+            .expect("write log");
+        let log_text =
+            std::fs::read_to_string(dir.path().join("logs").join("hub.log")).expect("read log");
+        assert!(!log_text.contains(sentinel));
+        assert!(log_text.contains("[redacted]"));
     }
 }

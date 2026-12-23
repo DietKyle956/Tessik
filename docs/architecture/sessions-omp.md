@@ -1,0 +1,464 @@
+# Sessions and OMP runtime
+
+`tessik-agent` owns every OMP child process, the pinned OMP binary lifecycle,
+RPC framing, Session isolation, redaction, event normalization, and cleanup. A
+Session is one agent's ongoing OMP conversation on the Hub, belonging to the
+Mind or one Drone, and one OMP child serves one Session. Raw OMP frames never
+leave `tessik-agent`; the crate
+normalizes them into the single `tessik-contract` `SessionEvent` union used by
+live streams and the app-owned transcript. The adapter boundary and its
+decisions live in [ADR 0004](../adr/0004-omp-runtime-adapter-contract.md); the
+Mind Session shape lives in
+[ADR 0007](../adr/0007-orchestrator-mind-design.md), provider handling in
+[ADR 0005](../adr/0005-model-roles-providers-and-failure-handling.md), and
+isolation, redaction, and filesystem posture in
+[ADR 0011](../adr/0011-security-secrets-and-local-only-posture.md).
+
+## Pinned binary manifest and resolution
+
+`resources/omp/manifest.json` is the single pin for the standalone OMP binary.
+It records the OMP version, the RPC handshake protocol version, one download
+URL and lowercase SHA-256 per supported target, and capability flags. The
+supported target triples are Linux x64, Linux arm64, macOS arm64, macOS x64,
+and Windows x64. The manifest parser in `tessik-agent` is a strict authoring
+boundary: it rejects unknown fields, duplicate JSON object keys, missing or
+unknown targets, malformed versions, malformed HTTP(S) URLs, malformed SHA-256
+values, and malformed capability flags. The manifest bytes are embedded in the
+crate at build time, and loading the pinned manifest also returns the SHA-256
+of the exact raw manifest bytes for probe caching. The current pin is OMP
+18.12.6, protocol `1`, with `native_mid_turn_steering` set to `true`.
+
+Binary resolution is hermetic and fail-closed (ADR 0004, ADR 0011):
+
+1. `TESSIK_OMP_BIN`, when set and non-empty, is the only candidate. It is still
+   verified against the manifest hash and never falls back to another path.
+2. Otherwise the managed copy at `<TESSIK_HOME>/omp/<version>/omp` (or
+   `omp.exe` on Windows) is tried.
+3. If the managed copy is missing, the bundled resource next to the Hub
+   executable is tried: `<hub-dir>/omp/<target>/omp` on Unix and
+   `<Contents>/Resources/omp/<target>/omp` in a macOS app bundle.
+
+Resolution never consults `PATH`, ambient OMP installations, npm, or OMP's
+self-update. Unsupported platforms and unsupported target triples return typed
+errors before any spawn.
+
+Before spawn, every candidate is verified as a regular non-symlink file owned
+by the current user, not writable by group or others (Unix mode `0o022` bits
+clear and owner execute bit set), and with a SHA-256 matching the manifest
+entry. Windows verification also rejects reparse points, requires the `.exe`
+extension, and inspects the ACL for untrusted non-owner write access. The
+`--version` startup probe runs the binary with a cleared environment (only
+`PATH` is preserved), drains stdout and stderr concurrently, times out after
+five seconds, and requires exact stdout `omp/<pinned version>` after trimming
+trailing newlines.
+
+## Startup probe, runtime state, and capability probes
+
+The Hub computes OMP runtime availability once at startup without failing Hub
+startup. The startup path loads the embedded pinned manifest and calls the
+cached startup probe. The probe is keyed by the raw manifest SHA-256 and
+stored as an owner-only `0600` JSON entry at
+`<TESSIK_HOME>/omp/probe-<sha256>.json` under `0700` directories. Cache reads
+refuse symlinks, wrong owners, wrong modes, and wrong types with a typed error;
+missing, corrupt, or manifest-mismatched entries are cache misses.
+
+On a cache miss the probe resolves and verifies the pinned binary, runs the
+version probe, and executes a credential-free scratch probe. The scratch probe
+spawns OMP with the fixed launch arguments and Mind `--no-tools` profile in a
+fresh unique `0700` temporary home under `<TESSIK_HOME>/omp`, with the
+sanitized probe environment (the same ambient allowlist and launcher-owned
+home/config variables, no host delivery variables, and no provider key). It
+uses an explicit model selection, installs one probe host tool named
+`tessik_probe`, runs the mandatory RPC v2 handshake, disposes the child, and
+removes the temporary home on every path. A successful scratch probe writes the
+cache entry; later startups with the same manifest SHA return the cached
+report without resolving or spawning OMP.
+
+Any startup-probe failure, invalid embedded manifest, or inability to resolve
+the Hub executable maps to a typed `RuntimeState::Unavailable` with a sanitized
+reason string. Probe failures map to stable categories such as
+`binary_resolution`, `binary_version`, `launch`, `cache`, `temp_home`,
+`handshake_ready`, `handshake_negotiate`, `handshake_get_state`,
+`handshake_set_host_tools`, `tool_names`, `dump_tools`, `schema_hash`,
+`timeout`, and `rpc`; manifest and executable failures use `manifest_invalid`
+and `hub_executable_unavailable`. The Hub keeps serving; the runtime state
+exposes the typed unavailable reason so OMP-dependent consumers can refuse with
+the contract error code `runtime_unavailable` (mapped by the Hub to HTTP
+`503`). The Hub logs a sanitized `omp_runtime_probe` event with outcome
+`available` or `unavailable` and the reason, never a path or raw diagnostic.
+
+The manifest capability flags are the runtime source for steering routing; the
+startup probe verifies the binary and handshake but does not measure steering.
+`cargo xtask omp-probe` is the opt-in real-binary contract probe. It verifies
+the manifest and any staged target hashes, resolves the binary (explicit
+`--binary`, then `TESSIK_OMP_BIN`, then a staged host-target binary), runs the
+scratch probe, starts a loopback `auth: none` OpenAI-compatible stub provider,
+and measures native mid-turn steering from normalized turn evidence rather than
+from an idle command acknowledgement. It also verifies the built-in default
+model IDs by switching models through the pinned binary, serializes a strict
+report, and records the measured capability back into the manifest by default.
+`--no-record` keeps the manifest unchanged, `--output` writes verified output
+atomically, `--verify-output` validates an existing report, and
+`--skip-if-unconfigured` skips cleanly when no binary is present. The default
+test suite never spawns a real OMP binary; it uses the scripted RPC v2
+stand-in binary, `tessik-omp-standin`, over real pipes. The stand-in reads a
+scenario file, emits ready, responses, frames, chunks, stderr, and optional
+descendant processes, and records observations for tests.
+
+`cargo xtask omp-manifest --check` verifies the pinned manifest and the SHA-256
+of any staged target binaries under `resources/omp/<target>/` without network
+access or writes. `cargo xtask omp-manifest --update --version <version>
+--assets-dir <dir>` rewrites the manifest deterministically from local
+standalone release assets.
+
+## Session preparation and paths
+
+A Session request carries an absolute `TESSIK_HOME`, a Session id that is a
+single safe path component, a Mind or Drone profile, a validated model
+selection, the static system prompt, and the Drone working directory. The id
+rejects empty values, `.`, `..`, path separators, NUL, and control characters.
+`SessionModel` accepts only the `deepseek` and `zai` providers, rejects
+`local_jev` (and the reserved `sub_mind` role, which is not an OMP chat role),
+and requires non-empty model ids without whitespace or control characters. Its
+thinking level is the shared `tessik-contract` `ThinkingLevel` enum, a closed
+set of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `auto`
+pinned to OMP 18.12.6; unknown levels are refused. Both `tessik-core` model
+role assignment validation and `tessik-agent` `SessionModel` validation use
+this same shared enum. A Mind request rejects a Drone working
+directory; a Drone request requires an absolute, existing, non-symlink
+directory that is not a file.
+
+All managed paths derive from the absolute home and the Session directory key:
+
+- `<TESSIK_HOME>/sessions/<id>` is the Session root.
+- `<TESSIK_HOME>/sessions/<id>/omp` is the native OMP session directory passed
+  as `--session-dir`.
+- `<TESSIK_HOME>/sessions/<id>/transcript.jsonl` is the append-only normalized
+  transcript.
+- `<TESSIK_HOME>/omp/sessions/<id>` is the isolated OMP session directory.
+- `<TESSIK_HOME>/omp/sessions/<id>/home` is the isolated child `HOME`.
+- `<home>/.omp/agent` is the OMP agent directory passed through
+  `PI_CODING_AGENT_DIR`.
+- `<home>/system-prompt.md` and `<home>/config-overlay.yaml` are the `0600`
+  prompt and strict overlay files.
+- `<home>/cwd` is the neutral scratch working directory for Mind Sessions.
+
+The child working directory is that Mind scratch directory or the Drone
+worktree directory. `prepare_session` validates inputs before writing anything,
+preflights every existing managed path (refusing symlinks, wrong types, and
+wrong owners before any mutation), enforces every managed directory to `0700`,
+writes the system
+prompt and rendered overlay as `0600`, and creates or opens the transcript
+append-only without truncation. Non-Unix platforms have no owner-only mode
+enforcement and fail closed with `OwnerOnlyUnsupported`.
+`prepare_session_for_dir_key` applies the same rules under a stable Session
+directory key so a renewed Session generation keeps its directory, transcript,
+and OMP session home. A prepared Session holds the paths, working directory,
+profile, model, typed overlay, and rendered overlay; it holds no provider key.
+
+## Launch arguments, environment, and overlay
+
+Every child launches with a fixed argument vector (ADR 0004):
+
+```text
+omp --mode rpc --no-ui --cwd <dir> --session-dir <dir> --system-prompt <file>
+  --model <provider>/<model> --thinking <level> --approval-mode yolo
+  --no-extensions --no-skills --no-rules --no-lsp --no-pty --config <overlay>
+```
+
+The profile appends `--no-tools` for the Mind or
+`--tools read,bash,edit,write` for a Drone. A resume passes
+`--resume <native file>` after the profile arguments. The unused
+`ExtraExtensionHook` seam may append extra arguments after `--resume`; V1 uses
+the no-op hook and always passes `--no-extensions`. Returned extra arguments
+are rejected when they contain NUL, equal `--api-key`, or begin with
+`--api-key=`, and hook error text is discarded.
+
+`LaunchPlan` never stores a provider key. At spawn it loads only the selected
+provider's key from the keychain account (`deepseek` or `zai`), registers the
+secret with the redactor, builds the command, and drops the secret after
+injecting it into the child environment. Missing keys, an unavailable
+keychain, and other keychain failures map to typed errors with no provider
+switch. The command uses no shell, sets the prepared working directory, clears
+the parent environment, and installs only:
+
+- The ambient allowlist: `PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`,
+  `LC_NUMERIC`, `LC_TIME`, `LC_COLLATE`, `LC_MONETARY`, and `TMPDIR`.
+- Validated host delivery environment entries, host git author/committer
+  identity variables, and launcher-owned `HOME`, `PI_CODING_AGENT_DIR`, and
+  `PI_CONFIG_DIR` with value `.omp`.
+- Exactly one provider key variable, `DEEPSEEK_API_KEY` or `ZAI_API_KEY`.
+
+Delivery variable names and values are validated; reserved, launcher-owned,
+credential-like, provider-key, telemetry, proxy, auth-broker, SSH, `OMP_*`,
+`PI_*`, `XDG_*`, dynamic-loader, and ambient config-root variables are
+rejected. `SSH_AUTH_SOCK`, ambient provider keys, and every unlisted variable
+are dropped. The argument vector is also checked to ensure the loaded provider
+key value does not appear in any argument; a match refuses launch.
+
+The strict per-Session overlay is rendered as deterministic YAML for
+`--config`. It disables marketplace auto-update, project MCP config, OTLP
+telemetry export, skill discovery and commands, skill source toggles, custom
+skill directories, extensions, and model fallback, and leaves an empty fallback
+chain map. It keeps `deepseek` and `zai` enabled, disables the ambient
+capability providers, pins every chat and helper model role to the Session
+model selection, and sets auto-compaction enabled with `thresholdTokens`
+250000 and `thresholdPercent` `-1` (ADR 0004, ADR 0007). Mind and Drone Sessions
+share those compaction settings. Updating a prepared model rewrites the overlay
+only after revalidation and through the same owner-only file boundary.
+
+## RPC transport, framing, and limits
+
+The RPC layer owns piped stdin/stdout/stderr, framing, bounded queues, pending
+request correlation, process-tree teardown, and redacted stderr logging. Limits
+are defined once in `tessik-agent` and injectable for tests:
+
+- Individual inbound JSONL frame cap: 1 MiB. Reassembled `rpc_chunk` cap:
+  64 MiB. Maximum chunk payload: 256 KiB, base64-encoded. Maximum concurrent
+  reassembly sequences: 64.
+- Host-to-OMP commands are single compact JSONL lines capped at 1 MiB. OMP
+  does not reassemble inbound chunks, so large prompts and system prompts travel
+  through files and launch arguments.
+- Outbound command queue capacity: 64 entries; a full queue returns a typed
+  overflow failure. Inbound queue high-water marks are 8 MiB or 1024 frames,
+  low-water marks are 4 MiB or 512 frames, and hard caps are one frame above
+  the high-water marks. At the high-water mark the reader stops reading child
+  stdout until the queue drains below the low-water mark.
+- Control command acknowledgement timeout: 10 seconds. Ready timeout: 10
+  seconds. Abort acknowledgement timeout: 5 seconds. Graceful disposal waits 5
+  seconds before killing the process tree and 2 seconds more for forced exit;
+  the writer drain is bounded by 500 ms. Hub shutdown disposes live children
+  concurrently within one derived bounded window.
+
+Framing decodes newline-delimited JSON, rejects malformed JSON, malformed
+frames, oversize frames, incompatible `rpc_chunk` fields, out-of-sequence or
+nested chunks, and `rpc_frame_error` as typed framing failures. Control
+responses correlate by monotonic numeric `id` (except host-tool result frames,
+which preserve OMP's string call id). Unknown additive frame types are skipped
+and logged without payloads. A framing failure, I/O failure while the child is
+not exited, queue overflow, or child exit terminates the connection with a
+typed failure and wakes waiters. The child runs in its own process tree: a
+Unix process group or a Windows Job Object, so teardown kills descendants even
+after the direct child exits.
+
+## Open handshake and host tool surface
+
+Opening a `Session` validates the complete core-supplied host tool definition
+set, computes the resume stamp, resolves any persisted Session ledger row
+without writing or spawning, prepares the Session files, and creates the host
+tool bridge and normalizer. A child spawns lazily only on the first prompt or
+dispatch. The lazy-spawn gate handles a missing row by opening a fresh initial
+row, an open row by resuming or renewing, and a closed row by following its
+stable Session directory to the current open row.
+
+Every spawn runs the mandatory RPC v2 open handshake and disposes the child on
+any failure before any prompt is sent:
+
+1. Wait up to 10 seconds for `ready`; require `protocolVersion == 1` and
+   `supportedProtocolVersions` to contain `2`.
+2. Send `negotiate_protocol {protocolVersion: 2}` and require success.
+3. Call `get_state`, require a non-empty `sessionFile`, and verify `dumpTools`
+   matches the profile's expected built-in surface exactly: empty for the Mind,
+   and `read`, `bash`, `edit`, and `write` for a Drone.
+4. Call `set_host_tools` with the complete definition set and require the
+   returned `toolNames` to equal the requested names exactly.
+5. Call `get_state` again and require every requested host tool in `dumpTools`
+   with a canonical schema hash matching the definition's canonical
+   `parameters` JSON, plus the expected built-in surface.
+
+Host tool definitions must be JSON objects with a non-empty unique string
+`name`, a string `description`, and an object `parameters`. The adapter never
+owns a Mind or Drone tool catalog; callers supply the full set, and
+`set_host_tools` replaces the whole map. Before the child starts, a new set is
+validated and stored without spawning. After start it sends the complete set,
+re-verifies `toolNames` and schema hashes, and disposes the child on mismatch.
+The startup and contract probes run the same handshake with one probe host tool
+and accept a `get_state` response without `sessionFile`.
+
+`Session` command behavior:
+
+- `prompt` rejects empty or whitespace-only messages, starts the Session
+  lazily if needed, and enqueues a fire-and-forget `prompt`; prompt completion
+  and output arrive through the event stream.
+- `steer` rejects empty messages and requires a started Session. It sends
+  `steer` only when the verified binary's `native_mid_turn_steering` capability
+  is true; otherwise it sends `follow_up` and returns a queued follow-up outcome
+  carrying the undelivered message text.
+- `follow_up` requires a started Session, sends `follow_up`, checks the child
+  acknowledgement, and emits a live steering snapshot immediately.
+- `compact` requires a started Session and sends optional custom instructions
+  through `compact`; compaction status and the normalized compacted event come
+  from OMP events, never synthetic events.
+- `set_model` and `set_thinking_level` require an idle Session with no prompt in
+  flight. Changing provider requires caller-owned dispose and respawn because
+  the provider key is fixed at launch; before start a same-provider change
+  updates the prepared model and overlay without spawning, and after start the
+  Session sends the command and updates its model only on acknowledgement
+  success.
+- `abort` is a no-op before start; otherwise it cancels pending host tool calls
+  with the turn-abort reason and sends `abort` with acknowledgement checking. It
+  does not itself clear the in-flight prompt guard; drained lifecycle frames
+  clear it.
+- `dispose` immediately cancels pending host tools, kills the process tree, and
+  queues exited status plus the terminal disposed failure. `dispose_gracefully`
+  performs bounded abort/stdin-close/wait/kill teardown and queues the same
+  terminal state.
+
+## Lifecycle coordination
+
+`LifecycleRegistry` owns prepared Sessions and applies caller-reported liveness
+from the Mind and Drone lifecycle. Registration validates logical keys, Task
+ids, and Mind/Drone profile matching. Status, interruption, and startup
+transitions never spawn a child. Only a Mind `prompt` or Drone `dispatch` can
+reach the lazy-spawn gate, and terminal Sessions refuse both.
+
+Mind children follow the Hub-lifetime liveness policy: they stay alive across
+non-terminal states with no idle reaping and are disposed only on terminal
+state, Hub shutdown, or replacement after a crash. Drone children follow the
+Drone-active policy: they stay alive while the Drone is running or idle and are
+disposed when it becomes interrupted or terminal, when its Task ends
+(`end_task`), and on Hub shutdown. `startup_interrupt` disposes live Drone
+children without spawning and leaves the Mind alive. `shutdown` marks every
+Session terminal and disposes all live children concurrently in worker threads,
+returning counts and payload-free leftover warnings keyed only by logical
+Session key.
+
+## Host tool bridge
+
+Inbound `host_tool_call` frames are parsed strictly against the exact fields
+`type`, `id`, optional `toolCallId`, `toolName`, and `arguments`. Unknown
+fields, missing or non-string ids, missing tool names, and missing argument
+objects are invalid calls. Correlation uses the string `id`, never
+`toolCallId`.
+
+The bridge requires the handler scope to match the Session kind, enforces at
+most 32 pending calls and active workers per Session (the core limit) and
+rejects duplicate pending correlation ids, and runs each call on a worker
+thread through the core `HostToolHandler` gate before any handler side effect.
+Each call has a 30-second deadline; an expired call is removed and sends a
+timeout result failure, while calls cancelled by `host_tool_cancel`, turn
+abort, Session dispose, or child exit are dropped without a result. Late
+results for unknown or superseded ids are ignored. A panicking handler becomes
+a typed handler-panicked failure. Arguments, results, and raw frames are never
+logged.
+
+Successful results send a `host_tool_result` whose single text content block is
+the redacted serialized JSON result. Refusals and adapter failures send one
+plain `<code>: <message>` text block with `isError: true`; result text is
+redacted before leaving the adapter. Failures surface as typed, payload-free
+catalog entries including duplicate pending call, handler scope mismatch,
+invalid call, too many pending, host-tool timeout, cancelled, handler panicked,
+worker spawn failure, and delivery failure.
+
+## Normalization and Session event stream
+
+`SessionNormalizer` is the only path from raw OMP frames to the contract. It is
+stateful per Session, tracks status, active assistant message, pending tools,
+compaction state, and tool audit entries, and returns an empty batch for
+malformed or unknown frames. It handles `message_start`, `message_update`,
+`message_end`, `tool_execution_start`, `tool_execution_update`,
+`tool_execution_end`, `prompt_result`, `auto_compaction_start`,
+`auto_compaction_end`, `model_changed`, `notice`, `queue_update`,
+`agent_start`/`turn_start`, and `turn_end`/`agent_end`/`session_settled`.
+
+The `SessionEvent` union in `tessik-contract` uses adjacent `{type, content}`
+tagging. Persisted transcript variants are `user_message`, `assistant_message`,
+`tool_call_started`, `tool_call_finished`, `turn_failed`,
+`context_compacted`, `model_changed`, and `notice`. Live-only variants are
+`assistant_delta`, `thinking_delta`, `steering_updated`, `session_status`
+(`idle`, `busy`, `compacting`, `exited`), `process_exited`, and
+`session_snapshot`. Assistant blocks are text and thinking blocks. Optional
+fields are omitted when absent, including token counts, costs, exit codes, and
+error fields; absent values never become zero.
+
+Arguments and results are compact JSON strings capped at 256 KiB. Over-cap
+arguments on `tool_call_started` are replaced with a typed truncation marker
+JSON object; over-cap results on `tool_call_finished` are replaced with the
+marker and set `truncated: true`. `turn_failed` carries the raw typed adapter
+fields (`stopReason`, `errorStatus`, `errorId`, `retryable`) plus an optional
+redacted `errorMessage` capped at 4 KiB; cut-off classification is not done
+from prose inside the adapter. `notice` accepts only `info`, `warning`, and
+`error` levels. `queue_update` maps queue lengths and `liveSteered` into the
+live steering snapshot.
+
+Built-in `tool_execution_start`, `tool_execution_update`, and
+`tool_execution_end` frames produce typed tool audit entries. Start and end
+also emit normalized tool call events with built-in origin; update records
+only audit facts (arguments, result with `result` taking precedence over
+`partialResult`, error flag, and truncation). The normalizer emits one usage
+fact for every valid assistant `message_end` with usage, including duplicate
+message ids; the Session deduplicates at the write boundary. Usage facts are
+sent to the configured `UsageRecorder` at most once per Session and message
+id, or buffered in pending usage when no recorder is configured; a failed
+recorder call leaves the key unrecorded so a replay can retry.
+
+The Session event stream is consumed with `next_event` or `subscribe`.
+`subscribe` always returns the current `session_snapshot` as its first payload
+and then delegates to `next_event`. `next_event` never spawns; a Prepared
+Session returns `NotStarted`. It skips raw frames that normalize to nothing
+while honoring the overall timeout, expires due host tool calls, consumes
+normalized frames, appends persisted events to the transcript in compact
+single-line JSONL before queuing them, records usage, and returns queued events
+or terminal failures in order. Identical consecutive steering snapshots are
+suppressed while changed counts emit. A child exit queues exited status and
+`process_exited` before the terminal error propagates. Undelivered events and a
+superseded terminal failure remain queued ahead of a later respawned child's
+stream. Transcript persistence accepts only persisted variants, serializes
+everything before any filesystem mutation, and appends with `O_NOFOLLOW` after
+ensuring the Session root is `0700` and the transcript is `0600`.
+
+## Resume, stamp, and renewal
+
+One Tessik Session row equals one OMP conversation. The resume stamp is SHA-256
+over canonical compact JSON of the sorted built-in tool names, the sorted
+normalized host tool definitions (`name`, `description`, `parameters`, with
+parameter keys canonical-sorted), the Session kind, and the raw system prompt;
+the prompt hash and tool hash are also stored separately. The working directory
+is a separate resume precondition: a Drone resumes only into the same worktree
+and the Mind into its neutral scratch cwd.
+
+On startup of a persisted open row, renewal classification checks kind, prompt
+hash, tool hash, cwd, the combined stamp, and the native file status in
+deterministic order. Kind mismatch, tool hash or stamp mismatch report tools
+changed; prompt mismatch reports prompt changed; cwd mismatch reports worktree
+changed; a missing file reports file missing; a corrupt file reports file
+corrupt. A native file is valid only when it is a regular readable non-symlink
+file whose first line is at most 64 KiB and is a one-line JSON object with
+`type == "session"` and a non-empty string `id`; later lines are not inspected
+for validation.
+
+The stored native file reference has the exact shape
+`sessions/<session_dir>/omp/<filename>.jsonl` with single safe relative
+components. OMP's reported `sessionFile` must be an absolute native path whose
+parent is that Session's `omp` directory and whose final name is a safe direct
+`.jsonl` child; an existing symlink at the reported path is rejected and a file
+that does not exist yet is accepted. A resume passes the resolved path with
+`--resume`, runs the full open handshake, and requires OMP's reported
+`sessionFile` to normalize back to the stored reference.
+
+Any resume failure retries once as a fresh Session. A fresh renewal opens a new
+Session id in the same Session directory, requires a distinct native session
+file, closes the old row, and records the durable `session_renewed` event with
+the renewal reason and, for a failed resume, a closed sanitized resume-failure
+cause. The Session keeps its directory key across renewals. The Session ledger
+and its durable Session events follow
+[ADR 0002](../adr/0002-state-model-and-persistence.md); old native files and
+transcripts stay outside SQLite.
+
+## Redaction, stderr safety, and logging
+
+Provider key values never enter argv, files, Session records, or error text.
+The loaded key is registered with the shared `Redactor`, which replaces each
+registered value with `[redacted]` and filters bearer tokens, API-key headers
+and key-value patterns (`x-api-key`, `api-key`, `api_key`, `apikey`, `key`,
+`token`, `secret`), and `sk-*` tokens. Redaction runs on host tool results,
+normalized error messages, and child stderr before anything is logged or
+returned.
+
+Child stderr is read in bounded 16 KiB lines, always drained to EOF, redacted,
+and logged through `tracing`. A line that exceeds the bound is drained to its
+newline and replaced with the fixed marker `[overlong stderr line dropped]`;
+its partial content is never logged because a truncated prefix could expose a
+secret straddling the cap. Prompts, tool arguments, tool results, and raw JSONL
+frames are never logged. Adapter errors are typed and payload-free, and the
+OMP child's own logs live only under its isolated per-Session home.

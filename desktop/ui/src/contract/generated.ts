@@ -763,6 +763,8 @@ export enum ErrorCode {
 	RangeNotSatisfiable = "range_not_satisfiable",
 	Internal = "internal",
 	RuntimeUnavailable = "runtime_unavailable",
+	KeychainUnavailable = "keychain_unavailable",
+	KeychainFailure = "keychain_failure",
 }
 
 /** Error detail carried inside [`ErrorEnvelope`]. */
@@ -778,9 +780,103 @@ export interface ErrorEnvelope {
 	error: ErrorBody;
 }
 
-/** Hub-level settings included in an authenticated snapshot. */
+/** Provider that can serve a Session model or Sub-Mind request (ADR 0005). */
+export enum Provider {
+	/** DeepSeek API provider. */
+	Deepseek = "deepseek",
+	/** z.AI API provider. */
+	Zai = "zai",
+	/** Optional local System One/JEV provider for Sub-Mind calls. */
+	LocalJev = "local_jev",
+}
+
+/** Reasoning effort level requested from a chat provider (ADR 0005). */
+export enum ThinkingLevel {
+	/** Reasoning disabled. */
+	Off = "off",
+	/** Minimal reasoning effort. */
+	Minimal = "minimal",
+	/** Low reasoning effort. */
+	Low = "low",
+	/** Medium reasoning effort. */
+	Medium = "medium",
+	/** High reasoning effort. */
+	High = "high",
+	/** Extra-high reasoning effort. */
+	Xhigh = "xhigh",
+	/** Maximum reasoning effort. */
+	Max = "max",
+	/** Provider-selected reasoning effort. */
+	Auto = "auto",
+}
+
+/** Assignment of one model role to a provider model and thinking level. */
+export interface RoleAssignment {
+	/** Provider serving this role. */
+	provider: Provider;
+	/** Provider model id. */
+	modelId: string;
+	/** Thinking level for chat roles; absent for `sub_mind`. */
+	thinkingLevel?: ThinkingLevel;
+}
+
+/** Resolved assignments for the chat model roles. */
+export interface ModelRoleAssignments {
+	/** Mind role assignment. */
+	mind: RoleAssignment;
+	/** Drone role assignment. */
+	drone: RoleAssignment;
+	/** Independent reviewer role assignment. */
+	specialCircumstances: RoleAssignment;
+}
+
+/** Sparse per-role overrides stored in Record settings. */
+export interface ModelRoleOverrides {
+	/** Mind override when the Citizen changed it. */
+	mind?: RoleAssignment;
+	/** Drone override when the Citizen changed it. */
+	drone?: RoleAssignment;
+	/** Reviewer override when the Citizen changed it. */
+	specialCircumstances?: RoleAssignment;
+}
+
+/** Last recorded verification result for a provider key (ADR 0005). */
+export enum ProviderVerification {
+	/** Provider accepted the saved key. */
+	Verified = "verified",
+	/** Provider rejected the saved key. */
+	Rejected = "rejected",
+	/** Key verification was not conclusive. */
+	Unverified = "unverified",
+}
+
+/**
+ * View-safe provider key status (ADR 0005).
+ * 
+ * Key values never appear on the wire; `configured` is derived from keychain
+ * presence and `verification` is the last recorded verification result.
+ */
+export interface ProviderStatus {
+	/** Provider described by this status entry. */
+	provider: Provider;
+	/** Whether a key is present in the OS keychain. */
+	configured: boolean;
+	/** Last recorded verification result. */
+	verification: ProviderVerification;
+}
+
+/**
+ * Hub-level settings included in an authenticated snapshot.
+ * 
+ * New fields stay optional and defaulted on decode so older `"settings": {}`
+ * payloads remain compatible (ADR 0003); snapshot projection still emits the
+ * resolved roles, overrides, and provider status entries.
+ */
 export interface Settings {
 	hubName?: string;
+	modelRoles?: ModelRoleAssignments;
+	modelRoleOverrides?: ModelRoleOverrides;
+	providerStatus?: ProviderStatus[];
 }
 
 /**
@@ -957,7 +1053,12 @@ export type Command =
 	| { type: "answer_card", content: AnswerCard }
 	| { type: "withdraw_card", content: WithdrawCard }
 	| { type: "reply_to_card", content: ReplyToCard }
-	| { type: "mark_card_read", content: MarkCardRead };
+	| { type: "mark_card_read", content: MarkCardRead }
+	| { type: "set_role_override", content: SetRoleOverride }
+	| { type: "clear_role_override", content: ClearRoleOverride }
+	| { type: "save_provider_key", content: SaveProviderKey }
+	| { type: "remove_provider_key", content: RemoveProviderKey }
+	| { type: "verify_provider_key", content: VerifyProviderKey };
 
 /**
  * Command request correlated with a caller-supplied idempotency id.
@@ -976,6 +1077,54 @@ export interface HubNameSet {
 }
 
 /**
+ * Payload for setting a per-role model override.
+ * 
+ * Wire fields stay raw strings so `tessik-core` validation returns typed
+ * refusals for unknown roles, providers, and thinking levels.
+ */
+export interface SetRoleOverride {
+	/** Canonical role label. */
+	role: string;
+	/** Canonical provider label. */
+	provider: string;
+	/** Optional provider model id. */
+	modelId?: string;
+	/** Optional thinking level label. */
+	thinkingLevel?: string;
+}
+
+/** Payload for clearing a per-role model override. */
+export interface ClearRoleOverride {
+	/** Canonical role label. */
+	role: string;
+}
+
+/**
+ * Payload for saving a provider API key.
+ * 
+ * The key is write-only request data: it is serialized on the request wire
+ * but redacted from `Debug` output.
+ */
+export interface SaveProviderKey {
+	/** Provider the key belongs to. */
+	provider: Provider;
+	/** Raw API key value sent once to the Hub and stored in the OS keychain. */
+	key: string;
+}
+
+/** Payload for removing a saved provider API key. */
+export interface RemoveProviderKey {
+	/** Provider whose key is removed. */
+	provider: Provider;
+}
+
+/** Payload for re-verifying a saved provider API key. */
+export interface VerifyProviderKey {
+	/** Provider whose saved key is verified. */
+	provider: Provider;
+}
+
+/**
  * Host command result union.
  * 
  * Tagged adjacently with `type` (snake_case) and `content`.
@@ -985,12 +1134,43 @@ export type CommandResult =
 	| { type: "card_answered", content: CardAnswered }
 	| { type: "card_withdrawn", content: CardWithdrawn }
 	| { type: "card_replied", content: CardReplied }
-	| { type: "card_read", content: CardRead };
+	| { type: "card_read", content: CardRead }
+	| { type: "role_override_set", content: RoleOverrideSet }
+	| { type: "role_override_cleared", content: RoleOverrideCleared }
+	| { type: "provider_key_saved", content: ProviderStatus }
+	| { type: "provider_key_removed", content: ProviderStatus }
+	| { type: "provider_key_verified", content: ProviderStatus };
 
 /** Command response correlated with the originating command id. */
 export interface CommandResponse {
 	commandId: EntityId;
 	result: CommandResult;
+}
+
+/** Fixed model role slot (ADR 0005). */
+export enum ModelRole {
+	/** Mind's persistent OMP Session. */
+	Mind = "mind",
+	/** Drone OMP Sessions carrying out build and do work. */
+	Drone = "drone",
+	/** Independent reviewer role dispatched to review another Drone. */
+	SpecialCircumstances = "special_circumstances",
+	/** Bounded one-shot decision role. */
+	SubMind = "sub_mind",
+}
+
+/** Result of setting a per-role model override. */
+export interface RoleOverrideSet {
+	/** Resolved role slot that was set. */
+	role: ModelRole;
+	/** Assignment applied to the role. */
+	assignment: RoleAssignment;
+}
+
+/** Result of clearing a per-role model override. */
+export interface RoleOverrideCleared {
+	/** Resolved role slot that was cleared. */
+	role: ModelRole;
 }
 
 /**
@@ -1007,6 +1187,69 @@ export interface HubNameSetEvent {
 	createdAt: Timestamp;
 	refs: EventRefs;
 	payload: HubNameSet;
+}
+
+/**
+ * Payload for the durable `model_role_changed` event.
+ * 
+ * A set override carries the resolved provider, model id, and thinking
+ * level; a cleared override carries only the role.
+ */
+export interface ModelRoleChangedPayload {
+	/** Role slot whose override changed. */
+	role: ModelRole;
+	/** Provider for a set override. */
+	provider?: Provider;
+	/** Model id for a set override. */
+	modelId?: string;
+	/** Thinking level for a set override. */
+	thinkingLevel?: ThinkingLevel;
+}
+
+/**
+ * Wire shape of the durable `model_role_changed` event.
+ * 
+ * The generic [`Event`] wire envelope carries the same flat payload fields;
+ * this specialized type makes the event schema explicit for clients and
+ * fixtures.
+ */
+export interface ModelRoleChangedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: ModelRoleChangedPayload;
+}
+
+/**
+ * Payload for the durable `provider_status_changed` event.
+ * 
+ * Carries only sanitized provider status fields; key values never appear.
+ */
+export interface ProviderStatusChangedPayload {
+	/** Provider whose key status changed. */
+	provider: Provider;
+	/** Whether a key is present in the OS keychain. */
+	configured: boolean;
+	/** Last recorded verification result. */
+	verification: ProviderVerification;
+}
+
+/**
+ * Wire shape of the durable `provider_status_changed` event.
+ * 
+ * The generic [`Event`] wire envelope carries the same flat payload fields;
+ * this specialized type makes the event schema explicit for clients and
+ * fixtures.
+ */
+export interface ProviderStatusChangedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: ProviderStatusChangedPayload;
 }
 
 /** Why a Session was renewed under a new session id (ADR 0004). */
@@ -1300,16 +1543,6 @@ export interface SessionContextCompacted {
 	tokensBefore?: number;
 	/** Token count after compaction when reported. */
 	tokensAfter?: number;
-}
-
-/** Provider that can serve a Session model or Sub-Mind request (ADR 0005). */
-export enum Provider {
-	/** DeepSeek API provider. */
-	Deepseek = "deepseek",
-	/** z.AI API provider. */
-	Zai = "zai",
-	/** Optional local System One/JEV provider for Sub-Mind calls. */
-	LocalJev = "local_jev",
 }
 
 /** Persisted `model_changed` payload. */
@@ -1748,7 +1981,7 @@ export function encodeClientFrameKind(value: ClientFrameKind): string {
 	return canonicalJson(decodeClientFrameKindValue(value, "ClientFrameKind")) + "\n";
 }
 
-const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable"]);
+const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable", "keychain_unavailable", "keychain_failure"]);
 
 function decodeErrorCodeValue(input: unknown, path: string): ErrorCode {
 	const value = expectString(input, path);
@@ -1764,6 +1997,24 @@ export function decodeErrorCode(input: unknown): ErrorCode {
 
 export function encodeErrorCode(value: ErrorCode): string {
 	return canonicalJson(decodeErrorCodeValue(value, "ErrorCode")) + "\n";
+}
+
+const MODEL_ROLE_WIRE_VALUES: ReadonlySet<string> = new Set(["mind", "drone", "special_circumstances", "sub_mind"]);
+
+function decodeModelRoleValue(input: unknown, path: string): ModelRole {
+	const value = expectString(input, path);
+	if (!MODEL_ROLE_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ModelRole value ${JSON.stringify(value)}`);
+	}
+	return value as ModelRole;
+}
+
+export function decodeModelRole(input: unknown): ModelRole {
+	return decodeModelRoleValue(parseJsonInput(input), "ModelRole");
+}
+
+export function encodeModelRole(value: ModelRole): string {
+	return canonicalJson(decodeModelRoleValue(value, "ModelRole")) + "\n";
 }
 
 const NOTICE_LEVEL_WIRE_VALUES: ReadonlySet<string> = new Set(["info", "warning", "error"]);
@@ -1800,6 +2051,24 @@ export function decodeProvider(input: unknown): Provider {
 
 export function encodeProvider(value: Provider): string {
 	return canonicalJson(decodeProviderValue(value, "Provider")) + "\n";
+}
+
+const PROVIDER_VERIFICATION_WIRE_VALUES: ReadonlySet<string> = new Set(["verified", "rejected", "unverified"]);
+
+function decodeProviderVerificationValue(input: unknown, path: string): ProviderVerification {
+	const value = expectString(input, path);
+	if (!PROVIDER_VERIFICATION_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ProviderVerification value ${JSON.stringify(value)}`);
+	}
+	return value as ProviderVerification;
+}
+
+export function decodeProviderVerification(input: unknown): ProviderVerification {
+	return decodeProviderVerificationValue(parseJsonInput(input), "ProviderVerification");
+}
+
+export function encodeProviderVerification(value: ProviderVerification): string {
+	return canonicalJson(decodeProviderVerificationValue(value, "ProviderVerification")) + "\n";
 }
 
 const RESYNC_REASON_WIRE_VALUES: ReadonlySet<string> = new Set(["record_mismatch", "invalid_cursor", "cursor_out_of_range", "gap_detected"]);
@@ -1926,6 +2195,24 @@ export function decodeStreamTopicKind(input: unknown): StreamTopicKind {
 
 export function encodeStreamTopicKind(value: StreamTopicKind): string {
 	return canonicalJson(decodeStreamTopicKindValue(value, "StreamTopicKind")) + "\n";
+}
+
+const THINKING_LEVEL_WIRE_VALUES: ReadonlySet<string> = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
+
+function decodeThinkingLevelValue(input: unknown, path: string): ThinkingLevel {
+	const value = expectString(input, path);
+	if (!THINKING_LEVEL_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ThinkingLevel value ${JSON.stringify(value)}`);
+	}
+	return value as ThinkingLevel;
+}
+
+export function decodeThinkingLevel(input: unknown): ThinkingLevel {
+	return decodeThinkingLevelValue(parseJsonInput(input), "ThinkingLevel");
+}
+
+export function encodeThinkingLevel(value: ThinkingLevel): string {
+	return canonicalJson(decodeThinkingLevelValue(value, "ThinkingLevel")) + "\n";
 }
 
 const TOOL_ORIGIN_WIRE_VALUES: ReadonlySet<string> = new Set(["built_in", "host"]);
@@ -3302,6 +3589,22 @@ function decodeCheckFactValue(input: unknown, path: string): CheckFact {
 	return result as unknown as CheckFact;
 }
 
+export function decodeClearRoleOverride(input: unknown): ClearRoleOverride {
+	return decodeClearRoleOverrideValue(parseJsonInput(input), "ClearRoleOverride");
+}
+
+export function encodeClearRoleOverride(value: ClearRoleOverride): string {
+	return canonicalJson(decodeClearRoleOverrideValue(value, "ClearRoleOverride")) + "\n";
+}
+
+function decodeClearRoleOverrideValue(input: unknown, path: string): ClearRoleOverride {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["role"];
+	result["role"] = expectString(raw0, fieldPath(path, "role"));
+	return result as unknown as ClearRoleOverride;
+}
+
 export function decodeCommandRequest(input: unknown): CommandRequest {
 	return decodeCommandRequestValue(parseJsonInput(input), "CommandRequest");
 }
@@ -3633,6 +3936,106 @@ function decodeMetaResponseValue(input: unknown, path: string): MetaResponse {
 	return result as unknown as MetaResponse;
 }
 
+export function decodeModelRoleAssignments(input: unknown): ModelRoleAssignments {
+	return decodeModelRoleAssignmentsValue(parseJsonInput(input), "ModelRoleAssignments");
+}
+
+export function encodeModelRoleAssignments(value: ModelRoleAssignments): string {
+	return canonicalJson(decodeModelRoleAssignmentsValue(value, "ModelRoleAssignments")) + "\n";
+}
+
+function decodeModelRoleAssignmentsValue(input: unknown, path: string): ModelRoleAssignments {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["mind"];
+	result["mind"] = decodeRoleAssignmentValue(raw0, fieldPath(path, "mind"));
+	const raw1 = value["drone"];
+	result["drone"] = decodeRoleAssignmentValue(raw1, fieldPath(path, "drone"));
+	const raw2 = value["specialCircumstances"];
+	result["specialCircumstances"] = decodeRoleAssignmentValue(raw2, fieldPath(path, "specialCircumstances"));
+	return result as unknown as ModelRoleAssignments;
+}
+
+export function decodeModelRoleChangedEvent(input: unknown): ModelRoleChangedEvent {
+	return decodeModelRoleChangedEventValue(parseJsonInput(input), "ModelRoleChangedEvent");
+}
+
+export function encodeModelRoleChangedEvent(value: ModelRoleChangedEvent): string {
+	return canonicalJson(decodeModelRoleChangedEventValue(value, "ModelRoleChangedEvent")) + "\n";
+}
+
+function decodeModelRoleChangedEventValue(input: unknown, path: string): ModelRoleChangedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeModelRoleChangedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as ModelRoleChangedEvent;
+}
+
+export function decodeModelRoleChangedPayload(input: unknown): ModelRoleChangedPayload {
+	return decodeModelRoleChangedPayloadValue(parseJsonInput(input), "ModelRoleChangedPayload");
+}
+
+export function encodeModelRoleChangedPayload(value: ModelRoleChangedPayload): string {
+	return canonicalJson(decodeModelRoleChangedPayloadValue(value, "ModelRoleChangedPayload")) + "\n";
+}
+
+function decodeModelRoleChangedPayloadValue(input: unknown, path: string): ModelRoleChangedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["role"];
+	result["role"] = decodeModelRoleValue(raw0, fieldPath(path, "role"));
+	const raw1 = value["provider"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["provider"] = decodeProviderValue(raw1, fieldPath(path, "provider"));
+	}
+	const raw2 = value["modelId"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["modelId"] = expectString(raw2, fieldPath(path, "modelId"));
+	}
+	const raw3 = value["thinkingLevel"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["thinkingLevel"] = decodeThinkingLevelValue(raw3, fieldPath(path, "thinkingLevel"));
+	}
+	return result as unknown as ModelRoleChangedPayload;
+}
+
+export function decodeModelRoleOverrides(input: unknown): ModelRoleOverrides {
+	return decodeModelRoleOverridesValue(parseJsonInput(input), "ModelRoleOverrides");
+}
+
+export function encodeModelRoleOverrides(value: ModelRoleOverrides): string {
+	return canonicalJson(decodeModelRoleOverridesValue(value, "ModelRoleOverrides")) + "\n";
+}
+
+function decodeModelRoleOverridesValue(input: unknown, path: string): ModelRoleOverrides {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["mind"];
+	if (raw0 !== undefined && raw0 !== null) {
+		result["mind"] = decodeRoleAssignmentValue(raw0, fieldPath(path, "mind"));
+	}
+	const raw1 = value["drone"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["drone"] = decodeRoleAssignmentValue(raw1, fieldPath(path, "drone"));
+	}
+	const raw2 = value["specialCircumstances"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["specialCircumstances"] = decodeRoleAssignmentValue(raw2, fieldPath(path, "specialCircumstances"));
+	}
+	return result as unknown as ModelRoleOverrides;
+}
+
 export function decodeProjectSnapshot(input: unknown): ProjectSnapshot {
 	return decodeProjectSnapshotValue(parseJsonInput(input), "ProjectSnapshot");
 }
@@ -3644,6 +4047,88 @@ export function encodeProjectSnapshot(value: ProjectSnapshot): string {
 function decodeProjectSnapshotValue(input: unknown, path: string): ProjectSnapshot {
 	const value = expectRecord(input, path);
 	return {} as unknown as ProjectSnapshot;
+}
+
+export function decodeProviderStatus(input: unknown): ProviderStatus {
+	return decodeProviderStatusValue(parseJsonInput(input), "ProviderStatus");
+}
+
+export function encodeProviderStatus(value: ProviderStatus): string {
+	return canonicalJson(decodeProviderStatusValue(value, "ProviderStatus")) + "\n";
+}
+
+function decodeProviderStatusValue(input: unknown, path: string): ProviderStatus {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	const raw1 = value["configured"];
+	result["configured"] = expectBoolean(raw1, fieldPath(path, "configured"));
+	const raw2 = value["verification"];
+	result["verification"] = decodeProviderVerificationValue(raw2, fieldPath(path, "verification"));
+	return result as unknown as ProviderStatus;
+}
+
+export function decodeProviderStatusChangedEvent(input: unknown): ProviderStatusChangedEvent {
+	return decodeProviderStatusChangedEventValue(parseJsonInput(input), "ProviderStatusChangedEvent");
+}
+
+export function encodeProviderStatusChangedEvent(value: ProviderStatusChangedEvent): string {
+	return canonicalJson(decodeProviderStatusChangedEventValue(value, "ProviderStatusChangedEvent")) + "\n";
+}
+
+function decodeProviderStatusChangedEventValue(input: unknown, path: string): ProviderStatusChangedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeProviderStatusChangedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as ProviderStatusChangedEvent;
+}
+
+export function decodeProviderStatusChangedPayload(input: unknown): ProviderStatusChangedPayload {
+	return decodeProviderStatusChangedPayloadValue(parseJsonInput(input), "ProviderStatusChangedPayload");
+}
+
+export function encodeProviderStatusChangedPayload(value: ProviderStatusChangedPayload): string {
+	return canonicalJson(decodeProviderStatusChangedPayloadValue(value, "ProviderStatusChangedPayload")) + "\n";
+}
+
+function decodeProviderStatusChangedPayloadValue(input: unknown, path: string): ProviderStatusChangedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	const raw1 = value["configured"];
+	result["configured"] = expectBoolean(raw1, fieldPath(path, "configured"));
+	const raw2 = value["verification"];
+	result["verification"] = decodeProviderVerificationValue(raw2, fieldPath(path, "verification"));
+	return result as unknown as ProviderStatusChangedPayload;
+}
+
+export function decodeRemoveProviderKey(input: unknown): RemoveProviderKey {
+	return decodeRemoveProviderKeyValue(parseJsonInput(input), "RemoveProviderKey");
+}
+
+export function encodeRemoveProviderKey(value: RemoveProviderKey): string {
+	return canonicalJson(decodeRemoveProviderKeyValue(value, "RemoveProviderKey")) + "\n";
+}
+
+function decodeRemoveProviderKeyValue(input: unknown, path: string): RemoveProviderKey {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	return result as unknown as RemoveProviderKey;
 }
 
 export function decodeReplyToCard(input: unknown): ReplyToCard {
@@ -3680,6 +4165,80 @@ function decodeResyncRequiredFrameValue(input: unknown, path: string): ResyncReq
 	const raw1 = value["reason"];
 	result["reason"] = decodeResyncReasonValue(raw1, fieldPath(path, "reason"));
 	return result as unknown as ResyncRequiredFrame;
+}
+
+export function decodeRoleAssignment(input: unknown): RoleAssignment {
+	return decodeRoleAssignmentValue(parseJsonInput(input), "RoleAssignment");
+}
+
+export function encodeRoleAssignment(value: RoleAssignment): string {
+	return canonicalJson(decodeRoleAssignmentValue(value, "RoleAssignment")) + "\n";
+}
+
+function decodeRoleAssignmentValue(input: unknown, path: string): RoleAssignment {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	const raw1 = value["modelId"];
+	result["modelId"] = expectString(raw1, fieldPath(path, "modelId"));
+	const raw2 = value["thinkingLevel"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["thinkingLevel"] = decodeThinkingLevelValue(raw2, fieldPath(path, "thinkingLevel"));
+	}
+	return result as unknown as RoleAssignment;
+}
+
+export function decodeRoleOverrideCleared(input: unknown): RoleOverrideCleared {
+	return decodeRoleOverrideClearedValue(parseJsonInput(input), "RoleOverrideCleared");
+}
+
+export function encodeRoleOverrideCleared(value: RoleOverrideCleared): string {
+	return canonicalJson(decodeRoleOverrideClearedValue(value, "RoleOverrideCleared")) + "\n";
+}
+
+function decodeRoleOverrideClearedValue(input: unknown, path: string): RoleOverrideCleared {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["role"];
+	result["role"] = decodeModelRoleValue(raw0, fieldPath(path, "role"));
+	return result as unknown as RoleOverrideCleared;
+}
+
+export function decodeRoleOverrideSet(input: unknown): RoleOverrideSet {
+	return decodeRoleOverrideSetValue(parseJsonInput(input), "RoleOverrideSet");
+}
+
+export function encodeRoleOverrideSet(value: RoleOverrideSet): string {
+	return canonicalJson(decodeRoleOverrideSetValue(value, "RoleOverrideSet")) + "\n";
+}
+
+function decodeRoleOverrideSetValue(input: unknown, path: string): RoleOverrideSet {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["role"];
+	result["role"] = decodeModelRoleValue(raw0, fieldPath(path, "role"));
+	const raw1 = value["assignment"];
+	result["assignment"] = decodeRoleAssignmentValue(raw1, fieldPath(path, "assignment"));
+	return result as unknown as RoleOverrideSet;
+}
+
+export function decodeSaveProviderKey(input: unknown): SaveProviderKey {
+	return decodeSaveProviderKeyValue(parseJsonInput(input), "SaveProviderKey");
+}
+
+export function encodeSaveProviderKey(value: SaveProviderKey): string {
+	return canonicalJson(decodeSaveProviderKeyValue(value, "SaveProviderKey")) + "\n";
+}
+
+function decodeSaveProviderKeyValue(input: unknown, path: string): SaveProviderKey {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	const raw1 = value["key"];
+	result["key"] = expectString(raw1, fieldPath(path, "key"));
+	return result as unknown as SaveProviderKey;
 }
 
 export function decodeSessionActiveMessage(input: unknown): SessionActiveMessage {
@@ -4171,6 +4730,32 @@ function decodeSessionUserMessageValue(input: unknown, path: string): SessionUse
 	return result as unknown as SessionUserMessage;
 }
 
+export function decodeSetRoleOverride(input: unknown): SetRoleOverride {
+	return decodeSetRoleOverrideValue(parseJsonInput(input), "SetRoleOverride");
+}
+
+export function encodeSetRoleOverride(value: SetRoleOverride): string {
+	return canonicalJson(decodeSetRoleOverrideValue(value, "SetRoleOverride")) + "\n";
+}
+
+function decodeSetRoleOverrideValue(input: unknown, path: string): SetRoleOverride {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["role"];
+	result["role"] = expectString(raw0, fieldPath(path, "role"));
+	const raw1 = value["provider"];
+	result["provider"] = expectString(raw1, fieldPath(path, "provider"));
+	const raw2 = value["modelId"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["modelId"] = expectString(raw2, fieldPath(path, "modelId"));
+	}
+	const raw3 = value["thinkingLevel"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["thinkingLevel"] = expectString(raw3, fieldPath(path, "thinkingLevel"));
+	}
+	return result as unknown as SetRoleOverride;
+}
+
 export function decodeSettings(input: unknown): Settings {
 	return decodeSettingsValue(parseJsonInput(input), "Settings");
 }
@@ -4186,6 +4771,14 @@ function decodeSettingsValue(input: unknown, path: string): Settings {
 	if (raw0 !== undefined && raw0 !== null) {
 		result["hubName"] = expectString(raw0, fieldPath(path, "hubName"));
 	}
+	const raw1 = value["modelRoles"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["modelRoles"] = decodeModelRoleAssignmentsValue(raw1, fieldPath(path, "modelRoles"));
+	}
+	const raw2 = value["modelRoleOverrides"];
+	result["modelRoleOverrides"] = decodeModelRoleOverridesValue(raw2, fieldPath(path, "modelRoleOverrides"));
+	const raw3 = value["providerStatus"];
+	result["providerStatus"] = expectArray(raw3, fieldPath(path, "providerStatus")).map((item, index) => decodeProviderStatusValue(item, indexPath(fieldPath(path, "providerStatus"), index)));
 	return result as unknown as Settings;
 }
 
@@ -4329,6 +4922,22 @@ function decodeUnsubscribeStreamFrameValue(input: unknown, path: string): Unsubs
 	const raw1 = value["streamId"];
 	result["streamId"] = expectString(raw1, fieldPath(path, "streamId"));
 	return result as unknown as UnsubscribeStreamFrame;
+}
+
+export function decodeVerifyProviderKey(input: unknown): VerifyProviderKey {
+	return decodeVerifyProviderKeyValue(parseJsonInput(input), "VerifyProviderKey");
+}
+
+export function encodeVerifyProviderKey(value: VerifyProviderKey): string {
+	return canonicalJson(decodeVerifyProviderKeyValue(value, "VerifyProviderKey")) + "\n";
+}
+
+function decodeVerifyProviderKeyValue(input: unknown, path: string): VerifyProviderKey {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	return result as unknown as VerifyProviderKey;
 }
 
 export function decodeWake(input: unknown): Wake {
@@ -4597,6 +5206,26 @@ function decodeCommandValue(input: unknown, path: string): Command {
 			const content = decodeMarkCardReadValue(value["content"], fieldPath(path, "content"));
 			return { "type": "mark_card_read", "content": content } as unknown as Command;
 		}
+		case "set_role_override": {
+			const content = decodeSetRoleOverrideValue(value["content"], fieldPath(path, "content"));
+			return { "type": "set_role_override", "content": content } as unknown as Command;
+		}
+		case "clear_role_override": {
+			const content = decodeClearRoleOverrideValue(value["content"], fieldPath(path, "content"));
+			return { "type": "clear_role_override", "content": content } as unknown as Command;
+		}
+		case "save_provider_key": {
+			const content = decodeSaveProviderKeyValue(value["content"], fieldPath(path, "content"));
+			return { "type": "save_provider_key", "content": content } as unknown as Command;
+		}
+		case "remove_provider_key": {
+			const content = decodeRemoveProviderKeyValue(value["content"], fieldPath(path, "content"));
+			return { "type": "remove_provider_key", "content": content } as unknown as Command;
+		}
+		case "verify_provider_key": {
+			const content = decodeVerifyProviderKeyValue(value["content"], fieldPath(path, "content"));
+			return { "type": "verify_provider_key", "content": content } as unknown as Command;
+		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown Command tag ${JSON.stringify(tag)}`);
 	}
@@ -4633,6 +5262,26 @@ function decodeCommandResultValue(input: unknown, path: string): CommandResult {
 		case "card_read": {
 			const content = decodeCardReadValue(value["content"], fieldPath(path, "content"));
 			return { "type": "card_read", "content": content } as unknown as CommandResult;
+		}
+		case "role_override_set": {
+			const content = decodeRoleOverrideSetValue(value["content"], fieldPath(path, "content"));
+			return { "type": "role_override_set", "content": content } as unknown as CommandResult;
+		}
+		case "role_override_cleared": {
+			const content = decodeRoleOverrideClearedValue(value["content"], fieldPath(path, "content"));
+			return { "type": "role_override_cleared", "content": content } as unknown as CommandResult;
+		}
+		case "provider_key_saved": {
+			const content = decodeProviderStatusValue(value["content"], fieldPath(path, "content"));
+			return { "type": "provider_key_saved", "content": content } as unknown as CommandResult;
+		}
+		case "provider_key_removed": {
+			const content = decodeProviderStatusValue(value["content"], fieldPath(path, "content"));
+			return { "type": "provider_key_removed", "content": content } as unknown as CommandResult;
+		}
+		case "provider_key_verified": {
+			const content = decodeProviderStatusValue(value["content"], fieldPath(path, "content"));
+			return { "type": "provider_key_verified", "content": content } as unknown as CommandResult;
 		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown CommandResult tag ${JSON.stringify(tag)}`);
@@ -4855,6 +5504,8 @@ export type EventDispatchOutcome =
 	| { kind: "event"; eventType: "card_revised"; event: CardRevisedEvent }
 	| { kind: "event"; eventType: "card_withdrawn"; event: CardWithdrawnEvent }
 	| { kind: "event"; eventType: "hub_name_set"; event: HubNameSetEvent }
+	| { kind: "event"; eventType: "model_role_changed"; event: ModelRoleChangedEvent }
+	| { kind: "event"; eventType: "provider_status_changed"; event: ProviderStatusChangedEvent }
 	| { kind: "event"; eventType: "session_renewed"; event: SessionRenewedEvent }
 	| { kind: "snapshot_resync"; reason: string };
 
@@ -4915,6 +5566,18 @@ export function dispatchEvent(input: unknown): EventDispatchOutcome {
 		case "hub_name_set":
 			try {
 				return { kind: "event", eventType: "hub_name_set", event: decodeHubNameSetEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "model_role_changed":
+			try {
+				return { kind: "event", eventType: "model_role_changed", event: decodeModelRoleChangedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "provider_status_changed":
+			try {
+				return { kind: "event", eventType: "provider_status_changed", event: decodeProviderStatusChangedEventValue(object, "Event") };
 			} catch (error) {
 				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
 			}
@@ -5062,6 +5725,36 @@ export function dispatchCommand(input: unknown): CommandDispatchOutcome {
 			} catch (error) {
 				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
 			}
+		case "set_role_override":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "clear_role_override":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "save_provider_key":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "remove_provider_key":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "verify_provider_key":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
 		default:
 			return { kind: "failure", reason: `unknown_command_type:${String(tag)}` };
 	}
@@ -5114,6 +5807,36 @@ export function dispatchCommandResult(input: unknown): CommandResultDispatchOutc
 				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
 			}
 		case "card_read":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "role_override_set":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "role_override_cleared":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "provider_key_saved":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "provider_key_removed":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "provider_key_verified":
 			try {
 				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
 			} catch (error) {

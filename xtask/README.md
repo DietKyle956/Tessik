@@ -11,6 +11,10 @@ directory as the repository root, so run it from the repository root.
 - `cargo xtask check-gen`: regenerate every output in memory and compare it with
   the committed files. Missing or drifted paths are printed to stderr and the
   command exits nonzero without writing. A matching tree exits zero.
+- `cargo xtask check-docs`: verify living-documentation ownership and link
+  integrity read-only. Violations are printed to stderr as deterministic lines
+  and the command exits nonzero without writing; a clean tree exits zero.
+  Extra positional arguments exit 2 with usage.
 - `cargo xtask card-harness --check`: boot an ephemeral real `tessik-hub`
   against a temporary home and Record, seed fixture Cards/evidence/Artifacts,
   exercise the authenticated HTTP Card, thread, revision, event, Activity, and
@@ -48,6 +52,34 @@ directory as the repository root, so run it from the repository root.
 
 Unknown commands, missing flags, and extra arguments exit nonzero and print
 usage to stderr with exit code 2.
+
+## Documentation integrity
+
+`cargo xtask check-docs` never writes files. It runs from the repository root
+and reports every violation on stderr in deterministic order, exiting nonzero
+when any is found. Coverage:
+
+- Living pages are every `*.md` recursively under `docs/` except
+  `docs/adr/**`, `docs/research/**`, and `docs/README.md` itself.
+- `docs/README.md` is the ownership index. Each living page must be linked from
+  it, and every index entry pointing at a living page must exist.
+- Every relative Markdown link in every `docs/**/*.md` file (including README,
+  ADRs, and research notes) must resolve to an existing file or directory
+  relative to the containing file. External schemes, anchor-only links, and
+  absolute paths are ignored, and fragments and optional link titles are
+  stripped before resolution.
+- Repo-rooted backticked paths in living pages, `AGENTS.md`, and root
+  `README.md` (when present) must exist relative to the repository root;
+  `CODING_STANDARDS.md` is excluded. A candidate is any backticked inline-code
+  token containing `/` with no whitespace, unless it is in an ignored class:
+  URLs and media types, absolute paths and API routes starting with `/`,
+  environment or template paths (`~`, `$`, `%`), wildcards and placeholders
+  (`*`, `?`, `<`, `>`, `{`, `}`, `...`), runtime/build paths (`node_modules`,
+  `dist`, and dot-directories), runtime data directories (`artifacts/`,
+  `keys/`, `logs/`, `omp/`, `sessions/`), or remote git refs (`origin/...`,
+  `upstream/...`). Tokens without `/` are ignored as runtime filenames. The
+  first segment need not name an existing top-level entry; an unknown
+  top-level path is reported as missing.
 
 ## Pinned OMP manifest
 

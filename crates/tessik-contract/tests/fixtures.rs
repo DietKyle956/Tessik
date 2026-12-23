@@ -31,29 +31,34 @@ use tessik_contract::{
     CardReadEvent, CardReadPayload, CardReplied, CardRepliedEvent, CardRepliedPayload,
     CardRepliedWakePayload, CardResolution, CardResolutionResult, CardRevisedEvent,
     CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn, CardWithdrawnEvent,
-    CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus, ClientFrame, ClientFrameKind,
-    Command, CommandRequest, CommandResponse, CommandResult, EVENT_CARD_ANSWERED,
+    CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus, ClearRoleOverride, ClientFrame,
+    ClientFrameKind, Command, CommandRequest, CommandResponse, CommandResult, EVENT_CARD_ANSWERED,
     EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED,
-    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_SESSION_RENEWED, ErrorBody, ErrorCode,
-    ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs,
-    EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC,
-    FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN,
-    FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX,
-    HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead, MetaResponse, NoticeLevel,
-    PROTOCOL_VERSION, Provider, ReplyToCard, ResyncReason, ResyncRequiredFrame,
+    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED,
+    EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED, ErrorBody, ErrorCode, ErrorEnvelope,
+    ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs, EventsResponse,
+    FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC, FRAME_CSP_FORM_ACTION,
+    FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN, FRAME_PARENT_FRAME_SRC,
+    FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX, HelloFrame, HubNameSet,
+    HubNameSetEvent, MarkCardRead, MetaResponse, ModelRole, ModelRoleAssignments,
+    ModelRoleChangedEvent, ModelRoleChangedPayload, ModelRoleOverrides, NoticeLevel,
+    PROTOCOL_VERSION, Provider, ProviderStatus, ProviderStatusChangedEvent,
+    ProviderStatusChangedPayload, ProviderVerification, RemoveProviderKey, ReplyToCard,
+    ResyncReason, ResyncRequiredFrame, RoleAssignment, RoleOverrideCleared, RoleOverrideSet,
     SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
-    SESSION_RESULT_JSON_MAX_BYTES, Sequence, ServerFrame, ServerFrameKind, SessionActiveMessage,
-    SessionAssistantMessage, SessionContextCompacted, SessionDelta, SessionEvent, SessionKind,
-    SessionModelChanged, SessionNotice, SessionPendingTool, SessionProcessExited,
-    SessionRenewedEvent, SessionRenewedPayload, SessionRenewedReason, SessionRenewedResumeFailure,
-    SessionSnapshotPayload, SessionStatusPayload, SessionStatusState, SessionSteeringUpdated,
-    SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted,
-    SessionTruncationMarker, SessionTurnFailed, SessionUsage, SessionUserMessage, Settings,
-    Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame, ToolOrigin,
-    UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
-    WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
-    WithdrawCard, bridge_direction, parse_bridge_envelope_strict, parse_protocol_major,
-    protocol_major_matches, validate_bridge_envelope,
+    SESSION_RESULT_JSON_MAX_BYTES, SaveProviderKey, Sequence, ServerFrame, ServerFrameKind,
+    SessionActiveMessage, SessionAssistantMessage, SessionContextCompacted, SessionDelta,
+    SessionEvent, SessionKind, SessionModelChanged, SessionNotice, SessionPendingTool,
+    SessionProcessExited, SessionRenewedEvent, SessionRenewedPayload, SessionRenewedReason,
+    SessionRenewedResumeFailure, SessionSnapshotPayload, SessionStatusPayload, SessionStatusState,
+    SessionSteeringUpdated, SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished,
+    SessionToolCallStarted, SessionTruncationMarker, SessionTurnFailed, SessionUsage,
+    SessionUserMessage, SetRoleOverride, Settings, Snapshot, StreamFrame, StreamTopic,
+    StreamTopicKind, SubscribeStreamFrame, ThinkingLevel, ToolOrigin, UnsubscribeStreamFrame,
+    VerifyProviderKey, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED,
+    Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard,
+    bridge_direction, parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
+    validate_bridge_envelope,
 };
 use typeshare::U53;
 
@@ -224,6 +229,8 @@ fn every_error_code_maps_between_variant_and_wire_string() {
         (ErrorCode::RangeNotSatisfiable, "range_not_satisfiable"),
         (ErrorCode::Internal, "internal"),
         (ErrorCode::RuntimeUnavailable, "runtime_unavailable"),
+        (ErrorCode::KeychainUnavailable, "keychain_unavailable"),
+        (ErrorCode::KeychainFailure, "keychain_failure"),
     ];
 
     for (code, wire) in table {
@@ -252,11 +259,736 @@ fn snapshot_fixture_round_trips_and_matches_literals() {
     assert!(snapshot.cards.is_empty());
     assert!(snapshot.devices.is_empty());
     assert!(snapshot.standing_directions.is_empty());
-    assert_eq!(snapshot.settings, Settings::default());
+    let deepseek_high = RoleAssignment {
+        provider: Provider::Deepseek,
+        model_id: "deepseek-v4-flash".to_string(),
+        thinking_level: Some(ThinkingLevel::High),
+    };
+    let zai_high = RoleAssignment {
+        provider: Provider::Zai,
+        model_id: "glm-5.3-flashx".to_string(),
+        thinking_level: Some(ThinkingLevel::High),
+    };
     assert_eq!(
-        serde_json::to_string(&snapshot.settings).expect("settings must encode"),
-        "{}"
+        snapshot.settings,
+        Settings {
+            hub_name: None,
+            model_roles: Some(ModelRoleAssignments {
+                mind: deepseek_high.clone(),
+                drone: deepseek_high,
+                special_circumstances: zai_high,
+            }),
+            model_role_overrides: ModelRoleOverrides::default(),
+            provider_status: vec![
+                ProviderStatus {
+                    provider: Provider::Deepseek,
+                    configured: false,
+                    verification: ProviderVerification::Unverified,
+                },
+                ProviderStatus {
+                    provider: Provider::Zai,
+                    configured: false,
+                    verification: ProviderVerification::Unverified,
+                },
+            ],
+        }
     );
+    let settings_value = serde_json::to_value(&snapshot.settings).expect("settings must encode");
+    assert_eq!(
+        serde_json::to_string(&settings_value).expect("settings must encode"),
+        concat!(
+            r#"{"modelRoleOverrides":{},"#,
+            r#""modelRoles":{"#,
+            r#""drone":{"modelId":"deepseek-v4-flash","provider":"deepseek","thinkingLevel":"high"},"#,
+            r#""mind":{"modelId":"deepseek-v4-flash","provider":"deepseek","thinkingLevel":"high"},"#,
+            r#""specialCircumstances":{"modelId":"glm-5.3-flashx","provider":"zai","thinkingLevel":"high"}},"#,
+            r#""providerStatus":[{"configured":false,"provider":"deepseek","verification":"unverified"},"#,
+            r#"{"configured":false,"provider":"zai","verification":"unverified"}]}"#,
+        )
+    );
+}
+
+#[test]
+fn settings_decode_absent_additive_fields_and_ignore_unknown_fields() {
+    let mut snapshot_value = fixture_value("snapshot.json");
+    snapshot_value["settings"] = serde_json::json!({});
+    snapshot_value["futureSnapshotField"] = serde_json::json!(true);
+    let snapshot: Snapshot = serde_json::from_value(snapshot_value)
+        .expect("empty settings must decode for older payloads");
+    assert_eq!(snapshot.settings, Settings::default());
+
+    let settings: Settings =
+        serde_json::from_str(r#"{"hubName":"Tessik","unknownSetting":{"nested":true}}"#)
+            .expect("unknown settings fields must be ignored");
+    assert_eq!(
+        settings,
+        Settings {
+            hub_name: Some("Tessik".to_string()),
+            ..Settings::default()
+        }
+    );
+    assert_eq!(
+        serde_json::to_string(&Settings::default()).expect("settings must encode"),
+        r#"{"modelRoleOverrides":{},"providerStatus":[]}"#
+    );
+}
+
+#[test]
+fn role_assignment_fixture_round_trips_and_matches_literals() {
+    let assignment: RoleAssignment = assert_canonical_round_trip("role_assignment.json");
+    assert_eq!(
+        assignment,
+        RoleAssignment {
+            provider: Provider::Deepseek,
+            model_id: "deepseek-v4-flash".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        }
+    );
+    assert_eq!(
+        serde_json::to_string(&assignment).expect("assignment must encode"),
+        r#"{"provider":"deepseek","modelId":"deepseek-v4-flash","thinkingLevel":"high"}"#
+    );
+}
+
+#[test]
+fn role_assignment_sub_mind_fixture_round_trips_and_matches_literals() {
+    let assignment: RoleAssignment = assert_canonical_round_trip("role_assignment_sub_mind.json");
+    assert_eq!(
+        assignment,
+        RoleAssignment {
+            provider: Provider::LocalJev,
+            model_id: "jev-1.14".to_string(),
+            thinking_level: None,
+        }
+    );
+    let encoded = serde_json::to_string(&assignment).expect("assignment must encode");
+    assert_eq!(encoded, r#"{"provider":"local_jev","modelId":"jev-1.14"}"#);
+    assert!(!encoded.contains("thinkingLevel"));
+}
+
+#[test]
+fn model_role_assignments_fixture_round_trips_and_matches_literals() {
+    let assignments: ModelRoleAssignments =
+        assert_canonical_round_trip("model_role_assignments.json");
+    assert_eq!(
+        assignments.mind,
+        RoleAssignment {
+            provider: Provider::Deepseek,
+            model_id: "deepseek-v4-flash".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        }
+    );
+    assert_eq!(assignments.drone, assignments.mind);
+    assert_eq!(
+        assignments.special_circumstances,
+        RoleAssignment {
+            provider: Provider::Zai,
+            model_id: "glm-5.3-flashx".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        }
+    );
+}
+
+#[test]
+fn model_role_overrides_fixture_round_trips_and_matches_literals() {
+    let overrides: ModelRoleOverrides = assert_canonical_round_trip("model_role_overrides.json");
+    assert_eq!(overrides.mind, None);
+    assert_eq!(
+        overrides.drone,
+        Some(RoleAssignment {
+            provider: Provider::Zai,
+            model_id: "glm-5.3-flashx".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        })
+    );
+    assert_eq!(overrides.special_circumstances, None);
+    assert_eq!(
+        serde_json::to_string(&overrides).expect("overrides must encode"),
+        r#"{"drone":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#
+    );
+}
+
+#[test]
+fn provider_status_fixture_round_trips_and_matches_literals() {
+    let status: ProviderStatus = assert_canonical_round_trip("provider_status.json");
+    assert_eq!(
+        status,
+        ProviderStatus {
+            provider: Provider::Deepseek,
+            configured: true,
+            verification: ProviderVerification::Verified,
+        }
+    );
+}
+
+#[test]
+fn set_role_override_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("set_role_override_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::SetRoleOverride(SetRoleOverride {
+            role: "special_circumstances".to_string(),
+            provider: "zai".to_string(),
+            model_id: Some("glm-5.3-flashx".to_string()),
+            thinking_level: Some("high".to_string()),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"set_role_override","content":{"role":"special_circumstances","provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#
+    );
+}
+
+#[test]
+fn clear_role_override_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("clear_role_override_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::ClearRoleOverride(ClearRoleOverride {
+            role: "mind".to_string(),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"clear_role_override","content":{"role":"mind"}}"#
+    );
+}
+
+#[test]
+fn role_override_set_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("role_override_set_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::RoleOverrideSet(RoleOverrideSet {
+            role: ModelRole::SpecialCircumstances,
+            assignment: RoleAssignment {
+                provider: Provider::Zai,
+                model_id: "glm-5.3-flashx".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&response.result).expect("result must encode"),
+        r#"{"type":"role_override_set","content":{"role":"special_circumstances","assignment":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}}"#
+    );
+}
+
+#[test]
+fn role_override_cleared_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse =
+        assert_canonical_round_trip("role_override_cleared_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::RoleOverrideCleared(RoleOverrideCleared {
+            role: ModelRole::Mind,
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&response.result).expect("result must encode"),
+        r#"{"type":"role_override_cleared","content":{"role":"mind"}}"#
+    );
+}
+
+#[test]
+fn model_role_changed_event_fixture_round_trips_and_matches_literals() {
+    let event: ModelRoleChangedEvent = assert_canonical_round_trip("model_role_changed_event.json");
+    assert_eq!(event.seq, sequence(1));
+    assert_eq!(event.event_type, EVENT_MODEL_ROLE_CHANGED);
+    assert_eq!(event.event_type, "model_role_changed");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(event.refs, EventRefs::default());
+    assert_eq!(
+        event.payload,
+        ModelRoleChangedPayload {
+            role: ModelRole::SpecialCircumstances,
+            provider: Some(Provider::Zai),
+            model_id: Some("glm-5.3-flashx".to_string()),
+            thinking_level: Some(ThinkingLevel::High),
+        }
+    );
+}
+
+#[test]
+fn model_role_changed_cleared_event_fixture_round_trips_and_matches_literals() {
+    let event: ModelRoleChangedEvent =
+        assert_canonical_round_trip("model_role_changed_cleared_event.json");
+    assert_eq!(event.seq, sequence(2));
+    assert_eq!(event.event_type, EVENT_MODEL_ROLE_CHANGED);
+    assert_eq!(event.event_type, "model_role_changed");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:51:00.000Z");
+    assert_eq!(event.refs, EventRefs::default());
+    assert_eq!(
+        event.payload,
+        ModelRoleChangedPayload {
+            role: ModelRole::Mind,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+        }
+    );
+}
+
+#[test]
+fn save_provider_key_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("save_provider_key_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::SaveProviderKey(SaveProviderKey {
+            provider: Provider::Deepseek,
+            key: "fixture-provider-key-value".to_string(),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"save_provider_key","content":{"provider":"deepseek","key":"fixture-provider-key-value"}}"#
+    );
+}
+
+#[test]
+fn remove_provider_key_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("remove_provider_key_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::RemoveProviderKey(RemoveProviderKey {
+            provider: Provider::Zai,
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"remove_provider_key","content":{"provider":"zai"}}"#
+    );
+}
+
+#[test]
+fn verify_provider_key_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("verify_provider_key_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::VerifyProviderKey(VerifyProviderKey {
+            provider: Provider::Deepseek,
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"verify_provider_key","content":{"provider":"deepseek"}}"#
+    );
+}
+
+#[test]
+fn provider_key_saved_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("provider_key_saved_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::ProviderKeySaved(ProviderStatus {
+            provider: Provider::Deepseek,
+            configured: true,
+            verification: ProviderVerification::Verified,
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&response.result).expect("result must encode"),
+        r#"{"type":"provider_key_saved","content":{"provider":"deepseek","configured":true,"verification":"verified"}}"#
+    );
+}
+
+#[test]
+fn provider_key_removed_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse =
+        assert_canonical_round_trip("provider_key_removed_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::ProviderKeyRemoved(ProviderStatus {
+            provider: Provider::Zai,
+            configured: false,
+            verification: ProviderVerification::Unverified,
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&response.result).expect("result must encode"),
+        r#"{"type":"provider_key_removed","content":{"provider":"zai","configured":false,"verification":"unverified"}}"#
+    );
+}
+
+#[test]
+fn provider_key_verified_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse =
+        assert_canonical_round_trip("provider_key_verified_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::ProviderKeyVerified(ProviderStatus {
+            provider: Provider::Zai,
+            configured: true,
+            verification: ProviderVerification::Verified,
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&response.result).expect("result must encode"),
+        r#"{"type":"provider_key_verified","content":{"provider":"zai","configured":true,"verification":"verified"}}"#
+    );
+}
+
+#[test]
+fn provider_status_changed_event_fixture_round_trips_and_matches_literals() {
+    let event: ProviderStatusChangedEvent =
+        assert_canonical_round_trip("provider_status_changed_event.json");
+    assert_eq!(event.seq, sequence(3));
+    assert_eq!(event.event_type, EVENT_PROVIDER_STATUS_CHANGED);
+    assert_eq!(event.event_type, "provider_status_changed");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:54:00.000Z");
+    assert_eq!(event.refs, EventRefs::default());
+    assert_eq!(
+        event.payload,
+        ProviderStatusChangedPayload {
+            provider: Provider::Deepseek,
+            configured: true,
+            verification: ProviderVerification::Verified,
+        }
+    );
+}
+
+#[test]
+fn provider_status_changed_removed_event_fixture_round_trips_and_matches_literals() {
+    let event: ProviderStatusChangedEvent =
+        assert_canonical_round_trip("provider_status_changed_removed_event.json");
+    assert_eq!(event.seq, sequence(4));
+    assert_eq!(event.event_type, EVENT_PROVIDER_STATUS_CHANGED);
+    assert_eq!(event.event_type, "provider_status_changed");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:55:00.000Z");
+    assert_eq!(event.refs, EventRefs::default());
+    assert_eq!(
+        event.payload,
+        ProviderStatusChangedPayload {
+            provider: Provider::Zai,
+            configured: false,
+            verification: ProviderVerification::Unverified,
+        }
+    );
+}
+
+#[test]
+fn event_payload_from_provider_status_changed_produces_sanitized_fields() {
+    let payload = EventPayload::from_provider_status_changed(&ProviderStatusChangedPayload {
+        provider: Provider::Deepseek,
+        configured: true,
+        verification: ProviderVerification::Verified,
+    });
+    assert_eq!(payload.fields.len(), 3);
+    assert_eq!(
+        serde_json::to_string(&payload).expect("payload must encode"),
+        r#"{"configured":true,"provider":"deepseek","verification":"verified"}"#
+    );
+
+    let removed = EventPayload::from_provider_status_changed(&ProviderStatusChangedPayload {
+        provider: Provider::Zai,
+        configured: false,
+        verification: ProviderVerification::Unverified,
+    });
+    assert_eq!(
+        serde_json::to_string(&removed).expect("payload must encode"),
+        r#"{"configured":false,"provider":"zai","verification":"unverified"}"#
+    );
+}
+
+#[test]
+fn generic_event_decodes_provider_status_changed_fixtures_preserving_payload() {
+    let event: Event = decode_fixture("provider_status_changed_event.json");
+    assert_eq!(event.event_type, "provider_status_changed");
+    assert_eq!(
+        event.payload,
+        EventPayload::from_provider_status_changed(&ProviderStatusChangedPayload {
+            provider: Provider::Deepseek,
+            configured: true,
+            verification: ProviderVerification::Verified,
+        })
+    );
+
+    let removed: Event = decode_fixture("provider_status_changed_removed_event.json");
+    assert_eq!(removed.event_type, "provider_status_changed");
+    assert_eq!(
+        removed.payload,
+        EventPayload::from_provider_status_changed(&ProviderStatusChangedPayload {
+            provider: Provider::Zai,
+            configured: false,
+            verification: ProviderVerification::Unverified,
+        })
+    );
+}
+
+#[test]
+fn save_provider_key_debug_redacts_key_while_serializing_wire_data() {
+    let payload = SaveProviderKey {
+        provider: Provider::Deepseek,
+        key: "fixture-provider-key-value".to_string(),
+    };
+    let debug = format!("{payload:?}");
+    assert!(debug.contains("[redacted]"));
+    assert!(!debug.contains("fixture-provider-key-value"));
+    assert_eq!(
+        debug,
+        r#"SaveProviderKey { provider: Deepseek, key: "[redacted]" }"#
+    );
+
+    let command = Command::SaveProviderKey(payload.clone());
+    let command_debug = format!("{command:?}");
+    assert!(command_debug.contains("[redacted]"));
+    assert!(!command_debug.contains("fixture-provider-key-value"));
+
+    assert_eq!(
+        serde_json::to_string(&payload).expect("payload must encode"),
+        r#"{"provider":"deepseek","key":"fixture-provider-key-value"}"#
+    );
+}
+
+#[test]
+fn provider_key_wire_types_tolerate_unknown_fields_on_decode() {
+    let mut save_command = fixture_value("save_provider_key_command.json");
+    save_command["futureRequestField"] = serde_json::json!(true);
+    save_command["command"]["futureCommandField"] = serde_json::json!("ignored");
+    save_command["command"]["content"]["futureContentField"] = serde_json::json!(1);
+    let decoded: CommandRequest =
+        serde_json::from_value(save_command).expect("unknown save_provider_key fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandRequest>("save_provider_key_command.json")
+    );
+
+    let mut remove_command = fixture_value("remove_provider_key_command.json");
+    remove_command["futureRequestField"] = serde_json::json!(true);
+    remove_command["command"]["content"]["futureContentField"] = serde_json::json!(1);
+    let decoded: CommandRequest = serde_json::from_value(remove_command)
+        .expect("unknown remove_provider_key fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandRequest>("remove_provider_key_command.json")
+    );
+
+    let mut verify_command = fixture_value("verify_provider_key_command.json");
+    verify_command["futureRequestField"] = serde_json::json!(true);
+    verify_command["command"]["content"]["futureContentField"] = serde_json::json!(1);
+    let decoded: CommandRequest = serde_json::from_value(verify_command)
+        .expect("unknown verify_provider_key fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandRequest>("verify_provider_key_command.json")
+    );
+
+    for name in [
+        "provider_key_saved_response.json",
+        "provider_key_removed_response.json",
+        "provider_key_verified_response.json",
+    ] {
+        let mut response = fixture_value(name);
+        response["futureResponseField"] = serde_json::json!(true);
+        response["result"]["futureResultField"] = serde_json::json!(true);
+        response["result"]["content"]["futureContentField"] = serde_json::json!(true);
+        let decoded: CommandResponse = serde_json::from_value(response)
+            .expect("unknown provider key response fields must decode");
+        assert_eq!(decoded, decode_fixture::<CommandResponse>(name));
+    }
+
+    for name in [
+        "provider_status_changed_event.json",
+        "provider_status_changed_removed_event.json",
+    ] {
+        let mut event = fixture_value(name);
+        event["futureEventField"] = serde_json::json!(true);
+        event["actor"]["futureActorField"] = serde_json::json!(true);
+        event["refs"]["futureRefId"] = serde_json::json!("ignored");
+        event["payload"]["futurePayloadField"] = serde_json::json!(true);
+        let decoded: ProviderStatusChangedEvent = serde_json::from_value(event)
+            .expect("unknown provider_status_changed fields must decode");
+        assert_eq!(decoded, decode_fixture::<ProviderStatusChangedEvent>(name));
+    }
+}
+
+#[test]
+fn role_override_wire_types_tolerate_unknown_fields_on_decode() {
+    let mut set_command = fixture_value("set_role_override_command.json");
+    set_command["futureRequestField"] = serde_json::json!(true);
+    set_command["command"]["futureCommandField"] = serde_json::json!("ignored");
+    set_command["command"]["content"]["futureContentField"] = serde_json::json!(1);
+    let decoded: CommandRequest =
+        serde_json::from_value(set_command).expect("unknown set_role_override fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandRequest>("set_role_override_command.json")
+    );
+
+    let mut clear_command = fixture_value("clear_role_override_command.json");
+    clear_command["futureRequestField"] = serde_json::json!(true);
+    clear_command["command"]["content"]["futureContentField"] = serde_json::json!(1);
+    let decoded: CommandRequest = serde_json::from_value(clear_command)
+        .expect("unknown clear_role_override fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandRequest>("clear_role_override_command.json")
+    );
+
+    let mut set_response = fixture_value("role_override_set_response.json");
+    set_response["futureResponseField"] = serde_json::json!(true);
+    set_response["result"]["futureResultField"] = serde_json::json!(true);
+    set_response["result"]["content"]["futureContentField"] = serde_json::json!(true);
+    set_response["result"]["content"]["assignment"]["futureAssignmentField"] =
+        serde_json::json!(true);
+    let decoded: CommandResponse =
+        serde_json::from_value(set_response).expect("unknown role_override_set fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandResponse>("role_override_set_response.json")
+    );
+
+    let mut cleared_response = fixture_value("role_override_cleared_response.json");
+    cleared_response["futureResponseField"] = serde_json::json!(true);
+    cleared_response["result"]["content"]["futureContentField"] = serde_json::json!(true);
+    let decoded: CommandResponse = serde_json::from_value(cleared_response)
+        .expect("unknown role_override_cleared fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandResponse>("role_override_cleared_response.json")
+    );
+
+    let mut set_event = fixture_value("model_role_changed_event.json");
+    set_event["futureEventField"] = serde_json::json!(true);
+    set_event["actor"]["futureActorField"] = serde_json::json!(true);
+    set_event["refs"]["futureRefId"] = serde_json::json!("ignored");
+    set_event["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let decoded: ModelRoleChangedEvent =
+        serde_json::from_value(set_event).expect("unknown model_role_changed fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<ModelRoleChangedEvent>("model_role_changed_event.json")
+    );
+
+    let mut cleared_event = fixture_value("model_role_changed_cleared_event.json");
+    cleared_event["futureEventField"] = serde_json::json!(true);
+    cleared_event["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let decoded: ModelRoleChangedEvent = serde_json::from_value(cleared_event)
+        .expect("unknown cleared model_role_changed fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<ModelRoleChangedEvent>("model_role_changed_cleared_event.json")
+    );
+}
+
+#[test]
+fn role_enums_map_between_variant_and_wire_string() {
+    let roles = [
+        (ModelRole::Mind, "mind"),
+        (ModelRole::Drone, "drone"),
+        (ModelRole::SpecialCircumstances, "special_circumstances"),
+        (ModelRole::SubMind, "sub_mind"),
+    ];
+    for (variant, wire) in roles {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(ModelRole::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<ModelRole>(), Ok(variant));
+        let value = serde_json::to_value(variant).expect("role must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: ModelRole = serde_json::from_value(value).expect("role must deserialize");
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(ModelRole::parse("future_role"), None);
+    assert!("future_role".parse::<ModelRole>().is_err());
+
+    let levels = [
+        (ThinkingLevel::Off, "off"),
+        (ThinkingLevel::Minimal, "minimal"),
+        (ThinkingLevel::Low, "low"),
+        (ThinkingLevel::Medium, "medium"),
+        (ThinkingLevel::High, "high"),
+        (ThinkingLevel::Xhigh, "xhigh"),
+        (ThinkingLevel::Max, "max"),
+        (ThinkingLevel::Auto, "auto"),
+    ];
+    for (variant, wire) in levels {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(ThinkingLevel::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<ThinkingLevel>(), Ok(variant));
+        let value = serde_json::to_value(variant).expect("thinking level must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: ThinkingLevel =
+            serde_json::from_value(value).expect("thinking level must deserialize");
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(ThinkingLevel::parse("future_level"), None);
+    assert!("future_level".parse::<ThinkingLevel>().is_err());
+
+    let verifications = [
+        (ProviderVerification::Verified, "verified"),
+        (ProviderVerification::Rejected, "rejected"),
+        (ProviderVerification::Unverified, "unverified"),
+    ];
+    for (variant, wire) in verifications {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(ProviderVerification::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<ProviderVerification>(), Ok(variant));
+        let value = serde_json::to_value(variant).expect("verification must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: ProviderVerification =
+            serde_json::from_value(value).expect("verification must deserialize");
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(ProviderVerification::parse("future_verification"), None);
+    assert!(
+        "future_verification"
+            .parse::<ProviderVerification>()
+            .is_err()
+    );
+
+    let providers = [
+        (Provider::Deepseek, "deepseek"),
+        (Provider::Zai, "zai"),
+        (Provider::LocalJev, "local_jev"),
+    ];
+    for (variant, wire) in providers {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(Provider::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<Provider>(), Ok(variant));
+        let value = serde_json::to_value(variant).expect("provider must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: Provider = serde_json::from_value(value).expect("provider must deserialize");
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(Provider::parse("future_provider"), None);
+    assert!("future_provider".parse::<Provider>().is_err());
+    assert!(Provider::Deepseek.is_chat());
+    assert!(Provider::Zai.is_chat());
+    assert!(!Provider::LocalJev.is_chat());
 }
 
 #[test]
@@ -361,6 +1093,60 @@ fn event_payload_from_hub_name_set_produces_single_hub_name_field() {
     assert_eq!(
         serde_json::to_string(&payload).expect("payload must encode"),
         r#"{"hubName":"Studio"}"#
+    );
+}
+
+#[test]
+fn event_payload_from_model_role_changed_produces_set_and_clear_fields() {
+    let set_payload = EventPayload::from_model_role_changed(&ModelRoleChangedPayload {
+        role: ModelRole::SpecialCircumstances,
+        provider: Some(Provider::Zai),
+        model_id: Some("glm-5.3-flashx".to_string()),
+        thinking_level: Some(ThinkingLevel::High),
+    });
+    assert_eq!(set_payload.fields.len(), 4);
+    assert_eq!(
+        serde_json::to_string(&set_payload).expect("payload must encode"),
+        r#"{"modelId":"glm-5.3-flashx","provider":"zai","role":"special_circumstances","thinkingLevel":"high"}"#
+    );
+
+    let cleared_payload = EventPayload::from_model_role_changed(&ModelRoleChangedPayload {
+        role: ModelRole::Mind,
+        provider: None,
+        model_id: None,
+        thinking_level: None,
+    });
+    assert_eq!(cleared_payload.fields.len(), 1);
+    assert_eq!(
+        serde_json::to_string(&cleared_payload).expect("payload must encode"),
+        r#"{"role":"mind"}"#
+    );
+}
+
+#[test]
+fn generic_event_decodes_model_role_changed_fixtures_preserving_payload() {
+    let event: Event = decode_fixture("model_role_changed_event.json");
+    assert_eq!(event.event_type, "model_role_changed");
+    assert_eq!(
+        event.payload,
+        EventPayload::from_model_role_changed(&ModelRoleChangedPayload {
+            role: ModelRole::SpecialCircumstances,
+            provider: Some(Provider::Zai),
+            model_id: Some("glm-5.3-flashx".to_string()),
+            thinking_level: Some(ThinkingLevel::High),
+        })
+    );
+
+    let cleared: Event = decode_fixture("model_role_changed_cleared_event.json");
+    assert_eq!(cleared.event_type, "model_role_changed");
+    assert_eq!(
+        cleared.payload,
+        EventPayload::from_model_role_changed(&ModelRoleChangedPayload {
+            role: ModelRole::Mind,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+        })
     );
 }
 
@@ -5063,6 +5849,10 @@ fn activity_visible_event_types_match_visible_card_event_fixtures() {
         "card_replied_event.json",
         "card_read_event.json",
         "hub_name_set_event.json",
+        "model_role_changed_event.json",
+        "model_role_changed_cleared_event.json",
+        "provider_status_changed_event.json",
+        "provider_status_changed_removed_event.json",
         "session_renewed_event.json",
         "session_renewed_resume_failure_event.json",
     ] {
@@ -5221,11 +6011,19 @@ fn session_enums_map_between_variant_and_wire_string() {
         (Provider::LocalJev, "local_jev"),
     ];
     for (variant, wire) in providers {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(Provider::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<Provider>(), Ok(variant));
         let value = serde_json::to_value(variant).expect("provider must serialize");
         assert_eq!(value, serde_json::Value::String(wire.to_string()));
         let decoded: Provider = serde_json::from_value(value).expect("provider must deserialize");
         assert_eq!(decoded, variant);
     }
+    assert_eq!(Provider::parse("future_provider"), None);
+    assert!("future_provider".parse::<Provider>().is_err());
+    assert!(Provider::Deepseek.is_chat());
+    assert!(Provider::Zai.is_chat());
+    assert!(!Provider::LocalJev.is_chat());
 
     let origins = [
         (ToolOrigin::BuiltIn, "built_in"),

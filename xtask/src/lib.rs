@@ -23,6 +23,7 @@ use typeshare_core::parser::{self, ParsedData};
 
 pub mod card_harness;
 mod codegen;
+pub mod docs;
 pub mod omp_manifest;
 pub mod omp_probe;
 

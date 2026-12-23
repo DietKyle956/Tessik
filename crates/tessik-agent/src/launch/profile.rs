@@ -1,7 +1,7 @@
 //! Session kind, built-in tool policy, shared compaction defaults, and the
 //! validated Session model selection (ADR 0004, 0005, 0007).
 
-use tessik_contract::{Provider, SessionKind};
+use tessik_contract::{Provider, SessionKind, ThinkingLevel};
 
 use crate::launch::LaunchError;
 
@@ -124,19 +124,20 @@ impl Default for SessionProfile {
 
 /// Validated model selection for one Session.
 ///
-/// Construct through [`SessionModel::new`]; the constructor rejects
-/// `Provider::LocalJev` (Sub-Mind is not an OMP Session) and empty,
-/// whitespace-containing, or control-character model ids and thinking levels.
-/// Helpers such as [`SessionModel::validate`] re-check the fields so a
-/// directly constructed value still fails closed before launch.
+/// Construct through [`SessionModel::new`]; the constructor parses the thinking
+/// level through the closed contract [`ThinkingLevel`] set, rejects
+/// `Provider::LocalJev` (Sub-Mind is not an OMP Session), and rejects empty,
+/// whitespace-containing, or control-character model ids. Helpers such as
+/// [`SessionModel::validate`] re-check the fields so a directly constructed
+/// value still fails closed before launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionModel {
     /// Chat provider serving this Session (`deepseek` or `zai`).
     pub provider: Provider,
     /// Provider model id, e.g. `deepseek-v4-flash`.
     pub model_id: String,
-    /// OMP thinking level, e.g. `high`.
-    pub thinking_level: String,
+    /// Closed-set OMP thinking level, e.g. `high`.
+    pub thinking_level: ThinkingLevel,
 }
 
 impl SessionModel {
@@ -144,27 +145,26 @@ impl SessionModel {
     pub fn new(
         provider: Provider,
         model_id: impl Into<String>,
-        thinking_level: impl Into<String>,
+        thinking_level: impl AsRef<str>,
     ) -> Result<Self, LaunchError> {
+        let thinking_level = ThinkingLevel::parse(thinking_level.as_ref())
+            .ok_or(LaunchError::InvalidThinkingLevel)?;
         let model = Self {
             provider,
             model_id: model_id.into(),
-            thinking_level: thinking_level.into(),
+            thinking_level,
         };
         model.validate()?;
         Ok(model)
     }
 
-    /// Re-validate provider, model id, and thinking level.
+    /// Re-validate provider and model id.
     pub fn validate(&self) -> Result<(), LaunchError> {
         if self.provider == Provider::LocalJev {
             return Err(LaunchError::UnsupportedProvider(self.provider));
         }
         if !valid_token(&self.model_id) {
             return Err(LaunchError::InvalidModel);
-        }
-        if !valid_token(&self.thinking_level) {
-            return Err(LaunchError::InvalidThinkingLevel);
         }
         Ok(())
     }
@@ -230,6 +230,7 @@ fn valid_token(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tessik_contract::ThinkingLevel;
     use tessik_core::secret::Secret;
 
     #[test]
@@ -274,14 +275,42 @@ mod tests {
     }
 
     #[test]
-    fn model_rejects_empty_whitespace_and_control_tokens() {
+    fn model_accepts_every_closed_thinking_level() {
+        for level in [
+            ThinkingLevel::Off,
+            ThinkingLevel::Minimal,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::Xhigh,
+            ThinkingLevel::Max,
+            ThinkingLevel::Auto,
+        ] {
+            let model =
+                SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", level.as_str()).unwrap();
+            assert_eq!(model.thinking_level, level);
+        }
+    }
+
+    #[test]
+    fn model_rejects_empty_whitespace_control_and_unknown_tokens() {
         for model_id in ["", " ", "\t", "deepseek v4", "deepseek\nv4", "deepseek\0v4"] {
             assert!(matches!(
                 SessionModel::new(Provider::Deepseek, model_id, "high"),
                 Err(LaunchError::InvalidModel)
             ));
         }
-        for thinking in ["", " ", "\t", "high level", "high\n", "high\0"] {
+        for thinking in [
+            "",
+            " ",
+            "\t",
+            "high level",
+            "high\n",
+            "high\0",
+            "turbo",
+            "HIGH",
+            "auto ",
+        ] {
             assert!(matches!(
                 SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", thinking),
                 Err(LaunchError::InvalidThinkingLevel)

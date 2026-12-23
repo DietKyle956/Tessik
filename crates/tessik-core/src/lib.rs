@@ -15,10 +15,22 @@ pub mod egress;
 mod frame;
 mod host_tool;
 pub mod keychain;
+pub mod model_roles;
+pub mod provider_keys;
 pub mod redaction;
 pub mod secret;
 mod session;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use keychain::test_support::MemoryKeychain;
+pub use provider_keys::{
+    ANTHROPIC_VERSION, ANTHROPIC_VERSION_HEADER, MAX_DISCARDED_BODY_BYTES, MAX_PROVIDER_KEY_BYTES,
+    PROVIDER_KEY_ACCOUNTS, ProviderKeyError, VERIFICATION_FOLLOWS_REDIRECTS, VERIFICATION_TIMEOUT,
+    VERIFICATION_USES_PROXY_OVERRIDE, VERIFICATION_VALIDATES_CERTIFICATES, VerificationRequest,
+    VerificationTransportFailure, provider_key_account, provider_status_for, validate_provider_key,
+    validate_verification_url, verification_for_result, verification_for_status,
+    verification_for_transport_failure,
+};
 pub use redaction::{REDACTED, Redactor, redact_and_cap, redact_patterns};
 pub use secret::Secret;
 
@@ -49,6 +61,12 @@ pub use host_tool::{
     DRONE_HOST_TOOL_NAMES, HOST_TOOL_CALL_TIMEOUT, HostToolCall, HostToolHandler, HostToolRefusal,
     HostToolRefusalCode, HostToolScope, MAX_PENDING_HOST_TOOL_CALLS, ToolPolicy,
     authorize_host_tool_call, dispatch_host_tool,
+};
+pub use model_roles::{
+    MAX_MODEL_ID_BYTES, ModelRoleValidationError, default_chat_assignment, default_role_assignment,
+    parse_model_role_overrides, repin_role_assignment, resolve_model_roles,
+    validate_model_role_overrides, validate_role_assignment, validate_role_override,
+    validate_role_override_role,
 };
 pub use session::{
     OpenSessionRecord, RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError,

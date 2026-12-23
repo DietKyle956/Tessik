@@ -1,10 +1,12 @@
 # AGENTS.md
 
 Tessik is the execution and verification infrastructure for autonomous software
-development. Read `PRODUCT.md` for product context and `GLOSSARY.md` for
-canonical vocabulary. Decision records live in `docs/adr/`; research notes live
-in `docs/research/`. Implementation lands through the specs in the deployed
-Curved project `TES` (see `docs/agents/issue-tracker.md`).
+development. Read `docs/architecture/overview.md` for Tessik product context
+and `GLOSSARY.md` for canonical vocabulary. `docs/research/infinitary-product-brief.md`
+is background on Infinitary only, not a decision record for Tessik. Decision
+records live in `docs/adr/`; research notes live in `docs/research/`.
+Implementation lands through the specs in the deployed Curved project `TES`
+(see `docs/agents/issue-tracker.md`).
 
 This file is the startup path and the hard constraints. It is a directory page,
 not a manual. Keep it accurate; do not let it drift from the automation in
@@ -110,12 +112,14 @@ TES-<n>-<slug>        one branch per Curved issue
   `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`;
   test with `cargo nextest run --workspace --all-targets --locked` plus
   `cargo test --workspace --doc --locked`; check generated artifacts with
-  `cargo xtask check-gen` and regenerate them with `cargo xtask gen`.
+  `cargo xtask check-gen` and regenerate them with `cargo xtask gen`; check
+  living docs with `cargo xtask check-docs`.
 - Tests are classified by boundary: unit tests live in `src`, integration
   tests are non-smoke `tests/*.rs` targets, and smoke tests end in `_smoke.rs`.
   `./scripts/init.sh` is the baseline entry point and runs dependency install
   (`mise install`), formatting, clippy, nextest, doc tests, rustdoc, `cargo
-  xtask check-gen`, frozen Bun install and tests for `desktop/ui`, Swift
+  xtask check-gen`, `cargo xtask check-docs`, frozen Bun install and tests for
+  `desktop/ui`, Swift
   package tests under `ios`, and a warnings-denied workspace build. Toolchains
   and tools are pinned in `.mise.toml`; TypeScript tooling uses Bun only;
   Swift tests run with `swift test --package-path ios`. Run

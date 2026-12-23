@@ -1,6 +1,6 @@
 //! Command-line entry point for `cargo xtask`.
 //!
-//! Supported commands: `gen`, `check-gen`, `card-harness --check`,
+//! Supported commands: `gen`, `check-gen`, `check-docs`, `card-harness --check`,
 //! `omp-manifest --check|--update`, and `omp-probe`.
 
 use std::env;
@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use xtask::GeneratorRegistry;
 use xtask::omp_manifest::{DirectoryAssetSource, ManifestUpdate};
 
-const USAGE: &str = "usage: xtask <gen|check-gen|card-harness --check|omp-manifest --check|omp-manifest --update --version <version> --assets-dir <dir>|omp-probe [--binary <path>] [--record|--no-record] [--output <path>] [--skip-if-unconfigured]|omp-probe --verify-output <path>>";
+const USAGE: &str = "usage: xtask <gen|check-gen|check-docs|card-harness --check|omp-manifest --check|omp-manifest --update --version <version> --assets-dir <dir>|omp-probe [--binary <path>] [--record|--no-record] [--output <path>] [--skip-if-unconfigured]|omp-probe --verify-output <path>>";
 
 fn usage_error() -> ExitCode {
     eprintln!("{USAGE}");
@@ -43,6 +43,12 @@ fn main() -> ExitCode {
             }
             check_gen_command()
         }
+        "check-docs" => {
+            if args.next().is_some() {
+                return usage_error();
+            }
+            check_docs_command()
+        }
         "card-harness" => {
             let Some(flag) = args.next() else {
                 return usage_error();
@@ -55,6 +61,26 @@ fn main() -> ExitCode {
         "omp-manifest" => omp_manifest_command(args),
         "omp-probe" => omp_probe_command(args),
         _ => usage_error(),
+    }
+}
+
+fn check_docs_command() -> ExitCode {
+    let root = match current_repo_root() {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    match xtask::docs::check_docs(&root) {
+        Ok(violations) if violations.is_empty() => ExitCode::SUCCESS,
+        Ok(violations) => {
+            for violation in violations {
+                eprintln!("{violation}");
+            }
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("xtask: failed to check docs: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 

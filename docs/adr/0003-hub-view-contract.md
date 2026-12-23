@@ -1,5 +1,7 @@
 # Hub-view contract
 
+> **Superseded in part by [ADR 0009](0009-desktop-app-and-shared-design-system.md):** ADR 0009 drops the browser View for V1, serves the Hub as an API-only loopback service authenticated with the bootstrap bearer token, and removes browser session cookies, CSRF paths, CORS, and static UI serving from the V1 surface. The remaining contract, snapshot, event, resync, phone paired auth, and `/api/meta` behavior stays in force. Original decision text follows unchanged.
+
 The Hub and its Views share one typed HTTP + WebSocket contract generated from `tessik-contract`: HTTP JSON carries commands, snapshots, reads, card revisions, and artifact bytes; one authenticated WebSocket per View carries durable ordered events, catch-up, and ephemeral session streams. Views keep no authoritative record, so every command is idempotent and every reconnection converges from a snapshot plus an event cursor.
 
 ## Transport and traffic split

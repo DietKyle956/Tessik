@@ -633,15 +633,21 @@ fn handle_connection(
     if buffer.is_empty() {
         return;
     }
-    let request_text = String::from_utf8_lossy(&buffer);
+    let head_end = buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map_or(buffer.len(), |index| index + 4);
+    let request_text = String::from_utf8_lossy(&buffer[..head_end.min(buffer.len())]);
     let head = request_text
         .split_once("\r\n\r\n")
         .map_or(request_text.as_ref(), |(head, _)| head);
+    let buffered_body = buffer.len().saturating_sub(head_end);
     let mut lines = head.lines();
     let request_line = lines.next().unwrap_or("");
     let mut host_count = 0usize;
     let mut host_matches = false;
     let mut logged_host = String::new();
+    let mut content_length: Option<usize> = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -652,6 +658,25 @@ fn handle_connection(
                 logged_host = value.trim().to_string();
             }
             host_matches = value.trim() == expected_host;
+        } else if name.trim().eq_ignore_ascii_case("content-length") {
+            content_length = value.trim().parse::<usize>().ok();
+        }
+    }
+    // Drain any unread request body before responding and closing. Closing a
+    // socket with unread receive data sends a TCP reset, which can surface as
+    // ECONNRESET while the client is still reading the response body.
+    if let Some(length) = content_length {
+        let buffered = buffered_body.min(length);
+        let remaining = length - buffered;
+        let mut drained = 0usize;
+        while drained < remaining {
+            let to_read = (remaining - drained).min(chunk.len());
+            match stream.read(&mut chunk[..to_read]) {
+                Ok(0) => break,
+                Ok(read) => drained += read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
         }
     }
     let has_exact_host = host_count == 1 && host_matches;
