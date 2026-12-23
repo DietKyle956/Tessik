@@ -1,4 +1,4 @@
-# PRODUCT.md — How Infinitary Works
+# Infinitary Product Brief: How Infinitary Works
 
 A descriptive brief on the product and architecture of `~/projects/infinitary-apps` (Infinitary, v0.1.30 at HEAD `5f548903`).
 Sources: `README.md`, `STRATEGY.md`, `.architecture.json`, `docs/` (122 pages), `docs/architecture.md`, and the CodeGraph index.

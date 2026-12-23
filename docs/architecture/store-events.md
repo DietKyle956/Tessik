@@ -1,0 +1,257 @@
+# Store and events
+
+The Hub keeps one authoritative SQLite Record at `<TESSIK_HOME>/hub.db`.
+`tessik-store` owns all SQLite access: one writer thread, a pool of read-only
+connections, embedded forward-only migrations, and the transaction that
+combines each command's state changes, durable events, Wakes, and command
+receipt. This page describes the implemented persistence, event, artifact, and
+Session ledger behavior. Decisions live in
+[ADR 0002](../adr/0002-state-model-and-persistence.md),
+[ADR 0001](../adr/0001-workspace-and-process-architecture.md),
+[ADR 0003](../adr/0003-hub-view-contract.md), and
+[ADR 0004](../adr/0004-omp-runtime-adapter-contract.md); vocabulary lives in
+the [Glossary](../../GLOSSARY.md). Card semantics are described in
+[Cards and frames](cards-frames.md).
+
+## Single-writer SQLite model
+
+`crates/tessik-store/src/lib.rs` exposes a cloneable `Store` handle around two
+access paths:
+
+- One dedicated writer thread named `tessik-store-writer` owns the single
+  read-write `rusqlite` connection. Callers send typed `WriterCommand`
+  messages over an `mpsc` channel and wait on a per-command reply channel.
+- A read pool holds 4 read-only connections. Readers check out a connection,
+  run their query or read transaction, and return it to the pool; pool close
+  wakes and refuses waiting readers with `StoreError::Closed`.
+
+The writer connection opens with:
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+```
+
+Each reader opens in read-only mode with `query_only = ON`, `foreign_keys =
+ON`, and `busy_timeout = 5000`. Durability pragmas follow ADR 0002 and are not
+changed at runtime.
+
+### Open, preflight, and schema version
+
+`Store::open` runs in a fixed order:
+
+1. If the database file exists and is non-empty, a read-only preflight
+   connection reads `PRAGMA user_version`. A version newer than the binary's
+   supported version is refused with `NewerSchema`. If the `meta` table is
+   absent or its `clean_shutdown` marker is absent, the connection runs
+   `PRAGMA integrity_check` read-only and refuses a failed or unopenable
+   database with `Corrupt`. Preflight performs no mutation.
+2. The writer connection opens read-write with create, reads `user_version`
+   again, refuses a newer schema, and configures the writer pragmas.
+3. Embedded migrations run in ascending order, one transaction per migration,
+   with `PRAGMA user_version = <version>` set in the same transaction. Any
+   failure rolls back that migration and returns `MigrationFailed { version }`.
+4. `initialize_meta` inserts a UUIDv4 `record_id` when absent and clears the
+   `clean_shutdown` marker, reporting whether the marker was present.
+5. The read pool and writer thread start.
+
+`SUPPORTED_SCHEMA_VERSION` is 7. A clean shutdown is recorded by
+`close_clean`, which marks `clean_shutdown` in `meta`, stops the writer thread,
+and closes the read pool; repeated calls succeed. Dropping the last store
+handle sends a shutdown command to the writer.
+
+### Migrations
+
+Migrations are embedded SQL files under `crates/tessik-store/migrations/` and
+registered by version:
+
+| Version | File | Schema |
+| --- | --- | --- |
+| 1 | `0001_baseline.sql` | `meta`, `events`, `command_receipts`, `settings`, `artifacts`, `artifact_links` |
+| 2 | `0002_cards.sql` | `cards`, `card_revisions`, revision immutability triggers |
+| 3 | `0003_cards_resolution.sql` | `card_resolutions`, `wakes`, terminal Card freeze |
+| 4 | `0004_card_freeze.sql` | terminal Card insert freezes for revisions and resolutions |
+| 5 | `0005_card_evidence.sql` | `cards.evidence_json` and updated terminal freeze |
+| 6 | `0006_card_threads_read_state.sql` | `card_messages`, message immutability, monotonic `read_at` |
+| 7 | `0007_sessions.sql` | `sessions` ledger and one-open-per-directory index |
+
+Schema conventions are implemented in SQL: TEXT ids and statuses with `CHECK`
+constraints, UTC epoch millisecond timestamps, JSON TEXT validated with
+`json_valid`, explicit `RESTRICT` foreign keys, `events.seq` as the only
+integer key, and trigger-enforced immutability for revisions, resolutions,
+Card messages, and answered or withdrawn Cards.
+
+## Transactions and command receipts
+
+Every state-changing command runs through the writer thread. Command
+transactions cover all state changes, durable event inserts, Wakes, and the
+command receipt together. The Hub publishes committed events
+only after the store returns; WebSocket command execution also holds a
+Hub-level command lock across commit and publication so live delivery stays in
+ascending sequence order. The transaction boundary is the consistency point:
+a refusal performs no partial write.
+
+Command receipts live in `command_receipts(command_id PRIMARY KEY,
+payload_hash, result_json, created_at)`. Before executing a command, the store
+looks up the `command_id`:
+
+- Same `command_id` and same payload hash returns the stored result and emits
+  no events.
+- Same `command_id` with a different payload hash returns `Conflict`.
+- A new `command_id` executes and inserts its receipt in the same transaction.
+
+Receipts are written for the Hub commands `set_hub_name`, `answer_card`,
+`withdraw_card`, `reply_to_card`, and `mark_card_read`. Shared authoring
+methods (`emit_card`, `revise_card`, authoring `withdraw_card`, and
+`author_reply_card`) do not record command receipts.
+
+`Store::snapshot` performs one read transaction and returns the `record_id`,
+the current maximum event `seq` (zero when no events exist), all `settings`
+as parsed JSON keyed by key, and all current Cards without bodies. The Hub
+serializes this snapshot as the protocol snapshot; it never rebuilds state
+from events.
+
+## Durable events
+
+The `events` table is append-only and has this shape:
+
+- `seq INTEGER PRIMARY KEY AUTOINCREMENT` (monotonic, never reused)
+- `type TEXT` with a non-empty check
+- `actor TEXT` JSON validated, carrying the actor kind (`host`, `mind`,
+  `drone`)
+- nullable `project_id`, `task_id`, `drone_id`, `card_id`, and `session_id`
+  references, each indexed with `seq`
+- `payload_json TEXT` JSON validated
+- `created_at INTEGER` UTC epoch milliseconds
+
+Events carry compact typed facts and entity references only. Card events carry
+ids, title, and status; bodies, actions, evidence narrative, thread text,
+prompts, transcripts, artifact bytes, and secrets never enter the events
+table. The wire `Event` envelope in `tessik-contract` carries `seq`, `type`,
+`actor`, `createdAt`, `refs`, and a flat payload object. The contract
+declares the Activity-visible subset once; currently it contains
+`card_created`, `card_answered`, and `card_withdrawn`.
+
+`Store::events` reads events in ascending `seq` order with optional
+`after_seq`, `before_seq`, and reference filters and a limit. The Hub's
+`GET /api/events` accepts `afterSeq`, `beforeSeq`, `limit` (default 100,
+maximum 500), and `projectId`, `taskId`, `droneId`, `cardId`, and `sessionId`
+filters, rejecting unknown or duplicate query keys.
+
+Events are emitted only after commit. The Hub publishes committed events to a
+bounded broadcast publisher. On WebSocket `/ws`, a client `hello` supplies the
+last seen `afterSeq`; the Hub subscribes before reading the snapshot, rejects
+a mismatched record id or out-of-range cursor with a resync frame, sends a
+welcome with the current sequence, and replays committed events from
+`after_seq` up to the snapshot sequence in bounded batches (at most 256 events
+or 1 MiB serialized per batch). Live events follow with no gap or duplicate.
+
+## Card persistence
+
+Card current state lives in `cards`: identity, nullable scope references,
+author, title, status, `current_revision_id`, `actions_json`, nullable
+`evidence_json`, `read_at`, `answered_at`, `withdrawn_at`, and timestamps.
+Checks enforce author and status values, valid JSON arrays/objects, and that a
+note has no answered state. Body text lives in `card_revisions`, keyed by
+`revision_id`, scoped to the Card, with SHA-256, monotonic `revision_number`
+per Card, and triggers that reject updates and deletes.
+
+A Card has at most one `card_resolutions` row (`card_id` is unique). The row
+stores the resolution id, revision id, action id, `answers_json`,
+`result_json`, and creation timestamp; update and delete triggers keep it
+immutable. `card_messages` stores immutable thread replies with author, body
+(checked non-empty and at most 8,192 bytes), and timestamp. `read_at` is
+monotonic through a trigger: once set it never reverts to null or changes.
+Answered and withdrawn Cards freeze all fields except read state, and triggers
+reject new revisions or resolutions on terminal Cards.
+
+Card commands, wakes, and events commit atomically. Answering inserts the
+resolution, transitions the Card, inserts the compact `card_answered` event,
+inserts a pending Wake for a Mind or Drone author, and records the receipt.
+A thread reply inserts the message, `card_replied` event, pending Wake for an
+agent author, and receipt. Wakes are stored in `wakes` with recipient
+(`mind` or `drone`), kind, JSON payload, entity references, status (`pending`,
+`delivered`, or `acknowledged`), optional `batch_id`, and timestamps; Card
+Wakes are inserted as `pending`, and `wakes_for_card` reads them in
+deterministic creation and id order. The store currently provides no Wake
+delivery or acknowledgement mutation.
+
+## Artifacts
+
+Artifact metadata lives in `artifacts`: `id`, unique 64-character lowercase
+hex `sha256`, `byte_size`, `media_type`, `original_filename`, and `created_at`.
+`artifact_links(artifact_id, owner_type, owner_id, role)` links metadata to its
+owner with a composite primary key and `RESTRICT` foreign key to `artifacts`.
+Core validation in `crates/tessik-core/src/artifact.rs` checks non-empty ids,
+owner fields, and role, a 64-character lowercase hex digest, non-negative byte
+size and timestamp, and non-empty media type and filename. The store exposes
+metadata insert, read by id or digest, link insert, ordered link reads,
+unlinked-artifact queries, and link-checked metadata deletion.
+
+Blobs live outside SQLite in `crates/tessik-hub/src/artifacts.rs` under
+`<TESSIK_HOME>/artifacts/<sha256[0..2]>/<sha256>`, content-addressed and
+immutable. `ArtifactStore::put` computes the digest, validates metadata, reuses
+existing metadata when the digest already exists, installs the blob through a
+same-directory temporary file with fsync and atomic rename, and then inserts
+metadata through the writer thread; it cleans up a newly installed blob if
+metadata insertion fails. Reads verify the blob size and digest against
+metadata before returning bytes. Range reads verify the whole blob before
+returning the requested inclusive byte range. Bytes never enter SQLite, event
+payloads, or Card JSON. The Hub serves artifacts through the authenticated
+`GET /api/artifacts/{artifactId}` route with content type, sanitized
+attachment filename, ETag set to the SHA-256, `Accept-Ranges: bytes`, `nosniff`,
+`no-store`, and single-range `206` or `416` handling.
+
+### Artifact garbage collection
+
+The store lists unlinked artifacts created strictly before a cutoff and
+deletes metadata only when no links exist. `ArtifactStore::collect_garbage`
+computes the cutoff as `now - ARTIFACT_GC_GRACE_MS` (24 hours), scans the
+artifact tree without following symlinks, deletes stale unlinked metadata, and
+removes the corresponding blob when no metadata for that digest remains. It
+also removes abandoned temp files (`.artifact.tmp-` prefix) and metadata-less
+blobs whose modification time is older than the cutoff. Unsafe artifact paths
+fail closed before any deletion. `cleanup_orphan_temp_files` removes orphan
+temp files at startup. The Hub runs startup artifact GC before serving and a
+periodic GC task every `ARTIFACT_GC_PERIOD_MS` (1 hour); a debug-only test
+environment override exists for the period. Both constants live in
+`tessik-core`.
+
+## Session ledger
+
+The `sessions` table stores one row per Session generation: `id`, `kind`
+(`mind` or `drone`), nullable `drone_id`, `session_dir`, `native_session_file`,
+`stamp`, `prompt_hash`, `tools_hash`, `cwd`, `status` (`open` or `closed`),
+`created_at`, `updated_at`, and `closed_at`. SQL checks require single-path-
+component session directories, 64-character lowercase hex stamps and hashes,
+non-empty references, and consistent closed timestamps. A partial unique index
+allows one open Session per `session_dir`.
+
+Core types and validation live in `crates/tessik-core/src/session.rs` behind
+the `SessionLedger` trait, which `Store` implements. Validated records include
+kind/id consistency, Drone id rules, safe session directory names, bounded
+hashes, timestamps, and status consistency. `Store::get_session` reads any
+generation; `get_open_session_by_dir` returns only the open generation for a
+directory; `open_session` validates and inserts a new open row through the
+writer thread.
+
+`renew_session` executes one writer transaction that loads the previous row,
+requires it to be open, requires the same session directory, checks timestamp
+order and id novelty, closes the previous row with `closed_at`, inserts the
+new open row, and appends a durable `session_renewed` event carrying the
+previous and new session ids, the renewal reason, and an optional typed resume
+failure. Session rows store compact metadata and hashes only; system prompts,
+transcripts, token deltas, and native OMP files stay outside `hub.db`.
+
+## Retention and cleanup
+
+The store has no automatic pruning of `events`, Cards, revisions, messages,
+resolutions, Sessions, or linked artifacts; these remain until an explicit
+purge. The only automatic cleanup is artifact garbage collection for
+unreferenced metadata and blobs past the grace period, orphan temp-file
+removal, and the clean-shutdown marker lifecycle. Hub logs rotate outside the
+database. No erase-all operation is implemented in the store or Hub API.
+Egress policy is closed and owned by `tessik-core` per ADR 0011; the store
+performs local SQLite and filesystem work only.

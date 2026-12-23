@@ -1,0 +1,100 @@
+# Architecture overview
+
+Tessik is the execution and verification infrastructure for autonomous software
+development. The Citizen works through one persistent Mind backed by a
+local-first Hub that holds the Record. Views read and control the Hub without
+keeping a record of their own, the Mind dispatches Drones to carry out Tasks,
+and the OMP agent runtime executes one Session per agent. This page describes
+Tessik as implemented in this repository and owns the implemented-versus-reserved
+summary; decisions live in [docs/adr/](../adr/) and vocabulary lives in
+[the glossary](../../GLOSSARY.md).
+
+## System shape
+
+- **Hub** - one foreground `tessik-hub` process per home owns the SQLite Record
+  under `<TESSIK_HOME>/hub.db`, the loopback HTTP and WebSocket API, the Card
+  frame listeners, Artifact storage, structured logging, and OMP runtime
+  availability. The Desktop shell supervises a local Hub as a sidecar; other
+  Views attach over loopback (ADR 0001, 0009).
+- **Record and Events** - every mutation is one writer-thread transaction that
+  covers state, durable Events, and a command receipt, with events published
+  only after commit (ADR 0002, 0003).
+- **Cards and frames** - a Card is a durable decision or note addressed to the
+  Citizen; its freeform body renders only inside an opaque sandbox served by a
+  per-card loopback listener, while host chrome holds effect-bearing actions
+  (ADR 0006, 0009, 0011).
+- **OMP runtime** - `tessik-agent` owns every OMP child process, the pinned
+  binary manifest, the mandatory RPC v2 handshake, per-Session isolation, and
+  raw-frame normalization into the contract `SessionEvent` union (ADR 0004,
+  0005, 0007, 0008).
+
+## Component map
+
+| Subsystem | Page | Scope |
+| --- | --- | --- |
+| Repository layout | [workspace.md](workspace.md) | Cargo workspace, ownership boundaries, repository areas, contract generation, toolchains. |
+| Hub process | [hub-process.md](hub-process.md) | Home resolution, locking, configuration, bootstrap token, logging, startup and shutdown. |
+| Hub API | [hub-api.md](hub-api.md) | Loopback HTTP routes, authentication and host checks, WebSocket streams, commands, and error envelopes. |
+| Cards and frames | [cards-frames.md](cards-frames.md) | Card model, revisions, threads, read state, evidence, frame policy, and host effect dispatch. |
+| Store and events | [store-events.md](store-events.md) | SQLite schema, migrations, writer and read pool, commit-then-emit events, artifacts, and wakes. |
+| Sessions and OMP | [sessions-omp.md](sessions-omp.md) | Pinned OMP binary, launch and isolation, RPC v2 transport, host tools, normalization, and Session lifecycle. |
+| CLI | [cli.md](cli.md) | `tessik-cli` discovery, authenticated reads, and the `status` command. |
+
+## Implemented and reserved
+
+Implemented behavior, scoped by component:
+
+- **Contract** - `tessik-contract` defines protocol version `1.0.0`, wire
+  types, error codes, card and session payloads, frame constants, and canonical
+  fixtures under `contract/fixtures/`; `cargo xtask gen` generates TypeScript
+  and Swift contract and bridge outputs (ADR 0003, 0004).
+- **Core** - `tessik-core` implements pure domain logic for Cards, Artifacts,
+  Sessions, the host-tool gate, Card body and frame policy, the secret wrapper,
+  keychain seam, redaction, and the egress allowlist (ADR 0001, 0006, 0011).
+- **Store** - `tessik-store` implements the SQLite Record, single writer thread
+  with read-only pool, embedded forward-only migrations, commit-then-emit
+  transactions, command receipts, settings, Events, Cards, wakes, Sessions, and
+  Artifact metadata (ADR 0002, 0003).
+- **Hub** - `tessik-hub` implements the foreground lifecycle, home and lock
+  handling, strict configuration, bootstrap token and `hub.json` discovery,
+  structured redacted logging, the loopback HTTP and WebSocket server, Card and
+  Artifact reads, Card frame listeners, Artifact storage and garbage
+  collection, the keychain backend, the Unavailable host-effect handler seam,
+  and the cached OMP startup capability probe (ADR 0001, 0004, 0006, 0009,
+  0011).
+- **Agent runtime** - `tessik-agent` implements pinned OMP binary resolution
+  and verification, launch preparation and environment sanitization, strict
+  Session overlays, RPC v2 framing and connection transport, the host-tool
+  adapter, Session normalization, and the Session lifecycle coordinator
+  (ADR 0004, 0005, 0007, 0011).
+- **CLI** - `tessik-cli` implements home discovery, loopback authentication,
+  protocol-major checks, and the `status` command (ADR 0001, 0003, 0009).
+- **Dev tooling** - `xtask` implements `gen`, `check-gen`, `check-docs`,
+  `card-harness`, `omp-manifest`, and `omp-probe`.
+
+Reserved areas, with no behavior yet:
+
+- `tessik-connect`, `tessik-relay`, and `tessik-push` are placeholder crates
+  reserved for paired TLS, relay, and push connectivity (ADR 0010, 0011).
+- Domain and persistence models for Projects, Tasks, Drones, readiness,
+  delivery, and guidance are reserved (ADR 0007, 0008, 0012, 0013).
+- Hub-side Mind and Drone orchestration, paired TLS listeners, relay tunnels,
+  git and worktree operations, forge sync, local check execution, and delivery
+  flows are reserved (ADR 0001, 0008, 0012).
+- The Desktop Tauri shell in `desktop/src-tauri` and the React UI application
+  in `desktop/ui` are reserved; `desktop/ui` currently holds generated contract
+  types, the generated bridge runtime, and bridge tests (ADR 0009).
+- The Neural Lace iOS application is reserved; `ios/` currently holds the
+  generated `TessikContract` Swift module and its tests (ADR 0010).
+- CLI commands beyond `status` are reserved (ADR 0009).
+
+## Decisions and vocabulary
+
+Architectural decisions live in [docs/adr/](../adr/) as numbered records; the
+list covers workspace and process architecture, state and persistence, the Hub
+View contract, the OMP adapter contract, model roles, Cards and frames, the
+Mind, Drones, the Desktop design system, Neural Lace connectivity, security,
+projects and delivery, and guidance. Forward-looking desktop and design
+generator details remain in [ADR 0009](../adr/0009-desktop-app-and-shared-design-system.md).
+Canonical product and engineering terms are defined once in
+[GLOSSARY.md](../../GLOSSARY.md).
