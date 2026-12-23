@@ -16,6 +16,7 @@ use tessik_hub::logging::HubLogger;
 use tessik_hub::provider_keys::HttpsVerificationTransport;
 use tessik_hub::runtime::{self, RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 use tessik_hub::server;
+use tessik_hub::session_roles::SessionRoleRegistry;
 use tessik_hub::token;
 
 fn main() -> ExitCode {
@@ -103,6 +104,7 @@ async fn run_locked(
             runtime,
             keychain,
             provider_keys,
+            session_roles: Arc::new(SessionRoleRegistry::new()),
         },
         shutdown_signal(),
     )

@@ -38,10 +38,10 @@ use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
     Artifact, CardActionSource, DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT,
     MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, PROVIDER_KEY_ACCOUNTS, Secret,
-    VerificationRequest, VerificationTransportFailure, parse_model_role_overrides,
-    provider_key_account, provider_status_for, resolve_model_roles, validate_command_id,
-    validate_hub_name, validate_provider_key, validate_role_override, validate_role_override_role,
-    verification_for_result,
+    SessionTarget, VerificationRequest, VerificationTransportFailure, default_role_assignment,
+    parse_model_role_overrides, provider_key_account, provider_status_for, resolve_model_roles,
+    validate_command_id, validate_hub_name, validate_provider_key, validate_role_override,
+    validate_role_override_role, verification_for_result,
 };
 use tessik_store::{
     AnswerCardInput, AnswerCardPreparation, CardMessagesQuery, ClearRoleOverrideInput, EventsQuery,
@@ -58,6 +58,7 @@ use crate::error::HubError;
 use crate::logging::{HubLogger, RequestId};
 use crate::publisher::EventPublisher;
 use crate::runtime::RuntimeState;
+use crate::session_roles::SessionRoleRegistry;
 
 /// Exact production Tauri origins accepted in addition to a configured dev
 /// origin.
@@ -90,6 +91,8 @@ pub(crate) struct AppState {
     pub(crate) keychain: Arc<dyn Keychain + Send + Sync>,
     /// Injected provider key verification transport seam.
     pub(crate) provider_keys: Arc<dyn ProviderKeyVerificationTransport>,
+    /// Runtime registry of chat Sessions and their role targets.
+    pub(crate) session_roles: Arc<SessionRoleRegistry>,
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
@@ -121,6 +124,8 @@ pub struct ServeParams {
     pub keychain: Arc<dyn Keychain + Send + Sync>,
     /// Provider key verification transport seam.
     pub provider_keys: Arc<dyn ProviderKeyVerificationTransport>,
+    /// Runtime registry of chat Sessions and their role targets.
+    pub session_roles: Arc<SessionRoleRegistry>,
 }
 
 /// Serve the Hub HTTP API on `listener` until `shutdown` resolves.
@@ -142,6 +147,7 @@ pub async fn serve(
         runtime: params.runtime,
         keychain: params.keychain,
         provider_keys: params.provider_keys,
+        session_roles: params.session_roles,
         command_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     state
@@ -1123,6 +1129,7 @@ async fn execute_set_role_override(
     assignment: RoleAssignment,
     created_at_ms: i64,
 ) -> Result<CommandResponse, (ErrorCode, String)> {
+    let target = SessionTarget::from_role_assignment(role, &assignment).ok();
     let input = SetRoleOverrideInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -1144,6 +1151,10 @@ async fn execute_set_role_override(
 
     publish_committed_events(state, outcome.committed_events)?;
 
+    if let Some(target) = target {
+        notify_role_changed(Arc::clone(&state.session_roles), role, target).await;
+    }
+
     Ok(CommandResponse {
         command_id,
         result: outcome.result,
@@ -1157,6 +1168,8 @@ async fn execute_clear_role_override(
     role: ModelRole,
     created_at_ms: i64,
 ) -> Result<CommandResponse, (ErrorCode, String)> {
+    let target = default_role_assignment(role);
+    let target = SessionTarget::from_role_assignment(role, &target).ok();
     let input = ClearRoleOverrideInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -1178,10 +1191,27 @@ async fn execute_clear_role_override(
 
     publish_committed_events(state, outcome.committed_events)?;
 
+    if let Some(target) = target {
+        notify_role_changed(Arc::clone(&state.session_roles), role, target).await;
+    }
+
     Ok(CommandResponse {
         command_id,
         result: outcome.result,
     })
+}
+
+/// Notify running Sessions of a committed role change without failing the
+/// command on per-session outcomes or join errors.
+async fn notify_role_changed(
+    session_roles: Arc<SessionRoleRegistry>,
+    role: ModelRole,
+    target: SessionTarget,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = session_roles.on_role_changed(role, &target);
+    })
+    .await;
 }
 
 async fn execute_answer_card(
@@ -2190,6 +2220,7 @@ mod tests {
             runtime: test_runtime(),
             keychain: Arc::new(crate::keychain::OsKeychain::unavailable()),
             provider_keys: Arc::new(ScriptedTransport::new()),
+            session_roles: Arc::new(SessionRoleRegistry::new()),
             command_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         (state, store)

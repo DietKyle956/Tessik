@@ -20,5 +20,6 @@ pub mod provider_keys;
 pub mod publisher;
 pub mod runtime;
 pub mod server;
+pub mod session_roles;
 pub mod token;
 pub mod ws;
