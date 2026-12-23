@@ -7,12 +7,15 @@ import {
   CheckSource,
   CheckStatus,
   ErrorCode,
+  ModelRole,
   NoticeLevel,
   Provider,
+  ProviderVerification,
   SessionKind,
   SessionRenewedReason,
   SessionRenewedResumeFailure,
   SessionStatusState,
+  ThinkingLevel,
   ToolOrigin,
   decodeBridgeEnvelope,
   decodeBridgeOpenerKind,
@@ -50,9 +53,15 @@ import {
   decodeHelloFrame,
   decodeHubNameSetEvent,
   decodeMetaResponse,
+  decodeModelRole,
+  decodeModelRoleAssignments,
+  decodeModelRoleOverrides,
   decodeNoticeLevel,
   decodeProvider,
+  decodeProviderStatus,
+  decodeProviderVerification,
   decodeResyncRequiredFrame,
+  decodeRoleAssignment,
   decodeSessionEvent,
   decodeSessionKind,
   decodeSessionRenewedEvent,
@@ -63,6 +72,7 @@ import {
   decodeSnapshot,
   decodeStreamFrame,
   decodeSubscribeStreamFrame,
+  decodeThinkingLevel,
   decodeToolOrigin,
   decodeUnsubscribeStreamFrame,
   decodeWake,
@@ -101,9 +111,15 @@ import {
   encodeHelloFrame,
   encodeHubNameSetEvent,
   encodeMetaResponse,
+  encodeModelRole,
+  encodeModelRoleAssignments,
+  encodeModelRoleOverrides,
   encodeNoticeLevel,
   encodeProvider,
+  encodeProviderStatus,
+  encodeProviderVerification,
   encodeResyncRequiredFrame,
+  encodeRoleAssignment,
   encodeSessionEvent,
   encodeSessionKind,
   encodeSessionRenewedEvent,
@@ -113,6 +129,7 @@ import {
   encodeSnapshot,
   encodeStreamFrame,
   encodeSubscribeStreamFrame,
+  encodeThinkingLevel,
   encodeToolOrigin,
   encodeUnsubscribeStreamFrame,
   encodeWake,
@@ -750,6 +767,55 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "model_role_assignments.json",
+    "model-roles",
+    decodeModelRoleAssignments,
+    encodeModelRoleAssignments,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "mind"));
+      addUnknownField(objectAt(root, "drone"));
+      addUnknownField(objectAt(root, "specialCircumstances"));
+    },
+  ),
+  defineFixture(
+    "model_role_overrides.json",
+    "model-roles",
+    decodeModelRoleOverrides,
+    encodeModelRoleOverrides,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "drone"));
+    },
+  ),
+  defineFixture(
+    "provider_status.json",
+    "provider-status",
+    decodeProviderStatus,
+    encodeProviderStatus,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "role_assignment.json",
+    "role-assignment",
+    decodeRoleAssignment,
+    encodeRoleAssignment,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "role_assignment_sub_mind.json",
+    "role-assignment",
+    decodeRoleAssignment,
+    encodeRoleAssignment,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
     "snapshot.json",
     "snapshot",
     decodeSnapshot,
@@ -1206,7 +1272,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 91 fixture files and every contract category", () => {
+  test("cover all 96 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -1263,7 +1329,12 @@ describe("canonical fixtures", () => {
       "hub_name_set_event.json",
       "mark_card_read_command.json",
       "meta.json",
+      "model_role_assignments.json",
+      "model_role_overrides.json",
+      "provider_status.json",
       "reply_to_card_command.json",
+      "role_assignment.json",
+      "role_assignment_sub_mind.json",
       "session_assistant_delta.json",
       "session_assistant_message.json",
       "session_assistant_message_usage_without_cost.json",
@@ -1362,6 +1433,11 @@ describe("canonical fixtures", () => {
       "event",
       "events",
       "meta",
+      "model-roles",
+      "model-roles",
+      "provider-status",
+      "role-assignment",
+      "role-assignment",
       "session",
       "session",
       "session",
@@ -1429,6 +1505,87 @@ describe("canonical fixtures", () => {
       expect(fixture.roundTrip(mutatedJson)).toBe(raw);
     });
   }
+
+  test("snapshot settings carry resolved defaults and unconfigured providers", async () => {
+    const snapshot = decodeSnapshot(await readFixture("snapshot.json"));
+    expect(snapshot.settings).toEqual({
+      modelRoleOverrides: {},
+      modelRoles: {
+        mind: {
+          provider: Provider.Deepseek,
+          modelId: "deepseek-v4-flash",
+          thinkingLevel: ThinkingLevel.High,
+        },
+        drone: {
+          provider: Provider.Deepseek,
+          modelId: "deepseek-v4-flash",
+          thinkingLevel: ThinkingLevel.High,
+        },
+        specialCircumstances: {
+          provider: Provider.Zai,
+          modelId: "glm-5.3-flashx",
+          thinkingLevel: ThinkingLevel.High,
+        },
+      },
+      providerStatus: [
+        {
+          provider: Provider.Deepseek,
+          configured: false,
+          verification: ProviderVerification.Unverified,
+        },
+        {
+          provider: Provider.Zai,
+          configured: false,
+          verification: ProviderVerification.Unverified,
+        },
+      ],
+    });
+  });
+
+  test("ModelRole, ThinkingLevel, and ProviderVerification wire values round-trip", () => {
+    const roles: readonly [ModelRole, string][] = [
+      [ModelRole.Mind, "mind"],
+      [ModelRole.Drone, "drone"],
+      [ModelRole.SpecialCircumstances, "special_circumstances"],
+      [ModelRole.SubMind, "sub_mind"],
+    ];
+    for (const [value, wire] of roles) {
+      expect(decodeModelRole(JSON.stringify(wire))).toBe(value);
+      expect(encodeModelRole(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeModelRole(JSON.stringify("future_role"))).toThrow();
+
+    const levels: readonly [ThinkingLevel, string][] = [
+      [ThinkingLevel.Off, "off"],
+      [ThinkingLevel.Minimal, "minimal"],
+      [ThinkingLevel.Low, "low"],
+      [ThinkingLevel.Medium, "medium"],
+      [ThinkingLevel.High, "high"],
+      [ThinkingLevel.Xhigh, "xhigh"],
+      [ThinkingLevel.Max, "max"],
+      [ThinkingLevel.Auto, "auto"],
+    ];
+    for (const [value, wire] of levels) {
+      expect(decodeThinkingLevel(JSON.stringify(wire))).toBe(value);
+      expect(encodeThinkingLevel(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeThinkingLevel(JSON.stringify("future_level"))).toThrow();
+
+    const verifications: readonly [ProviderVerification, string][] = [
+      [ProviderVerification.Verified, "verified"],
+      [ProviderVerification.Rejected, "rejected"],
+      [ProviderVerification.Unverified, "unverified"],
+    ];
+    for (const [value, wire] of verifications) {
+      expect(decodeProviderVerification(JSON.stringify(wire))).toBe(value);
+      expect(encodeProviderVerification(value)).toBe(
+        `${JSON.stringify(wire)}\n`,
+      );
+    }
+    expect(() =>
+      decodeProviderVerification(JSON.stringify("future_verification")),
+    ).toThrow();
+  });
 });
 
 describe("card contract coverage", () => {

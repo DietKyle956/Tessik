@@ -34,6 +34,8 @@ mod card;
 pub use card::*;
 mod frame;
 pub use frame::*;
+mod roles;
+pub use roles::*;
 mod session;
 pub use session::*;
 
@@ -170,11 +172,14 @@ pub struct ErrorEnvelope {
 
 /// Hub-level settings included in an authenticated snapshot.
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_name: Option<String>,
+    pub model_roles: ModelRoleAssignments,
+    pub model_role_overrides: ModelRoleOverrides,
+    pub provider_status: Vec<ProviderStatus>,
 }
 
 /// Placeholder snapshot entity for a project.

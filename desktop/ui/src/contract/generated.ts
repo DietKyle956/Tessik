@@ -778,9 +778,97 @@ export interface ErrorEnvelope {
 	error: ErrorBody;
 }
 
+/** Provider that can serve a Session model or Sub-Mind request (ADR 0005). */
+export enum Provider {
+	/** DeepSeek API provider. */
+	Deepseek = "deepseek",
+	/** z.AI API provider. */
+	Zai = "zai",
+	/** Optional local System One/JEV provider for Sub-Mind calls. */
+	LocalJev = "local_jev",
+}
+
+/** Reasoning effort level requested from a chat provider (ADR 0005). */
+export enum ThinkingLevel {
+	/** Reasoning disabled. */
+	Off = "off",
+	/** Minimal reasoning effort. */
+	Minimal = "minimal",
+	/** Low reasoning effort. */
+	Low = "low",
+	/** Medium reasoning effort. */
+	Medium = "medium",
+	/** High reasoning effort. */
+	High = "high",
+	/** Extra-high reasoning effort. */
+	Xhigh = "xhigh",
+	/** Maximum reasoning effort. */
+	Max = "max",
+	/** Provider-selected reasoning effort. */
+	Auto = "auto",
+}
+
+/** Assignment of one model role to a provider model and thinking level. */
+export interface RoleAssignment {
+	/** Provider serving this role. */
+	provider: Provider;
+	/** Provider model id. */
+	modelId: string;
+	/** Thinking level for chat roles; absent for `sub_mind`. */
+	thinkingLevel?: ThinkingLevel;
+}
+
+/** Resolved assignments for the chat model roles. */
+export interface ModelRoleAssignments {
+	/** Mind role assignment. */
+	mind: RoleAssignment;
+	/** Drone role assignment. */
+	drone: RoleAssignment;
+	/** Independent reviewer role assignment. */
+	specialCircumstances: RoleAssignment;
+}
+
+/** Sparse per-role overrides stored in Record settings. */
+export interface ModelRoleOverrides {
+	/** Mind override when the Citizen changed it. */
+	mind?: RoleAssignment;
+	/** Drone override when the Citizen changed it. */
+	drone?: RoleAssignment;
+	/** Reviewer override when the Citizen changed it. */
+	specialCircumstances?: RoleAssignment;
+}
+
+/** Last recorded verification result for a provider key (ADR 0005). */
+export enum ProviderVerification {
+	/** Provider accepted the saved key. */
+	Verified = "verified",
+	/** Provider rejected the saved key. */
+	Rejected = "rejected",
+	/** Key verification was not conclusive. */
+	Unverified = "unverified",
+}
+
+/**
+ * View-safe provider key status (ADR 0005).
+ * 
+ * Key values never appear on the wire; `configured` is derived from keychain
+ * presence and `verification` is the last recorded verification result.
+ */
+export interface ProviderStatus {
+	/** Provider described by this status entry. */
+	provider: Provider;
+	/** Whether a key is present in the OS keychain. */
+	configured: boolean;
+	/** Last recorded verification result. */
+	verification: ProviderVerification;
+}
+
 /** Hub-level settings included in an authenticated snapshot. */
 export interface Settings {
 	hubName?: string;
+	modelRoles: ModelRoleAssignments;
+	modelRoleOverrides: ModelRoleOverrides;
+	providerStatus: ProviderStatus[];
 }
 
 /**
@@ -1302,16 +1390,6 @@ export interface SessionContextCompacted {
 	tokensAfter?: number;
 }
 
-/** Provider that can serve a Session model or Sub-Mind request (ADR 0005). */
-export enum Provider {
-	/** DeepSeek API provider. */
-	Deepseek = "deepseek",
-	/** z.AI API provider. */
-	Zai = "zai",
-	/** Optional local System One/JEV provider for Sub-Mind calls. */
-	LocalJev = "local_jev",
-}
-
 /** Persisted `model_changed` payload. */
 export interface SessionModelChanged {
 	/** Provider selected after the change. */
@@ -1444,6 +1522,18 @@ export type BridgeEnvelope =
 	| { type: "find_marks", content: BridgeFindMarks }
 	| { type: "key_offer", content: BridgeKeyOffer }
 	| { type: "opener_request", content: BridgeOpenerRequest };
+
+/** Fixed model role slot (ADR 0005). */
+export enum ModelRole {
+	/** Mind's persistent OMP Session. */
+	Mind = "mind",
+	/** Drone OMP Sessions carrying out build and do work. */
+	Drone = "drone",
+	/** Independent reviewer role dispatched to review another Drone. */
+	SpecialCircumstances = "special_circumstances",
+	/** Bounded one-shot decision role. */
+	SubMind = "sub_mind",
+}
 
 /** Kind of Session profile: orchestrator Mind or Task Drone. */
 export enum SessionKind {
@@ -1766,6 +1856,24 @@ export function encodeErrorCode(value: ErrorCode): string {
 	return canonicalJson(decodeErrorCodeValue(value, "ErrorCode")) + "\n";
 }
 
+const MODEL_ROLE_WIRE_VALUES: ReadonlySet<string> = new Set(["mind", "drone", "special_circumstances", "sub_mind"]);
+
+function decodeModelRoleValue(input: unknown, path: string): ModelRole {
+	const value = expectString(input, path);
+	if (!MODEL_ROLE_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ModelRole value ${JSON.stringify(value)}`);
+	}
+	return value as ModelRole;
+}
+
+export function decodeModelRole(input: unknown): ModelRole {
+	return decodeModelRoleValue(parseJsonInput(input), "ModelRole");
+}
+
+export function encodeModelRole(value: ModelRole): string {
+	return canonicalJson(decodeModelRoleValue(value, "ModelRole")) + "\n";
+}
+
 const NOTICE_LEVEL_WIRE_VALUES: ReadonlySet<string> = new Set(["info", "warning", "error"]);
 
 function decodeNoticeLevelValue(input: unknown, path: string): NoticeLevel {
@@ -1800,6 +1908,24 @@ export function decodeProvider(input: unknown): Provider {
 
 export function encodeProvider(value: Provider): string {
 	return canonicalJson(decodeProviderValue(value, "Provider")) + "\n";
+}
+
+const PROVIDER_VERIFICATION_WIRE_VALUES: ReadonlySet<string> = new Set(["verified", "rejected", "unverified"]);
+
+function decodeProviderVerificationValue(input: unknown, path: string): ProviderVerification {
+	const value = expectString(input, path);
+	if (!PROVIDER_VERIFICATION_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ProviderVerification value ${JSON.stringify(value)}`);
+	}
+	return value as ProviderVerification;
+}
+
+export function decodeProviderVerification(input: unknown): ProviderVerification {
+	return decodeProviderVerificationValue(parseJsonInput(input), "ProviderVerification");
+}
+
+export function encodeProviderVerification(value: ProviderVerification): string {
+	return canonicalJson(decodeProviderVerificationValue(value, "ProviderVerification")) + "\n";
 }
 
 const RESYNC_REASON_WIRE_VALUES: ReadonlySet<string> = new Set(["record_mismatch", "invalid_cursor", "cursor_out_of_range", "gap_detected"]);
@@ -1926,6 +2052,24 @@ export function decodeStreamTopicKind(input: unknown): StreamTopicKind {
 
 export function encodeStreamTopicKind(value: StreamTopicKind): string {
 	return canonicalJson(decodeStreamTopicKindValue(value, "StreamTopicKind")) + "\n";
+}
+
+const THINKING_LEVEL_WIRE_VALUES: ReadonlySet<string> = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
+
+function decodeThinkingLevelValue(input: unknown, path: string): ThinkingLevel {
+	const value = expectString(input, path);
+	if (!THINKING_LEVEL_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ThinkingLevel value ${JSON.stringify(value)}`);
+	}
+	return value as ThinkingLevel;
+}
+
+export function decodeThinkingLevel(input: unknown): ThinkingLevel {
+	return decodeThinkingLevelValue(parseJsonInput(input), "ThinkingLevel");
+}
+
+export function encodeThinkingLevel(value: ThinkingLevel): string {
+	return canonicalJson(decodeThinkingLevelValue(value, "ThinkingLevel")) + "\n";
 }
 
 const TOOL_ORIGIN_WIRE_VALUES: ReadonlySet<string> = new Set(["built_in", "host"]);
@@ -3633,6 +3777,52 @@ function decodeMetaResponseValue(input: unknown, path: string): MetaResponse {
 	return result as unknown as MetaResponse;
 }
 
+export function decodeModelRoleAssignments(input: unknown): ModelRoleAssignments {
+	return decodeModelRoleAssignmentsValue(parseJsonInput(input), "ModelRoleAssignments");
+}
+
+export function encodeModelRoleAssignments(value: ModelRoleAssignments): string {
+	return canonicalJson(decodeModelRoleAssignmentsValue(value, "ModelRoleAssignments")) + "\n";
+}
+
+function decodeModelRoleAssignmentsValue(input: unknown, path: string): ModelRoleAssignments {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["mind"];
+	result["mind"] = decodeRoleAssignmentValue(raw0, fieldPath(path, "mind"));
+	const raw1 = value["drone"];
+	result["drone"] = decodeRoleAssignmentValue(raw1, fieldPath(path, "drone"));
+	const raw2 = value["specialCircumstances"];
+	result["specialCircumstances"] = decodeRoleAssignmentValue(raw2, fieldPath(path, "specialCircumstances"));
+	return result as unknown as ModelRoleAssignments;
+}
+
+export function decodeModelRoleOverrides(input: unknown): ModelRoleOverrides {
+	return decodeModelRoleOverridesValue(parseJsonInput(input), "ModelRoleOverrides");
+}
+
+export function encodeModelRoleOverrides(value: ModelRoleOverrides): string {
+	return canonicalJson(decodeModelRoleOverridesValue(value, "ModelRoleOverrides")) + "\n";
+}
+
+function decodeModelRoleOverridesValue(input: unknown, path: string): ModelRoleOverrides {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["mind"];
+	if (raw0 !== undefined && raw0 !== null) {
+		result["mind"] = decodeRoleAssignmentValue(raw0, fieldPath(path, "mind"));
+	}
+	const raw1 = value["drone"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["drone"] = decodeRoleAssignmentValue(raw1, fieldPath(path, "drone"));
+	}
+	const raw2 = value["specialCircumstances"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["specialCircumstances"] = decodeRoleAssignmentValue(raw2, fieldPath(path, "specialCircumstances"));
+	}
+	return result as unknown as ModelRoleOverrides;
+}
+
 export function decodeProjectSnapshot(input: unknown): ProjectSnapshot {
 	return decodeProjectSnapshotValue(parseJsonInput(input), "ProjectSnapshot");
 }
@@ -3644,6 +3834,26 @@ export function encodeProjectSnapshot(value: ProjectSnapshot): string {
 function decodeProjectSnapshotValue(input: unknown, path: string): ProjectSnapshot {
 	const value = expectRecord(input, path);
 	return {} as unknown as ProjectSnapshot;
+}
+
+export function decodeProviderStatus(input: unknown): ProviderStatus {
+	return decodeProviderStatusValue(parseJsonInput(input), "ProviderStatus");
+}
+
+export function encodeProviderStatus(value: ProviderStatus): string {
+	return canonicalJson(decodeProviderStatusValue(value, "ProviderStatus")) + "\n";
+}
+
+function decodeProviderStatusValue(input: unknown, path: string): ProviderStatus {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	const raw1 = value["configured"];
+	result["configured"] = expectBoolean(raw1, fieldPath(path, "configured"));
+	const raw2 = value["verification"];
+	result["verification"] = decodeProviderVerificationValue(raw2, fieldPath(path, "verification"));
+	return result as unknown as ProviderStatus;
 }
 
 export function decodeReplyToCard(input: unknown): ReplyToCard {
@@ -3680,6 +3890,28 @@ function decodeResyncRequiredFrameValue(input: unknown, path: string): ResyncReq
 	const raw1 = value["reason"];
 	result["reason"] = decodeResyncReasonValue(raw1, fieldPath(path, "reason"));
 	return result as unknown as ResyncRequiredFrame;
+}
+
+export function decodeRoleAssignment(input: unknown): RoleAssignment {
+	return decodeRoleAssignmentValue(parseJsonInput(input), "RoleAssignment");
+}
+
+export function encodeRoleAssignment(value: RoleAssignment): string {
+	return canonicalJson(decodeRoleAssignmentValue(value, "RoleAssignment")) + "\n";
+}
+
+function decodeRoleAssignmentValue(input: unknown, path: string): RoleAssignment {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	const raw1 = value["modelId"];
+	result["modelId"] = expectString(raw1, fieldPath(path, "modelId"));
+	const raw2 = value["thinkingLevel"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["thinkingLevel"] = decodeThinkingLevelValue(raw2, fieldPath(path, "thinkingLevel"));
+	}
+	return result as unknown as RoleAssignment;
 }
 
 export function decodeSessionActiveMessage(input: unknown): SessionActiveMessage {
@@ -4186,6 +4418,12 @@ function decodeSettingsValue(input: unknown, path: string): Settings {
 	if (raw0 !== undefined && raw0 !== null) {
 		result["hubName"] = expectString(raw0, fieldPath(path, "hubName"));
 	}
+	const raw1 = value["modelRoles"];
+	result["modelRoles"] = decodeModelRoleAssignmentsValue(raw1, fieldPath(path, "modelRoles"));
+	const raw2 = value["modelRoleOverrides"];
+	result["modelRoleOverrides"] = decodeModelRoleOverridesValue(raw2, fieldPath(path, "modelRoleOverrides"));
+	const raw3 = value["providerStatus"];
+	result["providerStatus"] = expectArray(raw3, fieldPath(path, "providerStatus")).map((item, index) => decodeProviderStatusValue(item, indexPath(fieldPath(path, "providerStatus"), index)));
 	return result as unknown as Settings;
 }
 

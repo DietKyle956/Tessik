@@ -39,9 +39,10 @@ use tessik_contract::{
     EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC,
     FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN,
     FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX,
-    HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead, MetaResponse, NoticeLevel,
-    PROTOCOL_VERSION, Provider, ReplyToCard, ResyncReason, ResyncRequiredFrame,
-    SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
+    HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead, MetaResponse, ModelRole,
+    ModelRoleAssignments, ModelRoleOverrides, NoticeLevel, PROTOCOL_VERSION, Provider,
+    ProviderStatus, ProviderVerification, ReplyToCard, ResyncReason, ResyncRequiredFrame,
+    RoleAssignment, SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
     SESSION_RESULT_JSON_MAX_BYTES, Sequence, ServerFrame, ServerFrameKind, SessionActiveMessage,
     SessionAssistantMessage, SessionContextCompacted, SessionDelta, SessionEvent, SessionKind,
     SessionModelChanged, SessionNotice, SessionPendingTool, SessionProcessExited,
@@ -49,8 +50,8 @@ use tessik_contract::{
     SessionSnapshotPayload, SessionStatusPayload, SessionStatusState, SessionSteeringUpdated,
     SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted,
     SessionTruncationMarker, SessionTurnFailed, SessionUsage, SessionUserMessage, Settings,
-    Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame, ToolOrigin,
-    UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
+    Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame, ThinkingLevel,
+    ToolOrigin, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
     WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
     WithdrawCard, bridge_direction, parse_bridge_envelope_strict, parse_protocol_major,
     protocol_major_matches, validate_bridge_envelope,
@@ -252,11 +253,205 @@ fn snapshot_fixture_round_trips_and_matches_literals() {
     assert!(snapshot.cards.is_empty());
     assert!(snapshot.devices.is_empty());
     assert!(snapshot.standing_directions.is_empty());
-    assert_eq!(snapshot.settings, Settings::default());
+    let deepseek_high = RoleAssignment {
+        provider: Provider::Deepseek,
+        model_id: "deepseek-v4-flash".to_string(),
+        thinking_level: Some(ThinkingLevel::High),
+    };
+    let zai_high = RoleAssignment {
+        provider: Provider::Zai,
+        model_id: "glm-5.3-flashx".to_string(),
+        thinking_level: Some(ThinkingLevel::High),
+    };
     assert_eq!(
-        serde_json::to_string(&snapshot.settings).expect("settings must encode"),
-        "{}"
+        snapshot.settings,
+        Settings {
+            hub_name: None,
+            model_roles: ModelRoleAssignments {
+                mind: deepseek_high.clone(),
+                drone: deepseek_high,
+                special_circumstances: zai_high,
+            },
+            model_role_overrides: ModelRoleOverrides::default(),
+            provider_status: vec![
+                ProviderStatus {
+                    provider: Provider::Deepseek,
+                    configured: false,
+                    verification: ProviderVerification::Unverified,
+                },
+                ProviderStatus {
+                    provider: Provider::Zai,
+                    configured: false,
+                    verification: ProviderVerification::Unverified,
+                },
+            ],
+        }
     );
+    let settings_value = serde_json::to_value(&snapshot.settings).expect("settings must encode");
+    assert_eq!(
+        serde_json::to_string(&settings_value).expect("settings must encode"),
+        concat!(
+            r#"{"modelRoleOverrides":{},"#,
+            r#""modelRoles":{"#,
+            r#""drone":{"modelId":"deepseek-v4-flash","provider":"deepseek","thinkingLevel":"high"},"#,
+            r#""mind":{"modelId":"deepseek-v4-flash","provider":"deepseek","thinkingLevel":"high"},"#,
+            r#""specialCircumstances":{"modelId":"glm-5.3-flashx","provider":"zai","thinkingLevel":"high"}},"#,
+            r#""providerStatus":[{"configured":false,"provider":"deepseek","verification":"unverified"},"#,
+            r#"{"configured":false,"provider":"zai","verification":"unverified"}]}"#,
+        )
+    );
+}
+
+#[test]
+fn role_assignment_fixture_round_trips_and_matches_literals() {
+    let assignment: RoleAssignment = assert_canonical_round_trip("role_assignment.json");
+    assert_eq!(
+        assignment,
+        RoleAssignment {
+            provider: Provider::Deepseek,
+            model_id: "deepseek-v4-flash".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        }
+    );
+    assert_eq!(
+        serde_json::to_string(&assignment).expect("assignment must encode"),
+        r#"{"provider":"deepseek","modelId":"deepseek-v4-flash","thinkingLevel":"high"}"#
+    );
+}
+
+#[test]
+fn role_assignment_sub_mind_fixture_round_trips_and_matches_literals() {
+    let assignment: RoleAssignment = assert_canonical_round_trip("role_assignment_sub_mind.json");
+    assert_eq!(
+        assignment,
+        RoleAssignment {
+            provider: Provider::LocalJev,
+            model_id: "jev-1.14".to_string(),
+            thinking_level: None,
+        }
+    );
+    let encoded = serde_json::to_string(&assignment).expect("assignment must encode");
+    assert_eq!(encoded, r#"{"provider":"local_jev","modelId":"jev-1.14"}"#);
+    assert!(!encoded.contains("thinkingLevel"));
+}
+
+#[test]
+fn model_role_assignments_fixture_round_trips_and_matches_literals() {
+    let assignments: ModelRoleAssignments =
+        assert_canonical_round_trip("model_role_assignments.json");
+    assert_eq!(
+        assignments.mind,
+        RoleAssignment {
+            provider: Provider::Deepseek,
+            model_id: "deepseek-v4-flash".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        }
+    );
+    assert_eq!(assignments.drone, assignments.mind);
+    assert_eq!(
+        assignments.special_circumstances,
+        RoleAssignment {
+            provider: Provider::Zai,
+            model_id: "glm-5.3-flashx".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        }
+    );
+}
+
+#[test]
+fn model_role_overrides_fixture_round_trips_and_matches_literals() {
+    let overrides: ModelRoleOverrides = assert_canonical_round_trip("model_role_overrides.json");
+    assert_eq!(overrides.mind, None);
+    assert_eq!(
+        overrides.drone,
+        Some(RoleAssignment {
+            provider: Provider::Zai,
+            model_id: "glm-5.3-flashx".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        })
+    );
+    assert_eq!(overrides.special_circumstances, None);
+    assert_eq!(
+        serde_json::to_string(&overrides).expect("overrides must encode"),
+        r#"{"drone":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#
+    );
+}
+
+#[test]
+fn provider_status_fixture_round_trips_and_matches_literals() {
+    let status: ProviderStatus = assert_canonical_round_trip("provider_status.json");
+    assert_eq!(
+        status,
+        ProviderStatus {
+            provider: Provider::Deepseek,
+            configured: true,
+            verification: ProviderVerification::Verified,
+        }
+    );
+}
+
+#[test]
+fn role_enums_map_between_variant_and_wire_string() {
+    let roles = [
+        (ModelRole::Mind, "mind"),
+        (ModelRole::Drone, "drone"),
+        (ModelRole::SpecialCircumstances, "special_circumstances"),
+        (ModelRole::SubMind, "sub_mind"),
+    ];
+    for (variant, wire) in roles {
+        let value = serde_json::to_value(variant).expect("role must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: ModelRole = serde_json::from_value(value).expect("role must deserialize");
+        assert_eq!(decoded, variant);
+    }
+
+    let levels = [
+        (ThinkingLevel::Off, "off"),
+        (ThinkingLevel::Minimal, "minimal"),
+        (ThinkingLevel::Low, "low"),
+        (ThinkingLevel::Medium, "medium"),
+        (ThinkingLevel::High, "high"),
+        (ThinkingLevel::Xhigh, "xhigh"),
+        (ThinkingLevel::Max, "max"),
+        (ThinkingLevel::Auto, "auto"),
+    ];
+    for (variant, wire) in levels {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(ThinkingLevel::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<ThinkingLevel>(), Ok(variant));
+        let value = serde_json::to_value(variant).expect("thinking level must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: ThinkingLevel =
+            serde_json::from_value(value).expect("thinking level must deserialize");
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(ThinkingLevel::parse("future_level"), None);
+    assert!("future_level".parse::<ThinkingLevel>().is_err());
+
+    let verifications = [
+        (ProviderVerification::Verified, "verified"),
+        (ProviderVerification::Rejected, "rejected"),
+        (ProviderVerification::Unverified, "unverified"),
+    ];
+    for (variant, wire) in verifications {
+        let value = serde_json::to_value(variant).expect("verification must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: ProviderVerification =
+            serde_json::from_value(value).expect("verification must deserialize");
+        assert_eq!(decoded, variant);
+    }
+
+    let providers = [
+        (Provider::Deepseek, "deepseek"),
+        (Provider::Zai, "zai"),
+        (Provider::LocalJev, "local_jev"),
+    ];
+    for (variant, wire) in providers {
+        let value = serde_json::to_value(variant).expect("provider must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: Provider = serde_json::from_value(value).expect("provider must deserialize");
+        assert_eq!(decoded, variant);
+    }
 }
 
 #[test]
