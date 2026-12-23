@@ -20,6 +20,7 @@ pub mod provider_keys;
 pub mod redaction;
 pub mod secret;
 mod session;
+pub mod session_roles;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use keychain::test_support::MemoryKeychain;
@@ -73,6 +74,9 @@ pub use session::{
     SessionRecord, SessionRowStatus, new_session_id, parse_session_kind,
     validate_open_session_record, validate_renew_session_record, validate_session_dir,
     validate_session_hash, validate_session_id, validate_session_record,
+};
+pub use session_roles::{
+    RoleChangePlan, SessionTarget, SessionTargetError, plan_role_change, resolve_session_target,
 };
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).
