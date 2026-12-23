@@ -172,7 +172,8 @@ The implemented commands are:
   one sparse chat-role override and returns `role_override_set {role,
   assignment}`.
 - `clear_role_override` with `{role}` clears one sparse chat-role override
-  (clearing an unset role succeeds) and returns `role_override_cleared {role}`.
+  (clearing an unset role succeeds as a no-op) and returns
+  `role_override_cleared {role}`.
 - `answer_card` with `{cardId, actionId, answers?}` resolves a decision Card.
 - `withdraw_card` with `{cardId}` withdraws a Card.
 - `reply_to_card` with `{cardId, body}` appends an immutable reply.
@@ -202,8 +203,11 @@ A successful `set_role_override` stores the sparse `model_roles` setting
 `{provider, modelId, thinkingLevel?}` assignment), the durable
 `model_role_changed` event, and the command receipt in one writer
 transaction. `clear_role_override` removes only that role key (storing `{}`
-when no overrides remain) in the same atomic transaction and still emits the
-clear event when the role was unset. Set event payloads carry `role`,
+when no overrides remain) and emits the clear `model_role_changed` event in
+the same atomic transaction when the role was set. Clearing an unset role is
+a successful no-op: it stores the command receipt and returns
+`role_override_cleared {role}`, but writes neither settings nor an event
+(replays return the stored result). Set event payloads carry `role`,
 `provider`, `modelId`, and `thinkingLevel`; clear event payloads carry only
 `role`. Overrides succeed without a configured provider key and never alter
 `providerStatus` or key verification state. The snapshot projection resolves

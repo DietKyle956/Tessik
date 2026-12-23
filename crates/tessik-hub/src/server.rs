@@ -29,9 +29,9 @@ use tessik_contract::{
     CardEffectSucceeded, CardMessage, CardMessagesResponse, CardResolutionResult, CardRevision,
     CardSnapshot, ClearRoleOverride, Command, CommandRequest, CommandResponse, ErrorBody,
     ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet, MarkCardRead, MetaResponse,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider, ProviderStatus, ProviderVerification,
-    ReplyToCard, Sequence, SetRoleOverride, Settings, Snapshot, WithdrawCard,
-    protocol_major_matches,
+    ModelRole, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider, ProviderStatus,
+    ProviderVerification, ReplyToCard, RoleAssignment, Sequence, SetRoleOverride, Settings,
+    Snapshot, WithdrawCard, protocol_major_matches,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
@@ -696,6 +696,8 @@ async fn execute_command(
     validate_command_id(&command_id)
         .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
 
+    let mut validated_role_override: Option<(ModelRole, RoleAssignment)> = None;
+    let mut validated_clear_role: Option<ModelRole> = None;
     match &request.command {
         Command::SetHubName(HubNameSet { hub_name }) => {
             validate_hub_name(hub_name)
@@ -707,17 +709,21 @@ async fn execute_command(
             model_id,
             thinking_level,
         }) => {
-            validate_role_override(
-                role,
-                provider,
-                model_id.as_deref(),
-                thinking_level.as_deref(),
-            )
-            .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
+            validated_role_override = Some(
+                validate_role_override(
+                    role,
+                    provider,
+                    model_id.as_deref(),
+                    thinking_level.as_deref(),
+                )
+                .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?,
+            );
         }
         Command::ClearRoleOverride(ClearRoleOverride { role }) => {
-            validate_role_override_role(role)
-                .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
+            validated_clear_role = Some(
+                validate_role_override_role(role)
+                    .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?,
+            );
         }
         Command::AnswerCard(AnswerCard { .. }) => {}
         Command::WithdrawCard(WithdrawCard { .. }) => {}
@@ -738,10 +744,22 @@ async fn execute_command(
         Command::SetHubName(HubNameSet { hub_name }) => {
             execute_set_hub_name(state, command_id, payload_hash, hub_name, created_at_ms).await
         }
-        Command::SetRoleOverride(payload) => {
-            execute_set_role_override(state, command_id, payload_hash, payload, created_at_ms).await
+        Command::SetRoleOverride(_) => {
+            let (role, assignment) = validated_role_override
+                .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+            execute_set_role_override(
+                state,
+                command_id,
+                payload_hash,
+                role,
+                assignment,
+                created_at_ms,
+            )
+            .await
         }
-        Command::ClearRoleOverride(ClearRoleOverride { role }) => {
+        Command::ClearRoleOverride(_) => {
+            let role =
+                validated_clear_role.ok_or((ErrorCode::Internal, "internal error".to_string()))?;
             execute_clear_role_override(state, command_id, payload_hash, role, created_at_ms).await
         }
         Command::AnswerCard(AnswerCard {
@@ -816,16 +834,10 @@ async fn execute_set_role_override(
     state: &AppState,
     command_id: String,
     payload_hash: String,
-    payload: SetRoleOverride,
+    role: ModelRole,
+    assignment: RoleAssignment,
     created_at_ms: i64,
 ) -> Result<CommandResponse, (ErrorCode, String)> {
-    let (role, assignment) = validate_role_override(
-        &payload.role,
-        &payload.provider,
-        payload.model_id.as_deref(),
-        payload.thinking_level.as_deref(),
-    )
-    .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
     let input = SetRoleOverrideInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -857,11 +869,9 @@ async fn execute_clear_role_override(
     state: &AppState,
     command_id: String,
     payload_hash: String,
-    role: String,
+    role: ModelRole,
     created_at_ms: i64,
 ) -> Result<CommandResponse, (ErrorCode, String)> {
-    let role = validate_role_override_role(&role)
-        .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
     let input = ClearRoleOverrideInput {
         command_id: command_id.clone(),
         payload_hash,

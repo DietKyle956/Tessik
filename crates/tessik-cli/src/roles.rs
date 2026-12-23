@@ -8,28 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tessik_contract::{
-    ClearRoleOverride, Command, CommandRequest, CommandResponse, CommandResult, MetaResponse,
-    RoleAssignment, SetRoleOverride, Snapshot, protocol_major_matches,
+    ClearRoleOverride, Command, CommandRequest, CommandResponse, CommandResult, RoleAssignment,
+    SetRoleOverride,
 };
 
-use crate::discovery;
 use crate::error::CliError;
-use crate::http;
-use crate::status::decode_success;
+use crate::protocol::HubSession;
 
 static COMMAND_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn run_get() -> Result<String, CliError> {
-    let home = discovery::resolve_home()?;
-    let config = discovery::read_hub_config(&home)?;
-
-    check_meta_protocol(config.port())?;
-
-    let snapshot_response = http::get(config.port(), "/api/snapshot", Some(config.token()))?;
-    let snapshot: Snapshot = decode_success(&snapshot_response)?;
-    if !protocol_major_matches(&snapshot.protocol_version) {
-        return Err(CliError::ProtocolIncompatible);
-    }
+    let snapshot = HubSession::connect()?.snapshot()?;
 
     let roles = snapshot
         .settings
@@ -84,22 +73,8 @@ pub(crate) fn run_clear(role: &str) -> Result<String, CliError> {
     }
 }
 
-fn check_meta_protocol(port: u16) -> Result<(), CliError> {
-    let meta_response = http::get(port, "/api/meta", None)?;
-    let meta: MetaResponse = decode_success(&meta_response)?;
-    if !protocol_major_matches(&meta.protocol_version) {
-        return Err(CliError::ProtocolIncompatible);
-    }
-    Ok(())
-}
-
 fn send_command(command: Command) -> Result<CommandResponse, CliError> {
-    let home = discovery::resolve_home()?;
-    let config = discovery::read_hub_config(&home)?;
-
-    // Pre-auth version gate: never send the bearer token to a Hub with a
-    // different protocol major.
-    check_meta_protocol(config.port())?;
+    let session = HubSession::connect()?;
 
     let command_id = generate_command_id();
     let request = CommandRequest {
@@ -108,8 +83,7 @@ fn send_command(command: Command) -> Result<CommandResponse, CliError> {
     };
     let body = serde_json::to_vec(&request).map_err(|_| CliError::InvalidResponse)?;
 
-    let response = http::post_json(config.port(), "/api/commands", Some(config.token()), &body)?;
-    let decoded: CommandResponse = decode_success(&response)?;
+    let decoded = session.post_command(&body)?;
     if decoded.command_id != command_id {
         return Err(CliError::InvalidResponse);
     }

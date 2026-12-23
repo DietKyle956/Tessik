@@ -179,14 +179,8 @@ pub fn validate_role_override(
     model_id: Option<&str>,
     thinking_level: Option<&str>,
 ) -> Result<(ModelRole, RoleAssignment), ModelRoleValidationError> {
-    let role = ModelRole::parse(role).ok_or(ModelRoleValidationError::UnknownRole)?;
-    if role == ModelRole::SubMind {
-        return Err(ModelRoleValidationError::SubMindOverrideForbidden);
-    }
+    let role = parse_chat_override_role(role)?;
     let provider = Provider::parse(provider).ok_or(ModelRoleValidationError::UnknownProvider)?;
-    if !provider.is_chat() {
-        return Err(ModelRoleValidationError::ChatProviderRequired);
-    }
     let default_assignment =
         default_chat_assignment(provider).ok_or(ModelRoleValidationError::ChatProviderRequired)?;
     let model_id = match model_id {
@@ -201,13 +195,7 @@ pub fn validate_role_override(
             .ok_or(ModelRoleValidationError::InvalidThinkingLevel)?,
         None => ThinkingLevel::High,
     };
-    let assignment = RoleAssignment {
-        provider,
-        model_id,
-        thinking_level: Some(thinking_level),
-    };
-    validate_role_assignment(role, &assignment)?;
-    Ok((role, assignment))
+    Ok((role, chat_assignment(provider, &model_id, thinking_level)))
 }
 
 /// Validate a `clear_role_override` command's role at the wire boundary.
@@ -215,6 +203,10 @@ pub fn validate_role_override(
 /// Parses the raw role string and refuses `sub_mind`, which has no V1
 /// overrides.
 pub fn validate_role_override_role(role: &str) -> Result<ModelRole, ModelRoleValidationError> {
+    parse_chat_override_role(role)
+}
+
+fn parse_chat_override_role(role: &str) -> Result<ModelRole, ModelRoleValidationError> {
     let role = ModelRole::parse(role).ok_or(ModelRoleValidationError::UnknownRole)?;
     if role == ModelRole::SubMind {
         return Err(ModelRoleValidationError::SubMindOverrideForbidden);

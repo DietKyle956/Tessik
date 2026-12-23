@@ -3481,14 +3481,16 @@ fn load_sparse_model_roles(
     };
     let value: serde_json::Value = serde_json::from_str(&value_json)
         .map_err(|_| StoreError::InvalidInput("stored model roles are malformed".to_string()))?;
+    let object = value.as_object().ok_or_else(|| {
+        StoreError::InvalidInput(
+            tessik_core::ModelRoleValidationError::MalformedOverrides
+                .message()
+                .to_string(),
+        )
+    })?;
     parse_model_role_overrides(Some(&value))
         .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
-    match value {
-        serde_json::Value::Object(map) => Ok(map),
-        _ => Err(StoreError::InvalidInput(
-            "stored model roles are malformed".to_string(),
-        )),
-    }
+    Ok(object.clone())
 }
 
 fn upsert_sparse_model_roles(
@@ -3507,16 +3509,76 @@ fn upsert_sparse_model_roles(
     Ok(())
 }
 
+fn replay_role_override_command(
+    tx: &rusqlite::Transaction<'_>,
+    command_id: &str,
+    payload_hash: &str,
+) -> Result<Option<CommandOutcome>, StoreError> {
+    Ok(
+        lookup_command_receipt(tx, command_id, payload_hash)?.map(|result| CommandOutcome {
+            result,
+            committed_events: Vec::new(),
+        }),
+    )
+}
+
+fn commit_role_override_command(
+    tx: rusqlite::Transaction<'_>,
+    command_id: &str,
+    payload_hash: &str,
+    created_at_ms: i64,
+    result: CommandResult,
+    event_payload: Option<EventPayload>,
+) -> Result<CommandOutcome, StoreError> {
+    let result_json = serde_json::to_string(&result)
+        .map_err(|_| StoreError::InvalidInput("command result is not serializable".to_string()))?;
+    let committed_events = if let Some(event_payload) = event_payload {
+        let actor = EventActor {
+            kind: ActorKind::Host,
+        };
+        let refs = EventRefs::default();
+        let seq = insert_event_in_tx(
+            &tx,
+            EVENT_MODEL_ROLE_CHANGED,
+            &actor,
+            &refs,
+            &event_payload,
+            created_at_ms,
+        )?;
+        vec![StoredEvent {
+            seq,
+            event_type: EVENT_MODEL_ROLE_CHANGED.to_string(),
+            actor,
+            created_at_ms,
+            refs,
+            payload: event_payload,
+        }]
+    } else {
+        Vec::new()
+    };
+
+    tx.execute(
+        "INSERT INTO command_receipts (command_id, payload_hash, result_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![command_id, payload_hash, result_json, created_at_ms],
+    )?;
+    tx.commit()?;
+
+    Ok(CommandOutcome {
+        result,
+        committed_events,
+    })
+}
+
 fn set_role_override_command(
     conn: &mut Connection,
     input: SetRoleOverrideInput,
 ) -> Result<CommandOutcome, StoreError> {
     let tx = conn.transaction()?;
-    if let Some(result) = lookup_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
-        return Ok(CommandOutcome {
-            result,
-            committed_events: Vec::new(),
-        });
+    if let Some(outcome) =
+        replay_role_override_command(&tx, &input.command_id, &input.payload_hash)?
+    {
+        return Ok(outcome);
     }
 
     let mut map = load_sparse_model_roles(&tx)?;
@@ -3529,8 +3591,6 @@ fn set_role_override_command(
         role: input.role,
         assignment: input.assignment.clone(),
     });
-    let result_json = serde_json::to_string(&result)
-        .map_err(|_| StoreError::InvalidInput("command result is not serializable".to_string()))?;
     let payload = ModelRoleChangedPayload {
         role: input.role,
         provider: Some(input.assignment.provider),
@@ -3538,42 +3598,14 @@ fn set_role_override_command(
         thinking_level: input.assignment.thinking_level,
     };
     let event_payload = EventPayload::from_model_role_changed(&payload);
-    let actor = EventActor {
-        kind: ActorKind::Host,
-    };
-    let refs = EventRefs::default();
-    let seq = insert_event_in_tx(
-        &tx,
-        EVENT_MODEL_ROLE_CHANGED,
-        &actor,
-        &refs,
-        &event_payload,
+    commit_role_override_command(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
         input.created_at_ms,
-    )?;
-
-    tx.execute(
-        "INSERT INTO command_receipts (command_id, payload_hash, result_json, created_at) \
-         VALUES (?1, ?2, ?3, ?4)",
-        params![
-            &input.command_id,
-            &input.payload_hash,
-            result_json,
-            input.created_at_ms
-        ],
-    )?;
-    tx.commit()?;
-
-    Ok(CommandOutcome {
         result,
-        committed_events: vec![StoredEvent {
-            seq,
-            event_type: EVENT_MODEL_ROLE_CHANGED.to_string(),
-            actor,
-            created_at_ms: input.created_at_ms,
-            refs,
-            payload: event_payload,
-        }],
-    })
+        Some(event_payload),
+    )
 }
 
 fn clear_role_override_command(
@@ -3581,63 +3613,35 @@ fn clear_role_override_command(
     input: ClearRoleOverrideInput,
 ) -> Result<CommandOutcome, StoreError> {
     let tx = conn.transaction()?;
-    if let Some(result) = lookup_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
-        return Ok(CommandOutcome {
-            result,
-            committed_events: Vec::new(),
-        });
+    if let Some(outcome) =
+        replay_role_override_command(&tx, &input.command_id, &input.payload_hash)?
+    {
+        return Ok(outcome);
     }
 
     let mut map = load_sparse_model_roles(&tx)?;
-    map.remove(input.role.as_str());
-    upsert_sparse_model_roles(&tx, &map, input.created_at_ms)?;
+    let event_payload = if map.remove(input.role.as_str()).is_some() {
+        upsert_sparse_model_roles(&tx, &map, input.created_at_ms)?;
+        let payload = ModelRoleChangedPayload {
+            role: input.role,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+        };
+        Some(EventPayload::from_model_role_changed(&payload))
+    } else {
+        None
+    };
 
     let result = CommandResult::RoleOverrideCleared(RoleOverrideCleared { role: input.role });
-    let result_json = serde_json::to_string(&result)
-        .map_err(|_| StoreError::InvalidInput("command result is not serializable".to_string()))?;
-    let payload = ModelRoleChangedPayload {
-        role: input.role,
-        provider: None,
-        model_id: None,
-        thinking_level: None,
-    };
-    let event_payload = EventPayload::from_model_role_changed(&payload);
-    let actor = EventActor {
-        kind: ActorKind::Host,
-    };
-    let refs = EventRefs::default();
-    let seq = insert_event_in_tx(
-        &tx,
-        EVENT_MODEL_ROLE_CHANGED,
-        &actor,
-        &refs,
-        &event_payload,
+    commit_role_override_command(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
         input.created_at_ms,
-    )?;
-
-    tx.execute(
-        "INSERT INTO command_receipts (command_id, payload_hash, result_json, created_at) \
-         VALUES (?1, ?2, ?3, ?4)",
-        params![
-            &input.command_id,
-            &input.payload_hash,
-            result_json,
-            input.created_at_ms
-        ],
-    )?;
-    tx.commit()?;
-
-    Ok(CommandOutcome {
         result,
-        committed_events: vec![StoredEvent {
-            seq,
-            event_type: EVENT_MODEL_ROLE_CHANGED.to_string(),
-            actor,
-            created_at_ms: input.created_at_ms,
-            refs,
-            payload: event_payload,
-        }],
-    })
+        event_payload,
+    )
 }
 
 struct RawSessionRow {

@@ -1725,7 +1725,7 @@ fn clear_role_override_removes_only_that_role_and_keeps_others() {
         Some(&serde_json::json!({}))
     );
 
-    // Clearing an already unset role succeeds and still emits the clear event.
+    // Clearing an already unset role succeeds as a no-op with no event or writes.
     let cleared_unset = store
         .clear_role_override(clear_role_input(
             "cmd-clear-mind-again",
@@ -1735,19 +1735,84 @@ fn clear_role_override_removes_only_that_role_and_keeps_others() {
         ))
         .expect("clear unset role");
     assert_eq!(
-        cleared_unset.committed_events[0].payload,
-        role_changed_payload("mind", None, None, None)
+        cleared_unset.result,
+        CommandResult::RoleOverrideCleared(RoleOverrideCleared {
+            role: ModelRole::Mind,
+        })
     );
+    assert!(cleared_unset.committed_events.is_empty());
+    let snapshot = store.snapshot().expect("snapshot still empty");
+    assert_eq!(snapshot.seq, 4);
     assert_eq!(
-        store
-            .snapshot()
-            .expect("snapshot still empty")
-            .settings
-            .get("model_roles"),
+        snapshot.settings.get("model_roles"),
         Some(&serde_json::json!({}))
     );
-    assert_eq!(seqs(&store, &query()), vec![1, 2, 3, 4, 5]);
+    assert_eq!(seqs(&store, &query()), vec![1, 2, 3, 4]);
     store.close_clean().expect("close clean");
+}
+
+#[test]
+fn clear_unset_role_override_records_receipt_without_settings_or_event_and_replays() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let cleared = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear-unset",
+            "hash-clear-unset",
+            ModelRole::Mind,
+            100,
+        ))
+        .expect("clear unset role");
+    let expected_result = CommandResult::RoleOverrideCleared(RoleOverrideCleared {
+        role: ModelRole::Mind,
+    });
+    assert_eq!(cleared.result, expected_result);
+    assert!(cleared.committed_events.is_empty());
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 0);
+    assert!(!snapshot.settings.contains_key("model_roles"));
+    assert!(store.events(&query()).expect("events").is_empty());
+
+    let replay = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear-unset",
+            "hash-clear-unset",
+            ModelRole::Drone,
+            999,
+        ))
+        .expect("replay unset clear");
+    assert_eq!(replay.result, expected_result);
+    assert!(replay.committed_events.is_empty());
+    let conflict = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear-unset",
+            "hash-other",
+            ModelRole::Mind,
+            200,
+        ))
+        .expect_err("different payload conflicts");
+    assert!(matches!(conflict, StoreError::Conflict));
+
+    let snapshot = store.snapshot().expect("snapshot after replay");
+    assert_eq!(snapshot.seq, 0);
+    assert!(!snapshot.settings.contains_key("model_roles"));
+    assert!(store.events(&query()).expect("events").is_empty());
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(&db).expect("direct open");
+    let (payload_hash, result_json): (String, String) = conn
+        .query_row(
+            "SELECT payload_hash, result_json FROM command_receipts WHERE command_id = 'cmd-clear-unset'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("receipt row");
+    assert_eq!(payload_hash, "hash-clear-unset");
+    assert_eq!(
+        serde_json::from_str::<CommandResult>(&result_json).expect("stored result"),
+        expected_result
+    );
 }
 
 #[test]

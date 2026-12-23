@@ -7,6 +7,7 @@
 mod discovery;
 mod error;
 mod http;
+mod protocol;
 mod roles;
 mod status;
 

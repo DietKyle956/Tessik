@@ -109,19 +109,21 @@ authoring `withdraw_card`, and `author_reply_card`) do not record command
 receipts.
 
 `set_role_override` and `clear_role_override` run one writer transaction that
-updates the sparse `model_roles` setting row, inserts the durable
-`model_role_changed` event, and inserts the command receipt together. The
-stored setting is a JSON object keyed by snake_case role names (`mind`,
-`drone`, `special_circumstances`) with camelCase
+writes the sparse `model_roles` setting row (for a clear, removing only the
+target role key), inserts the durable `model_role_changed` event for a state
+change, and inserts the command receipt together. The stored setting is a
+JSON object keyed by snake_case role names (`mind`, `drone`,
+`special_circumstances`) with camelCase
 `{provider, modelId, thinkingLevel?}` assignment values, matching
 `tessik-core::parse_model_role_overrides`. A set inserts or replaces only the
 target role key; a clear removes only that key and stores `{}` when the map
-becomes empty. Clearing an unset role succeeds and still emits the clear
-event. If existing persisted `model_roles` JSON is malformed (invalid shape,
-unknown role, invalid assignment, or a `sub_mind` override), the store
-refuses the command with `InvalidInput` and writes nothing. Empty command ids,
-empty payload hashes, and negative timestamps are refused before reaching the
-writer thread.
+becomes empty. Clearing an unset role succeeds as a no-op: the command
+receipt is still stored so replays return the stored `role_override_cleared`
+result, but settings are not written and no event is inserted. If existing
+persisted `model_roles` JSON is malformed (invalid shape, unknown role,
+invalid assignment, or a `sub_mind` override), the store refuses the command
+with `InvalidInput` and writes nothing. Empty command ids, empty payload
+hashes, and negative timestamps are refused before reaching the writer thread.
 
 `Store::snapshot` performs one read transaction and returns the `record_id`,
 the current maximum event `seq` (zero when no events exist), all `settings`

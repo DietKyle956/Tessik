@@ -1806,7 +1806,8 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
         }),
     );
 
-    // 8. Clearing an unset role succeeds and still emits the clear event.
+    // 8. Clearing an unset role succeeds as a no-op: the receipt is stored and
+    // replay returns its result, but no settings or event are written.
     let clear_special_body = command_body(
         &clear_special_id,
         HubCommand::ClearRoleOverride(ClearRoleOverride {
@@ -1826,42 +1827,64 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
             role: ModelRole::SpecialCircumstances,
         })
     );
+    let default_roles = json!({
+        "drone": {
+            "provider": "deepseek",
+            "modelId": "deepseek-v4-flash",
+            "thinkingLevel": "high",
+        },
+        "mind": {
+            "provider": "deepseek",
+            "modelId": "deepseek-v4-flash",
+            "thinkingLevel": "high",
+        },
+        "specialCircumstances": {
+            "provider": "zai",
+            "modelId": "glm-5.3-flashx",
+            "thinkingLevel": "high",
+        }
+    });
     assert_role_snapshot(
         &restarted,
-        5,
+        4,
         &record_id,
         ModelRoleOverrides::default(),
         json!({}),
-        json!({
-            "drone": {
-                "provider": "deepseek",
-                "modelId": "deepseek-v4-flash",
-                "thinkingLevel": "high",
-            },
-            "mind": {
-                "provider": "deepseek",
-                "modelId": "deepseek-v4-flash",
-                "thinkingLevel": "high",
-            },
-            "specialCircumstances": {
-                "provider": "zai",
-                "modelId": "glm-5.3-flashx",
-                "thinkingLevel": "high",
-            }
+        default_roles.clone(),
+    );
+    let (_, page) = events_page(&restarted);
+    assert_eq!(page.events.len(), 4);
+
+    let replay_clear_special = post_command(&restarted, true, &clear_special_body);
+    let replay_clear_special_decoded = assert_role_override_cleared_response(
+        &replay_clear_special,
+        &clear_special_id,
+        ModelRole::SpecialCircumstances,
+        &restarted.token,
+    );
+    assert_eq!(replay_clear_special_decoded, clear_special_decoded);
+    let conflict_clear_special_body = command_body(
+        &clear_special_id,
+        HubCommand::ClearRoleOverride(ClearRoleOverride {
+            role: "mind".to_string(),
         }),
+    );
+    let conflict_clear_special = post_command(&restarted, true, &conflict_clear_special_body);
+    assert_conflict_error(&conflict_clear_special, &restarted.token);
+    assert_role_snapshot(
+        &restarted,
+        4,
+        &record_id,
+        ModelRoleOverrides::default(),
+        json!({}),
+        default_roles,
     );
 
     let (raw_events, page) = events_page(&restarted);
-    assert_eq!(page.events.len(), 5);
+    assert_eq!(page.events.len(), 4);
     let raw_events = raw_events["events"].as_array().expect("events array");
+    assert_role_changed_event(raw_events, &page, 2, 3, json!({"role": "mind"}));
     assert_role_changed_event(raw_events, &page, 3, 4, json!({"role": "drone"}));
-    assert_role_changed_event(
-        raw_events,
-        &page,
-        4,
-        5,
-        json!({"role": "special_circumstances"}),
-    );
 
     let output = shutdown_process(restarted_guard);
     assert_eq!(
