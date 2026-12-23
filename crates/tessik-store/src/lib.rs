@@ -21,18 +21,20 @@ use tessik_contract::{
     CardResolution, CardResolutionResult, CardRevisedPayload, CardStatus, CardWithdrawn,
     CardWithdrawnPayload, CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ,
     EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
-    EVENT_MODEL_ROLE_CHANGED, EVENT_SESSION_RENEWED, EventActor, EventPayload, EventRefs,
-    HubNameSet, ModelRole, ModelRoleChangedPayload, RoleAssignment, RoleOverrideCleared,
+    EVENT_MODEL_ROLE_CHANGED, EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED, EventActor,
+    EventPayload, EventRefs, HubNameSet, ModelRole, ModelRoleChangedPayload, Provider,
+    ProviderStatusChangedPayload, ProviderVerification, RoleAssignment, RoleOverrideCleared,
     RoleOverrideSet, SessionRenewedPayload, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{
     Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
     CardIds, CardReplyView, CardResolutionError, CardRevisionChange, CardRevisionView,
     CardValidationError, CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord,
-    RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError, SessionRecord,
-    SessionRowStatus, emit_card as core_emit_card, new_card_message_id, new_card_resolution_id,
-    new_wake_id, parse_model_role_overrides, parse_session_kind, plan_card_answer,
-    plan_card_author_reply, plan_card_withdraw, revise_card as core_revise_card, validate_artifact,
+    PROVIDER_KEY_ACCOUNTS, RenewSessionOutcome, RenewSessionRecord, SessionLedger,
+    SessionLedgerError, SessionRecord, SessionRowStatus, emit_card as core_emit_card,
+    new_card_message_id, new_card_resolution_id, new_wake_id, parse_model_role_overrides,
+    parse_session_kind, plan_card_answer, plan_card_author_reply, plan_card_withdraw,
+    provider_key_account, provider_status_for, revise_card as core_revise_card, validate_artifact,
     validate_artifact_link, validate_card_message_body, validate_open_session_record,
     validate_renew_session_record, validate_resolution_result, validate_session_dir,
     validate_session_id, validate_session_record,
@@ -49,6 +51,9 @@ pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
 
 /// Latest schema version understood by this binary.
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 7;
+
+/// Settings key holding sanitized provider verification status.
+const PROVIDER_STATUS_SETTING_KEY: &str = "provider_status";
 
 const READ_POOL_SIZE: usize = 4;
 
@@ -280,6 +285,40 @@ pub struct ClearRoleOverrideInput {
     pub created_at_ms: i64,
 }
 
+/// Explicit outcome committed by one provider key status command.
+///
+/// Each variant fixes the sanitized status, whether a durable event and
+/// setting write are required, and the result variant, so no field
+/// combination can contradict itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderKeyStatusOutcome {
+    /// Save completed and verified; records the key as configured with the
+    /// verification result.
+    Saved { verification: ProviderVerification },
+    /// Verify completed against a present key; records the verification
+    /// result.
+    Verified { verification: ProviderVerification },
+    /// Verify found no stored key; commits only the receipt and returns an
+    /// unconfigured, unverified status.
+    MissingKey,
+    /// Remove completed; resets the status to unconfigured and unverified.
+    Removed,
+}
+
+/// Validated input for committing one provider key status command.
+///
+/// `completed_at_ms` is captured after keychain/transport work completes and
+/// becomes the single timestamp for `checkedAt` (when written), the durable
+/// event's `created_at`, and the command receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderKeyStatusInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub provider: Provider,
+    pub outcome: ProviderKeyStatusOutcome,
+    pub completed_at_ms: i64,
+}
+
 /// Validated input for one agent-authored Card thread reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorReplyCardInput {
@@ -460,6 +499,10 @@ enum WriterCommand {
     },
     ClearRoleOverride {
         input: ClearRoleOverrideInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    ProviderKeyStatus {
+        input: ProviderKeyStatusInput,
         reply: Sender<Result<CommandOutcome, StoreError>>,
     },
     EmitCard {
@@ -775,7 +818,7 @@ impl Store {
         &self,
         input: SetRoleOverrideInput,
     ) -> Result<CommandOutcome, StoreError> {
-        validate_role_override_input(&input.command_id, &input.payload_hash, input.created_at_ms)?;
+        validate_command_input(&input.command_id, &input.payload_hash, input.created_at_ms)?;
         self.roundtrip_writer(|reply| WriterCommand::SetRoleOverride { input, reply })
     }
 
@@ -784,8 +827,43 @@ impl Store {
         &self,
         input: ClearRoleOverrideInput,
     ) -> Result<CommandOutcome, StoreError> {
-        validate_role_override_input(&input.command_id, &input.payload_hash, input.created_at_ms)?;
+        validate_command_input(&input.command_id, &input.payload_hash, input.created_at_ms)?;
         self.roundtrip_writer(|reply| WriterCommand::ClearRoleOverride { input, reply })
+    }
+
+    /// Executes a validated provider key status command through the writer
+    /// thread, atomically committing the sanitized `provider_status` setting,
+    /// optional durable `provider_status_changed` event, and command receipt.
+    pub fn provider_key_status(
+        &self,
+        input: ProviderKeyStatusInput,
+    ) -> Result<CommandOutcome, StoreError> {
+        validate_provider_key_status_input(&input)?;
+        self.roundtrip_writer(|reply| WriterCommand::ProviderKeyStatus { input, reply })
+    }
+
+    /// Looks up a stored command receipt before side-effecting work.
+    ///
+    /// Replays return the stored result; a different payload hash for the same
+    /// command id returns [`StoreError::Conflict`].
+    pub fn lookup_command_receipt(
+        &self,
+        command_id: &str,
+        payload_hash: &str,
+    ) -> Result<Option<CommandResult>, StoreError> {
+        if command_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "command id must not be empty".to_string(),
+            ));
+        }
+        if payload_hash.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "payload hash must not be empty".to_string(),
+            ));
+        }
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        lookup_command_receipt(conn, command_id, payload_hash)
     }
 
     /// Validates and emits a Card with its immutable first revision and
@@ -2271,6 +2349,9 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
             Ok(WriterCommand::ClearRoleOverride { input, reply }) => {
                 let _ = reply.send(clear_role_override_command(&mut conn, input));
             }
+            Ok(WriterCommand::ProviderKeyStatus { input, reply }) => {
+                let _ = reply.send(provider_key_status_command(&mut conn, input));
+            }
             Ok(WriterCommand::EmitCard { emitted, reply }) => {
                 let _ = reply.send(emit_card_command(&mut conn, *emitted));
             }
@@ -2348,11 +2429,11 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
 }
 
 fn lookup_command_receipt(
-    tx: &rusqlite::Transaction<'_>,
+    conn: &Connection,
     command_id: &str,
     payload_hash: &str,
 ) -> Result<Option<CommandResult>, StoreError> {
-    let existing: Option<(String, String)> = tx
+    let existing: Option<(String, String)> = conn
         .query_row(
             "SELECT payload_hash, result_json FROM command_receipts WHERE command_id = ?1",
             params![command_id],
@@ -3443,7 +3524,7 @@ fn set_hub_name_command(
     })
 }
 
-fn validate_role_override_input(
+fn validate_command_input(
     command_id: &str,
     payload_hash: &str,
     created_at_ms: i64,
@@ -3509,7 +3590,7 @@ fn upsert_sparse_model_roles(
     Ok(())
 }
 
-fn replay_role_override_command(
+fn replay_command_receipt(
     tx: &rusqlite::Transaction<'_>,
     command_id: &str,
     payload_hash: &str,
@@ -3522,24 +3603,24 @@ fn replay_role_override_command(
     )
 }
 
-fn commit_role_override_command(
+fn commit_command_with_optional_event(
     tx: rusqlite::Transaction<'_>,
     command_id: &str,
     payload_hash: &str,
     created_at_ms: i64,
     result: CommandResult,
-    event_payload: Option<EventPayload>,
+    event: Option<(&str, EventPayload)>,
 ) -> Result<CommandOutcome, StoreError> {
     let result_json = serde_json::to_string(&result)
         .map_err(|_| StoreError::InvalidInput("command result is not serializable".to_string()))?;
-    let committed_events = if let Some(event_payload) = event_payload {
+    let committed_events = if let Some((event_type, event_payload)) = event {
         let actor = EventActor {
             kind: ActorKind::Host,
         };
         let refs = EventRefs::default();
         let seq = insert_event_in_tx(
             &tx,
-            EVENT_MODEL_ROLE_CHANGED,
+            event_type,
             &actor,
             &refs,
             &event_payload,
@@ -3547,7 +3628,7 @@ fn commit_role_override_command(
         )?;
         vec![StoredEvent {
             seq,
-            event_type: EVENT_MODEL_ROLE_CHANGED.to_string(),
+            event_type: event_type.to_string(),
             actor,
             created_at_ms,
             refs,
@@ -3575,9 +3656,7 @@ fn set_role_override_command(
     input: SetRoleOverrideInput,
 ) -> Result<CommandOutcome, StoreError> {
     let tx = conn.transaction()?;
-    if let Some(outcome) =
-        replay_role_override_command(&tx, &input.command_id, &input.payload_hash)?
-    {
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
         return Ok(outcome);
     }
 
@@ -3598,13 +3677,13 @@ fn set_role_override_command(
         thinking_level: input.assignment.thinking_level,
     };
     let event_payload = EventPayload::from_model_role_changed(&payload);
-    commit_role_override_command(
+    commit_command_with_optional_event(
         tx,
         &input.command_id,
         &input.payload_hash,
         input.created_at_ms,
         result,
-        Some(event_payload),
+        Some((EVENT_MODEL_ROLE_CHANGED, event_payload)),
     )
 }
 
@@ -3613,9 +3692,7 @@ fn clear_role_override_command(
     input: ClearRoleOverrideInput,
 ) -> Result<CommandOutcome, StoreError> {
     let tx = conn.transaction()?;
-    if let Some(outcome) =
-        replay_role_override_command(&tx, &input.command_id, &input.payload_hash)?
-    {
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
         return Ok(outcome);
     }
 
@@ -3634,13 +3711,213 @@ fn clear_role_override_command(
     };
 
     let result = CommandResult::RoleOverrideCleared(RoleOverrideCleared { role: input.role });
-    commit_role_override_command(
+    commit_command_with_optional_event(
         tx,
         &input.command_id,
         &input.payload_hash,
         input.created_at_ms,
         result,
-        event_payload,
+        event_payload.map(|payload| (EVENT_MODEL_ROLE_CHANGED, payload)),
+    )
+}
+
+fn validate_provider_key_status_input(input: &ProviderKeyStatusInput) -> Result<(), StoreError> {
+    validate_command_input(
+        &input.command_id,
+        &input.payload_hash,
+        input.completed_at_ms,
+    )?;
+    if provider_key_account(input.provider).is_none() {
+        return Err(StoreError::InvalidInput(
+            "provider key commands require provider deepseek or zai".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_stored_provider_verification(
+    entry: &serde_json::Value,
+) -> Result<ProviderVerification, StoreError> {
+    let malformed = || StoreError::InvalidInput("stored provider status is malformed".to_string());
+    let object = entry.as_object().ok_or_else(malformed)?;
+    match object.get("verification") {
+        None | Some(serde_json::Value::Null) => Ok(ProviderVerification::Unverified),
+        Some(serde_json::Value::String(value)) => {
+            ProviderVerification::parse(value).ok_or_else(malformed)
+        }
+        Some(_) => Err(malformed()),
+    }
+}
+
+fn provider_status_entry(
+    verification: ProviderVerification,
+    checked_at_ms: Option<i64>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut entry = serde_json::Map::new();
+    entry.insert(
+        "verification".to_string(),
+        serde_json::Value::String(verification.as_str().to_string()),
+    );
+    if let Some(checked_at_ms) = checked_at_ms {
+        entry.insert(
+            "checkedAt".to_string(),
+            serde_json::Value::Number(checked_at_ms.into()),
+        );
+    }
+    entry
+}
+
+fn sanitize_stored_provider_entry(
+    entry: &serde_json::Value,
+    verification: ProviderVerification,
+) -> serde_json::Map<String, serde_json::Value> {
+    let checked_at_ms = match entry.get("checkedAt") {
+        Some(serde_json::Value::Number(number)) => number.as_i64().filter(|&millis| millis >= 0),
+        _ => None,
+    };
+    provider_status_entry(verification, checked_at_ms)
+}
+
+fn load_provider_status_map(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<serde_json::Map<String, serde_json::Value>, StoreError> {
+    let value_json: Option<String> = tx
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            params![PROVIDER_STATUS_SETTING_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(value_json) = value_json else {
+        return Ok(serde_json::Map::new());
+    };
+    let value: serde_json::Value = serde_json::from_str(&value_json)
+        .map_err(|_| StoreError::InvalidInput("stored provider status is malformed".to_string()))?;
+    let object = value.as_object().ok_or_else(|| {
+        StoreError::InvalidInput("stored provider status is malformed".to_string())
+    })?;
+    let mut sanitized = serde_json::Map::new();
+    for &(_, account) in &PROVIDER_KEY_ACCOUNTS {
+        let Some(entry) = object.get(account) else {
+            continue;
+        };
+        let verification = parse_stored_provider_verification(entry)?;
+        sanitized.insert(
+            account.to_string(),
+            serde_json::Value::Object(sanitize_stored_provider_entry(entry, verification)),
+        );
+    }
+    Ok(sanitized)
+}
+
+fn stored_provider_verification(
+    tx: &rusqlite::Transaction<'_>,
+    account: &str,
+) -> Result<ProviderVerification, StoreError> {
+    let map = load_provider_status_map(tx)?;
+    match map.get(account) {
+        None => Ok(ProviderVerification::Unverified),
+        Some(entry) => parse_stored_provider_verification(entry),
+    }
+}
+
+fn upsert_provider_status(
+    tx: &rusqlite::Transaction<'_>,
+    map: &serde_json::Map<String, serde_json::Value>,
+    updated_at_ms: i64,
+) -> Result<(), StoreError> {
+    let value_json = serde_json::to_string(&serde_json::Value::Object(map.clone()))
+        .map_err(|_| StoreError::InvalidInput("provider status is not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, \
+         updated_at = excluded.updated_at",
+        params![PROVIDER_STATUS_SETTING_KEY, value_json, updated_at_ms],
+    )?;
+    Ok(())
+}
+
+fn provider_key_status_command(
+    conn: &mut Connection,
+    input: ProviderKeyStatusInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(outcome);
+    }
+
+    let (status, checked_at_ms, write_status) = match input.outcome {
+        ProviderKeyStatusOutcome::Saved { verification } => (
+            provider_status_for(input.provider, true, false, verification),
+            Some(input.completed_at_ms),
+            true,
+        ),
+        ProviderKeyStatusOutcome::Verified { verification } => (
+            provider_status_for(input.provider, true, false, verification),
+            Some(input.completed_at_ms),
+            true,
+        ),
+        ProviderKeyStatusOutcome::MissingKey => {
+            let account = provider_key_account(input.provider).ok_or_else(|| {
+                StoreError::InvalidInput(
+                    "provider key commands require provider deepseek or zai".to_string(),
+                )
+            })?;
+            let stored = stored_provider_verification(&tx, account)?;
+            (
+                provider_status_for(input.provider, false, false, stored),
+                None,
+                false,
+            )
+        }
+        ProviderKeyStatusOutcome::Removed => (
+            provider_status_for(
+                input.provider,
+                false,
+                false,
+                ProviderVerification::Unverified,
+            ),
+            None,
+            true,
+        ),
+    };
+
+    let event_payload = if write_status {
+        let mut map = load_provider_status_map(&tx)?;
+        let account = provider_key_account(input.provider).ok_or_else(|| {
+            StoreError::InvalidInput(
+                "provider key commands require provider deepseek or zai".to_string(),
+            )
+        })?;
+        map.insert(
+            account.to_string(),
+            serde_json::Value::Object(provider_status_entry(status.verification, checked_at_ms)),
+        );
+        upsert_provider_status(&tx, &map, input.completed_at_ms)?;
+        let payload = ProviderStatusChangedPayload {
+            provider: status.provider,
+            configured: status.configured,
+            verification: status.verification,
+        };
+        Some(EventPayload::from_provider_status_changed(&payload))
+    } else {
+        None
+    };
+    let result = match input.outcome {
+        ProviderKeyStatusOutcome::Saved { .. } => CommandResult::ProviderKeySaved(status.clone()),
+        ProviderKeyStatusOutcome::Verified { .. } | ProviderKeyStatusOutcome::MissingKey => {
+            CommandResult::ProviderKeyVerified(status.clone())
+        }
+        ProviderKeyStatusOutcome::Removed => CommandResult::ProviderKeyRemoved(status.clone()),
+    };
+
+    commit_command_with_optional_event(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.completed_at_ms,
+        result,
+        event_payload.map(|payload| (EVENT_PROVIDER_STATUS_CHANGED, payload)),
     )
 }
 
@@ -3925,6 +4202,7 @@ fn mark_clean_shutdown(conn: &mut Connection) -> Result<(), StoreError> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    use tessik_contract::ProviderStatus;
 
     fn pragma_i64(conn: &Connection, pragma: &str) -> i64 {
         conn.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
@@ -4067,6 +4345,373 @@ mod tests {
         assert!(matches!(error, StoreError::InvalidInput(_)));
         assert_eq!(read_user_version(&conn).expect("version"), 0);
         assert!(!table_exists(&conn, "alpha"));
+    }
+
+    fn provider_status_input(
+        command_id: &str,
+        payload_hash: &str,
+        provider: Provider,
+        outcome: ProviderKeyStatusOutcome,
+        completed_at_ms: i64,
+    ) -> ProviderKeyStatusInput {
+        ProviderKeyStatusInput {
+            command_id: command_id.to_string(),
+            payload_hash: payload_hash.to_string(),
+            provider,
+            outcome,
+            completed_at_ms,
+        }
+    }
+
+    #[test]
+    fn provider_key_status_commits_sanitized_setting_event_and_receipt() {
+        let dir = tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        store
+            .set_setting(
+                "provider_status",
+                r#"{
+                    "deepseek":{"verification":"verified","checkedAt":10,"apiKey":"LEAK"},
+                    "zai":{"verification":"rejected","checkedAt":20,"extra":"drop"},
+                    "local_jev":{"verification":"verified","checkedAt":1},
+                    "unknown":{"verification":"verified"},
+                    "list":[1,2,3]
+                }"#,
+                5,
+            )
+            .expect("seed existing provider status");
+
+        let outcome = store
+            .provider_key_status(provider_status_input(
+                "cmd-save-provider",
+                "hash-save-provider",
+                Provider::Deepseek,
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Verified,
+                },
+                1_500,
+            ))
+            .expect("save provider status");
+
+        let expected_status = ProviderStatus {
+            provider: Provider::Deepseek,
+            configured: true,
+            verification: ProviderVerification::Verified,
+        };
+        assert_eq!(
+            outcome.result,
+            CommandResult::ProviderKeySaved(expected_status)
+        );
+        let expected_event = StoredEvent {
+            seq: 1,
+            event_type: EVENT_PROVIDER_STATUS_CHANGED.to_string(),
+            actor: EventActor {
+                kind: ActorKind::Host,
+            },
+            created_at_ms: 1_500,
+            refs: EventRefs::default(),
+            payload: EventPayload::from_provider_status_changed(&ProviderStatusChangedPayload {
+                provider: Provider::Deepseek,
+                configured: true,
+                verification: ProviderVerification::Verified,
+            }),
+        };
+        assert_eq!(outcome.committed_events, vec![expected_event.clone()]);
+
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(
+            snapshot.settings.get("provider_status"),
+            Some(&serde_json::json!({
+                "deepseek": {"verification": "verified", "checkedAt": 1_500},
+                "zai": {"verification": "rejected", "checkedAt": 20}
+            }))
+        );
+        assert_eq!(
+            snapshot.settings["provider_status"]["deepseek"]["checkedAt"]
+                .as_i64()
+                .expect("checkedAt"),
+            expected_event.created_at_ms,
+            "checkedAt and event createdAt must share the completion timestamp"
+        );
+        let stored_json = serde_json::to_string(
+            snapshot
+                .settings
+                .get("provider_status")
+                .expect("provider status setting"),
+        )
+        .expect("serialize provider status");
+        for forbidden in ["LEAK", "local_jev", "unknown", "list", "apiKey", "extra"] {
+            assert!(
+                !stored_json.contains(forbidden),
+                "stored provider status leaked {forbidden}: {stored_json}"
+            );
+        }
+        assert_eq!(
+            store
+                .events(&EventsQuery {
+                    limit: 10,
+                    ..EventsQuery::default()
+                })
+                .expect("events"),
+            vec![expected_event]
+        );
+        assert_eq!(
+            store
+                .lookup_command_receipt("cmd-save-provider", "hash-save-provider")
+                .expect("receipt lookup"),
+            Some(outcome.result.clone())
+        );
+        assert!(matches!(
+            store.lookup_command_receipt("cmd-save-provider", "other-hash"),
+            Err(StoreError::Conflict)
+        ));
+        store.close_clean().expect("close clean");
+        let conn = Connection::open(dir.path().join("hub.db")).expect("reopen db");
+        let receipt_created_at: i64 = conn
+            .query_row(
+                "SELECT created_at FROM command_receipts WHERE command_id = ?1",
+                params!["cmd-save-provider"],
+                |row| row.get(0),
+            )
+            .expect("receipt created_at");
+        assert_eq!(
+            receipt_created_at, 1_500,
+            "receipt must share the completion timestamp"
+        );
+    }
+
+    #[test]
+    fn provider_key_remove_clears_checked_at_and_replays_without_writes() {
+        let dir = tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        store
+            .provider_key_status(provider_status_input(
+                "cmd-save",
+                "hash-save",
+                Provider::Zai,
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Rejected,
+                },
+                100,
+            ))
+            .expect("save");
+        let removed = store
+            .provider_key_status(provider_status_input(
+                "cmd-remove",
+                "hash-remove",
+                Provider::Zai,
+                ProviderKeyStatusOutcome::Removed,
+                200,
+            ))
+            .expect("remove");
+        assert_eq!(
+            removed.result,
+            CommandResult::ProviderKeyRemoved(ProviderStatus {
+                provider: Provider::Zai,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            })
+        );
+        assert_eq!(removed.committed_events.len(), 1);
+        assert_eq!(removed.committed_events[0].created_at_ms, 200);
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(
+            snapshot.settings.get("provider_status"),
+            Some(&serde_json::json!({
+                "zai": {"verification": "unverified"}
+            }))
+        );
+        assert_eq!(snapshot.seq, 2);
+
+        let replay = store
+            .provider_key_status(provider_status_input(
+                "cmd-save",
+                "hash-save",
+                Provider::Deepseek,
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Unverified,
+                },
+                999,
+            ))
+            .expect("replay");
+        assert_eq!(
+            replay.result,
+            CommandResult::ProviderKeySaved(ProviderStatus {
+                provider: Provider::Zai,
+                configured: true,
+                verification: ProviderVerification::Rejected,
+            })
+        );
+        assert!(replay.committed_events.is_empty());
+        assert!(matches!(
+            store.provider_key_status(provider_status_input(
+                "cmd-save",
+                "different",
+                Provider::Zai,
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Verified,
+                },
+                100,
+            )),
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(store.snapshot().expect("snapshot replay").seq, 2);
+        store.close_clean().expect("close clean");
+    }
+
+    #[test]
+    fn provider_key_verify_missing_key_commits_receipt_only() {
+        let dir = tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        let outcome = store
+            .provider_key_status(provider_status_input(
+                "cmd-verify-missing",
+                "hash-verify-missing",
+                Provider::Deepseek,
+                ProviderKeyStatusOutcome::MissingKey,
+                300,
+            ))
+            .expect("verify missing");
+        assert_eq!(
+            outcome.result,
+            CommandResult::ProviderKeyVerified(ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            })
+        );
+        assert!(outcome.committed_events.is_empty());
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(snapshot.seq, 0);
+        assert!(!snapshot.settings.contains_key("provider_status"));
+        assert_eq!(
+            store
+                .lookup_command_receipt("cmd-verify-missing", "hash-verify-missing")
+                .expect("lookup"),
+            Some(outcome.result)
+        );
+        store.close_clean().expect("close clean");
+    }
+
+    #[test]
+    fn provider_key_verify_missing_matches_snapshot_projection_without_writes() {
+        let dir = tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        store
+            .set_setting(
+                "provider_status",
+                r#"{"deepseek":{"verification":"rejected","checkedAt":5}}"#,
+                5,
+            )
+            .expect("seed stored verification");
+        let outcome = store
+            .provider_key_status(provider_status_input(
+                "cmd-verify-missing-projected",
+                "hash-verify-missing-projected",
+                Provider::Deepseek,
+                ProviderKeyStatusOutcome::MissingKey,
+                400,
+            ))
+            .expect("verify missing");
+        assert_eq!(
+            outcome.result,
+            CommandResult::ProviderKeyVerified(ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: false,
+                verification: ProviderVerification::Rejected,
+            }),
+            "missing verify must match the snapshot projection of stored verification"
+        );
+        assert!(outcome.committed_events.is_empty());
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(snapshot.seq, 0);
+        assert_eq!(
+            snapshot.settings.get("provider_status"),
+            Some(&serde_json::json!({
+                "deepseek": {"verification": "rejected", "checkedAt": 5}
+            })),
+            "missing verify must not rewrite stored settings"
+        );
+        store.close_clean().expect("close clean");
+    }
+
+    #[test]
+    fn provider_key_status_refuses_malformed_stored_settings_and_invalid_inputs() {
+        let dir = tempdir().expect("tempdir");
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        store
+            .set_setting("provider_status", r#"{"deepseek":"SENTINEL"}"#, 1)
+            .expect("seed malformed");
+        let error = store
+            .provider_key_status(provider_status_input(
+                "cmd-bad-stored",
+                "hash-bad-stored",
+                Provider::Deepseek,
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Verified,
+                },
+                100,
+            ))
+            .expect_err("malformed stored provider status must refuse");
+        assert!(matches!(error, StoreError::InvalidInput(_)));
+        assert_eq!(store.snapshot().expect("snapshot").seq, 0);
+        store
+            .set_setting("provider_status", r#"{}"#, 2)
+            .expect("reset setting");
+
+        for input in [
+            provider_status_input(
+                "",
+                "hash",
+                Provider::Deepseek,
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Unverified,
+                },
+                1,
+            ),
+            provider_status_input(
+                "cmd",
+                "",
+                Provider::Deepseek,
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Unverified,
+                },
+                1,
+            ),
+            provider_status_input(
+                "cmd",
+                "hash",
+                Provider::Deepseek,
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Unverified,
+                },
+                -1,
+            ),
+            provider_status_input(
+                "cmd",
+                "hash",
+                Provider::LocalJev,
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Unverified,
+                },
+                1,
+            ),
+        ] {
+            assert!(matches!(
+                store.provider_key_status(input),
+                Err(StoreError::InvalidInput(_))
+            ));
+        }
+        assert!(matches!(
+            store.lookup_command_receipt("", "hash"),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.lookup_command_receipt("cmd", ""),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert_eq!(store.snapshot().expect("snapshot unchanged").seq, 0);
+        store.close_clean().expect("close clean");
     }
 
     #[test]

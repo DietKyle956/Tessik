@@ -2,7 +2,8 @@
 //!
 //! This module is a pure abstraction: it performs no keychain I/O and offers
 //! no plaintext file fallback. The Hub wires a real OS keychain backend; tests
-//! use a `cfg(test)`-only in-memory backend.
+//! use an in-memory backend behind the non-default `test-support` feature or
+//! `cfg(test)`.
 
 use std::fmt;
 
@@ -16,10 +17,12 @@ pub const KEYCHAIN_SERVICE: &str = "dev.tessik.hub";
 pub enum KeychainError {
     /// Storing a secret failed.
     Store,
-    /// Loading a secret failed, including a missing account.
+    /// Loading a secret failed.
     Load,
-    /// Deleting a secret failed, including a missing account.
+    /// Deleting a secret failed.
     Delete,
+    /// The requested account has no stored entry.
+    NotFound,
     /// No usable OS keychain backend is available.
     Unavailable,
 }
@@ -31,6 +34,7 @@ impl KeychainError {
             KeychainError::Store => "keychain store failed",
             KeychainError::Load => "keychain load failed",
             KeychainError::Delete => "keychain delete failed",
+            KeychainError::NotFound => "keychain entry not found",
             KeychainError::Unavailable => "keychain unavailable",
         }
     }
@@ -56,48 +60,54 @@ pub trait Keychain {
     fn delete(&self, account: &str) -> Result<(), KeychainError>;
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
-    use std::cell::RefCell;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use std::collections::HashMap;
+    use std::sync::{Mutex, MutexGuard};
 
     use super::{Keychain, KeychainError};
     use crate::secret::Secret;
 
-    /// Test-only in-memory keychain; never compiled into non-test builds.
+    /// In-memory keychain for tests and test-support consumers only.
+    ///
+    /// Never compiled into default production builds. The mutex keeps it
+    /// `Send + Sync` so hub tests can inject `Arc<dyn Keychain + Send + Sync>`.
     #[derive(Default)]
-    pub(crate) struct MemoryKeychain {
-        entries: RefCell<HashMap<String, Secret>>,
+    pub struct MemoryKeychain {
+        entries: Mutex<HashMap<String, Secret>>,
     }
 
     impl MemoryKeychain {
-        pub(crate) fn new() -> Self {
+        /// Create an empty in-memory keychain.
+        pub fn new() -> Self {
             Self::default()
+        }
+
+        fn lock(&self) -> MutexGuard<'_, HashMap<String, Secret>> {
+            self.entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
     }
 
     impl Keychain for MemoryKeychain {
         fn store(&self, account: &str, secret: &Secret) -> Result<(), KeychainError> {
-            self.entries
-                .borrow_mut()
-                .insert(account.to_owned(), secret.clone());
+            self.lock().insert(account.to_owned(), secret.clone());
             Ok(())
         }
 
         fn load(&self, account: &str) -> Result<Secret, KeychainError> {
-            self.entries
-                .borrow()
+            self.lock()
                 .get(account)
                 .cloned()
-                .ok_or(KeychainError::Load)
+                .ok_or(KeychainError::NotFound)
         }
 
         fn delete(&self, account: &str) -> Result<(), KeychainError> {
-            self.entries
-                .borrow_mut()
+            self.lock()
                 .remove(account)
                 .map(|_| ())
-                .ok_or(KeychainError::Delete)
+                .ok_or(KeychainError::NotFound)
         }
     }
 }
@@ -125,17 +135,20 @@ mod tests {
         keychain.delete("deepseek").expect("delete");
         assert!(matches!(
             keychain.load("deepseek"),
-            Err(KeychainError::Load)
+            Err(KeychainError::NotFound)
         ));
     }
 
     #[test]
     fn missing_account_returns_typed_errors() {
         let keychain = MemoryKeychain::new();
-        assert!(matches!(keychain.load("missing"), Err(KeychainError::Load)));
+        assert!(matches!(
+            keychain.load("missing"),
+            Err(KeychainError::NotFound)
+        ));
         assert!(matches!(
             keychain.delete("missing"),
-            Err(KeychainError::Delete)
+            Err(KeychainError::NotFound)
         ));
     }
 
@@ -144,6 +157,41 @@ mod tests {
         let keychain = MemoryKeychain::new();
         let _: &dyn Keychain = &keychain;
         assert_error_trait::<KeychainError>();
+    }
+
+    #[test]
+    fn memory_keychain_is_send_sync_and_injectable_as_arc_trait_object() {
+        fn assert_send_sync_default<T: Send + Sync + Default>() {}
+
+        assert_send_sync_default::<MemoryKeychain>();
+
+        let keychain: std::sync::Arc<dyn Keychain + Send + Sync> =
+            std::sync::Arc::new(MemoryKeychain::new());
+        let secret = Secret::new("sk-arc-injected");
+        keychain.store("zai", &secret).expect("store");
+        assert_eq!(
+            keychain.load("zai").expect("load").expose_secret(),
+            "sk-arc-injected"
+        );
+        keychain.delete("zai").expect("delete");
+        assert!(matches!(keychain.load("zai"), Err(KeychainError::NotFound)));
+    }
+
+    #[test]
+    fn memory_keychain_default_and_crate_root_reexport_match() {
+        let from_default = MemoryKeychain::default();
+        assert!(matches!(
+            from_default.load("deepseek"),
+            Err(KeychainError::NotFound)
+        ));
+        let from_root: crate::MemoryKeychain = MemoryKeychain::new();
+        from_root
+            .store("deepseek", &Secret::new("sk-root"))
+            .expect("store");
+        assert_eq!(
+            from_root.load("deepseek").expect("load").expose_secret(),
+            "sk-root"
+        );
     }
 
     struct FailingKeychain {
@@ -215,6 +263,7 @@ mod tests {
             KeychainError::Store,
             KeychainError::Load,
             KeychainError::Delete,
+            KeychainError::NotFound,
             KeychainError::Unavailable,
         ];
         for error in errors {

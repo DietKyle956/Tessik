@@ -1093,6 +1093,8 @@ fn error_code_str(code: &ErrorCode) -> &'static str {
         ErrorCode::RangeNotSatisfiable => "range_not_satisfiable",
         ErrorCode::Internal => "internal",
         ErrorCode::RuntimeUnavailable => "runtime_unavailable",
+        ErrorCode::KeychainUnavailable => "keychain_unavailable",
+        ErrorCode::KeychainFailure => "keychain_failure",
     }
 }
 

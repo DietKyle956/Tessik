@@ -113,9 +113,12 @@ providerStatus}`:
   no per-Project or per-Task overrides in V1.
 - `providerStatus`: sanitized entries for `deepseek` then `zai` only, each
   `{provider, configured, verification}`. `configured` is derived from keychain
-  presence; `verification` is `verified`, `rejected`, or `unverified`. The
-  snapshot carries no `checkedAt` (it is internal host state), no `local_jev`,
-  and no `sub_mind` entry.
+  presence; `verification` is `verified`, `rejected`, or `unverified` (the
+  last stored verification result, `unverified` when none exists). When the
+  keychain seam is unavailable the Hub keeps serving and projects both entries
+  as `configured: false` and `verification: unverified`. The snapshot carries
+  no `checkedAt` (it is internal host state), no `local_jev`, and no `sub_mind`
+  entry.
 
 `tessik-core` owns the pure default, resolution, and validation logic. The store
 keeps only sparse `model_roles` overrides; the snapshot projection resolves
@@ -174,6 +177,14 @@ The implemented commands are:
 - `clear_role_override` with `{role}` clears one sparse chat-role override
   (clearing an unset role succeeds as a no-op) and returns
   `role_override_cleared {role}`.
+- `save_provider_key` with `{provider, key}` stores a chat provider key in the
+  OS keychain, verifies it directly from the Hub, and returns
+  `provider_key_saved {provider, configured, verification}`.
+- `remove_provider_key` with `{provider}` deletes a stored chat provider key
+  and returns `provider_key_removed {provider, configured: false,
+  verification: "unverified"}`.
+- `verify_provider_key` with `{provider}` re-verifies the stored chat provider
+  key and returns `provider_key_verified {provider, configured, verification}`.
 - `answer_card` with `{cardId, actionId, answers?}` resolves a decision Card.
 - `withdraw_card` with `{cardId}` withdraws a Card.
 - `reply_to_card` with `{cardId, body}` appends an immutable reply.
@@ -213,6 +224,56 @@ a successful no-op: it stores the command receipt and returns
 `providerStatus` or key verification state. The snapshot projection resolves
 the sparse overrides over core defaults, so clearing a role restores that
 role's default assignment.
+
+Provider key commands validate before any keychain or network work and never
+echo key material. `provider` must be `deepseek` or `zai`; `local_jev` or any
+other provider returns `400` `invalid_command` with the static message
+`provider key commands require provider deepseek or zai`. Saving validates the
+key through `tessik-core` (non-empty, no control characters, at most 4,096
+bytes), refusing invalid values with `400` `invalid_command` and a
+payload-free static message. Before any keychain or network side effect the
+Hub looks up the stored command receipt: a replay returns the stored result
+without repeating side effects or emitting events, and a reused command id
+with a different payload returns `409` `conflict`; the global command lock is
+not held across keychain or network I/O, and the commit transaction rechecks
+the receipt for race safety under the lock before publishing only the commit
+winner's events.
+
+Saving wraps the key in a secret and registers it with the Hub logger for
+redaction, stores it in the keychain under the provider account, builds the
+exact `tessik-core` verification request, and runs the injected verification
+transport off the async workers. The real transport performs one HTTPS `GET`
+with certificate validation on, redirects refused, no ambient proxy override, a
+10-second request timeout, and response-body discard bounded to 16 KiB; the key
+appears only in the provider auth header (`authorization: Bearer <key>` for
+DeepSeek, `x-api-key: <key>` plus `anthropic-version: 2023-06-01` for z.AI).
+Oversized bodies are truncated at the discard cap and body read or size issues
+never change the observed status. Status mapping is 2xx `verified`, 401/403
+`rejected` (the key is retained), and any other status or transport failure
+`unverified`. Saving captures the completion timestamp after keychain and
+verification work and commits the sanitized `provider_status` setting
+(`{verification, checkedAt}`), the durable `provider_status_changed` event
+(`{provider, configured, verification}`), and the receipt in one transaction;
+`checkedAt`, the event `createdAt`, and the receipt share that timestamp, and
+`model_roles` is never modified.
+
+`verify_provider_key` pre-checks the receipt, loads the key in the keychain,
+and when it is missing (`NotFound`) makes no network call and commits only the
+receipt, returning the same sanitized unconfigured status the snapshot
+projection shows (a fresh provider projects `configured: false, verification:
+"unverified"`, while a previously recorded verification result is retained)
+without writing settings or an event. When present, the loaded key is
+registered with the logger, verified through the same request and transport,
+and its `{verification, checkedAt}` setting, event, and receipt commit
+together with the completion timestamp.
+`remove_provider_key` pre-checks the receipt and deletes the keychain entry
+before committing `{verification: "unverified"}` with no `checkedAt`, the
+`provider_status_changed` event, and the receipt; a missing key (`NotFound`) is
+an idempotent success, while delete failures leave the store unchanged.
+Keychain unavailability returns `503` `keychain_unavailable` with static
+message `keychain unavailable`; other keychain failures return `500`
+`keychain_failure` with a static, payload-free message. Key values never
+appear in results, events, settings, logs, or error messages.
 
 The loopback API exposes no emit or revise commands; Card authoring is the
 host-tool and store seam. `withdraw_card` from a View acts as the Host author
@@ -404,8 +465,11 @@ WebSocket error frame is `{kind: "error", error: {...}}`. Error code, envelope,
 HTTP status mapping, version, and client compatibility rules are owned by
 [ADR 0003](../adr/0003-hub-view-contract.md); implementation-specific surfaces
 add `400` for `unsupported_topic` and `subscription_limit`, `416`
-`range_not_satisfiable` for artifact range failures, and `503`
-`runtime_unavailable` when the OMP runtime is unavailable. Error messages never
-include internal paths, SQL, tokens, query strings, or secrets. Generated
+`range_not_satisfiable` for artifact range failures, `503`
+`runtime_unavailable` when the OMP runtime is unavailable, `503`
+`keychain_unavailable` when the OS keychain seam is unavailable, and `500`
+`keychain_failure` for other keychain failures (static messages, never key
+values). Error messages never include internal paths, SQL, tokens, query
+strings, or secrets. Generated
 TypeScript and Swift contract types come from `xtask gen` as described in
 [Workspace architecture](workspace.md).

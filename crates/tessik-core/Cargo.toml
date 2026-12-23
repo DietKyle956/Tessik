@@ -8,6 +8,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 tessik-contract = { path = "../tessik-contract" }
 base64 = "0.23"

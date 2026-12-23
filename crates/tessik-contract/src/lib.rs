@@ -24,6 +24,7 @@
 //! and must never be hand-edited.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use typeshare::{U53, typeshare};
@@ -148,6 +149,8 @@ pub enum ErrorCode {
     RangeNotSatisfiable,
     Internal,
     RuntimeUnavailable,
+    KeychainUnavailable,
+    KeychainFailure,
 }
 
 /// Error detail carried inside [`ErrorEnvelope`].
@@ -393,6 +396,28 @@ impl EventPayload {
                 serde_json::Value::String(thinking_level.as_str().to_string()),
             );
         }
+        Self { fields }
+    }
+
+    /// Creates the payload for a `provider_status_changed` event.
+    ///
+    /// The payload carries the sanitized provider status fields only: the
+    /// provider label, whether a key is configured, and the last verification
+    /// result. Key material never enters the payload.
+    pub fn from_provider_status_changed(payload: &ProviderStatusChangedPayload) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "provider".to_string(),
+            serde_json::Value::String(payload.provider.as_str().to_string()),
+        );
+        fields.insert(
+            "configured".to_string(),
+            serde_json::Value::Bool(payload.configured),
+        );
+        fields.insert(
+            "verification".to_string(),
+            serde_json::Value::String(payload.verification.as_str().to_string()),
+        );
         Self { fields }
     }
 
@@ -839,6 +864,9 @@ pub enum Command {
     MarkCardRead(MarkCardRead),
     SetRoleOverride(SetRoleOverride),
     ClearRoleOverride(ClearRoleOverride),
+    SaveProviderKey(SaveProviderKey),
+    RemoveProviderKey(RemoveProviderKey),
+    VerifyProviderKey(VerifyProviderKey),
 }
 
 /// Payload for changing the Hub's displayed name.
@@ -878,6 +906,54 @@ pub struct ClearRoleOverride {
     pub role: String,
 }
 
+/// Payload for saving a provider API key.
+///
+/// The key is write-only request data: it is serialized on the request wire
+/// but redacted from `Debug` output.
+#[typeshare]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProviderKey {
+    /// Provider the key belongs to.
+    pub provider: Provider,
+    /// Raw API key value sent once to the Hub and stored in the OS keychain.
+    pub key: String,
+}
+
+impl fmt::Debug for SaveProviderKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveProviderKey")
+            .field("provider", &self.provider)
+            .field("key", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for SaveProviderKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+    }
+}
+
+/// Payload for removing a saved provider API key.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveProviderKey {
+    /// Provider whose key is removed.
+    pub provider: Provider,
+}
+
+/// Payload for re-verifying a saved provider API key.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyProviderKey {
+    /// Provider whose saved key is verified.
+    pub provider: Provider,
+}
+
 /// Command response correlated with the originating command id.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -901,6 +977,9 @@ pub enum CommandResult {
     CardRead(CardRead),
     RoleOverrideSet(RoleOverrideSet),
     RoleOverrideCleared(RoleOverrideCleared),
+    ProviderKeySaved(ProviderStatus),
+    ProviderKeyRemoved(ProviderStatus),
+    ProviderKeyVerified(ProviderStatus),
 }
 
 /// Result of setting a per-role model override.
@@ -985,3 +1064,39 @@ pub struct ModelRoleChangedEvent {
 
 /// Wire event type string for the durable `model_role_changed` event.
 pub const EVENT_MODEL_ROLE_CHANGED: &str = "model_role_changed";
+
+/// Payload for the durable `provider_status_changed` event.
+///
+/// Carries only sanitized provider status fields; key values never appear.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderStatusChangedPayload {
+    /// Provider whose key status changed.
+    pub provider: Provider,
+    /// Whether a key is present in the OS keychain.
+    pub configured: bool,
+    /// Last recorded verification result.
+    pub verification: ProviderVerification,
+}
+
+/// Wire shape of the durable `provider_status_changed` event.
+///
+/// The generic [`Event`] wire envelope carries the same flat payload fields;
+/// this specialized type makes the event schema explicit for clients and
+/// fixtures.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderStatusChangedEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: ProviderStatusChangedPayload,
+}
+
+/// Wire event type string for the durable `provider_status_changed` event.
+pub const EVENT_PROVIDER_STATUS_CHANGED: &str = "provider_status_changed";

@@ -307,7 +307,7 @@ mod unix {
                 .expect("lock entries")
                 .get(account)
                 .cloned()
-                .ok_or(KeychainError::Load)
+                .ok_or(KeychainError::NotFound)
         }
 
         fn delete(&self, account: &str) -> Result<(), KeychainError> {
@@ -316,7 +316,7 @@ mod unix {
                 .expect("lock entries")
                 .remove(account)
                 .map(|_| ())
-                .ok_or(KeychainError::Delete)
+                .ok_or(KeychainError::NotFound)
         }
     }
 

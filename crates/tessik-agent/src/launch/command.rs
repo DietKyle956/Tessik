@@ -226,7 +226,7 @@ impl<'a> LaunchPlan<'a> {
             keychain
                 .load(model.provider_account())
                 .map_err(|error| match error {
-                    KeychainError::Load => LaunchError::MissingProviderKey {
+                    KeychainError::NotFound => LaunchError::MissingProviderKey {
                         provider: model.provider,
                     },
                     KeychainError::Unavailable => LaunchError::KeychainUnavailable {
@@ -683,7 +683,7 @@ mod tests {
         let plan = LaunchPlan::with_defaults(&prepared, &host);
         let keychain = TestKeychain {
             loaded: RefCell::new(Vec::new()),
-            result: Err(KeychainError::Load),
+            result: Err(KeychainError::NotFound),
         };
         let error = plan
             .spawn(
@@ -743,7 +743,7 @@ mod tests {
         let zai_plan = LaunchPlan::with_defaults(&zai_prepared, &host);
         let zai_keychain = TestKeychain {
             loaded: RefCell::new(Vec::new()),
-            result: Err(KeychainError::Load),
+            result: Err(KeychainError::NotFound),
         };
         let error = zai_plan
             .spawn(
@@ -761,6 +761,27 @@ mod tests {
             }
         );
         assert_eq!(*zai_keychain.loaded.borrow(), vec!["zai".to_string()]);
+
+        let load_failure = TestKeychain {
+            loaded: RefCell::new(Vec::new()),
+            result: Err(KeychainError::Load),
+        };
+        let error = plan
+            .spawn(
+                &binary(),
+                &load_failure,
+                RpcLimits::default(),
+                Redactor::default(),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            LaunchError::KeychainFailure {
+                provider: Provider::Deepseek,
+                error: KeychainError::Load,
+            }
+        );
     }
 
     #[test]

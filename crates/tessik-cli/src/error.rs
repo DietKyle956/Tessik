@@ -21,7 +21,10 @@ pub enum CliError {
     HubError,
     InvalidCommand,
     Conflict,
+    KeychainUnavailable,
+    KeychainFailure,
     InvalidResponse,
+    InvalidProviderKey,
     InvalidUsage,
 }
 
@@ -38,7 +41,10 @@ impl CliError {
             Self::HubError => "hub_error",
             Self::InvalidCommand => "invalid_command",
             Self::Conflict => "conflict",
+            Self::KeychainUnavailable => "keychain_unavailable",
+            Self::KeychainFailure => "keychain_failure",
             Self::InvalidResponse => "invalid_response",
+            Self::InvalidProviderKey => "invalid_provider_key",
             Self::InvalidUsage => "invalid_usage",
         }
     }
@@ -55,9 +61,12 @@ impl CliError {
             Self::HubError => "hub returned an error",
             Self::InvalidCommand => "command was refused",
             Self::Conflict => "command conflicted",
+            Self::KeychainUnavailable => "OS keychain is unavailable",
+            Self::KeychainFailure => "OS keychain operation failed",
             Self::InvalidResponse => "hub returned an invalid response",
+            Self::InvalidProviderKey => "provider key must be a non-empty single line",
             Self::InvalidUsage => {
-                "usage: tessik-cli status | settings roles get | settings roles set <role> <provider> [<model_id> [<thinking_level>]] | settings roles clear <role>"
+                "usage: tessik-cli status | settings roles get | settings roles set <role> <provider> [<model_id> [<thinking_level>]] | settings roles clear <role> | provider status | provider key save <provider> | provider key remove <provider> | provider key verify <provider>"
             }
         }
     }
@@ -76,6 +85,8 @@ pub(crate) fn classify_error(response: &http::Response) -> CliError {
         (426, _) | (_, Some(ErrorCode::ProtocolIncompatible)) => CliError::ProtocolIncompatible,
         (400, Some(ErrorCode::InvalidCommand)) => CliError::InvalidCommand,
         (409, Some(ErrorCode::Conflict)) => CliError::Conflict,
+        (_, Some(ErrorCode::KeychainUnavailable)) => CliError::KeychainUnavailable,
+        (_, Some(ErrorCode::KeychainFailure)) => CliError::KeychainFailure,
         _ => CliError::HubError,
     }
 }

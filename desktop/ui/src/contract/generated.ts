@@ -763,6 +763,8 @@ export enum ErrorCode {
 	RangeNotSatisfiable = "range_not_satisfiable",
 	Internal = "internal",
 	RuntimeUnavailable = "runtime_unavailable",
+	KeychainUnavailable = "keychain_unavailable",
+	KeychainFailure = "keychain_failure",
 }
 
 /** Error detail carried inside [`ErrorEnvelope`]. */
@@ -1053,7 +1055,10 @@ export type Command =
 	| { type: "reply_to_card", content: ReplyToCard }
 	| { type: "mark_card_read", content: MarkCardRead }
 	| { type: "set_role_override", content: SetRoleOverride }
-	| { type: "clear_role_override", content: ClearRoleOverride };
+	| { type: "clear_role_override", content: ClearRoleOverride }
+	| { type: "save_provider_key", content: SaveProviderKey }
+	| { type: "remove_provider_key", content: RemoveProviderKey }
+	| { type: "verify_provider_key", content: VerifyProviderKey };
 
 /**
  * Command request correlated with a caller-supplied idempotency id.
@@ -1095,6 +1100,31 @@ export interface ClearRoleOverride {
 }
 
 /**
+ * Payload for saving a provider API key.
+ * 
+ * The key is write-only request data: it is serialized on the request wire
+ * but redacted from `Debug` output.
+ */
+export interface SaveProviderKey {
+	/** Provider the key belongs to. */
+	provider: Provider;
+	/** Raw API key value sent once to the Hub and stored in the OS keychain. */
+	key: string;
+}
+
+/** Payload for removing a saved provider API key. */
+export interface RemoveProviderKey {
+	/** Provider whose key is removed. */
+	provider: Provider;
+}
+
+/** Payload for re-verifying a saved provider API key. */
+export interface VerifyProviderKey {
+	/** Provider whose saved key is verified. */
+	provider: Provider;
+}
+
+/**
  * Host command result union.
  * 
  * Tagged adjacently with `type` (snake_case) and `content`.
@@ -1106,7 +1136,10 @@ export type CommandResult =
 	| { type: "card_replied", content: CardReplied }
 	| { type: "card_read", content: CardRead }
 	| { type: "role_override_set", content: RoleOverrideSet }
-	| { type: "role_override_cleared", content: RoleOverrideCleared };
+	| { type: "role_override_cleared", content: RoleOverrideCleared }
+	| { type: "provider_key_saved", content: ProviderStatus }
+	| { type: "provider_key_removed", content: ProviderStatus }
+	| { type: "provider_key_verified", content: ProviderStatus };
 
 /** Command response correlated with the originating command id. */
 export interface CommandResponse {
@@ -1187,6 +1220,36 @@ export interface ModelRoleChangedEvent {
 	createdAt: Timestamp;
 	refs: EventRefs;
 	payload: ModelRoleChangedPayload;
+}
+
+/**
+ * Payload for the durable `provider_status_changed` event.
+ * 
+ * Carries only sanitized provider status fields; key values never appear.
+ */
+export interface ProviderStatusChangedPayload {
+	/** Provider whose key status changed. */
+	provider: Provider;
+	/** Whether a key is present in the OS keychain. */
+	configured: boolean;
+	/** Last recorded verification result. */
+	verification: ProviderVerification;
+}
+
+/**
+ * Wire shape of the durable `provider_status_changed` event.
+ * 
+ * The generic [`Event`] wire envelope carries the same flat payload fields;
+ * this specialized type makes the event schema explicit for clients and
+ * fixtures.
+ */
+export interface ProviderStatusChangedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: ProviderStatusChangedPayload;
 }
 
 /** Why a Session was renewed under a new session id (ADR 0004). */
@@ -1918,7 +1981,7 @@ export function encodeClientFrameKind(value: ClientFrameKind): string {
 	return canonicalJson(decodeClientFrameKindValue(value, "ClientFrameKind")) + "\n";
 }
 
-const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable"]);
+const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable", "keychain_unavailable", "keychain_failure"]);
 
 function decodeErrorCodeValue(input: unknown, path: string): ErrorCode {
 	const value = expectString(input, path);
@@ -4006,6 +4069,68 @@ function decodeProviderStatusValue(input: unknown, path: string): ProviderStatus
 	return result as unknown as ProviderStatus;
 }
 
+export function decodeProviderStatusChangedEvent(input: unknown): ProviderStatusChangedEvent {
+	return decodeProviderStatusChangedEventValue(parseJsonInput(input), "ProviderStatusChangedEvent");
+}
+
+export function encodeProviderStatusChangedEvent(value: ProviderStatusChangedEvent): string {
+	return canonicalJson(decodeProviderStatusChangedEventValue(value, "ProviderStatusChangedEvent")) + "\n";
+}
+
+function decodeProviderStatusChangedEventValue(input: unknown, path: string): ProviderStatusChangedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeProviderStatusChangedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as ProviderStatusChangedEvent;
+}
+
+export function decodeProviderStatusChangedPayload(input: unknown): ProviderStatusChangedPayload {
+	return decodeProviderStatusChangedPayloadValue(parseJsonInput(input), "ProviderStatusChangedPayload");
+}
+
+export function encodeProviderStatusChangedPayload(value: ProviderStatusChangedPayload): string {
+	return canonicalJson(decodeProviderStatusChangedPayloadValue(value, "ProviderStatusChangedPayload")) + "\n";
+}
+
+function decodeProviderStatusChangedPayloadValue(input: unknown, path: string): ProviderStatusChangedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	const raw1 = value["configured"];
+	result["configured"] = expectBoolean(raw1, fieldPath(path, "configured"));
+	const raw2 = value["verification"];
+	result["verification"] = decodeProviderVerificationValue(raw2, fieldPath(path, "verification"));
+	return result as unknown as ProviderStatusChangedPayload;
+}
+
+export function decodeRemoveProviderKey(input: unknown): RemoveProviderKey {
+	return decodeRemoveProviderKeyValue(parseJsonInput(input), "RemoveProviderKey");
+}
+
+export function encodeRemoveProviderKey(value: RemoveProviderKey): string {
+	return canonicalJson(decodeRemoveProviderKeyValue(value, "RemoveProviderKey")) + "\n";
+}
+
+function decodeRemoveProviderKeyValue(input: unknown, path: string): RemoveProviderKey {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	return result as unknown as RemoveProviderKey;
+}
+
 export function decodeReplyToCard(input: unknown): ReplyToCard {
 	return decodeReplyToCardValue(parseJsonInput(input), "ReplyToCard");
 }
@@ -4096,6 +4221,24 @@ function decodeRoleOverrideSetValue(input: unknown, path: string): RoleOverrideS
 	const raw1 = value["assignment"];
 	result["assignment"] = decodeRoleAssignmentValue(raw1, fieldPath(path, "assignment"));
 	return result as unknown as RoleOverrideSet;
+}
+
+export function decodeSaveProviderKey(input: unknown): SaveProviderKey {
+	return decodeSaveProviderKeyValue(parseJsonInput(input), "SaveProviderKey");
+}
+
+export function encodeSaveProviderKey(value: SaveProviderKey): string {
+	return canonicalJson(decodeSaveProviderKeyValue(value, "SaveProviderKey")) + "\n";
+}
+
+function decodeSaveProviderKeyValue(input: unknown, path: string): SaveProviderKey {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	const raw1 = value["key"];
+	result["key"] = expectString(raw1, fieldPath(path, "key"));
+	return result as unknown as SaveProviderKey;
 }
 
 export function decodeSessionActiveMessage(input: unknown): SessionActiveMessage {
@@ -4781,6 +4924,22 @@ function decodeUnsubscribeStreamFrameValue(input: unknown, path: string): Unsubs
 	return result as unknown as UnsubscribeStreamFrame;
 }
 
+export function decodeVerifyProviderKey(input: unknown): VerifyProviderKey {
+	return decodeVerifyProviderKeyValue(parseJsonInput(input), "VerifyProviderKey");
+}
+
+export function encodeVerifyProviderKey(value: VerifyProviderKey): string {
+	return canonicalJson(decodeVerifyProviderKeyValue(value, "VerifyProviderKey")) + "\n";
+}
+
+function decodeVerifyProviderKeyValue(input: unknown, path: string): VerifyProviderKey {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	return result as unknown as VerifyProviderKey;
+}
+
 export function decodeWake(input: unknown): Wake {
 	return decodeWakeValue(parseJsonInput(input), "Wake");
 }
@@ -5055,6 +5214,18 @@ function decodeCommandValue(input: unknown, path: string): Command {
 			const content = decodeClearRoleOverrideValue(value["content"], fieldPath(path, "content"));
 			return { "type": "clear_role_override", "content": content } as unknown as Command;
 		}
+		case "save_provider_key": {
+			const content = decodeSaveProviderKeyValue(value["content"], fieldPath(path, "content"));
+			return { "type": "save_provider_key", "content": content } as unknown as Command;
+		}
+		case "remove_provider_key": {
+			const content = decodeRemoveProviderKeyValue(value["content"], fieldPath(path, "content"));
+			return { "type": "remove_provider_key", "content": content } as unknown as Command;
+		}
+		case "verify_provider_key": {
+			const content = decodeVerifyProviderKeyValue(value["content"], fieldPath(path, "content"));
+			return { "type": "verify_provider_key", "content": content } as unknown as Command;
+		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown Command tag ${JSON.stringify(tag)}`);
 	}
@@ -5099,6 +5270,18 @@ function decodeCommandResultValue(input: unknown, path: string): CommandResult {
 		case "role_override_cleared": {
 			const content = decodeRoleOverrideClearedValue(value["content"], fieldPath(path, "content"));
 			return { "type": "role_override_cleared", "content": content } as unknown as CommandResult;
+		}
+		case "provider_key_saved": {
+			const content = decodeProviderStatusValue(value["content"], fieldPath(path, "content"));
+			return { "type": "provider_key_saved", "content": content } as unknown as CommandResult;
+		}
+		case "provider_key_removed": {
+			const content = decodeProviderStatusValue(value["content"], fieldPath(path, "content"));
+			return { "type": "provider_key_removed", "content": content } as unknown as CommandResult;
+		}
+		case "provider_key_verified": {
+			const content = decodeProviderStatusValue(value["content"], fieldPath(path, "content"));
+			return { "type": "provider_key_verified", "content": content } as unknown as CommandResult;
 		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown CommandResult tag ${JSON.stringify(tag)}`);
@@ -5322,6 +5505,7 @@ export type EventDispatchOutcome =
 	| { kind: "event"; eventType: "card_withdrawn"; event: CardWithdrawnEvent }
 	| { kind: "event"; eventType: "hub_name_set"; event: HubNameSetEvent }
 	| { kind: "event"; eventType: "model_role_changed"; event: ModelRoleChangedEvent }
+	| { kind: "event"; eventType: "provider_status_changed"; event: ProviderStatusChangedEvent }
 	| { kind: "event"; eventType: "session_renewed"; event: SessionRenewedEvent }
 	| { kind: "snapshot_resync"; reason: string };
 
@@ -5388,6 +5572,12 @@ export function dispatchEvent(input: unknown): EventDispatchOutcome {
 		case "model_role_changed":
 			try {
 				return { kind: "event", eventType: "model_role_changed", event: decodeModelRoleChangedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "provider_status_changed":
+			try {
+				return { kind: "event", eventType: "provider_status_changed", event: decodeProviderStatusChangedEventValue(object, "Event") };
 			} catch (error) {
 				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
 			}
@@ -5547,6 +5737,24 @@ export function dispatchCommand(input: unknown): CommandDispatchOutcome {
 			} catch (error) {
 				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
 			}
+		case "save_provider_key":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "remove_provider_key":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "verify_provider_key":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
 		default:
 			return { kind: "failure", reason: `unknown_command_type:${String(tag)}` };
 	}
@@ -5611,6 +5819,24 @@ export function dispatchCommandResult(input: unknown): CommandResultDispatchOutc
 				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
 			}
 		case "role_override_cleared":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "provider_key_saved":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "provider_key_removed":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "provider_key_verified":
 			try {
 				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
 			} catch (error) {

@@ -132,6 +132,35 @@ pub enum ProviderVerification {
     Unverified,
 }
 
+impl ProviderVerification {
+    /// Canonical lowercase wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Rejected => "rejected",
+            Self::Unverified => "unverified",
+        }
+    }
+
+    /// Parse a canonical wire label, returning `None` for unknown values.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "verified" => Some(Self::Verified),
+            "rejected" => Some(Self::Rejected),
+            "unverified" => Some(Self::Unverified),
+            _ => None,
+        }
+    }
+}
+
+impl FromStr for ProviderVerification {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value).ok_or_else(|| format!("unknown provider verification: {value}"))
+    }
+}
+
 /// Assignment of one model role to a provider model and thinking level.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
