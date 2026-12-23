@@ -181,6 +181,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/working' }}
       - name: Check generated artifacts
         run: cargo xtask check-gen
+      - name: Check docs
+        run: cargo xtask check-docs
       - name: Bun contract tests
         run: |
           cd desktop/ui

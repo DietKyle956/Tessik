@@ -23,7 +23,7 @@ The workspace root `Cargo.toml` lists `crates/*` and `xtask`. It uses edition
 | `tessik-relay` | `crates/tessik-relay` | Minimal-dependency relay binary: TLS pass-through tunnel, sealed-push mailbox, and webhook ingress queue; no Record data or card plaintext. | Depends only on `tessik-contract` and `tessik-connect`. |
 | `tessik-push` | `crates/tessik-push` | Project-operated APNs push gateway: grants, rate limits, payload budget, and APNs calls; no account or mailbox. | Depends only on `tessik-contract` and `tessik-connect`. |
 | `tessik-cli` | `crates/tessik-cli` | Command-line View and operator entry point against the Hub contract. | Depends on `tessik-contract`. |
-| `xtask` | `xtask` | Dev and CI tasks: `xtask gen` and `xtask check-gen` for generated contract, token, and message artifacts. | Dev-only; not a runtime dependency of any crate. |
+| `xtask` | `xtask` | Dev and CI tasks: `xtask gen` and `xtask check-gen` for generated contract and bridge artifacts, and `xtask check-docs` for documentation integrity. | Dev-only; not a runtime dependency of any crate. |
 
 `desktop/src-tauri` is reserved for the Tauri 2 shell Cargo package
 (`tessik-desktop`) when it lands, outside the workspace members, consistent
@@ -33,8 +33,8 @@ with ADR 0009. Only a placeholder exists today.
 
 - `crates/` and `xtask/`: the Cargo workspace crates listed above.
 - `desktop/ui`: shared React and TypeScript Desktop UI, Bun-only toolchain
-  (`desktop/ui/node_modules/` is ignored), generated contract types, tokens
-  CSS, and message accessors under `desktop/ui/src/`.
+  (`desktop/ui/node_modules/` is ignored), generated contract types, bridge
+  pins, and bridge constants under `desktop/ui/src/`.
 - `desktop/src-tauri`: placeholder for the Tauri 2 shell (`tessik-desktop`)
   once it lands: sidecar supervision, single-instance behavior, native menus,
   window state, OS notifications, `hub.json` token read, and narrow window
@@ -44,8 +44,8 @@ with ADR 0009. Only a placeholder exists today.
   `TessikContract` and `TessikDesign` modules (`ios/.build/` is ignored).
 - `resources/`: runtime resources pinned into the build, such as the OMP
   manifest and bundled binaries.
-- `design/`: committed design sources (`design/tokens.json` and
-  `design/messages/en.json`) that feed generated tokens and message accessors.
+- `design/`: shared design source directory for Desktop and Neural Lace owned by
+  ADR 0009.
 - `contract/fixtures/`: canonical compact JSON fixtures for every request,
   response, command, event, error, auth exchange, frame, and accepted or
   refused transition, round-tripped in Rust, Bun, and Swift tests.
@@ -110,20 +110,10 @@ Canonical fixtures under `contract/fixtures/` are compact single-line JSON with
 alphabetically sorted keys and a trailing newline. They round-trip in Rust
 tests, Bun tests under `desktop/ui`, and Swift tests under `ios`.
 
-The xtask generator registry is the single extension point for new generated
-artifacts:
-
-- Design tokens (TES-32): `design/tokens.json` generates
-  `desktop/ui/src/generated/tokens.css` and
-  `ios/Sources/TessikDesign/GeneratedTokens.swift`.
-- Message catalogs (TES-33): `design/messages/en.json` generates typed
-  TypeScript and Swift accessors under `desktop/ui/src/generated/` and
-  `ios/Sources/TessikDesign/`.
-
-Neither is implemented yet. When TES-32 and TES-33 land, both will register
-through the `Generator`/`GeneratorRegistry` extension point, and
-`cargo xtask gen` and `cargo xtask check-gen` will pick them up without CLI
-changes.
+The xtask generator registry is the single extension point for generated
+artifacts. New generators implement `Generator` and register through
+`GeneratorRegistry::baseline()`, so `cargo xtask gen` and
+`cargo xtask check-gen` pick them up without CLI changes.
 
 ## Hub lifecycle
 
@@ -447,9 +437,10 @@ Toolchain and tool versions are pinned in `.mise.toml`: Rust 1.100.1, Bun
 1.3.14, Swift 6.4.3, and the Rust, hygiene, and link-check tools used by local
 and CI checks. Run `mise install` to install them, then `./scripts/init.sh` to
 run the full baseline: formatting check, clippy, nextest, doc tests, rustdoc,
-`cargo xtask check-gen`, frozen Bun install and tests in `desktop/ui`, Swift
-tests under `ios`, and the warnings-denied workspace build. nextest profiles
-and timeouts live in `.config/nextest.toml` with retries disabled.
+`cargo xtask check-gen`, `cargo xtask check-docs`, frozen Bun install and tests
+in `desktop/ui`, Swift tests under `ios`, and the warnings-denied workspace
+build. nextest profiles and timeouts live in `.config/nextest.toml` with
+retries disabled.
 
 The test suite is classified by boundary: unit tests live in `src`, integration
 tests are non-smoke `tests/*.rs` targets, and smoke tests end in `_smoke.rs`.

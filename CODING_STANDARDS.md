@@ -409,6 +409,12 @@ introduce a second vocabulary.
 - Curved is the only issue tracker. Never create local TODO, backlog, or story
   files. Keep docs accurate and present-tense; link to canonical files instead
   of duplicating them.
+- Living documentation under `docs/` is indexed in `docs/README.md`. A new
+  subsystem with real behavior gets one present-tense living page, updated in
+  the same change and registered in the index. Living docs contain no history,
+  evidence, or status records; those stay in git and Curved.
+  `cargo xtask check-docs` verifies the index plus relative link and
+  repo-rooted path integrity.
 - Scripts are shellcheck-clean, use `set -euo pipefail` (or a documented
   equivalent), quote expansions, and avoid destructive operations without
   explicit intent.
