@@ -5,8 +5,8 @@ coding-standards source for the `/skill:code-review` Standards axis as well as
 for human and agent contributors.
 
 The authoritative decisions are `docs/adr/`; canonical vocabulary is
-`GLOSSARY.md`; `PRODUCT.md` is background on Infinitary, not a decision record
-for Tessik. When this file and an ADR disagree, the ADR wins and the file or
+`GLOSSARY.md`; `docs/research/infinitary-product-brief.md` is background on
+Infinitary, not a decision record for Tessik. When this file and an ADR disagree, the ADR wins and the file or
 code is corrected in a reviewed change. Do not silently contradict an ADR or
 introduce a second vocabulary.
 
@@ -400,8 +400,8 @@ introduce a second vocabulary.
 
 - `docs/adr/` holds decision records; new architectural decisions get a new
   ADR. Do not silently override an existing ADR; surface conflicts in the
-  issue or review. `GLOSSARY.md` is canonical vocabulary; `PRODUCT.md` is
-  background only. Never edit auto-generated files or `CHANGELOG.md` manually.
+  issue or review. `GLOSSARY.md` is canonical vocabulary;
+  `docs/research/infinitary-product-brief.md` is background only. Never edit auto-generated files or `CHANGELOG.md` manually.
 - Markdown must pass
   `npx --yes markdownlint-cli2@0.18.1 "**/*.md" "#node_modules"`; use fenced
   code blocks with a language, one top-level heading, blank lines where

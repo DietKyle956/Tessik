@@ -14,7 +14,7 @@
   // instrumentation and CI contention.
   var SCENARIO_WAIT_TIMEOUT_MS = 10000;
   // The final report guard must outlive the longest per-wait budget while
-  // staying below the 60s browser wall timeout so a report still flushes.
+  // staying below the browser wall timeout so a report still flushes.
   var REPORT_FALLBACK_TIMEOUT_MS = 40000;
   var observedMarkers = [];
   var pendingMessages = [];

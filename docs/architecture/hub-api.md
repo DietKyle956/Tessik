@@ -1,0 +1,345 @@
+# Hub API
+
+The Hub exposes one loopback HTTP and WebSocket API bound to
+`127.0.0.1:<port>`. Wire types, error codes, frame envelopes, and numeric
+limits come from the single `tessik-contract` schema source; no second wire
+schema exists in the Desktop UI, Neural Lace, CLI, or relay. The transport
+model and compatibility rules are fixed by
+[ADR 0003](../adr/0003-hub-view-contract.md), refined for the Desktop-first V1
+surface by
+[ADR 0009](../adr/0009-desktop-app-and-shared-design-system.md). Process
+startup and home handling live in [Hub process](hub-process.md).
+
+## API-only surface
+
+The Hub is API-only. It serves `/api` routes and `/ws`, plus the
+unauthenticated `/api/meta` probe. It serves no static UI assets, mounts no
+web asset directory, sets no browser cookies, has no browser session or CSRF
+endpoint, sends no CORS headers, and exposes no phone pairing, TLS listener,
+challenge, or phone session route. Authentication is the single bootstrap
+bearer token read from `hub.json`. Any unknown path, including browser auth
+paths, returns the uniform `not_found` error after authentication.
+
+## Listener and request pipeline
+
+The server binds `127.0.0.1:<port>` only. The actual bound port is used to
+validate every HTTP request and WebSocket upgrade against the exact
+`Host: 127.0.0.1:<port>` value. Middleware checks run in this order on HTTP
+requests: request correlation, exact `Host`, exact `Origin` allowlist,
+protocol version header, bearer authentication, request body cap, and JSON
+content type. The `/ws` upgrade path skips the HTTP guard middleware and
+performs the host, origin, and bearer checks inside the upgraded connection.
+
+- **Host:** exactly one `Host` header equal to `127.0.0.1:<actual_port>` is
+  required. A missing, wrong, or duplicate value returns `403` with code
+  `forbidden` and message `invalid host`, including on unknown paths and
+  methods.
+- **Origin:** no `Origin` header is accepted, or exactly one `Origin` matching
+  the exact allowlist fixed by
+  [ADR 0009](../adr/0009-desktop-app-and-shared-design-system.md) and
+  [ADR 0011](../adr/0011-security-secrets-and-local-only-posture.md). Any
+  other origin or multiple headers return `403` with code `forbidden` and
+  message `invalid origin`. There is no CORS layer or wildcard origin.
+- **Protocol version:** an absent `X-Tessik-Protocol-Version` header is
+  accepted. A present header must be a single strict `major.minor.patch`
+  string with the same major as `PROTOCOL_VERSION`; additive same-major values
+  such as `1.9.9` are accepted alongside `1.0.0`. A differing major,
+  malformed value, or duplicate header returns `426` with code
+  `protocol_incompatible` and the message `protocol version incompatible;
+  Hub protocol version is <PROTOCOL_VERSION>`. The check runs after `Host`
+  and `Origin` and before authentication.
+- **Authentication:** `GET /api/meta` is unauthenticated. Every other HTTP
+  route requires exactly one `Authorization: Bearer <token>` header compared
+  in constant time against the Hub bootstrap token. Missing, malformed,
+  wrong, or duplicate bearer headers return `401` with code `unauthorized` and
+  message `unauthorized`. Query-string tokens are never accepted. The token
+  rotates on every Hub start.
+- **Body cap:** HTTP request bodies are capped at 1 MiB
+  (`MAX_HTTP_BODY_BYTES`, `1_048_576` bytes). Larger bodies return `400` with
+  code `invalid_command` and message `request body too large`.
+- **Mutation content type:** `POST`, `PUT`, `PATCH`, and `DELETE` require
+  exactly one `Content-Type` whose media type is `application/json`
+  (case-insensitive, optional parameters) on every path except `/api/meta`.
+  Missing, multiple, or other media types return `400` with code
+  `invalid_command` and message `content-type must be application/json`.
+
+Unknown paths return `404` with code `not_found` and message `not found`
+after authentication. Known paths with the wrong method return `400` with
+code `invalid_command` and message `method not allowed`. Every HTTP request
+gets a request correlation id that appears in the error envelope and the
+`http_request` log line.
+
+## Routes
+
+The implemented routes are:
+
+| Method | Path | Authentication | Behavior |
+| --- | --- | --- | --- |
+| `GET` | `/api/meta` | None | Returns `MetaResponse {protocolVersion, hubName}`. `hubName` is the stored `hub_name` setting when present, otherwise the configured boot name. Carries no Record data or secrets. |
+| `GET` | `/api/snapshot` | Bearer | Returns one contract `Snapshot` from a single consistent read transaction. |
+| `GET` | `/api/events` | Bearer | Returns durable Events filtered and paged by query parameters. |
+| `GET` | `/api/cards/{cardId}` | Bearer | Returns the Card detail with current state, actions, evidence, and revision reference; unknown ids are `not_found`. |
+| `GET` | `/api/cards/{cardId}/revisions/{revisionId}` | Bearer | Returns one immutable Card revision body; unknown pairs are `not_found`. |
+| `GET` | `/api/cards/{cardId}/messages` | Bearer | Returns one ordered page of immutable Card thread messages. |
+| `GET` | `/api/artifacts/{artifactId}` | Bearer | Returns artifact bytes with optional single byte-range support. |
+| `POST` | `/api/commands` | Bearer | Executes one typed command and returns its receipt-backed result. |
+| `GET` | `/ws` | Bearer on upgrade | Upgrades to the authenticated event WebSocket. |
+
+There are no other routes. In particular, there is no static file route, no
+`/api/auth/*` route, no session transcript route, and no artifact upload
+route.
+
+### Snapshot
+
+`GET /api/snapshot` returns `Snapshot`: `protocolVersion`, the stable random
+`recordId` of the Record, the current `seq` at the read point, the effective
+`hubName`, the stored `settings`, and the current Cards as `CardSnapshot`
+values with their revision references and evidence snapshots. Projects,
+Tasks, Drones, Sessions, Devices, and Standing Directions are empty
+collections in the current snapshot shape. The snapshot excludes Card bodies,
+Card threads, Event history, Artifacts, and session transcripts, which are
+separate resources. Store failures and malformed stored settings return `500`
+with code `internal` and message `internal error`.
+
+### Events
+
+`GET /api/events` accepts only these camelCase query parameters:
+
+- `afterSeq` and `beforeSeq`: optional sequence bounds that must fit the
+  contract `Sequence` (`U53`); at most one of each.
+- `limit`: optional page size from `1` to `500`; default `100`.
+- `projectId`, `taskId`, `droneId`, `cardId`, `sessionId`: optional entity
+  filters, at most one of each.
+
+Unknown, duplicate, or malformed parameters return `400` with code
+`invalid_command` and message `invalid query`, except an invalid limit which
+returns the message `invalid limit`. Events are returned ascending by `seq`
+in `EventsResponse {events}`. Each Event carries its `seq`, snake_case `type`,
+`actor`, RFC3339 UTC `createdAt` with millisecond precision, entity `refs`,
+and compact typed `payload`. Store failures return the uniform `500`
+`internal` error.
+
+### Cards
+
+`GET /api/cards/{cardId}` returns the full contract `Card` with metadata,
+current status, read, answered, and withdrawn timestamps, actions, and
+evidence. `GET /api/cards/{cardId}/revisions/{revisionId}` returns the
+immutable `CardRevision` body and digest. `GET /api/cards/{cardId}/messages`
+accepts only `after`, `before`, and `limit`; `after` and `before` are non-empty
+message-id cursors and `limit` ranges from `1` to `200` with default `50`.
+It returns `CardMessagesResponse {messages, hasMore}` ordered by creation time
+and id; an unknown Card returns `not_found`. Malformed queries return `400`
+`invalid_command`. Card bodies and thread messages are served only from these
+immutable resources and never embedded in Events or WebSocket frames.
+
+### Commands and receipts
+
+`POST /api/commands` accepts `CommandRequest {commandId, command}` and returns
+`CommandResponse {commandId, result}` with status `200`. Malformed JSON or an
+unknown command fails with `400`, code `invalid_command`, and message
+`invalid command request`. `commandId` is validated by `tessik-core`, and the
+action against the current Card revision is validated before any write.
+
+The implemented commands are:
+
+- `set_hub_name` with `{hubName}` updates the stored Hub name.
+- `answer_card` with `{cardId, actionId, answers?}` resolves a decision Card.
+- `withdraw_card` with `{cardId}` withdraws a Card.
+- `reply_to_card` with `{cardId, body}` appends an immutable reply.
+- `mark_card_read` with `{cardId}` sets read state once.
+
+The loopback API exposes no emit or revise commands; Card authoring is the
+host-tool and store seam. `withdraw_card` from a View acts as the Host author
+scope, so it withdraws only Host-authored Cards.
+
+Command semantics follow
+[ADR 0003](../adr/0003-hub-view-contract.md) and
+[ADR 0006](../adr/0006-cards-evidence-and-rendering-contract.md):
+
+- The command payload hash is the lowercase hex SHA-256 of the canonical JSON
+  serialization of `command`.
+- One writer transaction covers the state change, durable Event inserts, and
+  the `command_receipts` row storing the command id, payload hash, and
+  serialized result. Committed Events publish to in-process subscribers only
+  after the transaction commits.
+- Retrying a committed `commandId` with the same command returns the stored
+  result without re-applying state or emitting events. Reusing a `commandId`
+  with a different payload returns `409` `conflict`. Failed validation leaves
+  no receipt and no state change.
+- Conflicting Card state such as answering a closed Card returns `conflict`;
+  answering a note Card, an unknown action, an empty or oversized reply, or
+  an invalid name returns `invalid_command`; missing Card ids return
+  `not_found`.
+- Commands serialize commit and event publication through one process lock so
+  concurrent commands broadcast in ascending sequence order for gap-free
+  WebSocket handoff.
+
+For an effect-bearing `answer_card`, the Hub dispatches on the typed
+`CardEffect` variant (`open_provider_settings`, `retry_turn`,
+`use_other_provider`, or `start_new_session`) through the `HostEffectHandler`
+seam, never on the action id. The Hub validates and prepares an answer through
+the read pool, dispatches the handler before the resolution commits, and
+stores the typed effect result on the resolution. A failure message is bounded
+to `CARD_EFFECT_ERROR_MAX_BYTES` (1024 bytes) with char-boundary truncation and
+falls back to `effect failed` when empty. A failed effect still commits the
+Card answer, and replay returns the stored failure without invoking the
+handler again. The process wires `UnavailableHostEffectHandler`, so every
+effect resolves as a stored effect failure.
+
+### Artifacts over HTTP
+
+`GET /api/artifacts/{artifactId}` validates the id as non-empty, at most 128
+bytes of ASCII alphanumerics, `-`, and `_`; any other value returns
+`not_found`. Artifact HTTP is read-only: artifacts are created internally by
+the Hub artifact store, and no upload route exists.
+
+The response includes:
+
+- `ETag: "<sha256>"`, `Content-Type` from the validated recorded media type,
+  `Content-Disposition: attachment; filename="<sanitized>"`,
+  `Accept-Ranges: bytes`, `X-Content-Type-Options: nosniff`,
+  `Cache-Control: no-store`, and `Content-Length`.
+- Support for one `Range: bytes=<start>-<end>` value, including suffix ranges
+  (`bytes=-<n>`) and open-ended ranges (`bytes=<start>-`). Multiple ranges,
+  other units, reversed bounds, or out-of-range bounds return `416` with code
+  `range_not_satisfiable`, message `range not satisfiable`, and
+  `Content-Range: bytes */<total>`.
+- A full read returns `200`; a satisfiable range returns `206` with
+  `Content-Range: bytes <start>-<end>/<total>`. The complete blob is verified
+  against its recorded size and SHA-256 digest before either response is
+  built.
+
+### Per-Card frame listener
+
+Card scripted bodies use separate per-Card ephemeral loopback listeners, not
+Hub API routes ([ADR 0006](../adr/0006-cards-evidence-and-rendering-contract.md),
+[ADR 0009](../adr/0009-desktop-app-and-shared-design-system.md),
+[ADR 0011](../adr/0011-security-secrets-and-local-only-posture.md)). The Hub
+library module `crates/tessik-hub/src/card_frame.rs` provides
+`CardFrameRegistry`, the mounted-frame seam for scripted Card bodies. A mount
+assembles a scripted document, acquires one of `CARD_MOUNTED_FRAMES_MAX` (8)
+mount permits, generates a 256-bit random path token encoded as unpadded
+base64url, and binds an ephemeral listener on `127.0.0.1:0` inside loopback.
+
+The listener serves only `GET`, requires the exact `Host: 127.0.0.1:<port>`
+header, compares the exact path token in constant time, rejects query strings
+and absolute-form targets, and serves only that Card's assembled document.
+The response returns the assembled HTML with its CSP header,
+`Content-Type: text/html; charset=utf-8`, `nosniff`, `no-store`, and
+`no-referrer`. Disallowed requests receive a minimal `404` with body
+`not found`, `Content-Type: text/plain; charset=utf-8`, `nosniff`,
+`no-store`, and `no-referrer`.
+
+A mount above the 8-frame limit fails without binding. The handle exposes its
+port and URL, redacts the URL from `Debug` output, and aborts the listener
+task and releases the mount permit on shutdown or drop. The path token is
+never logged. The registry is a library seam used by the card containment
+harness and tests; the loopback API exposes no frame-mount route.
+
+## WebSocket
+
+`GET /ws` upgrades first, then validates the exact loopback `Host`, the same
+`Origin` allowlist, and the single bearer token inside the connection. A
+missing or wrong host or origin closes the socket with code `4403` and reason
+`forbidden`; a missing or wrong bearer token closes with code `4401` and
+reason `unauthorized`. The frame and message cap is 1 MiB
+(`MAX_WS_FRAME_BYTES`); an oversized inbound message closes with code `1009`
+and reason `frame too large`.
+
+### Handshake and replay
+
+After connection authentication, the first valid client frame must be a JSON
+object `hello`:
+
+```json
+{
+  "kind": "hello",
+  "protocolVersion": "1.0.0",
+  "recordId": "<recordId>",
+  "afterSeq": 4
+}
+```
+
+Non-JSON input, non-object input, or a frame with another or missing `kind`
+returns an `error` frame with `invalid_command` and does not close the
+socket. Field validation order is protocol major, record id, then cursor:
+
+- A missing or unparseable `protocolVersion` or a differing major returns an
+  `error` frame with `protocol_incompatible` carrying the Hub version, then
+  closes with code `4400` and reason `protocol incompatible`.
+- A missing or mismatched `recordId` sends `resync_required` with reason
+  `record_mismatch` and closes with code `1000` and reason `resync required`.
+- A missing, non-unsigned-integer, or out-of-`Sequence` `afterSeq` sends
+  `resync_required` with reason `invalid_cursor`; an `afterSeq` above the
+  current snapshot `seq` sends reason `cursor_out_of_range`; both then close
+  with `1000`.
+- A valid `hello` replies with `welcome {protocolVersion, recordId, seq}`.
+
+The Hub subscribes to the post-commit publisher before reading the snapshot
+used for the current `seq`, so Events committed during replay are queued for
+live delivery and deduplicated by cursor. It replays every committed Event
+with `afterSeq < seq <= currentSeq` in ascending order, reading at most one
+batch of 256 Events (`MAX_REPLAY_BATCH_EVENTS`) per store query and splitting
+outbound replay into batches of at most 256 Events or 1 MiB serialized bytes
+(`MAX_REPLAY_BATCH_BYTES`). Every individual frame must fit the 1 MiB frame
+cap. Replayed and live durable Events use `{kind: "event", event}`.
+
+### Live delivery and stream subscriptions
+
+Live delivery uses the same sequence cursor. An event at or below the cursor
+is ignored; the next expected sequence is delivered and advances the cursor;
+any higher sequence or a lagged broadcast receiver sends `resync_required`
+with reason `gap_detected` and closes with `1000`. A replay read failure sends
+an `internal` error frame and closes with `1000`. Gap-free handoff relies on
+the Hub publishing only committed Events in ascending sequence order under
+the command lock.
+
+After the handshake, the client may send:
+
+- `subscribe_stream {streamId, topic}`: `streamId` must be a non-empty string
+  and unique on the connection, the connection may hold at most 16 concurrent
+  subscriptions (`MAX_STREAM_SUBSCRIPTIONS`), and the only accepted topic is
+  `{kind: "session", sessionId: "<non-empty>"}`. A duplicate id returns
+  `conflict`, the subscription cap returns `subscription_limit`, and any
+  other topic returns `unsupported_topic`.
+- `unsubscribe_stream {streamId}`: removes an existing subscription or
+  returns `not_found`.
+
+A second `hello` returns `invalid_command` with message `unexpected hello
+frame`; an unknown kind returns `invalid_command` with message `unknown
+client frame kind`; binary frames return `invalid_command`. The server
+validates and tracks stream subscriptions but emits no ephemeral `stream`
+frames because no live Session stream source is wired into the Hub.
+
+The Hub pings each connection every 20 seconds
+(`WS_PING_INTERVAL_SECONDS`); a connection that misses two consecutive pongs
+(`MAX_MISSED_PONGS`) closes with code `1000` and reason `keepalive timeout`.
+Any pong resets the missed count.
+
+## Limits and errors
+
+Numeric limits are `tessik-core` or `tessik-contract` constants shared by
+tests:
+
+| Limit | Value |
+| --- | --- |
+| HTTP request body | 1 MiB (`MAX_HTTP_BODY_BYTES`) |
+| WebSocket frame and message | 1 MiB (`MAX_WS_FRAME_BYTES`) |
+| Replay batch | 256 Events or 1 MiB serialized bytes |
+| Events page | default 100, max 500 |
+| Card message page | default 50, max 200 |
+| Ephemeral stream subscriptions per connection | 16 |
+| WebSocket keepalive | ping every 20 seconds, close after 2 missed pongs |
+| Concurrent per-Card frame listeners | 8 |
+
+HTTP errors and non-fatal WebSocket error frames use the single contract
+`ErrorEnvelope` with `retryable: false` and a populated `requestId`; a
+WebSocket error frame is `{kind: "error", error: {...}}`. Error code, envelope,
+HTTP status mapping, version, and client compatibility rules are owned by
+[ADR 0003](../adr/0003-hub-view-contract.md); implementation-specific surfaces
+add `400` for `unsupported_topic` and `subscription_limit`, `416`
+`range_not_satisfiable` for artifact range failures, and `503`
+`runtime_unavailable` when the OMP runtime is unavailable. Error messages never
+include internal paths, SQL, tokens, query strings, or secrets. Generated
+TypeScript and Swift contract types come from `xtask gen` as described in
+[Workspace architecture](workspace.md).

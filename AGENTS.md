@@ -1,10 +1,12 @@
 # AGENTS.md
 
 Tessik is the execution and verification infrastructure for autonomous software
-development. Read `PRODUCT.md` for product context and `GLOSSARY.md` for
-canonical vocabulary. Decision records live in `docs/adr/`; research notes live
-in `docs/research/`. Implementation lands through the specs in the deployed
-Curved project `TES` (see `docs/agents/issue-tracker.md`).
+development. Read `docs/architecture/overview.md` for Tessik product context
+and `GLOSSARY.md` for canonical vocabulary. `docs/research/infinitary-product-brief.md`
+is background on Infinitary only, not a decision record for Tessik. Decision
+records live in `docs/adr/`; research notes live in `docs/research/`.
+Implementation lands through the specs in the deployed Curved project `TES`
+(see `docs/agents/issue-tracker.md`).
 
 This file is the startup path and the hard constraints. It is a directory page,
 not a manual. Keep it accurate; do not let it drift from the automation in
