@@ -101,6 +101,31 @@ Card threads, Event history, Artifacts, and session transcripts, which are
 separate resources. Store failures and malformed stored settings return `500`
 with code `internal` and message `internal error`.
 
+The contract `Settings` shape is `{hubName?, modelRoles, modelRoleOverrides,
+providerStatus}`:
+
+- `hubName`: the stored Hub name when present, omitted when unset.
+- `modelRoles`: the resolved active chat role assignments for `mind`, `drone`,
+  and `specialCircumstances` (the `special_circumstances` role). Each is
+  `{provider, modelId, thinkingLevel?}`.
+- `modelRoleOverrides`: sparse global overrides for the same three chat roles;
+  unset roles are omitted. Overrides are global across Projects and Tasks, with
+  no per-Project or per-Task overrides in V1.
+- `providerStatus`: sanitized entries for `deepseek` then `zai` only, each
+  `{provider, configured, verification}`. `configured` is derived from keychain
+  presence; `verification` is `verified`, `rejected`, or `unverified`. The
+  snapshot carries no `checkedAt` (it is internal host state), no `local_jev`,
+  and no `sub_mind` entry.
+
+`tessik-core` owns the pure default, resolution, and validation logic. The store
+keeps only sparse `model_roles` overrides; the snapshot projection resolves
+unset roles to the core defaults, so a fresh snapshot carries the default
+assignments and empty overrides even before any setting is written.
+Role validation refuses unknown providers, unknown thinking levels, empty or
+invalid model ids, and cross-kind assignments: `mind`, `drone`, and
+`specialCircumstances` require `deepseek` or `zai`, while `sub_mind` accepts
+only the reserved `local_jev` provider and has no `thinkingLevel`.
+
 ### Events
 
 `GET /api/events` accepts only these camelCase query parameters:

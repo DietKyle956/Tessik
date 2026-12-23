@@ -1693,7 +1693,7 @@ mod unix {
         let direct_local = SessionModel {
             provider: Provider::LocalJev,
             model_id: "jev-1.14".to_string(),
-            thinking_level: "high".to_string(),
+            thinking_level: tessik_contract::ThinkingLevel::High,
         };
         assert_eq!(
             direct_local.validate(),

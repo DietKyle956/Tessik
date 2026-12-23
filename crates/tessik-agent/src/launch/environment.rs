@@ -830,7 +830,7 @@ mod tests {
         let invalid_model = SessionModel {
             provider: Provider::LocalJev,
             model_id: "jev-1.14".to_string(),
-            thinking_level: "high".to_string(),
+            thinking_level: tessik_contract::ThinkingLevel::High,
         };
         let invalid_request = SessionRequest {
             tessik_home: &tessik_home,

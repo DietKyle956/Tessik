@@ -6,6 +6,8 @@
 //! fields are camelCase, variant tags are snake_case, and absent optional
 //! values stay absent rather than being defaulted to zero.
 
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 use typeshare::{U53, typeshare};
 
@@ -50,6 +52,40 @@ pub enum Provider {
     /// Optional local System One/JEV provider for Sub-Mind calls.
     #[serde(rename = "local_jev")]
     LocalJev,
+}
+
+impl Provider {
+    /// Canonical lowercase wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deepseek => "deepseek",
+            Self::Zai => "zai",
+            Self::LocalJev => "local_jev",
+        }
+    }
+
+    /// Parse a canonical wire label, returning `None` for unknown values.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "deepseek" => Some(Self::Deepseek),
+            "zai" => Some(Self::Zai),
+            "local_jev" => Some(Self::LocalJev),
+            _ => None,
+        }
+    }
+
+    /// Whether this provider serves the chat model roles.
+    pub const fn is_chat(self) -> bool {
+        matches!(self, Self::Deepseek | Self::Zai)
+    }
+}
+
+impl FromStr for Provider {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value).ok_or_else(|| format!("unknown provider: {value}"))
+    }
 }
 
 /// Origin of a tool call recorded in a normalized Session event.

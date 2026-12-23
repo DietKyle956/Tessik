@@ -171,8 +171,138 @@ final class ContractFixtureTests: XCTestCase {
 
         let settings: Settings = snapshot.settings
         XCTAssertNil(settings.hubName)
+        let modelRoles = try XCTUnwrap(settings.modelRoles)
+        XCTAssertEqual(modelRoles.mind.provider, .deepseek)
+        XCTAssertEqual(modelRoles.mind.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(modelRoles.mind.thinkingLevel, .high)
+        XCTAssertEqual(modelRoles.drone.provider, .deepseek)
+        XCTAssertEqual(modelRoles.drone.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(modelRoles.drone.thinkingLevel, .high)
+        XCTAssertEqual(modelRoles.specialCircumstances.provider, .zai)
+        XCTAssertEqual(modelRoles.specialCircumstances.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(modelRoles.specialCircumstances.thinkingLevel, .high)
+        let overrides = try XCTUnwrap(settings.modelRoleOverrides)
+        XCTAssertNil(overrides.mind)
+        XCTAssertNil(overrides.drone)
+        XCTAssertNil(overrides.specialCircumstances)
+        let providerStatus = try XCTUnwrap(settings.providerStatus)
+        XCTAssertEqual(providerStatus.count, 2)
+        XCTAssertEqual(providerStatus[0].provider, .deepseek)
+        XCTAssertFalse(providerStatus[0].configured)
+        XCTAssertEqual(providerStatus[0].verification, .unverified)
+        XCTAssertEqual(providerStatus[1].provider, .zai)
+        XCTAssertFalse(providerStatus[1].configured)
+        XCTAssertEqual(providerStatus[1].verification, .unverified)
 
         assertFixtureBytes(try encodeSnapshotJSON(snapshot), equalsFixture: fixtureText)
+    }
+
+    func testRoleAssignmentFixturesRoundTrip() throws {
+        let text = try loadFixture("role_assignment.json")
+        let assignment = try decodeRoleAssignment(text)
+        XCTAssertEqual(assignment.provider, .deepseek)
+        XCTAssertEqual(assignment.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(assignment.thinkingLevel, .high)
+        assertFixtureBytes(try encodeRoleAssignmentJSON(assignment), equalsFixture: text)
+
+        let subMindText = try loadFixture("role_assignment_sub_mind.json")
+        let subMind = try decodeRoleAssignment(subMindText)
+        XCTAssertEqual(subMind.provider, .localJev)
+        XCTAssertEqual(subMind.modelId, "jev-1.14")
+        XCTAssertNil(subMind.thinkingLevel)
+        let encoded = try encodeRoleAssignmentJSON(subMind)
+        XCTAssertFalse(encoded.contains("thinkingLevel"))
+        assertFixtureBytes(encoded, equalsFixture: subMindText)
+    }
+
+    func testModelRoleAssignmentsFixtureRoundTrip() throws {
+        let text = try loadFixture("model_role_assignments.json")
+        let assignments = try decodeModelRoleAssignments(text)
+        XCTAssertEqual(assignments.mind.provider, .deepseek)
+        XCTAssertEqual(assignments.mind.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(assignments.mind.thinkingLevel, .high)
+        XCTAssertEqual(assignments.drone.provider, .deepseek)
+        XCTAssertEqual(assignments.drone.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(assignments.drone.thinkingLevel, .high)
+        XCTAssertEqual(assignments.specialCircumstances.provider, .zai)
+        XCTAssertEqual(assignments.specialCircumstances.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(assignments.specialCircumstances.thinkingLevel, .high)
+        assertFixtureBytes(try encodeModelRoleAssignmentsJSON(assignments), equalsFixture: text)
+    }
+
+    func testModelRoleOverridesFixtureRoundTrip() throws {
+        let text = try loadFixture("model_role_overrides.json")
+        let overrides = try decodeModelRoleOverrides(text)
+        XCTAssertNil(overrides.mind)
+        XCTAssertNil(overrides.specialCircumstances)
+        XCTAssertEqual(overrides.drone?.provider, .zai)
+        XCTAssertEqual(overrides.drone?.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(overrides.drone?.thinkingLevel, .high)
+        assertFixtureBytes(try encodeModelRoleOverridesJSON(overrides), equalsFixture: text)
+    }
+
+    func testProviderStatusFixtureRoundTrip() throws {
+        let text = try loadFixture("provider_status.json")
+        let status = try decodeProviderStatus(text)
+        XCTAssertEqual(status.provider, .deepseek)
+        XCTAssertTrue(status.configured)
+        XCTAssertEqual(status.verification, .verified)
+        assertFixtureBytes(try encodeProviderStatusJSON(status), equalsFixture: text)
+    }
+
+    func testRoleEnumsWireValues() throws {
+        let roles: [(ModelRole, String)] = [
+            (.mind, "mind"),
+            (.drone, "drone"),
+            (.specialCircumstances, "special_circumstances"),
+            (.subMind, "sub_mind"),
+        ]
+        for (role, wire) in roles {
+            XCTAssertEqual(role.rawValue, wire)
+            XCTAssertEqual(try encodeModelRoleJSON(role), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeModelRole("\"\(wire)\""), role)
+        }
+        XCTAssertNil(ModelRole(rawValue: "future_role"))
+
+        let levels: [(ThinkingLevel, String)] = [
+            (.off, "off"),
+            (.minimal, "minimal"),
+            (.low, "low"),
+            (.medium, "medium"),
+            (.high, "high"),
+            (.xhigh, "xhigh"),
+            (.max, "max"),
+            (.auto, "auto"),
+        ]
+        for (level, wire) in levels {
+            XCTAssertEqual(level.rawValue, wire)
+            XCTAssertEqual(try encodeThinkingLevelJSON(level), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeThinkingLevel("\"\(wire)\""), level)
+        }
+        XCTAssertNil(ThinkingLevel(rawValue: "future_level"))
+
+        let verifications: [(ProviderVerification, String)] = [
+            (.verified, "verified"),
+            (.rejected, "rejected"),
+            (.unverified, "unverified"),
+        ]
+        for (verification, wire) in verifications {
+            XCTAssertEqual(verification.rawValue, wire)
+            XCTAssertEqual(try encodeProviderVerificationJSON(verification), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeProviderVerification("\"\(wire)\""), verification)
+        }
+        XCTAssertNil(ProviderVerification(rawValue: "future_verification"))
+
+        let providers: [(Provider, String)] = [
+            (.deepseek, "deepseek"),
+            (.zai, "zai"),
+            (.localJev, "local_jev"),
+        ]
+        for (provider, wire) in providers {
+            XCTAssertEqual(provider.rawValue, wire)
+            XCTAssertEqual(try encodeProviderJSON(provider), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeProvider("\"\(wire)\""), provider)
+        }
     }
 
     func testEventsFixtureRoundTrip() throws {

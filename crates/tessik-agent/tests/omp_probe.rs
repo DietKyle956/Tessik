@@ -1338,7 +1338,7 @@ mod unix {
         let bad_model = SessionModel {
             provider: Provider::Deepseek,
             model_id: String::new(),
-            thinking_level: "high".to_string(),
+            thinking_level: tessik_contract::ThinkingLevel::High,
         };
         let request = StartupProbeRequest::new(
             &fixture.loaded,

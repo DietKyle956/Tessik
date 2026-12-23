@@ -445,6 +445,41 @@ fn write_hub_json_for_home(sandbox: &Sandbox, base_url: &str, token: &str) {
     sandbox.write_hub_json(&contents);
 }
 
+fn valid_settings() -> Value {
+    json!({
+        "modelRoles": {
+            "mind": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high"
+            },
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "high"
+            },
+            "specialCircumstances": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high"
+            }
+        },
+        "modelRoleOverrides": {},
+        "providerStatus": [
+            {
+                "provider": "deepseek",
+                "configured": false,
+                "verification": "unverified"
+            },
+            {
+                "provider": "zai",
+                "configured": false,
+                "verification": "unverified"
+            }
+        ]
+    })
+}
+
 #[test]
 fn success_against_fake_hub_uses_exact_host_no_origin_and_meta_before_authenticated_snapshot() {
     let sandbox = Sandbox::new();
@@ -471,7 +506,7 @@ fn success_against_fake_hub_uses_exact_host_no_origin_and_meta_before_authentica
                 "drones": [],
                 "sessions": [],
                 "cards": [],
-                "settings": {},
+                "settings": valid_settings(),
                 "devices": [],
                 "standingDirections": [],
                 "futureField": {"nested": true}
@@ -712,7 +747,7 @@ fn hub_json_size_limit_is_enforced_without_leaking_token() {
                 "drones": [],
                 "sessions": [],
                 "cards": [],
-                "settings": {},
+                "settings": valid_settings(),
                 "devices": [],
                 "standingDirections": []
             }),
@@ -860,7 +895,7 @@ fn protocol_major_mismatch_in_meta_reports_protocol_incompatible_and_withholds_t
                 "drones": [],
                 "sessions": [],
                 "cards": [],
-                "settings": {},
+                "settings": valid_settings(),
                 "devices": [],
                 "standingDirections": []
             }),
@@ -913,7 +948,7 @@ fn protocol_major_mismatch_in_snapshot_reports_protocol_incompatible() {
                 "drones": [],
                 "sessions": [],
                 "cards": [],
-                "settings": {},
+                "settings": valid_settings(),
                 "devices": [],
                 "standingDirections": []
             }),
@@ -1053,7 +1088,7 @@ fn chunked_snapshot_response_is_decoded() {
                 "drones": [],
                 "sessions": [],
                 "cards": [],
-                "settings": {},
+                "settings": valid_settings(),
                 "devices": [],
                 "standingDirections": []
             }))
@@ -1188,7 +1223,7 @@ fn default_home_is_used_when_tessik_home_unset() {
                 "drones": [],
                 "sessions": [],
                 "cards": [],
-                "settings": {},
+                "settings": valid_settings(),
                 "devices": [],
                 "standingDirections": []
             }),

@@ -15,7 +15,7 @@ use tessik_agent::omp::{
     run_startup_probe,
 };
 use tessik_agent::rpc::limits::RpcLimits;
-use tessik_contract::{ErrorCode, Provider};
+use tessik_contract::{ErrorCode, Provider, ThinkingLevel};
 
 /// Explicit provider used by the credential-free startup probe spawn.
 pub const STARTUP_PROBE_PROVIDER: Provider = Provider::Deepseek;
@@ -134,7 +134,8 @@ fn startup_probe_model() -> SessionModel {
     SessionModel {
         provider: STARTUP_PROBE_PROVIDER,
         model_id: STARTUP_PROBE_MODEL_ID.to_string(),
-        thinking_level: STARTUP_PROBE_THINKING_LEVEL.to_string(),
+        thinking_level: ThinkingLevel::parse(STARTUP_PROBE_THINKING_LEVEL)
+            .expect("STARTUP_PROBE_THINKING_LEVEL must be in the closed set"),
     }
 }
 

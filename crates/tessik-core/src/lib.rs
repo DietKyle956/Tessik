@@ -15,6 +15,7 @@ pub mod egress;
 mod frame;
 mod host_tool;
 pub mod keychain;
+pub mod model_roles;
 pub mod redaction;
 pub mod secret;
 mod session;
@@ -49,6 +50,11 @@ pub use host_tool::{
     DRONE_HOST_TOOL_NAMES, HOST_TOOL_CALL_TIMEOUT, HostToolCall, HostToolHandler, HostToolRefusal,
     HostToolRefusalCode, HostToolScope, MAX_PENDING_HOST_TOOL_CALLS, ToolPolicy,
     authorize_host_tool_call, dispatch_host_tool,
+};
+pub use model_roles::{
+    MAX_MODEL_ID_BYTES, ModelRoleValidationError, default_chat_assignment, default_role_assignment,
+    parse_model_role_overrides, repin_role_assignment, resolve_model_roles,
+    validate_model_role_overrides, validate_role_assignment,
 };
 pub use session::{
     OpenSessionRecord, RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError,
