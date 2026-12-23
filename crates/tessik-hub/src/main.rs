@@ -4,20 +4,36 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tessik_core::keychain::Keychain;
 use tessik_core::secret::Secret;
 use tessik_hub::artifacts::ArtifactStore;
 use tessik_hub::config;
 use tessik_hub::effects::UnavailableHostEffectHandler;
 use tessik_hub::error::HubError;
 use tessik_hub::home;
+use tessik_hub::keychain::OsKeychain;
 use tessik_hub::logging::HubLogger;
 use tessik_hub::runtime::{self, RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 use tessik_hub::server;
 use tessik_hub::token;
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    // The OS keychain backend constructs a blocking D-Bus client whose internals
+    // drive their own Tokio runtime. Build it before the Hub's runtime exists so
+    // the nested `block_on` does not panic.
+    let keychain = initialize_keychain();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            let err = HubError::io("building async runtime", err);
+            eprintln!("{err}");
+            return ExitCode::from(err.exit_code() as u8);
+        }
+    };
+    match runtime.block_on(run(keychain)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");
@@ -26,10 +42,10 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<(), HubError> {
+async fn run(keychain: Arc<dyn Keychain + Send + Sync>) -> Result<(), HubError> {
     home::restrict_process_umask();
     let (home, lock) = home::prepare_and_lock()?;
-    let inner = run_locked(&home).await;
+    let inner = run_locked(&home, keychain).await;
     let cleanup = home::remove_hub_json(&home);
     drop(lock);
 
@@ -42,7 +58,10 @@ async fn run() -> Result<(), HubError> {
     }
 }
 
-async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
+async fn run_locked(
+    home: &std::path::Path,
+    keychain: Arc<dyn Keychain + Send + Sync>,
+) -> Result<(), HubError> {
     home::enforce_home_permissions(home)?;
     let logger = Arc::new(HubLogger::open(home)?);
     config::ensure_config_file(home)?;
@@ -79,6 +98,7 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
             logger,
             effect_handler: Arc::new(UnavailableHostEffectHandler),
             runtime,
+            keychain,
         },
         shutdown_signal(),
     )
@@ -97,6 +117,19 @@ async fn run_locked(home: &std::path::Path) -> Result<(), HubError> {
         }
         Err(err) => Err(err),
     }
+}
+
+/// Initialize the keychain seam for provider presence projection.
+///
+/// Must be called before entering the Hub's Tokio runtime: on Linux the
+/// Secret Service store connects through a blocking client that drives its own
+/// runtime, which panics if nested inside an active runtime context.
+fn initialize_keychain() -> Arc<dyn Keychain + Send + Sync> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("TESSIK_TEST_KEYCHAIN_UNAVAILABLE").is_some() {
+        return Arc::new(OsKeychain::unavailable());
+    }
+    Arc::new(OsKeychain::init())
 }
 
 /// Resolve the OMP runtime state without ever failing Hub startup.

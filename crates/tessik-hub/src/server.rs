@@ -29,13 +29,14 @@ use tessik_contract::{
     CardEffectSucceeded, CardMessage, CardMessagesResponse, CardResolutionResult, CardRevision,
     CardSnapshot, Command, CommandRequest, CommandResponse, ErrorBody, ErrorCode, ErrorEnvelope,
     Event, EventsResponse, HubNameSet, MarkCardRead, MetaResponse, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_HEADER, ReplyToCard, Sequence, Settings, Snapshot, WithdrawCard,
-    protocol_major_matches,
+    PROTOCOL_VERSION_HEADER, Provider, ProviderStatus, ProviderVerification, ReplyToCard, Sequence,
+    Settings, Snapshot, WithdrawCard, protocol_major_matches,
 };
+use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
     Artifact, CardActionSource, DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT,
-    MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, validate_command_id,
-    validate_hub_name,
+    MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, parse_model_role_overrides,
+    resolve_model_roles, validate_command_id, validate_hub_name,
 };
 use tessik_store::{
     AnswerCardInput, AnswerCardPreparation, CardMessagesQuery, EventsQuery, MarkCardReadInput,
@@ -77,6 +78,7 @@ pub(crate) struct AppState {
     pub(crate) logger: Arc<HubLogger>,
     pub(crate) effect_handler: Arc<dyn HostEffectHandler>,
     pub(crate) runtime: RuntimeState,
+    pub(crate) keychain: Arc<dyn Keychain + Send + Sync>,
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
@@ -104,6 +106,8 @@ pub struct ServeParams {
     pub effect_handler: Arc<dyn HostEffectHandler>,
     /// OMP runtime availability resolved once from the cached startup probe.
     pub runtime: RuntimeState,
+    /// Keychain seam used to derive provider `configured` presence.
+    pub keychain: Arc<dyn Keychain + Send + Sync>,
 }
 
 /// Serve the Hub HTTP API on `listener` until `shutdown` resolves.
@@ -123,6 +127,7 @@ pub async fn serve(
         logger: params.logger,
         effect_handler: params.effect_handler,
         runtime: params.runtime,
+        keychain: params.keychain,
         command_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     state
@@ -202,7 +207,7 @@ async fn meta(
         Ok(Ok(data)) => data,
         _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
-    let settings = match settings_from_raw(&data.settings) {
+    let settings = match settings_for_state(&state, &data.settings).await {
         Ok(settings) => settings,
         Err(()) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
@@ -228,7 +233,7 @@ async fn snapshot(
         Ok(seq) => seq,
         Err(_) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
-    let settings = match settings_from_raw(&data.settings) {
+    let settings = match settings_for_state(&state, &data.settings).await {
         Ok(settings) => settings,
         Err(()) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
@@ -1021,13 +1026,140 @@ fn current_epoch_ms() -> Option<i64> {
     i64::try_from(millis).ok()
 }
 
-fn settings_from_raw(raw: &BTreeMap<String, serde_json::Value>) -> Result<Settings, ()> {
-    match raw.get("hub_name") {
-        None => Ok(Settings::default()),
-        Some(serde_json::Value::String(value)) => Ok(Settings {
-            hub_name: Some(value.clone()),
-        }),
-        Some(_) => Err(()),
+/// Provider key presence derived from the injected keychain seam.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct KeychainPresence {
+    deepseek: bool,
+    zai: bool,
+    unavailable: bool,
+}
+
+impl KeychainPresence {
+    fn unavailable() -> Self {
+        Self {
+            deepseek: false,
+            zai: false,
+            unavailable: true,
+        }
+    }
+
+    fn configured(self, provider: Provider) -> bool {
+        if self.unavailable {
+            return false;
+        }
+        match provider {
+            Provider::Deepseek => self.deepseek,
+            Provider::Zai => self.zai,
+            Provider::LocalJev => false,
+        }
+    }
+}
+
+/// Probe keychain presence for the two chat providers without blocking the
+/// async runtime or touching secret values beyond `load`.
+fn probe_keychain(keychain: &(dyn Keychain + Send + Sync)) -> KeychainPresence {
+    fn probe(keychain: &(dyn Keychain + Send + Sync), account: &str) -> (bool, bool) {
+        match keychain.load(account) {
+            Ok(_) => (true, false),
+            Err(KeychainError::Unavailable) => (false, true),
+            Err(_) => (false, false),
+        }
+    }
+
+    let (deepseek, deepseek_unavailable) = probe(keychain, "deepseek");
+    let (zai, zai_unavailable) = probe(keychain, "zai");
+    if deepseek_unavailable || zai_unavailable {
+        KeychainPresence::unavailable()
+    } else {
+        KeychainPresence {
+            deepseek,
+            zai,
+            unavailable: false,
+        }
+    }
+}
+
+/// Probe provider key presence off the async worker threads.
+///
+/// On Linux the OS keychain backend uses a blocking client that drives its own
+/// Tokio runtime; calling it from an async worker panics with a nested-runtime
+/// error, and a caught panic would silently project `configured = false`.
+async fn keychain_presence(keychain: Arc<dyn Keychain + Send + Sync>) -> KeychainPresence {
+    match tokio::task::spawn_blocking(move || probe_keychain(keychain.as_ref())).await {
+        Ok(presence) => presence,
+        Err(_) => KeychainPresence::unavailable(),
+    }
+}
+
+async fn settings_for_state(
+    state: &AppState,
+    raw: &BTreeMap<String, serde_json::Value>,
+) -> Result<Settings, ()> {
+    let presence = keychain_presence(Arc::clone(&state.keychain)).await;
+    settings_from_raw(raw, presence)
+}
+
+fn settings_from_raw(
+    raw: &BTreeMap<String, serde_json::Value>,
+    presence: KeychainPresence,
+) -> Result<Settings, ()> {
+    let hub_name = match raw.get("hub_name") {
+        None => None,
+        Some(serde_json::Value::String(value)) => Some(value.clone()),
+        Some(_) => return Err(()),
+    };
+    let model_role_overrides =
+        parse_model_role_overrides(raw.get("model_roles")).map_err(|_| ())?;
+    let model_roles = resolve_model_roles(&model_role_overrides).map_err(|_| ())?;
+    let provider_status = project_provider_status(raw.get("provider_status"), presence)?;
+    Ok(Settings {
+        hub_name,
+        model_roles,
+        model_role_overrides,
+        provider_status,
+    })
+}
+
+fn project_provider_status(
+    raw: Option<&serde_json::Value>,
+    presence: KeychainPresence,
+) -> Result<Vec<ProviderStatus>, ()> {
+    let entries = match raw {
+        None => None,
+        Some(serde_json::Value::Object(entries)) => Some(entries),
+        Some(_) => return Err(()),
+    };
+    let mut statuses = Vec::with_capacity(2);
+    for (provider, account) in [(Provider::Deepseek, "deepseek"), (Provider::Zai, "zai")] {
+        let stored = match entries.and_then(|entries| entries.get(account)) {
+            None => ProviderVerification::Unverified,
+            Some(entry) => parse_provider_verification(entry)?,
+        };
+        let verification = if presence.unavailable {
+            ProviderVerification::Unverified
+        } else {
+            stored
+        };
+        statuses.push(ProviderStatus {
+            provider,
+            configured: presence.configured(provider),
+            verification,
+        });
+    }
+    Ok(statuses)
+}
+
+fn parse_provider_verification(entry: &serde_json::Value) -> Result<ProviderVerification, ()> {
+    let object = entry.as_object().ok_or(())?;
+    let verification = object
+        .get("verification")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(())?;
+    match verification {
+        "verified" => Ok(ProviderVerification::Verified),
+        "rejected" => Ok(ProviderVerification::Rejected),
+        "unverified" => Ok(ProviderVerification::Unverified),
+        _ => Err(()),
     }
 }
 
@@ -1550,6 +1682,7 @@ mod tests {
             logger,
             effect_handler,
             runtime: test_runtime(),
+            keychain: Arc::new(crate::keychain::OsKeychain::unavailable()),
             command_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         (state, store)
@@ -2751,5 +2884,293 @@ mod tests {
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
         assert_eq!(store.snapshot().expect("snapshot after stale").seq, 2);
+    }
+
+    fn seeded_raw_settings(
+        dir: &tempfile::TempDir,
+        seeds: &[(&str, &str)],
+    ) -> BTreeMap<String, serde_json::Value> {
+        let store = Store::open(&dir.path().join("settings.db")).expect("open settings store");
+        for (key, value) in seeds {
+            store
+                .set_setting(key, value, 1_797_439_820_617)
+                .expect("seed setting");
+        }
+        let raw = store.snapshot().expect("snapshot seeded settings").settings;
+        store.close_clean().expect("close settings store");
+        raw
+    }
+
+    fn fake_provider_status_entries(kind: Provider) -> ProviderStatus {
+        ProviderStatus {
+            provider: kind,
+            configured: false,
+            verification: ProviderVerification::Unverified,
+        }
+    }
+
+    #[test]
+    fn settings_projection_always_resolves_default_roles_and_provider_entries() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(&dir, &[]);
+        let settings =
+            settings_from_raw(&raw, KeychainPresence::default()).expect("project defaults");
+
+        assert_eq!(settings.hub_name, None);
+        assert_eq!(
+            settings.model_role_overrides,
+            tessik_contract::ModelRoleOverrides::default()
+        );
+        assert_eq!(settings.model_roles.mind.provider, Provider::Deepseek);
+        assert_eq!(settings.model_roles.mind.model_id, "deepseek-v4-flash");
+        assert_eq!(
+            settings.model_roles.mind.thinking_level,
+            Some(tessik_contract::ThinkingLevel::High)
+        );
+        assert_eq!(settings.model_roles.drone.provider, Provider::Deepseek);
+        assert_eq!(settings.model_roles.drone.model_id, "deepseek-v4-flash");
+        assert_eq!(
+            settings.model_roles.drone.thinking_level,
+            Some(tessik_contract::ThinkingLevel::High)
+        );
+        assert_eq!(
+            settings.model_roles.special_circumstances.provider,
+            Provider::Zai
+        );
+        assert_eq!(
+            settings.model_roles.special_circumstances.model_id,
+            "glm-5.3-flashx"
+        );
+        assert_eq!(
+            settings.model_roles.special_circumstances.thinking_level,
+            Some(tessik_contract::ThinkingLevel::High)
+        );
+        assert_eq!(
+            settings.provider_status,
+            vec![
+                fake_provider_status_entries(Provider::Deepseek),
+                fake_provider_status_entries(Provider::Zai),
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_projection_merges_sparse_overrides_with_defaults() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(
+            &dir,
+            &[(
+                "model_roles",
+                r#"{"mind":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"low"}}"#,
+            )],
+        );
+        let settings =
+            settings_from_raw(&raw, KeychainPresence::default()).expect("project override");
+
+        assert_eq!(settings.model_roles.mind.provider, Provider::Zai);
+        assert_eq!(settings.model_roles.mind.model_id, "glm-5.3-flashx");
+        assert_eq!(
+            settings.model_roles.mind.thinking_level,
+            Some(tessik_contract::ThinkingLevel::Low)
+        );
+        assert_eq!(settings.model_roles.drone.provider, Provider::Deepseek);
+        assert_eq!(settings.model_roles.drone.model_id, "deepseek-v4-flash");
+        assert_eq!(
+            settings.model_roles.special_circumstances.provider,
+            Provider::Zai
+        );
+        assert_eq!(
+            settings
+                .model_role_overrides
+                .mind
+                .as_ref()
+                .expect("mind override")
+                .provider,
+            Provider::Zai
+        );
+        assert!(settings.model_role_overrides.drone.is_none());
+        assert!(
+            settings
+                .model_role_overrides
+                .special_circumstances
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn settings_projection_sanitizes_provider_status_and_hides_internal_fields() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(
+            &dir,
+            &[(
+                "provider_status",
+                r#"{
+                    "deepseek":{"verification":"verified","checkedAt":1797439820617,"apiKey":"SECRET-KEY"},
+                    "zai":{"verification":"rejected","checkedAt":"2026-12-16T16:50:20.617Z"},
+                    "local_jev":{"verification":"verified","checkedAt":1},
+                    "unknown":{"verification":"malformed-is-ignored"}
+                }"#,
+            )],
+        );
+        let presence = KeychainPresence {
+            deepseek: true,
+            zai: false,
+            unavailable: false,
+        };
+        let settings = settings_from_raw(&raw, presence).expect("project provider status");
+
+        assert_eq!(settings.provider_status.len(), 2);
+        assert_eq!(
+            settings.provider_status[0],
+            ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: true,
+                verification: ProviderVerification::Verified,
+            }
+        );
+        assert_eq!(
+            settings.provider_status[1],
+            ProviderStatus {
+                provider: Provider::Zai,
+                configured: false,
+                verification: ProviderVerification::Rejected,
+            }
+        );
+
+        let projected = serde_json::to_string(&settings).expect("serialize settings");
+        for forbidden in [
+            "checkedAt",
+            "local_jev",
+            "sub_mind",
+            "apiKey",
+            "SECRET-KEY",
+            "unknown",
+        ] {
+            assert!(
+                !projected.contains(forbidden),
+                "projected settings leaked {forbidden}: {projected}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_projection_forces_unverified_when_keychain_unavailable() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(
+            &dir,
+            &[(
+                "provider_status",
+                r#"{"deepseek":{"verification":"verified","checkedAt":1},"zai":{"verification":"verified","checkedAt":2}}"#,
+            )],
+        );
+        let settings = settings_from_raw(&raw, KeychainPresence::unavailable())
+            .expect("project unavailable keychain");
+        assert_eq!(
+            settings.provider_status,
+            vec![
+                fake_provider_status_entries(Provider::Deepseek),
+                fake_provider_status_entries(Provider::Zai),
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_projection_rejects_malformed_persisted_settings() {
+        let cases = [
+            ("model_roles", r#""SENTINEL""#),
+            (
+                "model_roles",
+                r#"{"mind":{"provider":"SENTINEL","modelId":"m","thinkingLevel":"high"}}"#,
+            ),
+            (
+                "model_roles",
+                r#"{"mind":{"provider":"deepseek","modelId":"SENTINEL","thinkingLevel":"bogus"}}"#,
+            ),
+            ("provider_status", r#""SENTINEL""#),
+            ("provider_status", r#"{"deepseek":"SENTINEL"}"#),
+            (
+                "provider_status",
+                r#"{"deepseek":{"verification":"SENTINEL"}}"#,
+            ),
+            (
+                "provider_status",
+                r#"{"zai":{"verification":"SENTINEL","checkedAt":1}}"#,
+            ),
+        ];
+        for (key, value) in cases {
+            let dir = tempdir().expect("create tempdir");
+            let raw = seeded_raw_settings(&dir, &[(key, value)]);
+            assert_eq!(
+                settings_from_raw(&raw, KeychainPresence::default()),
+                Err(()),
+                "malformed {key} setting must fail projection"
+            );
+        }
+    }
+
+    struct FakeKeychain {
+        accounts: Vec<&'static str>,
+        unavailable: bool,
+    }
+
+    impl Keychain for FakeKeychain {
+        fn store(
+            &self,
+            _account: &str,
+            _secret: &tessik_core::Secret,
+        ) -> Result<(), KeychainError> {
+            Ok(())
+        }
+
+        fn load(&self, account: &str) -> Result<tessik_core::Secret, KeychainError> {
+            if self.unavailable {
+                return Err(KeychainError::Unavailable);
+            }
+            if self.accounts.contains(&account) {
+                Ok(tessik_core::Secret::new("present"))
+            } else {
+                Err(KeychainError::Load)
+            }
+        }
+
+        fn delete(&self, _account: &str) -> Result<(), KeychainError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn keychain_presence_probes_present_accounts_and_unavailable_seam() {
+        let keychain: Arc<dyn Keychain + Send + Sync> = Arc::new(FakeKeychain {
+            accounts: vec!["deepseek"],
+            unavailable: false,
+        });
+        let presence = keychain_presence(keychain).await;
+        assert_eq!(
+            presence,
+            KeychainPresence {
+                deepseek: true,
+                zai: false,
+                unavailable: false,
+            }
+        );
+        let raw = BTreeMap::new();
+        let settings = settings_from_raw(&raw, presence).expect("project presence");
+        assert!(settings.provider_status[0].configured);
+        assert!(!settings.provider_status[1].configured);
+
+        let unavailable_keychain: Arc<dyn Keychain + Send + Sync> = Arc::new(FakeKeychain {
+            accounts: vec!["deepseek", "zai"],
+            unavailable: true,
+        });
+        let presence = keychain_presence(unavailable_keychain).await;
+        assert_eq!(presence, KeychainPresence::unavailable());
+        let settings = settings_from_raw(&raw, presence).expect("project unavailable");
+        assert_eq!(
+            settings.provider_status,
+            vec![
+                fake_provider_status_entries(Provider::Deepseek),
+                fake_provider_status_entries(Provider::Zai),
+            ]
+        );
     }
 }

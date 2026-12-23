@@ -18,7 +18,9 @@ use tempfile::TempDir;
 use tessik_contract::{
     ActorKind, Command as HubCommand, CommandRequest, CommandResponse, CommandResult,
     EVENT_HUB_NAME_SET, ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs,
-    EventsResponse, HubNameSet, MetaResponse, PROTOCOL_VERSION, Sequence, Settings, Snapshot,
+    EventsResponse, HubNameSet, MetaResponse, ModelRoleAssignments, ModelRoleOverrides,
+    PROTOCOL_VERSION, Provider, ProviderStatus, ProviderVerification, RoleAssignment, Sequence,
+    Settings, Snapshot, ThinkingLevel,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
@@ -71,6 +73,7 @@ impl Sandbox {
             "TESSIK_HUB_NAME",
             "TESSIK_PORT",
             "TESSIK_DEV_ORIGIN",
+            "TESSIK_TEST_KEYCHAIN_UNAVAILABLE",
             "XDG_DATA_HOME",
             "LOCALAPPDATA",
         ] {
@@ -79,6 +82,7 @@ impl Sandbox {
         cmd.env_remove("TESSIK_HOME");
         cmd.env("TESSIK_HOME", &self.home);
         cmd.env("HOME", &self.fake_home);
+        cmd.env("TESSIK_TEST_KEYCHAIN_UNAVAILABLE", "1");
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -621,6 +625,64 @@ fn assert_meta(info: &HubInfo, expected_hub_name: &str) -> MetaResponse {
     meta
 }
 
+fn default_settings(hub_name: Option<&str>) -> Settings {
+    Settings {
+        hub_name: hub_name.map(str::to_string),
+        model_roles: ModelRoleAssignments {
+            mind: RoleAssignment {
+                provider: Provider::Deepseek,
+                model_id: "deepseek-v4-flash".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+            drone: RoleAssignment {
+                provider: Provider::Deepseek,
+                model_id: "deepseek-v4-flash".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+            special_circumstances: RoleAssignment {
+                provider: Provider::Zai,
+                model_id: "glm-5.3-flashx".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+        },
+        model_role_overrides: ModelRoleOverrides::default(),
+        provider_status: vec![
+            ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            },
+            ProviderStatus {
+                provider: Provider::Zai,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            },
+        ],
+    }
+}
+
+fn default_settings_json(hub_name: Option<&str>) -> Value {
+    let mut value = json!({
+        "modelRoleOverrides": {},
+        "modelRoles": {
+            "drone": {"modelId": "deepseek-v4-flash", "provider": "deepseek", "thinkingLevel": "high"},
+            "mind": {"modelId": "deepseek-v4-flash", "provider": "deepseek", "thinkingLevel": "high"},
+            "specialCircumstances": {"modelId": "glm-5.3-flashx", "provider": "zai", "thinkingLevel": "high"}
+        },
+        "providerStatus": [
+            {"configured": false, "provider": "deepseek", "verification": "unverified"},
+            {"configured": false, "provider": "zai", "verification": "unverified"}
+        ]
+    });
+    if let Some(name) = hub_name {
+        value
+            .as_object_mut()
+            .expect("settings object")
+            .insert("hubName".to_string(), json!(name));
+    }
+    value
+}
+
 fn assert_snapshot(
     info: &HubInfo,
     expected_hub_name: &str,
@@ -659,11 +721,10 @@ fn assert_snapshot(
     assert_eq!(raw["hubName"], json!(expected_hub_name));
     assert_eq!(raw["seq"], json!(expected_seq));
     assert_eq!(raw["protocolVersion"], json!(PROTOCOL_VERSION));
-    let expected_settings = match expected_settings_hub_name {
-        Some(name) => json!({ "hubName": name }),
-        None => json!({}),
-    };
-    assert_eq!(raw["settings"], expected_settings);
+    assert_eq!(
+        raw["settings"],
+        default_settings_json(expected_settings_hub_name)
+    );
     assert_eq!(raw["cards"], json!([]));
     assert_eq!(raw["devices"], json!([]));
     assert_eq!(raw["drones"], json!([]));
@@ -682,9 +743,7 @@ fn assert_snapshot(
     );
     assert_eq!(
         snapshot.settings,
-        Settings {
-            hub_name: expected_settings_hub_name.map(str::to_string),
-        }
+        default_settings(expected_settings_hub_name)
     );
     assert_uuid_shape(&snapshot.record_id);
     if let Some(record_id) = expected_record_id {

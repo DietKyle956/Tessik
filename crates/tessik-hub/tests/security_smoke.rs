@@ -82,6 +82,7 @@ impl Sandbox {
             "TESSIK_HUB_NAME",
             "TESSIK_PORT",
             "TESSIK_DEV_ORIGIN",
+            "TESSIK_TEST_KEYCHAIN_UNAVAILABLE",
             "XDG_DATA_HOME",
             "LOCALAPPDATA",
         ] {
@@ -90,6 +91,7 @@ impl Sandbox {
         cmd.env_remove("TESSIK_HOME");
         cmd.env("TESSIK_HOME", &self.home);
         cmd.env("HOME", &self.fake_home);
+        cmd.env("TESSIK_TEST_KEYCHAIN_UNAVAILABLE", "1");
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -2111,8 +2113,6 @@ fn error_envelopes_and_logs_never_leak_sentinels_or_secrets() {
 #[test]
 fn internal_error_envelope_never_leaks_server_side_or_persistent_details() {
     let _serial = serial();
-    let sandbox = Sandbox::new();
-    let home = &sandbox.home;
     let Sentinels {
         internal_path,
         sql_select,
@@ -2134,51 +2134,80 @@ fn internal_error_envelope_never_leaks_server_side_or_persistent_details() {
         "PERSISTENT_SETTING_SENTINEL_1f7c {internal_path} {sql_select} {sql_insert} {sql_pragma} {omp_stderr} {prompt} {tool_args} {tool_result} {transcript} {raw_frame} {bearer_token} {api_key} {sk_token} {query_key} {query_value}"
     );
 
-    // A wrong-typed persisted setting makes the Hub fail an otherwise valid
-    // snapshot/meta request in its server-side settings mapping.
-    fs::create_dir_all(home).expect("create temp home");
-    let store = Store::open(&home.join("hub.db")).expect("open store for invalid setting seed");
-    let bad_setting = json!({ "detail": persistent_detail });
-    store
-        .set_setting("hub_name", &bad_setting.to_string(), 1_797_439_820_617)
-        .expect("seed wrong-type hub_name setting");
-    store.close_clean().expect("close seeded store");
+    let cases = [
+        (
+            "hub_name",
+            json!({ "detail": persistent_detail.clone() }).to_string(),
+        ),
+        (
+            "model_roles",
+            json!({
+                "mind": {
+                    "provider": "deepseek",
+                    "modelId": persistent_detail.clone(),
+                    "thinkingLevel": "bogus"
+                }
+            })
+            .to_string(),
+        ),
+        (
+            "provider_status",
+            json!({ "deepseek": { "verification": persistent_detail.clone() } }).to_string(),
+        ),
+    ];
+    for (setting_key, bad_setting) in cases {
+        let sandbox = Sandbox::new();
+        let home = &sandbox.home;
+        // A malformed persisted setting makes the Hub fail an otherwise valid
+        // snapshot/meta request in its server-side settings mapping.
+        fs::create_dir_all(home).expect("create temp home");
+        let store = Store::open(&home.join("hub.db")).expect("open store for invalid setting seed");
+        store
+            .set_setting(setting_key, &bad_setting, 1_797_439_820_617)
+            .expect("seed malformed setting");
+        store.close_clean().expect("close seeded store");
 
-    let (guard, info) = spawn_hub(sandbox.command(), home);
-    let home_display = home.display().to_string();
-    let mut sentinels = SENTINELS.all(info.token.as_str());
-    sentinels.push(persistent_detail.as_str());
-    sentinels.push(home_display.as_str());
+        let (guard, info) = spawn_hub(sandbox.command(), home);
+        let home_display = home.display().to_string();
+        let mut sentinels = SENTINELS.all(info.token.as_str());
+        sentinels.push(persistent_detail.as_str());
+        sentinels.push(home_display.as_str());
 
-    let mut request_ids = Vec::new();
-    for path in ["/api/snapshot", "/api/meta"] {
-        let headers = vec![host_header(&info), auth_header(&info)];
-        let response = http_request(info.port, "GET", path, &headers, &[]);
-        for sentinel in sentinels.iter().copied() {
-            assert_response_has_no_secret(&response, sentinel, path);
-        }
-        let body = response.body_text();
-        for forbidden in ["hub.db", "SQL", "sqlite", "setting"] {
-            assert!(
-                !body.contains(forbidden),
-                "{path}: internal error leaked {forbidden:?}: {body}"
+        let mut request_ids = Vec::new();
+        for path in ["/api/snapshot", "/api/meta"] {
+            let headers = vec![host_header(&info), auth_header(&info)];
+            let response = http_request(info.port, "GET", path, &headers, &[]);
+            for sentinel in sentinels.iter().copied() {
+                assert_response_has_no_secret(&response, sentinel, path);
+            }
+            let body = response.body_text();
+            for forbidden in ["hub.db", "SQL", "sqlite", "setting"] {
+                assert!(
+                    !body.contains(forbidden),
+                    "{path}: internal error leaked {forbidden:?}: {body}"
+                );
+            }
+            let context = format!("{path} internal error envelope for {setting_key}");
+            let request_id = assert_sanitized_error_response(
+                &response,
+                500,
+                "internal",
+                "internal error",
+                &context,
             );
+            request_ids.push(request_id);
         }
-        let context = format!("{path} internal error envelope");
-        let request_id =
-            assert_sanitized_error_response(&response, 500, "internal", "internal error", &context);
-        request_ids.push(request_id);
+
+        wait_for_request_ids(home, &request_ids);
+        assert_log_files_sanitized(
+            &home.join("logs"),
+            &sentinels,
+            &["Authorization", "X-Api-Key"],
+            "internal error logs",
+        );
+
+        drop(guard);
     }
-
-    wait_for_request_ids(home, &request_ids);
-    assert_log_files_sanitized(
-        &home.join("logs"),
-        &sentinels,
-        &["Authorization", "X-Api-Key"],
-        "internal error logs",
-    );
-
-    drop(guard);
 }
 
 #[cfg(target_os = "linux")]

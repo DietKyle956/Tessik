@@ -21,8 +21,10 @@ use tessik_contract::{
     CardCheckAuthoring, CardCreatedPayload, CardEffect, CardEvidence, CardEvidenceAuthoring,
     CardEvidenceSnapshot, CardPicture, CardPictureAuthoring, CardPictures, CardPicturesAuthoring,
     CardRevision, CardSnapshot, CardStatus, CheckStatus, EVENT_CARD_CREATED, ErrorCode,
-    ErrorEnvelope, Event, EventActor, EventPayload, EventRefs, EventsResponse, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_HEADER, Sequence, Settings, Snapshot,
+    ErrorEnvelope, Event, EventActor, EventPayload, EventRefs, EventsResponse,
+    ModelRoleAssignments, ModelRoleOverrides, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider,
+    ProviderStatus, ProviderVerification, RoleAssignment, Sequence, Settings, Snapshot,
+    ThinkingLevel,
 };
 use tessik_core::{
     CardAuthorScope, CardIds, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES,
@@ -68,6 +70,7 @@ impl Sandbox {
             "TESSIK_HUB_NAME",
             "TESSIK_PORT",
             "TESSIK_DEV_ORIGIN",
+            "TESSIK_TEST_KEYCHAIN_UNAVAILABLE",
             "XDG_DATA_HOME",
             "LOCALAPPDATA",
         ] {
@@ -76,6 +79,7 @@ impl Sandbox {
         cmd.env_remove("TESSIK_HOME");
         cmd.env("TESSIK_HOME", &self.home);
         cmd.env("HOME", &self.fake_home);
+        cmd.env("TESSIK_TEST_KEYCHAIN_UNAVAILABLE", "1");
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -511,6 +515,64 @@ fn fetch_snapshot(info: &HubInfo) -> Snapshot {
     response.assert_safe_headers();
     response.assert_no_secret(&info.token);
     serde_json::from_slice(&response.body).expect("Snapshot contract decode")
+}
+
+fn default_settings(hub_name: Option<&str>) -> Settings {
+    Settings {
+        hub_name: hub_name.map(str::to_string),
+        model_roles: ModelRoleAssignments {
+            mind: RoleAssignment {
+                provider: Provider::Deepseek,
+                model_id: "deepseek-v4-flash".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+            drone: RoleAssignment {
+                provider: Provider::Deepseek,
+                model_id: "deepseek-v4-flash".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+            special_circumstances: RoleAssignment {
+                provider: Provider::Zai,
+                model_id: "glm-5.3-flashx".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+        },
+        model_role_overrides: ModelRoleOverrides::default(),
+        provider_status: vec![
+            ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            },
+            ProviderStatus {
+                provider: Provider::Zai,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            },
+        ],
+    }
+}
+
+fn default_settings_json(hub_name: Option<&str>) -> Value {
+    let mut value = json!({
+        "modelRoleOverrides": {},
+        "modelRoles": {
+            "drone": {"modelId": "deepseek-v4-flash", "provider": "deepseek", "thinkingLevel": "high"},
+            "mind": {"modelId": "deepseek-v4-flash", "provider": "deepseek", "thinkingLevel": "high"},
+            "specialCircumstances": {"modelId": "glm-5.3-flashx", "provider": "zai", "thinkingLevel": "high"}
+        },
+        "providerStatus": [
+            {"configured": false, "provider": "deepseek", "verification": "unverified"},
+            {"configured": false, "provider": "zai", "verification": "unverified"}
+        ]
+    });
+    if let Some(name) = hub_name {
+        value
+            .as_object_mut()
+            .expect("settings object")
+            .insert("hubName".to_string(), json!(name));
+    }
+    value
 }
 
 fn fetch_events(info: &HubInfo, query: &str) -> Vec<Event> {
@@ -1164,7 +1226,7 @@ fn fresh_snapshot_matches_contract_shape() {
     assert!(snapshot.cards.is_empty());
     assert!(snapshot.devices.is_empty());
     assert!(snapshot.standing_directions.is_empty());
-    assert_eq!(snapshot.settings, Settings::default());
+    assert_eq!(snapshot.settings, default_settings(None));
 
     let value = response.json();
     let object = value.as_object().expect("snapshot is a JSON object");
@@ -1188,6 +1250,7 @@ fn fresh_snapshot_matches_contract_shape() {
         ]
     );
     assert_eq!(value["seq"], json!(0));
+    assert_eq!(value["settings"], default_settings_json(None));
 
     let meta = http_request(info.port, "GET", "/api/meta", &[host_header(&info)], &[]);
     assert_eq!(meta.status, 200);
@@ -1912,15 +1975,13 @@ fn settings_map_string_and_bad_setting_type_returns_internal() {
     let snapshot = fetch_snapshot(&info);
     assert_eq!(snapshot.hub_name, "Store Hub");
     assert_eq!(snapshot.record_id, record_id);
-    assert_eq!(
-        snapshot.settings,
-        Settings {
-            hub_name: Some("Store Hub".to_string())
-        }
-    );
+    assert_eq!(snapshot.settings, default_settings(Some("Store Hub")));
     let response = http_request(info.port, "GET", "/api/snapshot", &base_headers(&info), &[]);
     assert_eq!(response.status, 200);
-    assert_eq!(response.json()["settings"], json!({"hubName": "Store Hub"}));
+    assert_eq!(
+        response.json()["settings"],
+        default_settings_json(Some("Store Hub"))
+    );
     let meta = http_request(info.port, "GET", "/api/meta", &[host_header(&info)], &[]);
     assert_eq!(meta.status, 200);
     assert_eq!(meta.json()["hubName"], json!("Store Hub"));
@@ -2015,6 +2076,166 @@ fn settings_map_string_and_bad_setting_type_returns_internal() {
     );
 
     drop(guard);
+}
+
+#[test]
+fn settings_projection_resolves_overrides_and_sanitizes_provider_status() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let store = sandbox.seed_store();
+    store
+        .set_setting(
+            "model_roles",
+            r#"{"special_circumstances":{"provider":"deepseek","modelId":"deepseek-v4-flash","thinkingLevel":"low"}}"#,
+            1_797_439_820_617,
+        )
+        .expect("seed model_roles override");
+    store
+        .set_setting(
+            "provider_status",
+            r#"{
+                "deepseek":{"verification":"verified","checkedAt":1797439820617,"apiKey":"SECRET-KEY"},
+                "zai":{"verification":"rejected","checkedAt":"2026-12-16T16:50:20.617Z"},
+                "local_jev":{"verification":"verified","checkedAt":1}
+            }"#,
+            1_797_439_820_617,
+        )
+        .expect("seed provider_status");
+    store.close_clean().expect("close seeded store");
+
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+    let response = http_request(info.port, "GET", "/api/snapshot", &base_headers(&info), &[]);
+    assert_eq!(
+        response.status,
+        200,
+        "expected 200 from /api/snapshot, body: {}",
+        response.body_text()
+    );
+    let body = response.body_text();
+    let snapshot: Snapshot = serde_json::from_slice(&response.body).expect("Snapshot decode");
+
+    assert_eq!(
+        snapshot.settings.model_roles.mind,
+        default_settings(None).model_roles.mind
+    );
+    assert_eq!(
+        snapshot.settings.model_roles.drone,
+        default_settings(None).model_roles.drone
+    );
+    let special = &snapshot.settings.model_roles.special_circumstances;
+    assert_eq!(special.provider, Provider::Deepseek);
+    assert_eq!(special.model_id, "deepseek-v4-flash");
+    assert_eq!(special.thinking_level, Some(ThinkingLevel::Low));
+    assert!(snapshot.settings.model_role_overrides.mind.is_none());
+    assert!(snapshot.settings.model_role_overrides.drone.is_none());
+    assert_eq!(
+        snapshot.settings.model_role_overrides.special_circumstances,
+        Some(RoleAssignment {
+            provider: Provider::Deepseek,
+            model_id: "deepseek-v4-flash".to_string(),
+            thinking_level: Some(ThinkingLevel::Low),
+        })
+    );
+
+    // The real binary test sandbox forces the keychain seam unavailable, so
+    // both providers project as unconfigured and unverified.
+    assert_eq!(
+        snapshot.settings.provider_status,
+        vec![
+            ProviderStatus {
+                provider: Provider::Deepseek,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            },
+            ProviderStatus {
+                provider: Provider::Zai,
+                configured: false,
+                verification: ProviderVerification::Unverified,
+            },
+        ]
+    );
+    let raw_settings = response.json()["settings"].clone();
+    assert_eq!(
+        raw_settings["providerStatus"],
+        json!([
+            {"configured": false, "provider": "deepseek", "verification": "unverified"},
+            {"configured": false, "provider": "zai", "verification": "unverified"}
+        ])
+    );
+    let raw_settings_text = raw_settings.to_string();
+    for forbidden in ["checkedAt", "local_jev", "sub_mind", "apiKey", "SECRET-KEY"] {
+        assert!(
+            !raw_settings_text.contains(forbidden),
+            "snapshot settings leaked {forbidden}: {raw_settings_text}"
+        );
+    }
+    assert!(
+        !body.contains("SECRET-KEY") && !body.contains("checkedAt"),
+        "snapshot body leaked internal provider status detail"
+    );
+
+    drop(guard);
+}
+
+#[test]
+fn malformed_model_roles_and_provider_status_fail_without_leaking_values() {
+    let _serial = serial();
+    let cases = [
+        (
+            "model_roles",
+            r#"{"mind":{"provider":"deepseek","modelId":"SENTINEL_77c1","thinkingLevel":"bogus"}}"#,
+        ),
+        ("model_roles", r#""SENTINEL_77c2""#),
+        (
+            "provider_status",
+            r#"{"deepseek":{"verification":"SENTINEL_77c3","checkedAt":1}}"#,
+        ),
+        ("provider_status", r#"{"zai":"SENTINEL_77c4"}"#),
+        ("provider_status", r#""SENTINEL_77c5""#),
+    ];
+
+    for (key, value) in cases {
+        let sandbox = Sandbox::new();
+        let store = sandbox.seed_store();
+        store
+            .set_setting(key, value, 1_797_439_820_617)
+            .expect("seed malformed setting");
+        store.close_clean().expect("close seeded store");
+
+        let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+        for path in ["/api/snapshot", "/api/meta"] {
+            let headers = vec![host_header(&info), auth_header(&info)];
+            let response = http_request(info.port, "GET", path, &headers, &[]);
+            assert_error(
+                &response,
+                500,
+                ErrorCode::Internal,
+                "internal error",
+                &info.token,
+            );
+            let body = response.body_text();
+            assert!(
+                !body.contains("SENTINEL_77c"),
+                "{path} leaked malformed setting value: {body}"
+            );
+            for forbidden in ["setting", "SQL", "hub.db", "checkedAt"] {
+                assert!(
+                    !body.contains(forbidden),
+                    "{path} leaked internal detail {forbidden:?}: {body}"
+                );
+            }
+        }
+        let output = shutdown_process(guard);
+        #[cfg(unix)]
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "clean SIGTERM shutdown must exit 0\nstderr: {}",
+            output.stderr_str()
+        );
+        #[cfg(not(unix))]
+        let _ = output;
+    }
 }
 
 #[test]
