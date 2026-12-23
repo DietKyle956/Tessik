@@ -1348,6 +1348,16 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "session_model_changed_thinking.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
     "session_notice.json",
     "session",
     decodeSessionEvent,
@@ -1447,7 +1457,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 110 fixture files and every contract category", () => {
+  test("cover all 111 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -1529,6 +1539,7 @@ describe("canonical fixtures", () => {
       "session_context_compacted.json",
       "session_context_compacted_minimal.json",
       "session_model_changed.json",
+      "session_model_changed_thinking.json",
       "session_notice.json",
       "session_process_exited.json",
       "session_process_exited_without_exit_code.json",
@@ -1641,6 +1652,7 @@ describe("canonical fixtures", () => {
       "provider-status",
       "role-assignment",
       "role-assignment",
+      "session",
       "session",
       "session",
       "session",
@@ -2842,6 +2854,47 @@ describe("session event contract coverage", () => {
       expect(decoded).toEqual({ type, content });
       expect(decodeSessionEvent(encodeSessionEvent(decoded))).toEqual(decoded);
     }
+  });
+
+  test("model_changed round-trips with and without thinkingLevel", () => {
+    const withoutThinking = decodeSessionEvent({
+      type: "model_changed",
+      content: { provider: "deepseek", modelId: "deepseek-v4-flash" },
+    });
+    expect(withoutThinking).toEqual({
+      type: "model_changed",
+      content: { provider: "deepseek", modelId: "deepseek-v4-flash" },
+    });
+    const withoutThinkingEncoded = encodeSessionEvent(withoutThinking);
+    expect(withoutThinkingEncoded).toBe(
+      '{"content":{"modelId":"deepseek-v4-flash","provider":"deepseek"},"type":"model_changed"}\n',
+    );
+    expect(withoutThinkingEncoded).not.toContain("thinkingLevel");
+    expect(decodeSessionEvent(withoutThinkingEncoded)).toEqual(
+      withoutThinking,
+    );
+
+    const withThinking = decodeSessionEvent({
+      type: "model_changed",
+      content: {
+        provider: "deepseek",
+        modelId: "deepseek-v4-flash",
+        thinkingLevel: "low",
+      },
+    });
+    expect(withThinking).toEqual({
+      type: "model_changed",
+      content: {
+        provider: "deepseek",
+        modelId: "deepseek-v4-flash",
+        thinkingLevel: "low",
+      },
+    });
+    const withThinkingEncoded = encodeSessionEvent(withThinking);
+    expect(withThinkingEncoded).toBe(
+      '{"content":{"modelId":"deepseek-v4-flash","provider":"deepseek","thinkingLevel":"low"},"type":"model_changed"}\n',
+    );
+    expect(decodeSessionEvent(withThinkingEncoded)).toEqual(withThinking);
   });
 
   test("optional usage and token fields stay absent unless explicitly present", async () => {

@@ -1484,6 +1484,7 @@ fn model_changed_maps_only_known_providers_and_non_empty_model_id() {
             vec![SessionEvent::ModelChanged(SessionModelChanged {
                 provider: expected_provider,
                 model_id: "model-1".to_string(),
+                thinking_level: None,
             })]
         );
         assert_no_raw_tags(&batch);

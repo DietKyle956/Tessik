@@ -3414,6 +3414,28 @@ final class ContractFixtureTests: XCTestCase {
         }
         XCTAssertEqual(payload.provider.rawValue, "deepseek")
         XCTAssertEqual(payload.modelId, "deepseek-v4-flash")
+        XCTAssertNil(payload.thinkingLevel)
+
+        let encoded = try encodeSessionEventJSON(event)
+        XCTAssertFalse(encoded.contains("thinkingLevel"))
+
+        try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
+    }
+
+    func testSessionModelChangedThinkingFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_model_changed_thinking.json")
+        let event = try decodeSessionEvent(fixtureText)
+
+        guard case .modelChanged(let payload) = event else {
+            XCTFail("expected model_changed session event")
+            return
+        }
+        XCTAssertEqual(payload.provider.rawValue, "deepseek")
+        XCTAssertEqual(payload.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(payload.thinkingLevel, .low)
+
+        let encoded = try encodeSessionEventJSON(event)
+        XCTAssertTrue(encoded.contains("\"thinkingLevel\":\"low\""))
 
         try assertSessionEventRoundTrip(event, equalsFixture: fixtureText)
     }
@@ -3787,6 +3809,7 @@ final class ContractFixtureTests: XCTestCase {
             "session_context_compacted.json",
             "session_context_compacted_minimal.json",
             "session_model_changed.json",
+            "session_model_changed_thinking.json",
             "session_notice.json",
             "session_assistant_delta.json",
             "session_thinking_delta.json",

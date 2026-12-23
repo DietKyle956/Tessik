@@ -1551,6 +1551,8 @@ export interface SessionModelChanged {
 	provider: Provider;
 	/** Provider model id selected after the change. */
 	modelId: string;
+	/** Thinking level selected after the change, omitted when absent. */
+	thinkingLevel?: ThinkingLevel;
 }
 
 /** Severity of a user-visible Session notice. */
@@ -4346,6 +4348,10 @@ function decodeSessionModelChangedValue(input: unknown, path: string): SessionMo
 	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
 	const raw1 = value["modelId"];
 	result["modelId"] = expectString(raw1, fieldPath(path, "modelId"));
+	const raw2 = value["thinkingLevel"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["thinkingLevel"] = decodeThinkingLevelValue(raw2, fieldPath(path, "thinkingLevel"));
+	}
 	return result as unknown as SessionModelChanged;
 }
 

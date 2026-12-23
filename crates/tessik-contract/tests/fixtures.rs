@@ -5980,12 +5980,33 @@ fn session_model_changed_fixture_round_trips_and_matches_literals() {
         SessionEvent::ModelChanged(SessionModelChanged {
             provider: Provider::Deepseek,
             model_id: "deepseek-v4-flash".to_string(),
+            thinking_level: None,
         })
     );
     let value = serde_json::to_value(&event).expect("event must serialize");
     assert_eq!(value["type"], "model_changed");
     assert_eq!(value["content"]["provider"], "deepseek");
     assert_eq!(value["content"]["modelId"], "deepseek-v4-flash");
+    assert!(value["content"].get("thinkingLevel").is_none());
+    assert!(!read_fixture("session_model_changed.json").contains("thinkingLevel"));
+}
+
+#[test]
+fn session_model_changed_thinking_fixture_round_trips_and_matches_literals() {
+    let event: SessionEvent = assert_canonical_round_trip("session_model_changed_thinking.json");
+    assert_eq!(
+        event,
+        SessionEvent::ModelChanged(SessionModelChanged {
+            provider: Provider::Deepseek,
+            model_id: "deepseek-v4-flash".to_string(),
+            thinking_level: Some(ThinkingLevel::Low),
+        })
+    );
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["type"], "model_changed");
+    assert_eq!(value["content"]["provider"], "deepseek");
+    assert_eq!(value["content"]["modelId"], "deepseek-v4-flash");
+    assert_eq!(value["content"]["thinkingLevel"], "low");
 }
 
 #[test]
@@ -6579,7 +6600,7 @@ fn session_snapshot_idle_fixture_omits_active_message_and_empty_tools() {
     assert!(value["content"].get("activeMessage").is_none());
 }
 
-const SESSION_FIXTURE_NAMES: [&str; 22] = [
+const SESSION_FIXTURE_NAMES: [&str; 23] = [
     "session_user_message.json",
     "session_assistant_message.json",
     "session_assistant_message_usage_without_cost.json",
@@ -6593,6 +6614,7 @@ const SESSION_FIXTURE_NAMES: [&str; 22] = [
     "session_context_compacted.json",
     "session_context_compacted_minimal.json",
     "session_model_changed.json",
+    "session_model_changed_thinking.json",
     "session_notice.json",
     "session_assistant_delta.json",
     "session_thinking_delta.json",

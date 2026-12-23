@@ -531,6 +531,7 @@ impl SessionNormalizer {
             events: vec![SessionEvent::ModelChanged(SessionModelChanged {
                 provider,
                 model_id,
+                thinking_level: None,
             })],
             usage: None,
         }
