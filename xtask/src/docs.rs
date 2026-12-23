@@ -1,0 +1,430 @@
+//! Documentation ownership and drift checks for `cargo xtask check-docs`.
+//!
+//! Living documentation pages under `docs/` (excluding `docs/adr/`,
+//! `docs/research/`, and the `docs/README.md` index itself) must be listed in
+//! `docs/README.md`. Every relative Markdown link under `docs/` must resolve,
+//! and backticked repository-rooted paths in living pages, `AGENTS.md`, and
+//! `README.md` (when present) must exist. `CODING_STANDARDS.md` is excluded
+//! from the repository-rooted path check.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+/// Run the documentation checks rooted at `repo_root`.
+///
+/// Returns deterministic violation lines sorted lexicographically. An empty
+/// vector means the documentation tree is clean.
+pub fn check_docs(repo_root: &Path) -> io::Result<Vec<String>> {
+    let living = discover_living_pages(repo_root)?;
+    let mut violations = BTreeSet::new();
+
+    let index_path = repo_root.join("docs/README.md");
+    let listed = index_entries(&index_path)?;
+
+    for page in &living {
+        if !listed.contains(page) {
+            violations.insert(format!("unlisted living doc: docs/{}", display_rel(page)));
+        }
+    }
+    for page in &listed {
+        if !living.contains(page) {
+            violations.insert(format!("listed doc missing: docs/{}", display_rel(page)));
+        }
+    }
+
+    check_relative_links(repo_root, &mut violations)?;
+    check_repo_rooted_paths(repo_root, &living, &mut violations)?;
+
+    Ok(violations.into_iter().collect())
+}
+
+fn check_repo_rooted_paths(
+    repo_root: &Path,
+    living: &BTreeSet<PathBuf>,
+    violations: &mut BTreeSet<String>,
+) -> io::Result<()> {
+    let mut files: Vec<PathBuf> = living
+        .iter()
+        .map(|page| PathBuf::from("docs").join(page))
+        .collect();
+    for root_file in ["AGENTS.md", "README.md"] {
+        if repo_root.join(root_file).is_file() {
+            files.push(PathBuf::from(root_file));
+        }
+    }
+    files.sort();
+    for relative in files {
+        let contents = fs::read_to_string(repo_root.join(&relative))?;
+        for token in backtick_tokens(&contents) {
+            if is_repo_rooted_missing(repo_root, &token) {
+                violations.insert(format!(
+                    "missing repo-rooted path: {} -> {}",
+                    display_rel(&relative),
+                    token.trim()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn backtick_tokens(contents: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for line in inline_lines(contents) {
+        let bytes = line.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] != b'`' {
+                index += 1;
+                continue;
+            }
+            let open_start = index;
+            while index < bytes.len() && bytes[index] == b'`' {
+                index += 1;
+            }
+            let ticks = index - open_start;
+            let mut cursor = index;
+            let mut closed = None;
+            while cursor < bytes.len() {
+                if bytes[cursor] != b'`' {
+                    cursor += 1;
+                    continue;
+                }
+                let run_start = cursor;
+                while cursor < bytes.len() && bytes[cursor] == b'`' {
+                    cursor += 1;
+                }
+                if cursor - run_start == ticks {
+                    closed = Some((run_start, cursor));
+                    break;
+                }
+            }
+            let Some((close_start, close_end)) = closed else {
+                break;
+            };
+            tokens.push(line[index..close_start].to_string());
+            index = close_end;
+        }
+    }
+    tokens
+}
+
+fn is_repo_rooted_missing(repo_root: &Path, token: &str) -> bool {
+    let token = token.trim();
+    if token.is_empty()
+        || token.contains(char::is_whitespace)
+        || !token.contains('/')
+        || token.starts_with('/')
+        || token.starts_with('~')
+        || token.contains('$')
+        || token.contains('%')
+        || token.contains("://")
+        || token.contains("mailto:")
+        || token.contains("...")
+        || token.contains(['*', '?', '<', '>', '{', '}'])
+    {
+        return false;
+    }
+    let Some((first, _)) = token.split_once('/') else {
+        return false;
+    };
+    if first.is_empty() || first == "." || first == ".." {
+        return false;
+    }
+    if !repo_root.join(first).exists() {
+        return false;
+    }
+    !repo_root.join(token).exists()
+}
+
+fn discover_living_pages(repo_root: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    let mut pages = BTreeSet::new();
+    let docs_root = repo_root.join("docs");
+    if !docs_root.is_dir() {
+        return Ok(pages);
+    }
+    walk_docs(repo_root, &docs_root, &mut pages)?;
+    Ok(pages)
+}
+
+fn walk_docs(repo_root: &Path, dir: &Path, pages: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+    let mut entries = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    entries.sort();
+    for path in entries {
+        let Ok(relative) = path.strip_prefix(repo_root) else {
+            continue;
+        };
+        let docs_relative = relative.strip_prefix("docs").unwrap_or(relative);
+        if path.is_dir() {
+            if docs_relative == Path::new("adr") || docs_relative == Path::new("research") {
+                continue;
+            }
+            walk_docs(repo_root, &path, pages)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("md")
+            && docs_relative != Path::new("README.md")
+        {
+            pages.insert(docs_relative.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+fn index_entries(index_path: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    let contents = match fs::read_to_string(index_path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => return Err(error),
+    };
+    let mut entries = BTreeSet::new();
+    for raw in markdown_link_targets(&contents) {
+        let target = clean_link_target(&raw);
+        if target.is_empty()
+            || is_external(&target)
+            || target.starts_with('/')
+            || !target.ends_with(".md")
+        {
+            continue;
+        }
+        let Some(resolved) = normalize_relative(Path::new("docs"), &target) else {
+            continue;
+        };
+        let Ok(under_docs) = resolved.strip_prefix("docs") else {
+            continue;
+        };
+        if under_docs.starts_with("adr") || under_docs.starts_with("research") {
+            continue;
+        }
+        if under_docs == Path::new("README.md") {
+            continue;
+        }
+        entries.insert(under_docs.to_path_buf());
+    }
+    Ok(entries)
+}
+
+fn check_relative_links(repo_root: &Path, violations: &mut BTreeSet<String>) -> io::Result<()> {
+    let docs_root = repo_root.join("docs");
+    if !docs_root.is_dir() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    collect_markdown_files(&docs_root, &mut files)?;
+    files.sort();
+    for path in files {
+        let contents = fs::read_to_string(&path)?;
+        let relative = path.strip_prefix(repo_root).unwrap_or(&path).to_path_buf();
+        let base = relative.parent().unwrap_or_else(|| Path::new(""));
+        for raw in markdown_link_targets(&contents) {
+            let target = clean_link_target(&raw);
+            if target.is_empty() || is_external(&target) || target.starts_with('/') {
+                continue;
+            }
+            let exists = normalize_relative(base, &target)
+                .map(|resolved| repo_root.join(resolved).exists())
+                .unwrap_or(false);
+            if !exists {
+                violations.insert(format!(
+                    "broken relative link: {} -> {}",
+                    display_rel(&relative),
+                    raw.trim()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_markdown_files(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut entries = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_markdown_files(&path, files)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Return lines outside fenced code blocks.
+fn inline_lines(contents: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in contents.lines() {
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            fence = Some("```");
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            fence = Some("~~~");
+            continue;
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// Extract raw inline Markdown link destinations, skipping fenced code blocks,
+/// inline code spans, and images.
+fn markdown_link_targets(contents: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for line in inline_lines(contents) {
+        scan_links_in_line(line, &mut targets);
+    }
+    targets
+}
+
+fn scan_links_in_line(line: &str, targets: &mut Vec<String>) {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'`' => {
+                let end = find_closing_backtick(bytes, index + 1);
+                index = end.unwrap_or(bytes.len());
+                if end.is_some() {
+                    index += 1;
+                }
+            }
+            b'!' if bytes.get(index + 1) == Some(&b'[') => {
+                index = skip_bracketed_link(bytes, index + 1).unwrap_or(index + 1);
+            }
+            b'[' => {
+                if let Some((target, next)) = parse_inline_link(line, index) {
+                    targets.push(target);
+                    index = next;
+                } else {
+                    index += 1;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+}
+
+fn find_closing_backtick(bytes: &[u8], start: usize) -> Option<usize> {
+    (start..bytes.len()).find(|&index| bytes[index] == b'`')
+}
+
+fn skip_bracketed_link(bytes: &[u8], bracket: usize) -> Option<usize> {
+    let close = find_closing(bytes, bracket, b'[', b']')?;
+    if bytes.get(close + 1) != Some(&b'(') {
+        return Some(close + 1);
+    }
+    let end = find_closing(bytes, close + 1, b'(', b')')?;
+    Some(end + 1)
+}
+
+fn parse_inline_link(line: &str, bracket: usize) -> Option<(String, usize)> {
+    let bytes = line.as_bytes();
+    let close = find_closing(bytes, bracket, b'[', b']')?;
+    if bytes.get(close + 1) != Some(&b'(') {
+        return None;
+    }
+    let end = find_closing(bytes, close + 1, b'(', b')')?;
+    let raw = line.get(close + 2..end)?.to_string();
+    Some((raw, end + 1))
+}
+
+fn find_closing(bytes: &[u8], open: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            index += 2;
+            continue;
+        }
+        if byte == open_ch {
+            depth += 1;
+        } else if byte == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Strip an optional link title, angle brackets, and any fragment from a raw
+/// Markdown destination.
+fn clean_link_target(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let destination = if let Some(rest) = trimmed.strip_prefix('<') {
+        match rest.find('>') {
+            Some(end) => &rest[..end],
+            None => trimmed,
+        }
+    } else {
+        trimmed
+            .split_once(char::is_whitespace)
+            .map(|(target, _)| target)
+            .unwrap_or(trimmed)
+    };
+    destination
+        .split_once('#')
+        .map(|(target, _)| target)
+        .unwrap_or(destination)
+        .to_string()
+}
+
+fn is_external(target: &str) -> bool {
+    let Some(colon) = target.find(':') else {
+        return false;
+    };
+    let prefix = &target[..colon];
+    if prefix.is_empty() {
+        return false;
+    }
+    if target[..colon].contains(['/', '?']) {
+        return false;
+    }
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+fn normalize_relative(base: &Path, target: &str) -> Option<PathBuf> {
+    let joined = base.join(target);
+    let mut stack: Vec<String> = Vec::new();
+    for component in joined.components() {
+        match component {
+            Component::Normal(part) => stack.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(stack.into_iter().collect())
+}
+
+fn display_rel(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
