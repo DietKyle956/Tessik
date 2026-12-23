@@ -22,6 +22,16 @@ The CLI implements these commands:
   five, six, or seven arguments. `model_id` is optional; `thinking_level` is
   accepted only when `model_id` is present.
 - `settings roles clear <role>` - four arguments.
+- `provider status` - two arguments.
+- `provider key save <provider>` - four arguments. The key value is never an
+  argument; `save` reads it from stdin.
+- `provider key remove <provider>` - four arguments.
+- `provider key verify <provider>` - four arguments.
+
+For the provider key commands, `<provider>` must be exactly `deepseek` or
+`zai`. `local_jev` has no provider key account or command in V1, so it and any
+unknown provider label are rejected with `InvalidUsage` before stdin is read
+or any Hub request is made.
 
 Argument handling is strict: the argument list after the program name must
 match one of those shapes exactly, and every argument must be valid UTF-8.
@@ -48,9 +58,12 @@ filesystem paths.
 | `protocol_incompatible` | `hub protocol is incompatible` | The Hub answers `426`, returns `protocol_incompatible`, or reports a protocol major version the CLI does not match. |
 | `invalid_command` | `command was refused` | The Hub answers `400` with the `invalid_command` error envelope code. |
 | `conflict` | `command conflicted` | The Hub answers `409` with the `conflict` error envelope code. |
+| `keychain_unavailable` | `OS keychain is unavailable` | The Hub returns the `keychain_unavailable` error envelope code. |
+| `keychain_failure` | `OS keychain operation failed` | The Hub returns the `keychain_failure` error envelope code. |
 | `hub_error` | `hub returned an error` | The Hub returns any other non-2xx status. |
 | `invalid_response` | `hub returned an invalid response` | The HTTP status line, headers, body framing, size bounds, or JSON payload is invalid, or a command response does not correlate with the request. |
-| `invalid_usage` | `usage: tessik-cli status \| settings roles get \| settings roles set <role> <provider> [<model_id> [<thinking_level>]] \| settings roles clear <role>` | The argument list does not match one of the supported command shapes. |
+| `invalid_provider_key` | `provider key must be a non-empty single line` | A `provider key save` key read from stdin is empty or whitespace-only, or stdin could not be read as one UTF-8 line. |
+| `invalid_usage` | `usage: tessik-cli status \| settings roles get \| settings roles set <role> <provider> [<model_id> [<thinking_level>]] \| settings roles clear <role> \| provider status \| provider key save <provider> \| provider key remove <provider> \| provider key verify <provider>` | The argument list does not match one of the supported command shapes, or a provider label is not `deepseek` or `zai`. |
 
 ## Home discovery and `hub.json`
 
@@ -98,8 +111,10 @@ A non-2xx response is classified from the status and, when present, the typed
 contract error code: `401` or `unauthorized` is `auth_failed`, `403` or
 `forbidden` is `hub_forbidden`, `426` or `protocol_incompatible` is
 `protocol_incompatible`, `400` with `invalid_command` is `invalid_command`,
-`409` with `conflict` is `conflict`, and every other non-2xx response is
-`hub_error`. The response body and envelope message are never echoed.
+`409` with `conflict` is `conflict`, an error envelope carrying
+`keychain_unavailable` or `keychain_failure` maps to the same-named CLI code
+at any HTTP status, and every other non-2xx response is `hub_error`. The
+response body and envelope message are never echoed.
 
 ## `status` flow
 
@@ -209,6 +224,72 @@ resolution for omitted optional arguments (provider default model and `high`
 thinking level) and returns the resolved assignment in the result, which is
 what the CLI prints.
 
+## `provider status` flow
+
+`provider status` follows the `settings roles get` read path:
+
+1. Resolve the home, read and validate `hub.json`.
+2. Send an unauthenticated `GET /api/meta`, require a 2xx response, decode the
+   contract `MetaResponse`, and enforce the protocol major version check
+   before the bearer token is sent.
+3. Send authenticated `GET /api/snapshot`, decode the contract `Snapshot`, and
+   check the snapshot protocol major version again.
+4. Print one line per `settings.providerStatus` entry, in snapshot order:
+
+```text
+deepseek: configured=yes verification=verified
+zai: configured=no verification=unverified
+```
+
+`configured` is `yes` when a key is present in the OS keychain and `no`
+otherwise; `verification` is `verified`, `rejected`, or `unverified`. Output
+contains only the provider label, `configured`, and `verification`; it never
+contains key values, `checkedAt`, tokens, or envelope messages. Each line ends
+with a newline, including the last.
+
+## `provider key save` and `provider key remove|verify` flows
+
+All three provider key commands are write commands that use the same pre-auth
+protocol gate and authenticated `POST /api/commands` sequence as
+`settings roles set`:
+
+1. Validate that `<provider>` is exactly `deepseek` or `zai`; `local_jev` and
+   unknown labels are rejected with `invalid_usage` before stdin is read.
+2. For `save`, read one line from stdin, strip trailing CR and LF characters
+   only (spaces are preserved), and reject an empty or whitespace-only key
+   with `invalid_provider_key` before any Hub request. The key is never
+   accepted on argv. `remove` and `verify` do not read stdin.
+3. Resolve the home and read and validate `hub.json`.
+4. Send an unauthenticated `GET /api/meta`, require a 2xx response, decode the
+   contract `MetaResponse`, and enforce the protocol major version check
+   before the bearer token is sent.
+5. Generate a fresh UUIDv7 command id for this invocation and serialize a
+   contract `CommandRequest` with the appropriate command union member:
+   - `save`: `{"type":"save_provider_key","content":{"provider":...,"key":...}}`.
+   - `remove`: `{"type":"remove_provider_key","content":{"provider":...}}`.
+   - `verify`: `{"type":"verify_provider_key","content":{"provider":...}}`.
+6. Send authenticated `POST /api/commands` with the JSON body and bearer token,
+   require a 2xx response, and decode the contract `CommandResponse`.
+7. Verify `commandId` equals the generated command id and that `result` is the
+   matching variant (`provider_key_saved` for save, `provider_key_removed` for
+   remove, `provider_key_verified` for verify). Any mismatch, other result
+   variant, or malformed payload returns `invalid_response`.
+
+The Hub writes the key only to the OS keychain and verifies it from the Hub
+process. Keychain failures arrive as error envelopes carrying
+`keychain_unavailable` or `keychain_failure` and surface with the same static
+codes; validation refusals arrive as HTTP `400` with `invalid_command`.
+
+On success the CLI prints the sanitized `ProviderStatus` returned in the
+result using the same formatter as `provider status`:
+
+```text
+<provider>: configured=<yes|no> verification=<verified|rejected|unverified>
+```
+
+The key appears only in the `save_provider_key` request body; it is never
+printed to stdout or stderr or included in an error message.
+
 ## Sanitization guarantees
 
 The CLI never writes the bootstrap token, request headers, request bodies,
@@ -218,8 +299,12 @@ to stdout, stderr, or error text. The token appears only in the
 `/api/commands` requests, and its `Debug` rendering is `[redacted]`. Error
 output is always one static `<code>: <message>` line. Role command output
 contains only the fixed labels and typed contract values described above;
-provider keys and keychain values are never requested or printed.
+provider status output contains only the provider label, `configured`, and
+`verification`. A provider key read for `provider key save` appears only in the
+`save_provider_key` request body; it is never taken from argv and never written
+to stdout, stderr, or error text.
 
 The CLI has no WebSocket client, token refresh, interactive output, or
-alternate transport. Its behavior is limited to the `status` read flow and the
-`settings roles get|set|clear` flows described above.
+alternate transport. Its behavior is limited to the `status` read flow, the
+`settings roles get|set|clear` flows, and the `provider status` and
+`provider key save|remove|verify` flows described above.

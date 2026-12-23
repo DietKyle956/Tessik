@@ -1653,6 +1653,25 @@ mod tests {
             .expect("frame_action_ids must match declared surfaces without effect ids");
     }
 
+    fn wait_for_canary_counts(canary: &CanaryListener, connections: usize, requests: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(failure) = canary.accounting_failure() {
+                panic!("canary accounting failed: {failure}");
+            }
+            if canary.http_request_count() == requests && canary.connection_count() == connections {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "canary listener did not account connection/request in time: connections={}, requests={}",
+                canary.connection_count(),
+                canary.http_request_count()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn canary_listener_counts_http_requests_separately_from_bare_connections() {
         let mut canary = CanaryListener::start().expect("start canary listener");
@@ -1664,9 +1683,16 @@ mod tests {
             b"GET /canary HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         )
         .expect("write canary request");
-        drop(request_stream);
         let bare_stream =
             std::net::TcpStream::connect(&address).expect("connect bare canary socket");
+        // Keep both client sockets open until the listener has accepted and
+        // classified them: closing a socket immediately after connect can race
+        // with accept on macOS and abort the pending connection before the
+        // accept loop ever observes it.
+        std::net::TcpStream::shutdown(&bare_stream, std::net::Shutdown::Write)
+            .expect("half-close bare canary socket");
+        wait_for_canary_counts(&canary, 2, 1);
+        drop(request_stream);
         drop(bare_stream);
         // Stopping joins the accept loop and every connection reader, so the
         // counts are final without any grace sleep.
@@ -1706,6 +1732,9 @@ mod tests {
             b"GET /canary HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         )
         .expect("write canary request");
+        // Wait until the listener has classified the request before closing
+        // the client socket, so the close cannot race with accept on macOS.
+        wait_for_canary_counts(&noisy, 1, 1);
         drop(stream);
         let error = evaluate_canary_zero_requests(&mut noisy)
             .expect_err("observed canary request must fail the zero-request check");

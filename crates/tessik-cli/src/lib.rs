@@ -8,6 +8,7 @@ mod discovery;
 mod error;
 mod http;
 mod protocol;
+mod provider;
 mod roles;
 mod status;
 
@@ -42,6 +43,10 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
             thinking_level,
         ] => roles::run_set(role, provider, Some(model_id), Some(thinking_level)),
         ["settings", "roles", "clear", role] => roles::run_clear(role),
+        ["provider", "status"] => provider::run_status(),
+        ["provider", "key", "save", provider] => provider::run_save(provider),
+        ["provider", "key", "remove", provider] => provider::run_remove(provider),
+        ["provider", "key", "verify", provider] => provider::run_verify(provider),
         _ => Err(CliError::InvalidUsage),
     }
 }

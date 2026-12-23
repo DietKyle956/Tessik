@@ -60,7 +60,7 @@ mod unix {
             self.entries
                 .get(account)
                 .cloned()
-                .ok_or(KeychainError::Load)
+                .ok_or(KeychainError::NotFound)
         }
 
         fn delete(&self, _account: &str) -> Result<(), KeychainError> {

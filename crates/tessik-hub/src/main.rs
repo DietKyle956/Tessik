@@ -13,6 +13,7 @@ use tessik_hub::error::HubError;
 use tessik_hub::home;
 use tessik_hub::keychain::OsKeychain;
 use tessik_hub::logging::HubLogger;
+use tessik_hub::provider_keys::HttpsVerificationTransport;
 use tessik_hub::runtime::{self, RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 use tessik_hub::server;
 use tessik_hub::token;
@@ -85,6 +86,8 @@ async fn run_locked(
     let base_url = format!("http://127.0.0.1:{actual_port}");
     home::write_hub_json(home, &base_url, &bootstrap_token)?;
 
+    let provider_keys = Arc::new(HttpsVerificationTransport::new());
+
     let gc_task = spawn_periodic_gc(artifacts.clone());
     let result = server::serve(
         listener,
@@ -99,6 +102,7 @@ async fn run_locked(
             effect_handler: Arc::new(UnavailableHostEffectHandler),
             runtime,
             keychain,
+            provider_keys,
         },
         shutdown_signal(),
     )
