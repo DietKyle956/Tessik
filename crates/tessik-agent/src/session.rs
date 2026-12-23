@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use tessik_contract::{
     Provider, SessionEvent, SessionProcessExited, SessionRenewedReason,
-    SessionRenewedResumeFailure, SessionStatusState, SessionSteeringUpdated,
+    SessionRenewedResumeFailure, SessionStatusState, SessionSteeringUpdated, ThinkingLevel,
 };
 use tessik_core::keychain::Keychain;
 use tessik_core::redaction::Redactor;
@@ -291,8 +291,7 @@ pub enum SessionCommandError {
     /// The target model id is empty or contains whitespace or control
     /// characters.
     InvalidModel,
-    /// The target thinking level is empty or contains whitespace or control
-    /// characters.
+    /// The target thinking level is not in the closed contract set.
     InvalidThinkingLevel,
     /// The requested provider differs from the Session's current provider.
     /// The caller owns disposing and respawning the Session with the new
@@ -1197,7 +1196,7 @@ impl<'a> Session<'a> {
         let target = SessionModel {
             provider,
             model_id: model_id.to_owned(),
-            thinking_level: self.model.thinking_level.clone(),
+            thinking_level: self.model.thinking_level,
         };
         target.validate().map_err(map_model_validation)?;
         if target.provider != self.model.provider {
@@ -1226,10 +1225,12 @@ impl<'a> Session<'a> {
     /// and [`Session::model`] plus the prepared launch state update only after
     /// the child acknowledges success.
     pub fn set_thinking_level(&mut self, level: &str) -> Result<(), SessionCommandError> {
+        let thinking_level =
+            ThinkingLevel::parse(level).ok_or(SessionCommandError::InvalidThinkingLevel)?;
         let target = SessionModel {
             provider: self.model.provider,
             model_id: self.model.model_id.clone(),
-            thinking_level: level.to_owned(),
+            thinking_level,
         };
         target.validate().map_err(map_model_validation)?;
         self.require_idle()?;
@@ -1237,7 +1238,7 @@ impl<'a> Session<'a> {
             return self.apply_model_target(target);
         }
         self.send_checked_command(CommandKind::SetThinkingLevel, |connection| {
-            connection.set_thinking_level(&target.thinking_level)
+            connection.set_thinking_level(target.thinking_level.as_str())
         })?;
         self.apply_model_target(target)
     }

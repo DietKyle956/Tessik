@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tessik_contract::{Provider, SessionEvent};
+use tessik_contract::{Provider, SessionEvent, ThinkingLevel};
 use tessik_core::redaction::Redactor;
 
 use crate::launch::LaunchError;
@@ -711,7 +711,11 @@ pub fn run_contract_probe(
 }
 
 fn probe_model() -> Result<SessionModel, LaunchError> {
-    SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high")
+    SessionModel::new(
+        Provider::Deepseek,
+        "deepseek-v4-flash",
+        ThinkingLevel::High.as_str(),
+    )
 }
 
 fn render_models_yml(v1_base_url: &str, provider_base_url: &str) -> String {

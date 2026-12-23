@@ -59,7 +59,7 @@ pub enum LaunchError {
     UnsupportedProvider(Provider),
     /// The model id is empty or contains whitespace or control characters.
     InvalidModel,
-    /// The thinking level is empty or contains whitespace or control characters.
+    /// The thinking level is not in the closed contract set.
     InvalidThinkingLevel,
     /// A Mind Session was given a Drone working directory.
     UnexpectedDroneCwd,
