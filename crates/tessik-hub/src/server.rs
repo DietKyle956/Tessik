@@ -56,6 +56,12 @@ use crate::runtime::RuntimeState;
 /// Exact production Tauri origins accepted in addition to a configured dev
 /// origin.
 const PRODUCTION_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
+/// Chat providers in projection order together with their keychain accounts.
+const CHAT_PROVIDERS: [(Provider, &str); 2] = [
+    (Provider::Deepseek, Provider::Deepseek.as_str()),
+    (Provider::Zai, Provider::Zai.as_str()),
+];
+const CHAT_PROVIDER_COUNT: usize = CHAT_PROVIDERS.len();
 /// Broadcast channel capacity for committed event fan-out.
 const EVENT_PUBLISHER_CAPACITY: usize = 1024;
 /// Fixed UTC millisecond format for contract timestamps.
@@ -207,13 +213,14 @@ async fn meta(
         Ok(Ok(data)) => data,
         _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
-    let settings = match settings_for_state(&state, &data.settings).await {
-        Ok(settings) => settings,
+    let hub_name = match stored_hub_name(&data.settings) {
+        Ok(Some(name)) => name,
+        Ok(None) => state.boot_hub_name.clone(),
         Err(()) => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
 
     Json(MetaResponse {
-        hub_name: effective_hub_name(&state.boot_hub_name, &settings),
+        hub_name,
         protocol_version: PROTOCOL_VERSION.to_string(),
     })
     .into_response()
@@ -1027,18 +1034,25 @@ fn current_epoch_ms() -> Option<i64> {
 }
 
 /// Provider key presence derived from the injected keychain seam.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KeychainPresence {
-    deepseek: bool,
-    zai: bool,
+    present: [bool; CHAT_PROVIDER_COUNT],
     unavailable: bool,
+}
+
+impl Default for KeychainPresence {
+    fn default() -> Self {
+        Self {
+            present: [false; CHAT_PROVIDER_COUNT],
+            unavailable: false,
+        }
+    }
 }
 
 impl KeychainPresence {
     fn unavailable() -> Self {
         Self {
-            deepseek: false,
-            zai: false,
+            present: [false; CHAT_PROVIDER_COUNT],
             unavailable: true,
         }
     }
@@ -1047,16 +1061,15 @@ impl KeychainPresence {
         if self.unavailable {
             return false;
         }
-        match provider {
-            Provider::Deepseek => self.deepseek,
-            Provider::Zai => self.zai,
-            Provider::LocalJev => false,
-        }
+        CHAT_PROVIDERS
+            .iter()
+            .position(|&(candidate, _)| candidate == provider)
+            .is_some_and(|index| self.present[index])
     }
 }
 
-/// Probe keychain presence for the two chat providers without blocking the
-/// async runtime or touching secret values beyond `load`.
+/// Probe keychain presence for the chat providers without blocking the async
+/// runtime or touching secret values beyond `load`.
 fn probe_keychain(keychain: &(dyn Keychain + Send + Sync)) -> KeychainPresence {
     fn probe(keychain: &(dyn Keychain + Send + Sync), account: &str) -> (bool, bool) {
         match keychain.load(account) {
@@ -1066,14 +1079,18 @@ fn probe_keychain(keychain: &(dyn Keychain + Send + Sync)) -> KeychainPresence {
         }
     }
 
-    let (deepseek, deepseek_unavailable) = probe(keychain, "deepseek");
-    let (zai, zai_unavailable) = probe(keychain, "zai");
-    if deepseek_unavailable || zai_unavailable {
+    let mut present = [false; CHAT_PROVIDER_COUNT];
+    let mut unavailable = false;
+    for (index, &(_, account)) in CHAT_PROVIDERS.iter().enumerate() {
+        let (found, probe_unavailable) = probe(keychain, account);
+        present[index] = found;
+        unavailable |= probe_unavailable;
+    }
+    if unavailable {
         KeychainPresence::unavailable()
     } else {
         KeychainPresence {
-            deepseek,
-            zai,
+            present,
             unavailable: false,
         }
     }
@@ -1099,22 +1116,26 @@ async fn settings_for_state(
     settings_from_raw(raw, presence)
 }
 
+fn stored_hub_name(raw: &BTreeMap<String, serde_json::Value>) -> Result<Option<String>, ()> {
+    match raw.get("hub_name") {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(()),
+    }
+}
+
 fn settings_from_raw(
     raw: &BTreeMap<String, serde_json::Value>,
     presence: KeychainPresence,
 ) -> Result<Settings, ()> {
-    let hub_name = match raw.get("hub_name") {
-        None => None,
-        Some(serde_json::Value::String(value)) => Some(value.clone()),
-        Some(_) => return Err(()),
-    };
+    let hub_name = stored_hub_name(raw)?;
     let model_role_overrides =
         parse_model_role_overrides(raw.get("model_roles")).map_err(|_| ())?;
     let model_roles = resolve_model_roles(&model_role_overrides).map_err(|_| ())?;
     let provider_status = project_provider_status(raw.get("provider_status"), presence)?;
     Ok(Settings {
         hub_name,
-        model_roles,
+        model_roles: Some(model_roles),
         model_role_overrides,
         provider_status,
     })
@@ -1129,8 +1150,8 @@ fn project_provider_status(
         Some(serde_json::Value::Object(entries)) => Some(entries),
         Some(_) => return Err(()),
     };
-    let mut statuses = Vec::with_capacity(2);
-    for (provider, account) in [(Provider::Deepseek, "deepseek"), (Provider::Zai, "zai")] {
+    let mut statuses = Vec::with_capacity(CHAT_PROVIDER_COUNT);
+    for &(provider, account) in &CHAT_PROVIDERS {
         let stored = match entries.and_then(|entries| entries.get(account)) {
             None => ProviderVerification::Unverified,
             Some(entry) => parse_provider_verification(entry)?,
@@ -1151,15 +1172,15 @@ fn project_provider_status(
 
 fn parse_provider_verification(entry: &serde_json::Value) -> Result<ProviderVerification, ()> {
     let object = entry.as_object().ok_or(())?;
-    let verification = object
-        .get("verification")
-        .and_then(serde_json::Value::as_str)
-        .ok_or(())?;
-    match verification {
-        "verified" => Ok(ProviderVerification::Verified),
-        "rejected" => Ok(ProviderVerification::Rejected),
-        "unverified" => Ok(ProviderVerification::Unverified),
-        _ => Err(()),
+    match object.get("verification") {
+        None | Some(serde_json::Value::Null) => Ok(ProviderVerification::Unverified),
+        Some(serde_json::Value::String(verification)) => match verification.as_str() {
+            "verified" => Ok(ProviderVerification::Verified),
+            "rejected" => Ok(ProviderVerification::Rejected),
+            "unverified" => Ok(ProviderVerification::Unverified),
+            _ => Err(()),
+        },
+        Some(_) => Err(()),
     }
 }
 
@@ -2921,28 +2942,26 @@ mod tests {
             settings.model_role_overrides,
             tessik_contract::ModelRoleOverrides::default()
         );
-        assert_eq!(settings.model_roles.mind.provider, Provider::Deepseek);
-        assert_eq!(settings.model_roles.mind.model_id, "deepseek-v4-flash");
+        let roles = settings
+            .model_roles
+            .as_ref()
+            .expect("model roles always resolved");
+        assert_eq!(roles.mind.provider, Provider::Deepseek);
+        assert_eq!(roles.mind.model_id, "deepseek-v4-flash");
         assert_eq!(
-            settings.model_roles.mind.thinking_level,
+            roles.mind.thinking_level,
             Some(tessik_contract::ThinkingLevel::High)
         );
-        assert_eq!(settings.model_roles.drone.provider, Provider::Deepseek);
-        assert_eq!(settings.model_roles.drone.model_id, "deepseek-v4-flash");
+        assert_eq!(roles.drone.provider, Provider::Deepseek);
+        assert_eq!(roles.drone.model_id, "deepseek-v4-flash");
         assert_eq!(
-            settings.model_roles.drone.thinking_level,
+            roles.drone.thinking_level,
             Some(tessik_contract::ThinkingLevel::High)
         );
+        assert_eq!(roles.special_circumstances.provider, Provider::Zai);
+        assert_eq!(roles.special_circumstances.model_id, "glm-5.3-flashx");
         assert_eq!(
-            settings.model_roles.special_circumstances.provider,
-            Provider::Zai
-        );
-        assert_eq!(
-            settings.model_roles.special_circumstances.model_id,
-            "glm-5.3-flashx"
-        );
-        assert_eq!(
-            settings.model_roles.special_circumstances.thinking_level,
+            roles.special_circumstances.thinking_level,
             Some(tessik_contract::ThinkingLevel::High)
         );
         assert_eq!(
@@ -2966,19 +2985,20 @@ mod tests {
         );
         let settings =
             settings_from_raw(&raw, KeychainPresence::default()).expect("project override");
+        let roles = settings
+            .model_roles
+            .as_ref()
+            .expect("model roles always resolved");
 
-        assert_eq!(settings.model_roles.mind.provider, Provider::Zai);
-        assert_eq!(settings.model_roles.mind.model_id, "glm-5.3-flashx");
+        assert_eq!(roles.mind.provider, Provider::Zai);
+        assert_eq!(roles.mind.model_id, "glm-5.3-flashx");
         assert_eq!(
-            settings.model_roles.mind.thinking_level,
+            roles.mind.thinking_level,
             Some(tessik_contract::ThinkingLevel::Low)
         );
-        assert_eq!(settings.model_roles.drone.provider, Provider::Deepseek);
-        assert_eq!(settings.model_roles.drone.model_id, "deepseek-v4-flash");
-        assert_eq!(
-            settings.model_roles.special_circumstances.provider,
-            Provider::Zai
-        );
+        assert_eq!(roles.drone.provider, Provider::Deepseek);
+        assert_eq!(roles.drone.model_id, "deepseek-v4-flash");
+        assert_eq!(roles.special_circumstances.provider, Provider::Zai);
         assert_eq!(
             settings
                 .model_role_overrides
@@ -3013,8 +3033,7 @@ mod tests {
             )],
         );
         let presence = KeychainPresence {
-            deepseek: true,
-            zai: false,
+            present: [true, false],
             unavailable: false,
         };
         let settings = settings_from_raw(&raw, presence).expect("project provider status");
@@ -3075,6 +3094,48 @@ mod tests {
     }
 
     #[test]
+    fn settings_projection_defaults_missing_or_null_verification_to_unverified() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(
+            &dir,
+            &[(
+                "provider_status",
+                r#"{"deepseek":{},"zai":{"verification":null,"checkedAt":1}}"#,
+            )],
+        );
+        let settings = settings_from_raw(&raw, KeychainPresence::default())
+            .expect("missing verification defaults to unverified");
+        assert_eq!(
+            settings.provider_status,
+            vec![
+                fake_provider_status_entries(Provider::Deepseek),
+                fake_provider_status_entries(Provider::Zai),
+            ]
+        );
+    }
+
+    #[test]
+    fn stored_hub_name_ignores_unrelated_malformed_settings() {
+        let dir = tempdir().expect("create tempdir");
+        let raw = seeded_raw_settings(
+            &dir,
+            &[
+                ("hub_name", "\"Meta Hub\""),
+                ("model_roles", r#""SENTINEL""#),
+                ("provider_status", r#"{"deepseek":"SENTINEL"}"#),
+            ],
+        );
+        assert_eq!(stored_hub_name(&raw), Ok(Some("Meta Hub".to_string())));
+
+        let absent = BTreeMap::new();
+        assert_eq!(stored_hub_name(&absent), Ok(None));
+
+        let mut wrong_type = BTreeMap::new();
+        wrong_type.insert("hub_name".to_string(), serde_json::json!(42));
+        assert_eq!(stored_hub_name(&wrong_type), Err(()));
+    }
+
+    #[test]
     fn settings_projection_rejects_malformed_persisted_settings() {
         let cases = [
             ("model_roles", r#""SENTINEL""#),
@@ -3088,6 +3149,7 @@ mod tests {
             ),
             ("provider_status", r#""SENTINEL""#),
             ("provider_status", r#"{"deepseek":"SENTINEL"}"#),
+            ("provider_status", r#"{"deepseek":{"verification":42}}"#),
             (
                 "provider_status",
                 r#"{"deepseek":{"verification":"SENTINEL"}}"#,
@@ -3148,8 +3210,7 @@ mod tests {
         assert_eq!(
             presence,
             KeychainPresence {
-                deepseek: true,
-                zai: false,
+                present: [true, false],
                 unavailable: false,
             }
         );

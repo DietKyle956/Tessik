@@ -1607,13 +1607,17 @@ public struct ProviderStatus: Codable {
 }
 
 /// Hub-level settings included in an authenticated snapshot.
+/// 
+/// New fields stay optional and defaulted on decode so older `"settings": {}`
+/// payloads remain compatible (ADR 0003); snapshot projection still emits the
+/// resolved roles, overrides, and provider status entries.
 public struct Settings: Codable {
 	public let hubName: String?
-	public let modelRoles: ModelRoleAssignments
-	public let modelRoleOverrides: ModelRoleOverrides
-	public let providerStatus: [ProviderStatus]
+	public let modelRoles: ModelRoleAssignments?
+	public let modelRoleOverrides: ModelRoleOverrides?
+	public let providerStatus: [ProviderStatus]?
 
-	public init(hubName: String?, modelRoles: ModelRoleAssignments, modelRoleOverrides: ModelRoleOverrides, providerStatus: [ProviderStatus]) {
+	public init(hubName: String?, modelRoles: ModelRoleAssignments?, modelRoleOverrides: ModelRoleOverrides?, providerStatus: [ProviderStatus]?) {
 		self.hubName = hubName
 		self.modelRoles = modelRoles
 		self.modelRoleOverrides = modelRoleOverrides

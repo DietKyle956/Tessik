@@ -628,7 +628,7 @@ fn assert_meta(info: &HubInfo, expected_hub_name: &str) -> MetaResponse {
 fn default_settings(hub_name: Option<&str>) -> Settings {
     Settings {
         hub_name: hub_name.map(str::to_string),
-        model_roles: ModelRoleAssignments {
+        model_roles: Some(ModelRoleAssignments {
             mind: RoleAssignment {
                 provider: Provider::Deepseek,
                 model_id: "deepseek-v4-flash".to_string(),
@@ -644,7 +644,7 @@ fn default_settings(hub_name: Option<&str>) -> Settings {
                 model_id: "glm-5.3-flashx".to_string(),
                 thinking_level: Some(ThinkingLevel::High),
             },
-        },
+        }),
         model_role_overrides: ModelRoleOverrides::default(),
         provider_status: vec![
             ProviderStatus {

@@ -69,6 +69,7 @@ import {
   decodeSessionRenewedResumeFailure,
   decodeSessionStatusState,
   decodeSessionTruncationMarker,
+  decodeSettings,
   decodeSnapshot,
   decodeStreamFrame,
   decodeSubscribeStreamFrame,
@@ -1508,6 +1509,7 @@ describe("canonical fixtures", () => {
 
   test("snapshot settings carry resolved defaults and unconfigured providers", async () => {
     const snapshot = decodeSnapshot(await readFixture("snapshot.json"));
+    expect(snapshot.settings.modelRoles).toBeDefined();
     expect(snapshot.settings).toEqual({
       modelRoleOverrides: {},
       modelRoles: {
@@ -1540,6 +1542,13 @@ describe("canonical fixtures", () => {
         },
       ],
     });
+  });
+
+  test("settings omit absent additive fields", () => {
+    const settings = decodeSettings(
+      JSON.stringify({ modelRoleOverrides: {}, providerStatus: [] }),
+    );
+    expect(settings.modelRoles).toBeUndefined();
   });
 
   test("ModelRole, ThinkingLevel, and ProviderVerification wire values round-trip", () => {

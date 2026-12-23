@@ -26,6 +26,37 @@ pub enum ModelRole {
     SubMind,
 }
 
+impl ModelRole {
+    /// Canonical lowercase wire label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mind => "mind",
+            Self::Drone => "drone",
+            Self::SpecialCircumstances => "special_circumstances",
+            Self::SubMind => "sub_mind",
+        }
+    }
+
+    /// Parse a canonical wire label, returning `None` for unknown values.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "mind" => Some(Self::Mind),
+            "drone" => Some(Self::Drone),
+            "special_circumstances" => Some(Self::SpecialCircumstances),
+            "sub_mind" => Some(Self::SubMind),
+            _ => None,
+        }
+    }
+}
+
+impl FromStr for ModelRole {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value).ok_or_else(|| format!("unknown model role: {value}"))
+    }
+}
+
 /// Reasoning effort level requested from a chat provider (ADR 0005).
 #[typeshare]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

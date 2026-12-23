@@ -520,7 +520,7 @@ fn fetch_snapshot(info: &HubInfo) -> Snapshot {
 fn default_settings(hub_name: Option<&str>) -> Settings {
     Settings {
         hub_name: hub_name.map(str::to_string),
-        model_roles: ModelRoleAssignments {
+        model_roles: Some(ModelRoleAssignments {
             mind: RoleAssignment {
                 provider: Provider::Deepseek,
                 model_id: "deepseek-v4-flash".to_string(),
@@ -536,7 +536,7 @@ fn default_settings(hub_name: Option<&str>) -> Settings {
                 model_id: "glm-5.3-flashx".to_string(),
                 thinking_level: Some(ThinkingLevel::High),
             },
-        },
+        }),
         model_role_overrides: ModelRoleOverrides::default(),
         provider_status: vec![
             ProviderStatus {
@@ -2114,15 +2114,17 @@ fn settings_projection_resolves_overrides_and_sanitizes_provider_status() {
     let body = response.body_text();
     let snapshot: Snapshot = serde_json::from_slice(&response.body).expect("Snapshot decode");
 
-    assert_eq!(
-        snapshot.settings.model_roles.mind,
-        default_settings(None).model_roles.mind
-    );
-    assert_eq!(
-        snapshot.settings.model_roles.drone,
-        default_settings(None).model_roles.drone
-    );
-    let special = &snapshot.settings.model_roles.special_circumstances;
+    let snapshot_roles = snapshot
+        .settings
+        .model_roles
+        .as_ref()
+        .expect("snapshot settings always include resolved model roles");
+    let default_roles = default_settings(None)
+        .model_roles
+        .expect("default settings include resolved model roles");
+    assert_eq!(snapshot_roles.mind, default_roles.mind);
+    assert_eq!(snapshot_roles.drone, default_roles.drone);
+    let special = &snapshot_roles.special_circumstances;
     assert_eq!(special.provider, Provider::Deepseek);
     assert_eq!(special.model_id, "deepseek-v4-flash");
     assert_eq!(special.thinking_level, Some(ThinkingLevel::Low));
@@ -2203,27 +2205,43 @@ fn malformed_model_roles_and_provider_status_fail_without_leaking_values() {
         store.close_clean().expect("close seeded store");
 
         let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
-        for path in ["/api/snapshot", "/api/meta"] {
-            let headers = vec![host_header(&info), auth_header(&info)];
-            let response = http_request(info.port, "GET", path, &headers, &[]);
-            assert_error(
-                &response,
-                500,
-                ErrorCode::Internal,
-                "internal error",
-                &info.token,
-            );
-            let body = response.body_text();
+        let headers = vec![host_header(&info), auth_header(&info)];
+        let snapshot = http_request(info.port, "GET", "/api/snapshot", &headers, &[]);
+        assert_error(
+            &snapshot,
+            500,
+            ErrorCode::Internal,
+            "internal error",
+            &info.token,
+        );
+        let snapshot_body = snapshot.body_text();
+        assert!(
+            !snapshot_body.contains("SENTINEL_77c"),
+            "/api/snapshot leaked malformed setting value: {snapshot_body}"
+        );
+        for forbidden in ["setting", "SQL", "hub.db", "checkedAt"] {
             assert!(
-                !body.contains("SENTINEL_77c"),
-                "{path} leaked malformed setting value: {body}"
+                !snapshot_body.contains(forbidden),
+                "/api/snapshot leaked internal detail {forbidden:?}: {snapshot_body}"
             );
-            for forbidden in ["setting", "SQL", "hub.db", "checkedAt"] {
-                assert!(
-                    !body.contains(forbidden),
-                    "{path} leaked internal detail {forbidden:?}: {body}"
-                );
-            }
+        }
+
+        // Meta only needs the stored hub name, so malformed role or provider
+        // settings must not break the unauthenticated pre-auth probe.
+        let meta = http_request(info.port, "GET", "/api/meta", &[host_header(&info)], &[]);
+        assert_eq!(meta.status, 200, "meta body: {}", meta.body_text());
+        meta.assert_safe_headers();
+        assert_eq!(meta.json()["hubName"], json!("Tessik"));
+        let meta_body = meta.body_text();
+        assert!(
+            !meta_body.contains("SENTINEL_77c"),
+            "/api/meta leaked malformed setting value: {meta_body}"
+        );
+        for forbidden in ["setting", "SQL", "hub.db", "checkedAt"] {
+            assert!(
+                !meta_body.contains(forbidden),
+                "/api/meta leaked internal detail {forbidden:?}: {meta_body}"
+            );
         }
         let output = shutdown_process(guard);
         #[cfg(unix)]

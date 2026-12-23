@@ -267,11 +267,11 @@ fn snapshot_fixture_round_trips_and_matches_literals() {
         snapshot.settings,
         Settings {
             hub_name: None,
-            model_roles: ModelRoleAssignments {
+            model_roles: Some(ModelRoleAssignments {
                 mind: deepseek_high.clone(),
                 drone: deepseek_high,
                 special_circumstances: zai_high,
-            },
+            }),
             model_role_overrides: ModelRoleOverrides::default(),
             provider_status: vec![
                 ProviderStatus {
@@ -299,6 +299,31 @@ fn snapshot_fixture_round_trips_and_matches_literals() {
             r#""providerStatus":[{"configured":false,"provider":"deepseek","verification":"unverified"},"#,
             r#"{"configured":false,"provider":"zai","verification":"unverified"}]}"#,
         )
+    );
+}
+
+#[test]
+fn settings_decode_absent_additive_fields_and_ignore_unknown_fields() {
+    let mut snapshot_value = fixture_value("snapshot.json");
+    snapshot_value["settings"] = serde_json::json!({});
+    snapshot_value["futureSnapshotField"] = serde_json::json!(true);
+    let snapshot: Snapshot = serde_json::from_value(snapshot_value)
+        .expect("empty settings must decode for older payloads");
+    assert_eq!(snapshot.settings, Settings::default());
+
+    let settings: Settings =
+        serde_json::from_str(r#"{"hubName":"Tessik","unknownSetting":{"nested":true}}"#)
+            .expect("unknown settings fields must be ignored");
+    assert_eq!(
+        settings,
+        Settings {
+            hub_name: Some("Tessik".to_string()),
+            ..Settings::default()
+        }
+    );
+    assert_eq!(
+        serde_json::to_string(&Settings::default()).expect("settings must encode"),
+        r#"{"modelRoleOverrides":{},"providerStatus":[]}"#
     );
 }
 
@@ -399,11 +424,16 @@ fn role_enums_map_between_variant_and_wire_string() {
         (ModelRole::SubMind, "sub_mind"),
     ];
     for (variant, wire) in roles {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(ModelRole::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<ModelRole>(), Ok(variant));
         let value = serde_json::to_value(variant).expect("role must serialize");
         assert_eq!(value, serde_json::Value::String(wire.to_string()));
         let decoded: ModelRole = serde_json::from_value(value).expect("role must deserialize");
         assert_eq!(decoded, variant);
     }
+    assert_eq!(ModelRole::parse("future_role"), None);
+    assert!("future_role".parse::<ModelRole>().is_err());
 
     let levels = [
         (ThinkingLevel::Off, "off"),
@@ -447,11 +477,19 @@ fn role_enums_map_between_variant_and_wire_string() {
         (Provider::LocalJev, "local_jev"),
     ];
     for (variant, wire) in providers {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(Provider::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<Provider>(), Ok(variant));
         let value = serde_json::to_value(variant).expect("provider must serialize");
         assert_eq!(value, serde_json::Value::String(wire.to_string()));
         let decoded: Provider = serde_json::from_value(value).expect("provider must deserialize");
         assert_eq!(decoded, variant);
     }
+    assert_eq!(Provider::parse("future_provider"), None);
+    assert!("future_provider".parse::<Provider>().is_err());
+    assert!(Provider::Deepseek.is_chat());
+    assert!(Provider::Zai.is_chat());
+    assert!(!Provider::LocalJev.is_chat());
 }
 
 #[test]
@@ -5416,11 +5454,19 @@ fn session_enums_map_between_variant_and_wire_string() {
         (Provider::LocalJev, "local_jev"),
     ];
     for (variant, wire) in providers {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(Provider::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<Provider>(), Ok(variant));
         let value = serde_json::to_value(variant).expect("provider must serialize");
         assert_eq!(value, serde_json::Value::String(wire.to_string()));
         let decoded: Provider = serde_json::from_value(value).expect("provider must deserialize");
         assert_eq!(decoded, variant);
     }
+    assert_eq!(Provider::parse("future_provider"), None);
+    assert!("future_provider".parse::<Provider>().is_err());
+    assert!(Provider::Deepseek.is_chat());
+    assert!(Provider::Zai.is_chat());
+    assert!(!Provider::LocalJev.is_chat());
 
     let origins = [
         (ToolOrigin::BuiltIn, "built_in"),

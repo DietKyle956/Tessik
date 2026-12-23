@@ -863,12 +863,18 @@ export interface ProviderStatus {
 	verification: ProviderVerification;
 }
 
-/** Hub-level settings included in an authenticated snapshot. */
+/**
+ * Hub-level settings included in an authenticated snapshot.
+ * 
+ * New fields stay optional and defaulted on decode so older `"settings": {}`
+ * payloads remain compatible (ADR 0003); snapshot projection still emits the
+ * resolved roles, overrides, and provider status entries.
+ */
 export interface Settings {
 	hubName?: string;
-	modelRoles: ModelRoleAssignments;
-	modelRoleOverrides: ModelRoleOverrides;
-	providerStatus: ProviderStatus[];
+	modelRoles?: ModelRoleAssignments;
+	modelRoleOverrides?: ModelRoleOverrides;
+	providerStatus?: ProviderStatus[];
 }
 
 /**
@@ -4419,7 +4425,9 @@ function decodeSettingsValue(input: unknown, path: string): Settings {
 		result["hubName"] = expectString(raw0, fieldPath(path, "hubName"));
 	}
 	const raw1 = value["modelRoles"];
-	result["modelRoles"] = decodeModelRoleAssignmentsValue(raw1, fieldPath(path, "modelRoles"));
+	if (raw1 !== undefined && raw1 !== null) {
+		result["modelRoles"] = decodeModelRoleAssignmentsValue(raw1, fieldPath(path, "modelRoles"));
+	}
 	const raw2 = value["modelRoleOverrides"];
 	result["modelRoleOverrides"] = decodeModelRoleOverridesValue(raw2, fieldPath(path, "modelRoleOverrides"));
 	const raw3 = value["providerStatus"];

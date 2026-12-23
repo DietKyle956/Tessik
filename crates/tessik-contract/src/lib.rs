@@ -171,14 +171,21 @@ pub struct ErrorEnvelope {
 }
 
 /// Hub-level settings included in an authenticated snapshot.
+///
+/// New fields stay optional and defaulted on decode so older `"settings": {}`
+/// payloads remain compatible (ADR 0003); snapshot projection still emits the
+/// resolved roles, overrides, and provider status entries.
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_name: Option<String>,
-    pub model_roles: ModelRoleAssignments,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_roles: Option<ModelRoleAssignments>,
+    #[serde(default)]
     pub model_role_overrides: ModelRoleOverrides,
+    #[serde(default)]
     pub provider_status: Vec<ProviderStatus>,
 }
 

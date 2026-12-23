@@ -149,7 +149,7 @@ pub fn validate_role_assignment(
 ) -> Result<(), ModelRoleValidationError> {
     match role {
         ModelRole::Mind | ModelRole::Drone | ModelRole::SpecialCircumstances => {
-            if !matches!(assignment.provider, Provider::Deepseek | Provider::Zai) {
+            if !assignment.provider.is_chat() {
                 return Err(ModelRoleValidationError::ChatProviderRequired);
             }
             if assignment.thinking_level.is_none() {
@@ -157,7 +157,7 @@ pub fn validate_role_assignment(
             }
         }
         ModelRole::SubMind => {
-            if !matches!(assignment.provider, Provider::LocalJev) {
+            if assignment.provider != Provider::LocalJev {
                 return Err(ModelRoleValidationError::SubMindProviderRequired);
             }
             if assignment.thinking_level.is_some() {
@@ -200,23 +200,16 @@ pub fn parse_model_role_overrides(
         .ok_or(ModelRoleValidationError::MalformedOverrides)?;
     let mut overrides = ModelRoleOverrides::default();
     for (key, value) in object {
-        let role = match key.as_str() {
-            "mind" => ModelRole::Mind,
-            "drone" => ModelRole::Drone,
-            "special_circumstances" => ModelRole::SpecialCircumstances,
-            "sub_mind" => return Err(ModelRoleValidationError::SubMindOverrideForbidden),
-            _ => return Err(ModelRoleValidationError::UnknownRole),
+        let role = ModelRole::parse(key.as_str()).ok_or(ModelRoleValidationError::UnknownRole)?;
+        let slot = match role {
+            ModelRole::Mind => &mut overrides.mind,
+            ModelRole::Drone => &mut overrides.drone,
+            ModelRole::SpecialCircumstances => &mut overrides.special_circumstances,
+            ModelRole::SubMind => return Err(ModelRoleValidationError::SubMindOverrideForbidden),
         };
         let assignment = parse_assignment(value)?;
         validate_role_assignment(role, &assignment)?;
-        match role {
-            ModelRole::Mind => overrides.mind = Some(assignment),
-            ModelRole::Drone => overrides.drone = Some(assignment),
-            ModelRole::SpecialCircumstances => {
-                overrides.special_circumstances = Some(assignment);
-            }
-            ModelRole::SubMind => return Err(ModelRoleValidationError::SubMindOverrideForbidden),
-        }
+        *slot = Some(assignment);
     }
     validate_model_role_overrides(&overrides)?;
     Ok(overrides)
@@ -247,11 +240,12 @@ fn parse_assignment(value: &Value) -> Result<RoleAssignment, ModelRoleValidation
     let object = value
         .as_object()
         .ok_or(ModelRoleValidationError::MalformedAssignment)?;
-    let provider = parse_provider(
-        object
-            .get("provider")
-            .ok_or(ModelRoleValidationError::MissingProvider)?,
-    )?;
+    let provider = object
+        .get("provider")
+        .ok_or(ModelRoleValidationError::MissingProvider)?
+        .as_str()
+        .and_then(Provider::parse)
+        .ok_or(ModelRoleValidationError::UnknownProvider)?;
     let model_id = object
         .get("modelId")
         .ok_or(ModelRoleValidationError::MissingModelId)?
@@ -261,29 +255,18 @@ fn parse_assignment(value: &Value) -> Result<RoleAssignment, ModelRoleValidation
     validate_model_id(&model_id)?;
     let thinking_level = match object.get("thinkingLevel") {
         None | Some(Value::Null) => None,
-        Some(value) => Some(parse_thinking_level(value)?),
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(ThinkingLevel::parse)
+                .ok_or(ModelRoleValidationError::InvalidThinkingLevel)?,
+        ),
     };
     Ok(RoleAssignment {
         provider,
         model_id,
         thinking_level,
     })
-}
-
-fn parse_provider(value: &Value) -> Result<Provider, ModelRoleValidationError> {
-    match value.as_str() {
-        Some("deepseek") => Ok(Provider::Deepseek),
-        Some("zai") => Ok(Provider::Zai),
-        Some("local_jev") => Ok(Provider::LocalJev),
-        _ => Err(ModelRoleValidationError::UnknownProvider),
-    }
-}
-
-fn parse_thinking_level(value: &Value) -> Result<ThinkingLevel, ModelRoleValidationError> {
-    value
-        .as_str()
-        .and_then(ThinkingLevel::parse)
-        .ok_or(ModelRoleValidationError::InvalidThinkingLevel)
 }
 
 fn validate_model_id(model_id: &str) -> Result<(), ModelRoleValidationError> {

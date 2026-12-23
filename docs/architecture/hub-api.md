@@ -117,9 +117,10 @@ providerStatus}`:
   snapshot carries no `checkedAt` (it is internal host state), no `local_jev`,
   and no `sub_mind` entry.
 
-`tessik-core` owns the pure default, resolution, and validation logic. Stored
-settings always include resolved role defaults, so a fresh snapshot carries
-the default assignments and empty overrides even before any setting is written.
+`tessik-core` owns the pure default, resolution, and validation logic. The store
+keeps only sparse `model_roles` overrides; the snapshot projection resolves
+unset roles to the core defaults, so a fresh snapshot carries the default
+assignments and empty overrides even before any setting is written.
 Role validation refuses unknown providers, unknown thinking levels, empty or
 invalid model ids, and cross-kind assignments: `mind`, `drone`, and
 `specialCircumstances` require `deepseek` or `zai`, while `sub_mind` accepts

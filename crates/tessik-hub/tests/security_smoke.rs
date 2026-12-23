@@ -2159,7 +2159,8 @@ fn internal_error_envelope_never_leaks_server_side_or_persistent_details() {
         let sandbox = Sandbox::new();
         let home = &sandbox.home;
         // A malformed persisted setting makes the Hub fail an otherwise valid
-        // snapshot/meta request in its server-side settings mapping.
+        // snapshot request; meta parses only the stored hub name, so malformed
+        // model role or provider status settings leave it working.
         fs::create_dir_all(home).expect("create temp home");
         let store = Store::open(&home.join("hub.db")).expect("open store for invalid setting seed");
         store
@@ -2174,28 +2175,55 @@ fn internal_error_envelope_never_leaks_server_side_or_persistent_details() {
         sentinels.push(home_display.as_str());
 
         let mut request_ids = Vec::new();
-        for path in ["/api/snapshot", "/api/meta"] {
-            let headers = vec![host_header(&info), auth_header(&info)];
-            let response = http_request(info.port, "GET", path, &headers, &[]);
-            for sentinel in sentinels.iter().copied() {
-                assert_response_has_no_secret(&response, sentinel, path);
-            }
-            let body = response.body_text();
-            for forbidden in ["hub.db", "SQL", "sqlite", "setting"] {
-                assert!(
-                    !body.contains(forbidden),
-                    "{path}: internal error leaked {forbidden:?}: {body}"
-                );
-            }
-            let context = format!("{path} internal error envelope for {setting_key}");
-            let request_id = assert_sanitized_error_response(
-                &response,
+        let headers = vec![host_header(&info), auth_header(&info)];
+        let snapshot = http_request(info.port, "GET", "/api/snapshot", &headers, &[]);
+        for sentinel in sentinels.iter().copied() {
+            assert_response_has_no_secret(&snapshot, sentinel, "/api/snapshot");
+        }
+        let snapshot_body = snapshot.body_text();
+        for forbidden in ["hub.db", "SQL", "sqlite", "setting"] {
+            assert!(
+                !snapshot_body.contains(forbidden),
+                "/api/snapshot: internal error leaked {forbidden:?}: {snapshot_body}"
+            );
+        }
+        let context = format!("/api/snapshot internal error envelope for {setting_key}");
+        request_ids.push(assert_sanitized_error_response(
+            &snapshot,
+            500,
+            "internal",
+            "internal error",
+            &context,
+        ));
+
+        let meta = http_request(info.port, "GET", "/api/meta", &headers, &[]);
+        for sentinel in sentinels.iter().copied() {
+            assert_response_has_no_secret(&meta, sentinel, "/api/meta");
+        }
+        let meta_body = meta.body_text();
+        for forbidden in ["hub.db", "SQL", "sqlite", "setting"] {
+            assert!(
+                !meta_body.contains(forbidden),
+                "/api/meta: response leaked {forbidden:?}: {meta_body}"
+            );
+        }
+        if setting_key == "hub_name" {
+            let context = format!("/api/meta internal error envelope for {setting_key}");
+            request_ids.push(assert_sanitized_error_response(
+                &meta,
                 500,
                 "internal",
                 "internal error",
                 &context,
+            ));
+        } else {
+            // Meta parses only the stored hub name; malformed role or provider
+            // settings must not break the unauthenticated pre-auth probe.
+            assert_eq!(
+                meta.status, 200,
+                "/api/meta must ignore malformed {setting_key}: {meta_body}"
             );
-            request_ids.push(request_id);
+            assert_eq!(meta.json()["hubName"], json!("Tessik"));
         }
 
         wait_for_request_ids(home, &request_ids);
