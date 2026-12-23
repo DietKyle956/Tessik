@@ -350,3 +350,21 @@ fn absent_root_readme_is_accepted() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn markdown_links_inside_multi_backtick_code_spans_are_ignored() {
+    let repo = clean_fixture();
+    let root = repo.path();
+    write_file(
+        root,
+        "docs/agents/domain.md",
+        "# Domain\n\nLiteral syntax: ``[x](missing.md)``.\n",
+    );
+
+    let output = run_xtask(root, &["check-docs"]);
+    assert!(
+        output.status.success(),
+        "link-like text in inline code spans must not fail: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

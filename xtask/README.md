@@ -70,11 +70,16 @@ when any is found. Coverage:
   stripped before resolution.
 - Repo-rooted backticked paths in living pages, `AGENTS.md`, and root
   `README.md` (when present) must exist relative to the repository root;
-  `CODING_STANDARDS.md` is excluded. A candidate is a single backticked token
-  containing `/` whose first segment names an existing top-level entry at the
-  repository root, after ignoring wildcards and placeholders, environment
-  paths, URLs, absolute paths and API routes, and runtime filenames without
-  `/`.
+  `CODING_STANDARDS.md` is excluded. A candidate is any backticked inline-code
+  token containing `/` with no whitespace, unless it is in an ignored class:
+  URLs and media types, absolute paths and API routes starting with `/`,
+  environment or template paths (`~`, `$`, `%`), wildcards and placeholders
+  (`*`, `?`, `<`, `>`, `{`, `}`, `...`), runtime/build paths (`node_modules`,
+  `dist`, and dot-directories), runtime data directories (`artifacts/`,
+  `keys/`, `logs/`, `omp/`, `sessions/`), or remote git refs (`origin/...`,
+  `upstream/...`). Tokens without `/` are ignored as runtime filenames. The
+  first segment need not name an existing top-level entry; an unknown
+  top-level path is reported as missing.
 
 ## Pinned OMP manifest
 

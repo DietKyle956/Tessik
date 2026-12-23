@@ -70,6 +70,55 @@ fn check_repo_rooted_paths(
     Ok(())
 }
 
+/// A parsed inline code span: the byte range of its content and the index just
+/// past its closing backtick run.
+struct InlineCodeSpan {
+    content_start: usize,
+    content_end: usize,
+    end: usize,
+}
+
+/// Parse an inline code span whose opening backtick run starts at `start`.
+///
+/// Returns `None` when `start` is not a backtick or the span is unclosed.
+fn parse_inline_code_span(line: &str, start: usize) -> Option<InlineCodeSpan> {
+    let bytes = line.as_bytes();
+    if bytes.get(start) != Some(&b'`') {
+        return None;
+    }
+    let mut content_start = start;
+    while content_start < bytes.len() && bytes[content_start] == b'`' {
+        content_start += 1;
+    }
+    let ticks = content_start - start;
+    let (content_end, end) = find_backtick_run(bytes, content_start, ticks)?;
+    Some(InlineCodeSpan {
+        content_start,
+        content_end,
+        end,
+    })
+}
+
+/// Find the next run of exactly `ticks` backticks at or after `from`. Returns
+/// the run's start and the index just past it.
+fn find_backtick_run(bytes: &[u8], from: usize, ticks: usize) -> Option<(usize, usize)> {
+    let mut cursor = from;
+    while cursor < bytes.len() {
+        if bytes[cursor] != b'`' {
+            cursor += 1;
+            continue;
+        }
+        let run_start = cursor;
+        while cursor < bytes.len() && bytes[cursor] == b'`' {
+            cursor += 1;
+        }
+        if cursor - run_start == ticks {
+            return Some((run_start, cursor));
+        }
+    }
+    None
+}
+
 fn backtick_tokens(contents: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     for line in inline_lines(contents) {
@@ -80,32 +129,11 @@ fn backtick_tokens(contents: &str) -> Vec<String> {
                 index += 1;
                 continue;
             }
-            let open_start = index;
-            while index < bytes.len() && bytes[index] == b'`' {
-                index += 1;
-            }
-            let ticks = index - open_start;
-            let mut cursor = index;
-            let mut closed = None;
-            while cursor < bytes.len() {
-                if bytes[cursor] != b'`' {
-                    cursor += 1;
-                    continue;
-                }
-                let run_start = cursor;
-                while cursor < bytes.len() && bytes[cursor] == b'`' {
-                    cursor += 1;
-                }
-                if cursor - run_start == ticks {
-                    closed = Some((run_start, cursor));
-                    break;
-                }
-            }
-            let Some((close_start, close_end)) = closed else {
+            let Some(span) = parse_inline_code_span(line, index) else {
                 break;
             };
-            tokens.push(line[index..close_start].to_string());
-            index = close_end;
+            tokens.push(line[span.content_start..span.content_end].to_string());
+            index = span.end;
         }
     }
     tokens
@@ -217,16 +245,11 @@ fn index_entries(index_path: &Path) -> io::Result<BTreeSet<PathBuf>> {
         Err(error) => return Err(error),
     };
     let mut entries = BTreeSet::new();
-    for raw in markdown_link_targets(&contents) {
-        let target = clean_link_target(&raw);
-        if target.is_empty()
-            || is_external(&target)
-            || target.starts_with('/')
-            || !target.ends_with(".md")
-        {
+    for link in relative_links(&contents, Path::new("docs")) {
+        if !link.target.ends_with(".md") {
             continue;
         }
-        let Some(resolved) = normalize_relative(Path::new("docs"), &target) else {
+        let Some(resolved) = link.resolved else {
             continue;
         };
         let Ok(under_docs) = resolved.strip_prefix("docs") else {
@@ -255,19 +278,17 @@ fn check_relative_links(repo_root: &Path, violations: &mut BTreeSet<String>) -> 
         let contents = fs::read_to_string(&path)?;
         let relative = path.strip_prefix(repo_root).unwrap_or(&path).to_path_buf();
         let base = relative.parent().unwrap_or_else(|| Path::new(""));
-        for raw in markdown_link_targets(&contents) {
-            let target = clean_link_target(&raw);
-            if target.is_empty() || is_external(&target) || target.starts_with('/') {
-                continue;
-            }
-            let exists = normalize_relative(base, &target)
+        for link in relative_links(&contents, base) {
+            let exists = link
+                .resolved
+                .as_deref()
                 .map(|resolved| repo_root.join(resolved).exists())
                 .unwrap_or(false);
             if !exists {
                 violations.insert(format!(
                     "broken relative link: {} -> {}",
                     display_rel(&relative),
-                    raw.trim()
+                    link.raw.trim()
                 ));
             }
         }
@@ -325,17 +346,43 @@ fn markdown_link_targets(contents: &str) -> Vec<String> {
     targets
 }
 
+/// A relative Markdown link destination extracted from a page.
+struct RelativeLink {
+    raw: String,
+    target: String,
+    /// The normalized repository path, or `None` when the destination escapes
+    /// the repository root.
+    resolved: Option<PathBuf>,
+}
+
+/// Extract Markdown link destinations from `contents`, clean them, skip empty,
+/// external, and absolute targets, and normalize the remainder against `base`.
+fn relative_links(contents: &str, base: &Path) -> Vec<RelativeLink> {
+    let mut links = Vec::new();
+    for raw in markdown_link_targets(contents) {
+        let target = clean_link_target(&raw);
+        if target.is_empty() || is_external(&target) || target.starts_with('/') {
+            continue;
+        }
+        let resolved = normalize_relative(base, &target);
+        links.push(RelativeLink {
+            raw,
+            target,
+            resolved,
+        });
+    }
+    links
+}
+
 fn scan_links_in_line(line: &str, targets: &mut Vec<String>) {
     let bytes = line.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
             b'`' => {
-                let end = find_closing_backtick(bytes, index + 1);
-                index = end.unwrap_or(bytes.len());
-                if end.is_some() {
-                    index += 1;
-                }
+                index = parse_inline_code_span(line, index)
+                    .map(|span| span.end)
+                    .unwrap_or(bytes.len());
             }
             b'!' if bytes.get(index + 1) == Some(&b'[') => {
                 index = skip_bracketed_link(bytes, index + 1).unwrap_or(index + 1);
@@ -351,10 +398,6 @@ fn scan_links_in_line(line: &str, targets: &mut Vec<String>) {
             _ => index += 1,
         }
     }
-}
-
-fn find_closing_backtick(bytes: &[u8], start: usize) -> Option<usize> {
-    (start..bytes.len()).find(|&index| bytes[index] == b'`')
 }
 
 fn skip_bracketed_link(bytes: &[u8], bracket: usize) -> Option<usize> {

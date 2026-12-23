@@ -44,7 +44,8 @@ with ADR 0009. Only a placeholder exists today.
   `TessikContract` and `TessikDesign` modules (`ios/.build/` is ignored).
 - `resources/`: runtime resources pinned into the build, such as the OMP
   manifest and bundled binaries.
-- `design/`: committed shared design sources for Desktop and Neural Lace.
+- `design/`: shared design source directory for Desktop and Neural Lace owned by
+  ADR 0009.
 - `contract/fixtures/`: canonical compact JSON fixtures for every request,
   response, command, event, error, auth exchange, frame, and accepted or
   refused transition, round-tripped in Rust, Bun, and Swift tests.
