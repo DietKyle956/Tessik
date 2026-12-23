@@ -3,6 +3,13 @@ retries = 0
 slow-timeout = { period = "60s", terminate-after = 2 }
 leak-timeout = "1s"
 
+# The card harness smoke test drives a real browser through the containment
+# corpus; under coverage instrumentation it can exceed one 60s slow period.
+# Keep the harness's own 120s browser budget bounded and terminate well after it.
+[[profile.default.overrides]]
+filter = "test(/^card_harness_check_exits_zero_with_structured_pass_lines$/)"
+slow-timeout = { period = "120s", terminate-after = 2 }
+
 [profile.container]
 retries = 0
 slow-timeout = { period = "300s", terminate-after = 2 }

@@ -866,7 +866,12 @@ pub struct BrowserOptions {
 impl Default for BrowserOptions {
     fn default() -> Self {
         Self {
-            timeout: Duration::from_secs(60),
+            // The containment page falls back to reporting after 40s of slow
+            // scenarios, and coverage-instrumented CI runs add significant
+            // startup and navigation latency. Leave headroom above the page
+            // fallback while keeping the run bounded; the nextest override for
+            // the smoke test allows this budget to elapse before terminating.
+            timeout: Duration::from_secs(120),
         }
     }
 }
@@ -1094,7 +1099,7 @@ mod tests {
     #[test]
     fn default_browser_options_have_bounded_timeout() {
         let options = BrowserOptions::default();
-        assert_eq!(options.timeout, Duration::from_secs(60));
+        assert_eq!(options.timeout, Duration::from_secs(120));
     }
 
     #[test]
