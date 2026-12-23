@@ -305,13 +305,14 @@ and accept a `get_state` response without `sessionFile`.
   best-effort compensating RPC and emits no `model_changed`, and success
   appends the transcript event before queuing it once. A live provider target
   also requires idle, then preflights the new provider key before disposing
-  anything; missing or unavailable keys return `auth_missing` with no dispose,
-  spawn, mutation, or event, while other keychain failures stay distinct. On
-  success the old child is disposed without a user-visible exited/disposed
-  event, the prepared model/overlay and stored model switch, and the child is
-  eagerly started through the existing resume/renewal flow so the new key,
-  `--model`, and `--thinking` are used and the native file resumes when stamp
-  and cwd match (with ADR 0004 fresh renewal on mismatch or failed resume).
+  anything; missing or unavailable keys return the typed authentication-missing
+  error with no dispose, spawn, mutation, or event, while other keychain
+  failures stay distinct. On success the old child is disposed without a
+  user-visible exited/disposed event, the prepared model/overlay and stored
+  model switch, and the child is eagerly started through the existing
+  resume/renewal flow so the new key, `--model`, and `--thinking` are used and
+  the native file resumes when stamp and cwd match (with ADR 0004 fresh renewal
+  on mismatch or failed resume).
   Failure restores the previous prepared model and emits no `model_changed`;
   success appends and queues one `model_changed` for the new target.
 - `abort` is a no-op before start; otherwise it cancels pending host tool calls
@@ -388,12 +389,18 @@ tagging. Persisted transcript variants are `user_message`, `assistant_message`,
 `context_compacted`, `model_changed {provider, modelId, thinkingLevel?}`, and
 `notice`. The normalizer parses OMP's optional raw `thinkingLevel` string
 through the closed contract set, keeping the event with an absent thinking
-level when the raw value is missing or invalid. Inbound OMP `model_changed`
-echoes that match a host-applied switch's provider and model (with absent or
-equal thinking level) are suppressed once; conflicting or different inbound
-changes are emitted and persisted and clear any stale suppression. Live-only
-variants are `assistant_delta`, `thinking_delta`, `steering_updated`, `session_status`
-(`idle`, `busy`, `compacting`, `exited`), `process_exited`, and
+level when the raw value is missing or invalid. A successful host-applied
+switch records one suppression entry for its final target. The first inbound
+`model_changed` frame matching that target's provider and model with absent or
+equal thinking level is dropped and consumes the entry; any later matching
+frame is treated as external and emitted and persisted. A non-matching inbound
+`model_changed` frame clears stale suppression and is emitted and persisted.
+A combined `set_model` plus `set_thinking_level` host switch still emits one
+host `model_changed` and suppresses the first matching OMP echo; the scripted
+stand-in emits `model_changed` only from scenario-scripted steps (for example
+after `set_model`), not automatically from `set_thinking_level`. Live-only
+variants are `assistant_delta`, `thinking_delta`, `steering_updated`,
+`session_status` (`idle`, `busy`, `compacting`, `exited`), `process_exited`, and
 `session_snapshot`. Assistant blocks are text and thinking blocks. Optional
 fields are omitted when absent, including token counts, costs, exit codes, and
 error fields; absent values never become zero.

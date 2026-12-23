@@ -341,17 +341,6 @@ pub enum SessionCommandError {
     },
 }
 
-impl SessionCommandError {
-    /// Stable machine-readable error code for a typed command failure, when
-    /// the contract defines one.
-    pub fn code(&self) -> Option<&'static str> {
-        match self {
-            Self::AuthMissing { .. } => Some("auth_missing"),
-            _ => None,
-        }
-    }
-}
-
 impl fmt::Display for SessionCommandError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1023,14 +1012,16 @@ impl<'a> Session<'a> {
                             if let SessionEvent::ModelChanged(payload) = &event
                                 && !self.suppressed_model_echoes.is_empty()
                             {
-                                let matches = self.suppressed_model_echoes.iter().any(|expected| {
-                                    payload.provider == expected.provider
-                                        && payload.model_id == expected.model_id
-                                        && payload
-                                            .thinking_level
-                                            .is_none_or(|level| level == expected.thinking_level)
-                                });
-                                if matches {
+                                let matched =
+                                    self.suppressed_model_echoes.iter().position(|expected| {
+                                        payload.provider == expected.provider
+                                            && payload.model_id == expected.model_id
+                                            && payload.thinking_level.is_none_or(|level| {
+                                                level == expected.thinking_level
+                                            })
+                                    });
+                                if let Some(index) = matched {
+                                    self.suppressed_model_echoes.remove(index);
                                     continue;
                                 }
                                 self.suppressed_model_echoes.clear();
@@ -1299,7 +1290,8 @@ impl<'a> Session<'a> {
     /// wire traffic, or an event. Before the first spawn a changed target
     /// updates the prepared model, overlay, and stored model without spawning;
     /// a provider change applies without preflighting its key because the next
-    /// spawn performs the key load and surfaces `auth_missing` when absent.
+    /// spawn performs the key load and surfaces
+    /// [`SessionCommandError::AuthMissing`] when absent.
     /// Once live, same-provider changes require an idle Session with no prompt
     /// in flight and use `set_model`/`set_thinking_level`, while a provider
     /// change preflights the new provider key, disposes and respawns the

@@ -5,10 +5,17 @@
 //! [`SessionRoleControl`] implementation owns the process/RPC work, key reads,
 //! and transcript persistence. The registry holds no secrets and performs no
 //! I/O.
+//!
+//! This registry is the required Hub seam for future TES-28/TES-31 Session
+//! lifecycle registration. No production Session runtime is registered yet and
+//! the snapshot Session list stays empty. Type variant mapping for durable
+//! cut-off classification and recovery Cards belongs to TES-80; TES-79 only
+//! returns and logs the typed outcome.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use tessik_agent::SessionTargetOutcome;
 use tessik_contract::{ModelRole, Provider};
 use tessik_core::{RoleChangePlan, SessionTarget, plan_role_change};
 
@@ -56,13 +63,6 @@ impl std::fmt::Display for SessionRoleRegistryError {
 
 impl std::error::Error for SessionRoleRegistryError {}
 
-/// Outcome reported by a Session control after applying a target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoleApplyOutcome {
-    Applied,
-    Respawned,
-}
-
 /// Failure reported by a Session control while applying a target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoleApplyError {
@@ -78,14 +78,6 @@ impl RoleApplyError {
             Self::AuthMissing { .. } => "provider key is missing",
             Self::Busy => "session is busy",
             Self::Unavailable => "session is unavailable",
-        }
-    }
-
-    /// Stable machine-readable cut-off code, when one exists.
-    pub const fn code(self) -> Option<&'static str> {
-        match self {
-            Self::AuthMissing { .. } => Some("auth_missing"),
-            Self::Busy | Self::Unavailable => None,
         }
     }
 }
@@ -104,8 +96,10 @@ pub trait SessionRoleControl: Send + Sync {
     fn is_idle(&self) -> bool;
 
     /// Apply an explicit provider, model, and thinking target.
-    fn apply_role_target(&self, target: &SessionTarget)
-    -> Result<RoleApplyOutcome, RoleApplyError>;
+    fn apply_role_target(
+        &self,
+        target: &SessionTarget,
+    ) -> Result<SessionTargetOutcome, RoleApplyError>;
 }
 
 /// Result of notifying or applying a role change for one Session.
@@ -131,16 +125,6 @@ impl RoleChangeOutcome {
             Self::Failed => "session role change failed",
         }
     }
-
-    /// Stable machine-readable cut-off code, when one exists.
-    pub const fn code(self) -> Option<&'static str> {
-        match self {
-            Self::AuthMissing { .. } => Some("auth_missing"),
-            Self::Unchanged | Self::Applied | Self::Respawned | Self::Deferred | Self::Failed => {
-                None
-            }
-        }
-    }
 }
 
 impl std::fmt::Display for RoleChangeOutcome {
@@ -164,13 +148,22 @@ struct Entry {
     control: Arc<dyn SessionRoleControl>,
     generation: u64,
     version: u64,
-    applying: bool,
+    applying_target: Option<SessionTarget>,
 }
 
 #[derive(Default)]
 struct Inner {
     entries: BTreeMap<String, Entry>,
     next_generation: u64,
+}
+
+enum RegistryStep {
+    Return(RoleChangeOutcome),
+    NeedIdle,
+    Apply {
+        generation: u64,
+        target: SessionTarget,
+    },
 }
 
 /// Thread-safe runtime registry of chat Sessions and their role targets.
@@ -220,7 +213,7 @@ impl SessionRoleRegistry {
                 control,
                 generation: next_generation,
                 version: 0,
-                applying: false,
+                applying_target: None,
             },
         );
         Ok(())
@@ -260,38 +253,28 @@ impl SessionRoleRegistry {
 
     /// Apply a Session's pending target when it reaches an idle boundary.
     pub fn on_session_idle(&self, session_key: &str) -> Option<RoleChangeResult> {
-        let (role, control, generation, desired) = {
+        let (role, control, generation, target) = {
             let mut inner = self.lock();
             let entry = inner.entries.get_mut(session_key)?;
             let role = entry.role;
             let desired = entry.pending.clone()?;
-            if entry.applying {
-                return Some(RoleChangeResult {
-                    session_key: session_key.to_string(),
-                    role,
-                    outcome: RoleChangeOutcome::Deferred,
-                });
+            match advance_entry(entry, desired, Some(true)) {
+                RegistryStep::Return(outcome) => {
+                    return Some(RoleChangeResult {
+                        session_key: session_key.to_string(),
+                        role,
+                        outcome,
+                    });
+                }
+                RegistryStep::NeedIdle => return None,
+                RegistryStep::Apply { generation, target } => {
+                    (role, Arc::clone(&entry.control), generation, target)
+                }
             }
-            if matches!(
-                plan_role_change(&entry.current, &desired),
-                RoleChangePlan::NoChange
-            ) {
-                entry.pending = None;
-                entry.version = entry.version.wrapping_add(1);
-                return Some(RoleChangeResult {
-                    session_key: session_key.to_string(),
-                    role,
-                    outcome: RoleChangeOutcome::Unchanged,
-                });
-            }
-            entry.applying = true;
-            entry.pending = None;
-            entry.version = entry.version.wrapping_add(1);
-            (role, Arc::clone(&entry.control), entry.generation, desired)
         };
 
-        let result = control.apply_role_target(&desired);
-        let outcome = self.finish_apply(session_key, generation, &desired, result);
+        let result = control.apply_role_target(&target);
+        let outcome = self.finish_apply(session_key, generation, &target, result);
         Some(RoleChangeResult {
             session_key: session_key.to_string(),
             role,
@@ -311,35 +294,26 @@ impl SessionRoleRegistry {
             if entry.role != role {
                 return None;
             }
-            if matches!(
-                plan_role_change(&entry.current, desired),
-                RoleChangePlan::NoChange
-            ) {
-                entry.pending = None;
-                entry.version = entry.version.wrapping_add(1);
-                return Some(RoleChangeResult {
-                    session_key: session_key.to_string(),
-                    role,
-                    outcome: RoleChangeOutcome::Unchanged,
-                });
+            match advance_entry(entry, desired.clone(), None) {
+                RegistryStep::Return(outcome) => {
+                    return Some(RoleChangeResult {
+                        session_key: session_key.to_string(),
+                        role,
+                        outcome,
+                    });
+                }
+                RegistryStep::NeedIdle => {
+                    (Arc::clone(&entry.control), entry.generation, entry.version)
+                }
+                RegistryStep::Apply { .. } => return None,
             }
-            if entry.applying {
-                entry.pending = Some(desired.clone());
-                entry.version = entry.version.wrapping_add(1);
-                return Some(RoleChangeResult {
-                    session_key: session_key.to_string(),
-                    role,
-                    outcome: RoleChangeOutcome::Deferred,
-                });
-            }
-            (Arc::clone(&entry.control), entry.generation, entry.version)
         };
 
         let idle = control.is_idle();
 
         enum Action {
             Return(RoleChangeOutcome),
-            Apply,
+            Apply { target: SessionTarget },
         }
 
         let action = {
@@ -351,44 +325,25 @@ impl SessionRoleRegistry {
             if entry.version != version {
                 // A newer role change or apply mutated this entry while idle
                 // state was being checked; never overwrite its pending state.
-                let outcome = if matches!(
-                    plan_role_change(&entry.current, desired),
-                    RoleChangePlan::NoChange
-                ) {
-                    RoleChangeOutcome::Unchanged
-                } else {
-                    RoleChangeOutcome::Deferred
-                };
+                let outcome = stale_outcome(entry, desired);
                 return Some(RoleChangeResult {
                     session_key: session_key.to_string(),
                     role,
                     outcome,
                 });
             }
-            if matches!(
-                plan_role_change(&entry.current, desired),
-                RoleChangePlan::NoChange
-            ) {
-                entry.pending = None;
-                entry.version = entry.version.wrapping_add(1);
-                Action::Return(RoleChangeOutcome::Unchanged)
-            } else if entry.applying || !idle {
-                entry.pending = Some(desired.clone());
-                entry.version = entry.version.wrapping_add(1);
-                Action::Return(RoleChangeOutcome::Deferred)
-            } else {
-                entry.applying = true;
-                entry.pending = None;
-                entry.version = entry.version.wrapping_add(1);
-                Action::Apply
+            match advance_entry(entry, desired.clone(), Some(idle)) {
+                RegistryStep::Return(outcome) => Action::Return(outcome),
+                RegistryStep::Apply { target, .. } => Action::Apply { target },
+                RegistryStep::NeedIdle => return None,
             }
         };
 
         let outcome = match action {
             Action::Return(outcome) => outcome,
-            Action::Apply => {
-                let result = control.apply_role_target(desired);
-                self.finish_apply(session_key, generation, desired, result)
+            Action::Apply { target } => {
+                let result = control.apply_role_target(&target);
+                self.finish_apply(session_key, generation, &target, result)
             }
         };
         Some(RoleChangeResult {
@@ -403,7 +358,7 @@ impl SessionRoleRegistry {
         session_key: &str,
         generation: u64,
         target: &SessionTarget,
-        result: Result<RoleApplyOutcome, RoleApplyError>,
+        result: Result<SessionTargetOutcome, RoleApplyError>,
     ) -> RoleChangeOutcome {
         let mut inner = self.lock();
         let Some(entry) = inner.entries.get_mut(session_key) else {
@@ -412,19 +367,23 @@ impl SessionRoleRegistry {
         if entry.generation != generation {
             return outcome_from_result(result);
         }
-        entry.applying = false;
+        entry.applying_target = None;
         entry.version = entry.version.wrapping_add(1);
         let has_newer_pending = entry.pending.is_some();
         match result {
-            Ok(RoleApplyOutcome::Applied) => {
+            Ok(SessionTargetOutcome::Unchanged) => RoleChangeOutcome::Unchanged,
+            Ok(SessionTargetOutcome::Applied) => {
                 entry.current = target.clone();
                 RoleChangeOutcome::Applied
             }
-            Ok(RoleApplyOutcome::Respawned) => {
+            Ok(SessionTargetOutcome::Respawned) => {
                 entry.current = target.clone();
                 RoleChangeOutcome::Respawned
             }
             Err(RoleApplyError::AuthMissing { provider }) => {
+                if !has_newer_pending {
+                    entry.pending = Some(target.clone());
+                }
                 RoleChangeOutcome::AuthMissing { provider }
             }
             Err(RoleApplyError::Busy) => {
@@ -438,10 +397,62 @@ impl SessionRoleRegistry {
     }
 }
 
-fn outcome_from_result(result: Result<RoleApplyOutcome, RoleApplyError>) -> RoleChangeOutcome {
+fn advance_entry(entry: &mut Entry, desired: SessionTarget, idle: Option<bool>) -> RegistryStep {
+    // While an apply is in flight, plan against the in-flight target rather
+    // than the stale committed current target. A request to return to the old
+    // current target is still a real change and must survive as pending.
+    let effective = entry.applying_target.as_ref().unwrap_or(&entry.current);
+    let plan = plan_role_change(effective, &desired);
+    if entry.applying_target.is_some() {
+        // Concurrent role changes during an apply are always preserved as the
+        // latest pending target and deferred; never clear a newer pending.
+        entry.pending = Some(desired);
+        entry.version = entry.version.wrapping_add(1);
+        return RegistryStep::Return(RoleChangeOutcome::Deferred);
+    }
+    if matches!(plan, RoleChangePlan::NoChange) {
+        entry.pending = None;
+        entry.version = entry.version.wrapping_add(1);
+        return RegistryStep::Return(RoleChangeOutcome::Unchanged);
+    }
+    match idle {
+        None => RegistryStep::NeedIdle,
+        Some(false) => {
+            entry.pending = Some(desired);
+            entry.version = entry.version.wrapping_add(1);
+            RegistryStep::Return(RoleChangeOutcome::Deferred)
+        }
+        Some(true) => {
+            entry.applying_target = Some(desired.clone());
+            entry.pending = None;
+            entry.version = entry.version.wrapping_add(1);
+            RegistryStep::Apply {
+                generation: entry.generation,
+                target: desired,
+            }
+        }
+    }
+}
+
+fn stale_outcome(entry: &Entry, desired: &SessionTarget) -> RoleChangeOutcome {
+    let effective = entry.applying_target.as_ref().unwrap_or(&entry.current);
+    if entry.applying_target.is_none()
+        && matches!(
+            plan_role_change(effective, desired),
+            RoleChangePlan::NoChange
+        )
+    {
+        RoleChangeOutcome::Unchanged
+    } else {
+        RoleChangeOutcome::Deferred
+    }
+}
+
+fn outcome_from_result(result: Result<SessionTargetOutcome, RoleApplyError>) -> RoleChangeOutcome {
     match result {
-        Ok(RoleApplyOutcome::Applied) => RoleChangeOutcome::Applied,
-        Ok(RoleApplyOutcome::Respawned) => RoleChangeOutcome::Respawned,
+        Ok(SessionTargetOutcome::Unchanged) => RoleChangeOutcome::Unchanged,
+        Ok(SessionTargetOutcome::Applied) => RoleChangeOutcome::Applied,
+        Ok(SessionTargetOutcome::Respawned) => RoleChangeOutcome::Respawned,
         Err(RoleApplyError::AuthMissing { provider }) => {
             RoleChangeOutcome::AuthMissing { provider }
         }

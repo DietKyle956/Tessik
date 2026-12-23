@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tessik_agent::SessionTargetOutcome;
 use tessik_contract::{
     ClearRoleOverride, Command, CommandRequest, EVENT_MODEL_ROLE_CHANGED, ModelRole, Provider,
     SetRoleOverride, ThinkingLevel,
@@ -23,7 +24,7 @@ use tessik_hub::logging::HubLogger;
 use tessik_hub::runtime::{RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 use tessik_hub::server::{self, ServeParams};
 use tessik_hub::session_roles::{
-    RoleApplyError, RoleApplyOutcome, RoleChangeOutcome, SessionRegistration, SessionRoleControl,
+    RoleApplyError, RoleChangeOutcome, SessionRegistration, SessionRoleControl,
     SessionRoleRegistry, SessionRoleRegistryError,
 };
 use tessik_store::{EventsQuery, Store};
@@ -55,8 +56,8 @@ struct FakeState {
     idle: bool,
     idle_checks: usize,
     applies: Vec<SessionTarget>,
-    scripted: VecDeque<Result<RoleApplyOutcome, RoleApplyError>>,
-    default_result: Result<RoleApplyOutcome, RoleApplyError>,
+    scripted: VecDeque<Result<SessionTargetOutcome, RoleApplyError>>,
+    default_result: Result<SessionTargetOutcome, RoleApplyError>,
 }
 
 struct FakeControl {
@@ -71,7 +72,7 @@ impl FakeControl {
                 idle_checks: 0,
                 applies: Vec::new(),
                 scripted: VecDeque::new(),
-                default_result: Ok(RoleApplyOutcome::Applied),
+                default_result: Ok(SessionTargetOutcome::Applied),
             }),
         })
     }
@@ -80,7 +81,7 @@ impl FakeControl {
         self.state.lock().expect("lock fake state").idle = idle;
     }
 
-    fn script(&self, result: Result<RoleApplyOutcome, RoleApplyError>) {
+    fn script(&self, result: Result<SessionTargetOutcome, RoleApplyError>) {
         self.state
             .lock()
             .expect("lock fake state")
@@ -107,7 +108,7 @@ impl SessionRoleControl for FakeControl {
     fn apply_role_target(
         &self,
         target: &SessionTarget,
-    ) -> Result<RoleApplyOutcome, RoleApplyError> {
+    ) -> Result<SessionTargetOutcome, RoleApplyError> {
         let mut state = self.state.lock().expect("lock fake state");
         state.applies.push(target.clone());
         state.scripted.pop_front().unwrap_or(state.default_result)
@@ -282,7 +283,7 @@ fn applied_and_respawned_outcomes_update_current_so_repeat_is_unchanged() {
     assert_eq!(repeat[0].outcome, RoleChangeOutcome::Unchanged);
     assert_eq!(control.applies().len(), 1);
 
-    control.script(Ok(RoleApplyOutcome::Respawned));
+    control.script(Ok(SessionTargetOutcome::Respawned));
     let provider_change = target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::High);
     let respawned = registry.on_role_changed(ModelRole::Mind, &provider_change);
     assert_eq!(respawned.len(), 1);
@@ -297,7 +298,7 @@ fn applied_and_respawned_outcomes_update_current_so_repeat_is_unchanged() {
 }
 
 #[test]
-fn auth_missing_leaves_current_target_and_clears_pending_with_stable_code() {
+fn auth_missing_retains_pending_and_retries_at_idle_after_key_is_added() {
     let registry = SessionRoleRegistry::new();
     let control = FakeControl::new();
     control.script(Err(RoleApplyError::AuthMissing {
@@ -320,14 +321,17 @@ fn auth_missing_leaves_current_target_and_clears_pending_with_stable_code() {
             provider: Provider::Zai
         }
     );
-    assert_eq!(results[0].outcome.code(), Some("auth_missing"));
     assert!(!results[0].outcome.to_string().is_empty());
-    assert!(registry.on_session_idle("mind-1").is_none());
-    assert_eq!(control.applies(), vec![desired]);
+    assert_eq!(control.applies(), vec![desired.clone()]);
 
-    let unchanged = registry.on_role_changed(ModelRole::Mind, &mind_default());
-    assert_eq!(unchanged[0].outcome, RoleChangeOutcome::Unchanged);
-    assert_eq!(control.applies().len(), 1);
+    // Current target stayed unchanged, so the retained pending target applies
+    // once the control can succeed at the next idle boundary.
+    let idle = registry
+        .on_session_idle("mind-1")
+        .expect("pending target retried at idle");
+    assert_eq!(idle.outcome, RoleChangeOutcome::Applied);
+    assert_eq!(control.applies(), vec![desired.clone(), desired]);
+    assert!(registry.on_session_idle("mind-1").is_none());
 }
 
 #[test]
@@ -346,7 +350,6 @@ fn unavailable_returns_failed_and_unchanged_current_never_calls_control() {
     let desired = target(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::Low);
     let results = registry.on_role_changed(ModelRole::Mind, &desired);
     assert_eq!(results[0].outcome, RoleChangeOutcome::Failed);
-    assert_eq!(results[0].outcome.code(), None);
     assert!(registry.on_session_idle("mind-1").is_none());
 
     let current = registry.on_role_changed(ModelRole::Mind, &mind_default());
@@ -373,7 +376,7 @@ fn busy_apply_defers_retains_pending_and_later_idle_applies_once() {
     let registry = SessionRoleRegistry::new();
     let control = FakeControl::new();
     control.script(Err(RoleApplyError::Busy));
-    control.script(Ok(RoleApplyOutcome::Applied));
+    control.script(Ok(SessionTargetOutcome::Applied));
     register(
         &registry,
         "mind-1",
@@ -444,7 +447,7 @@ impl SessionRoleControl for ReentrantControl {
     fn apply_role_target(
         &self,
         _target: &SessionTarget,
-    ) -> Result<RoleApplyOutcome, RoleApplyError> {
+    ) -> Result<SessionTargetOutcome, RoleApplyError> {
         *self.applies.lock().expect("lock applies") += 1;
         let registry = self
             .registry
@@ -455,7 +458,7 @@ impl SessionRoleControl for ReentrantControl {
         if let Some(registry) = registry {
             assert!(registry.unregister("reentrant"));
         }
-        Ok(RoleApplyOutcome::Applied)
+        Ok(SessionTargetOutcome::Applied)
     }
 }
 
@@ -507,7 +510,7 @@ impl SessionRoleControl for SlowControl {
     fn apply_role_target(
         &self,
         target: &SessionTarget,
-    ) -> Result<RoleApplyOutcome, RoleApplyError> {
+    ) -> Result<SessionTargetOutcome, RoleApplyError> {
         self.applies
             .lock()
             .expect("lock applies")
@@ -517,7 +520,7 @@ impl SessionRoleControl for SlowControl {
             let receiver = self.release_rx.lock().expect("lock release receiver");
             let _ = receiver.recv();
         }
-        Ok(RoleApplyOutcome::Applied)
+        Ok(SessionTargetOutcome::Applied)
     }
 }
 
@@ -578,6 +581,97 @@ fn newer_role_change_during_apply_preserves_pending_and_is_not_overwritten() {
         vec![first_target, second_target]
     );
     assert!(registry.on_session_idle("slow").is_none());
+}
+
+#[test]
+fn role_change_back_to_current_during_apply_is_preserved_and_applied_at_idle() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let control = Arc::new(SlowControl {
+        applies: Mutex::new(Vec::new()),
+        started_tx,
+        release_rx: Mutex::new(release_rx),
+        block_once: AtomicBool::new(true),
+    });
+    let registry = Arc::new(SessionRoleRegistry::new());
+    let target_a = mind_default();
+    let target_b = target(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::Low);
+    registry
+        .register(
+            SessionRegistration {
+                session_key: "race".to_string(),
+                role: ModelRole::Mind,
+                target: target_a.clone(),
+            },
+            control.clone(),
+        )
+        .expect("register race session");
+
+    let thread_registry = Arc::clone(&registry);
+    let thread_target = target_b.clone();
+    let apply_handle = std::thread::spawn(move || {
+        thread_registry.on_role_changed(ModelRole::Mind, &thread_target)
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("apply B started");
+
+    let back_to_a = registry.on_role_changed(ModelRole::Mind, &target_a);
+    assert_eq!(back_to_a.len(), 1);
+    assert_eq!(back_to_a[0].outcome, RoleChangeOutcome::Deferred);
+    assert_eq!(control.applies.lock().expect("lock applies").len(), 1);
+
+    let idle_while_applying = registry
+        .on_session_idle("race")
+        .expect("idle while applying is deferred");
+    assert_eq!(idle_while_applying.outcome, RoleChangeOutcome::Deferred);
+    assert_eq!(control.applies.lock().expect("lock applies").len(), 1);
+
+    release_tx.send(()).expect("release apply B");
+    let applied_b = apply_handle.join().expect("join apply B");
+    assert_eq!(applied_b.len(), 1);
+    assert_eq!(applied_b[0].outcome, RoleChangeOutcome::Applied);
+    assert_eq!(
+        *control.applies.lock().expect("lock applies"),
+        vec![target_b.clone()]
+    );
+
+    let idle = registry
+        .on_session_idle("race")
+        .expect("pending A applied at idle");
+    assert_eq!(idle.outcome, RoleChangeOutcome::Applied);
+    assert_eq!(
+        *control.applies.lock().expect("lock applies"),
+        vec![target_b, target_a.clone()]
+    );
+    assert!(registry.on_session_idle("race").is_none());
+    let repeat = registry.on_role_changed(ModelRole::Mind, &target_a);
+    assert_eq!(repeat[0].outcome, RoleChangeOutcome::Unchanged);
+    assert_eq!(control.applies.lock().expect("lock applies").len(), 2);
+}
+
+#[test]
+fn control_unchanged_outcome_does_not_mutate_current_target() {
+    let registry = SessionRoleRegistry::new();
+    let control = FakeControl::new();
+    control.script(Ok(SessionTargetOutcome::Unchanged));
+    register(
+        &registry,
+        "mind-1",
+        ModelRole::Mind,
+        mind_default(),
+        control.clone(),
+    );
+
+    let desired = target(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::Low);
+    let results = registry.on_role_changed(ModelRole::Mind, &desired);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].outcome, RoleChangeOutcome::Unchanged);
+    assert_eq!(control.applies(), vec![desired]);
+
+    let current = registry.on_role_changed(ModelRole::Mind, &mind_default());
+    assert_eq!(current[0].outcome, RoleChangeOutcome::Unchanged);
+    assert_eq!(control.applies().len(), 1);
 }
 
 // --- In-process Hub command wiring tests ---
@@ -737,6 +831,15 @@ fn event_types(store: &Store) -> Vec<String> {
         .collect()
 }
 
+fn role_change_logs(directory: &TempDir) -> Vec<Value> {
+    let path = directory.path().join("home/logs/hub.log");
+    let text = std::fs::read_to_string(&path).expect("read hub log");
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value["event"] == json!("session_role_change"))
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn role_override_commands_notify_matching_sessions_and_persist_snapshot() {
     let directory = TempDir::new().expect("tempdir");
@@ -748,7 +851,7 @@ async fn role_override_commands_notify_matching_sessions_and_persist_snapshot() 
     mind_control.script(Err(RoleApplyError::AuthMissing {
         provider: Provider::Zai,
     }));
-    mind_control.script(Ok(RoleApplyOutcome::Applied));
+    mind_control.script(Ok(SessionTargetOutcome::Applied));
     mind_control.script(Err(RoleApplyError::Unavailable));
 
     register(
@@ -821,6 +924,14 @@ async fn role_override_commands_notify_matching_sessions_and_persist_snapshot() 
         event_types(&store),
         vec![EVENT_MODEL_ROLE_CHANGED.to_string()]
     );
+    let logs = role_change_logs(&directory);
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0]["level"], json!("warn"));
+    assert_eq!(logs[0]["role"], json!("mind"));
+    assert_eq!(logs[0]["sessionKey"], json!("mind-session"));
+    assert_eq!(logs[0]["outcome"], json!("auth_missing"));
+    assert_eq!(logs[0]["provider"], json!("zai"));
+    assert!(logs[0].get("modelId").is_none());
 
     // A later set of the same override can now apply (same current target is
     // still the default because auth_missing never switched providers).
@@ -851,6 +962,13 @@ async fn role_override_commands_notify_matching_sessions_and_persist_snapshot() 
             EVENT_MODEL_ROLE_CHANGED.to_string(),
         ]
     );
+    let logs = role_change_logs(&directory);
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[1]["level"], json!("info"));
+    assert_eq!(logs[1]["role"], json!("mind"));
+    assert_eq!(logs[1]["sessionKey"], json!("mind-session"));
+    assert_eq!(logs[1]["outcome"], json!("applied"));
+    assert!(logs[1].get("provider").is_none());
 
     let clear_response = post_command(
         server.port,
@@ -899,6 +1017,13 @@ async fn role_override_commands_notify_matching_sessions_and_persist_snapshot() 
             EVENT_MODEL_ROLE_CHANGED.to_string(),
         ]
     );
+    let logs = role_change_logs(&directory);
+    assert_eq!(logs.len(), 3);
+    assert_eq!(logs[2]["level"], json!("warn"));
+    assert_eq!(logs[2]["role"], json!("mind"));
+    assert_eq!(logs[2]["sessionKey"], json!("mind-session"));
+    assert_eq!(logs[2]["outcome"], json!("failed"));
+    assert!(logs[2].get("provider").is_none());
 
     server.stop().await;
 }

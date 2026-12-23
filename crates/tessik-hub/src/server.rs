@@ -58,7 +58,7 @@ use crate::error::HubError;
 use crate::logging::{HubLogger, RequestId};
 use crate::publisher::EventPublisher;
 use crate::runtime::RuntimeState;
-use crate::session_roles::SessionRoleRegistry;
+use crate::session_roles::{RoleChangeOutcome, SessionRoleRegistry};
 
 /// Exact production Tauri origins accepted in addition to a configured dev
 /// origin.
@@ -1129,7 +1129,7 @@ async fn execute_set_role_override(
     assignment: RoleAssignment,
     created_at_ms: i64,
 ) -> Result<CommandResponse, (ErrorCode, String)> {
-    let target = SessionTarget::from_role_assignment(role, &assignment).ok();
+    let target = session_target_for_assignment(state, role, &assignment);
     let input = SetRoleOverrideInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -1152,7 +1152,13 @@ async fn execute_set_role_override(
     publish_committed_events(state, outcome.committed_events)?;
 
     if let Some(target) = target {
-        notify_role_changed(Arc::clone(&state.session_roles), role, target).await;
+        notify_role_changed(
+            Arc::clone(&state.logger),
+            Arc::clone(&state.session_roles),
+            role,
+            target,
+        )
+        .await;
     }
 
     Ok(CommandResponse {
@@ -1168,8 +1174,8 @@ async fn execute_clear_role_override(
     role: ModelRole,
     created_at_ms: i64,
 ) -> Result<CommandResponse, (ErrorCode, String)> {
-    let target = default_role_assignment(role);
-    let target = SessionTarget::from_role_assignment(role, &target).ok();
+    let default_assignment = default_role_assignment(role);
+    let target = session_target_for_assignment(state, role, &default_assignment);
     let input = ClearRoleOverrideInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -1192,7 +1198,13 @@ async fn execute_clear_role_override(
     publish_committed_events(state, outcome.committed_events)?;
 
     if let Some(target) = target {
-        notify_role_changed(Arc::clone(&state.session_roles), role, target).await;
+        notify_role_changed(
+            Arc::clone(&state.logger),
+            Arc::clone(&state.session_roles),
+            role,
+            target,
+        )
+        .await;
     }
 
     Ok(CommandResponse {
@@ -1201,17 +1213,73 @@ async fn execute_clear_role_override(
     })
 }
 
+/// Convert a validated role assignment into a Session target, logging a
+/// sanitized error and skipping notification if conversion ever fails.
+fn session_target_for_assignment(
+    state: &AppState,
+    role: ModelRole,
+    assignment: &RoleAssignment,
+) -> Option<SessionTarget> {
+    match SessionTarget::from_role_assignment(role, assignment) {
+        Ok(target) => Some(target),
+        Err(_) => {
+            let _ = state
+                .logger
+                .log_session_role_notify_error(role.as_str(), "target_conversion_failed");
+            None
+        }
+    }
+}
+
 /// Notify running Sessions of a committed role change without failing the
-/// command on per-session outcomes or join errors.
+/// command on per-session outcomes or join errors. Typed outcomes are logged
+/// as sanitized facts; TES-80 owns durable cut-off classification for them.
 async fn notify_role_changed(
+    logger: Arc<HubLogger>,
     session_roles: Arc<SessionRoleRegistry>,
     role: ModelRole,
     target: SessionTarget,
 ) {
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = session_roles.on_role_changed(role, &target);
-    })
-    .await;
+    let results =
+        match tokio::task::spawn_blocking(move || session_roles.on_role_changed(role, &target))
+            .await
+        {
+            Ok(results) => results,
+            Err(error) => {
+                let reason = if error.is_panic() {
+                    "notification_panicked"
+                } else {
+                    "notification_cancelled"
+                };
+                let _ = logger.log_session_role_notify_error(role.as_str(), reason);
+                return;
+            }
+        };
+    for result in results {
+        let (level, variant, provider) = role_change_log_fields(result.outcome);
+        let _ = logger.log_session_role_change(
+            level,
+            result.role.as_str(),
+            &result.session_key,
+            variant,
+            provider,
+        );
+    }
+}
+
+fn role_change_log_fields(
+    outcome: RoleChangeOutcome,
+) -> (&'static str, &'static str, Option<&'static str>) {
+    match outcome {
+        RoleChangeOutcome::Unchanged => ("info", "unchanged", None),
+        RoleChangeOutcome::Applied => ("info", "applied", None),
+        RoleChangeOutcome::Respawned => ("info", "respawned", None),
+        RoleChangeOutcome::Deferred => ("info", "deferred", None),
+        RoleChangeOutcome::AuthMissing { provider } => {
+            ("warn", "auth_missing", Some(provider.as_str()))
+        }
+        RoleChangeOutcome::Failed => ("warn", "failed", None),
+    }
 }
 
 async fn execute_answer_card(

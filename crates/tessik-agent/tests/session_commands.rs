@@ -555,7 +555,6 @@ mod unix {
                 },
                 "{label}"
             );
-            assert_eq!(error.code(), Some("auth_missing"), "{label}");
             assert!(!error.to_string().contains(SENTINEL_KEY), "{label}");
             assert!(!session.is_spawned(), "{label}");
             assert_eq!(session.state(), SessionState::Prepared, "{label}");
@@ -588,7 +587,6 @@ mod unix {
                 error: KeychainError::Load,
             })
         );
-        assert_eq!(error.code(), None);
         assert!(!session.is_spawned());
         assert!(!obs_path.exists());
     }
@@ -1693,13 +1691,6 @@ mod unix {
                 emit(json!({"type": "turn_start"})),
                 emit(json!({"type": "turn_end"})),
             ],
-            "set_model": [
-                emit(json!({
-                    "type": "model_changed",
-                    "provider": "deepseek",
-                    "modelId": "deepseek-v4-pro",
-                })),
-            ],
         });
         write_scenario(&session, &scenario);
         session.prompt("start").expect("started");
@@ -1741,6 +1732,70 @@ mod unix {
         );
         expect_no_event(&mut session);
         assert!(transcript_model_changed(&session).is_empty());
+    }
+
+    #[test]
+    fn matching_model_changed_echo_is_suppressed_once_then_identical_frame_emits() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["setModel"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+            "set_model": [
+                emit(json!({
+                    "type": "model_changed",
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                })),
+                emit(json!({
+                    "type": "model_changed",
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                })),
+            ],
+        });
+        write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+
+        session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect("model change applies");
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "model_changed",
+                "content": {
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "high",
+                },
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "model_changed",
+                "content": {"provider": "deepseek", "modelId": "deepseek-v4-pro"},
+            }))
+        );
+        expect_no_event(&mut session);
+        assert_eq!(
+            transcript_model_changed(&session),
+            vec![
+                json!({
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "high",
+                }),
+                json!({"provider": "deepseek", "modelId": "deepseek-v4-pro"}),
+            ]
+        );
     }
 
     #[test]
@@ -1875,7 +1930,6 @@ mod unix {
                 },
                 "{label}"
             );
-            assert_eq!(error.code(), Some("auth_missing"), "{label}");
             assert_eq!(session.model().provider, Provider::Deepseek, "{label}");
             assert_eq!(
                 read_observation(&obs_path)["pid"],
@@ -2103,7 +2157,6 @@ mod unix {
                 },
                 "{label}"
             );
-            assert_eq!(error.code(), Some("auth_missing"), "{label}");
             assert_eq!(session.model(), &initial, "{label}");
             assert_eq!(session.prepared().model(), &initial, "{label}");
             assert!(session.is_spawned(), "{label}");
@@ -2159,7 +2212,6 @@ mod unix {
                 error: KeychainError::Load,
             })
         );
-        assert_eq!(error.code(), None);
         assert_eq!(session.model(), &initial);
         assert_eq!(session.prepared().model(), &initial);
         assert!(session.is_spawned());

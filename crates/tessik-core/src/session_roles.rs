@@ -5,9 +5,40 @@
 //! has no Session. No filesystem, network, process, clock, or keychain I/O
 //! happens here.
 
-use tessik_contract::{ModelRole, ModelRoleOverrides, Provider, RoleAssignment, ThinkingLevel};
+use tessik_contract::{
+    ModelRole, ModelRoleAssignments, ModelRoleOverrides, Provider, RoleAssignment, ThinkingLevel,
+};
 
-use crate::model_roles::{ModelRoleValidationError, resolve_model_roles, validate_role_assignment};
+use crate::model_roles::{ModelRoleValidationError, resolve_model_roles, validate_chat_assignment};
+
+/// Chat roles that own a Session, used to select a resolved assignment without
+/// naming a stand-in role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatRole {
+    Mind,
+    Drone,
+    SpecialCircumstances,
+}
+
+impl ChatRole {
+    /// Refuse `sub_mind` once for every Session-target entry point.
+    fn from_model_role(role: ModelRole) -> Result<Self, SessionTargetError> {
+        match role {
+            ModelRole::Mind => Ok(Self::Mind),
+            ModelRole::Drone => Ok(Self::Drone),
+            ModelRole::SpecialCircumstances => Ok(Self::SpecialCircumstances),
+            ModelRole::SubMind => Err(SessionTargetError::SubMindHasNoSession),
+        }
+    }
+
+    fn assignment(self, assignments: &ModelRoleAssignments) -> &RoleAssignment {
+        match self {
+            Self::Mind => &assignments.mind,
+            Self::Drone => &assignments.drone,
+            Self::SpecialCircumstances => &assignments.special_circumstances,
+        }
+    }
+}
 
 /// Explicit provider, model, and thinking level for one chat Session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +81,8 @@ impl SessionTarget {
         role: ModelRole,
         assignment: &RoleAssignment,
     ) -> Result<Self, SessionTargetError> {
-        if role == ModelRole::SubMind {
-            return Err(SessionTargetError::SubMindHasNoSession);
-        }
-        validate_role_assignment(role, assignment)
-            .map_err(SessionTargetError::InvalidAssignment)?;
+        ChatRole::from_model_role(role)?;
+        validate_chat_assignment(assignment).map_err(SessionTargetError::InvalidAssignment)?;
         let thinking_level =
             assignment
                 .thinking_level
@@ -67,19 +95,6 @@ impl SessionTarget {
             thinking_level,
         })
     }
-
-    /// Validate that this target is a usable chat Session target.
-    pub fn validate(&self) -> Result<(), SessionTargetError> {
-        validate_role_assignment(
-            ModelRole::Mind,
-            &RoleAssignment {
-                provider: self.provider,
-                model_id: self.model_id.clone(),
-                thinking_level: Some(self.thinking_level),
-            },
-        )
-        .map_err(SessionTargetError::InvalidAssignment)
-    }
 }
 
 /// Resolve a role's effective assignment into an explicit chat Session target.
@@ -87,18 +102,10 @@ pub fn resolve_session_target(
     role: ModelRole,
     overrides: &ModelRoleOverrides,
 ) -> Result<SessionTarget, SessionTargetError> {
-    if role == ModelRole::SubMind {
-        return Err(SessionTargetError::SubMindHasNoSession);
-    }
+    let chat_role = ChatRole::from_model_role(role)?;
     let assignments =
         resolve_model_roles(overrides).map_err(SessionTargetError::InvalidAssignment)?;
-    let assignment = match role {
-        ModelRole::Mind => &assignments.mind,
-        ModelRole::Drone => &assignments.drone,
-        ModelRole::SpecialCircumstances => &assignments.special_circumstances,
-        ModelRole::SubMind => return Err(SessionTargetError::SubMindHasNoSession),
-    };
-    SessionTarget::from_role_assignment(role, assignment)
+    SessionTarget::from_role_assignment(role, chat_role.assignment(&assignments))
 }
 
 /// How a running Session must change to reach a desired model target.

@@ -225,6 +225,25 @@ a successful no-op: it stores the command receipt and returns
 the sparse overrides over core defaults, so clearing a role restores that
 role's default assignment.
 
+After a role override or clear commit and its durable event are published, the
+Hub notifies the in-process `SessionRoleRegistry`
+(`crates/tessik-hub/src/session_roles.rs`). The registry is the required Hub
+seam for future TES-28/TES-31 Session lifecycle registration; no production
+Session runtime registers yet and `snapshot.sessions` stays empty. Each
+registered chat Session is notified only for its own role. Idle Sessions apply
+the resolved target immediately through `SessionRoleControl`, while non-idle
+Sessions defer until the next idle boundary. Provider changes are planned as a
+dispose/respawn, same-provider changes use the Session's live model/thinking
+update path, and concurrent role changes during an in-flight apply are
+preserved as the latest pending target. A missing provider key returns
+`AuthMissing { provider }` without changing the current target and retains the
+pending target so a later idle boundary can retry after the key is added. The
+command still succeeds and persists the override on `AuthMissing`, `Deferred`,
+and `Failed`. Per-Session outcomes are surfaced as sanitized Hub log facts
+(session key, role, outcome variant, and provider for a missing key); no
+extra durable event is emitted in TES-79, and TES-80 owns durable cut-off
+classification and Card behavior.
+
 Provider key commands validate before any keychain or network work and never
 echo key material. `provider` must be `deepseek` or `zai`; `local_jev` or any
 other provider returns `400` `invalid_command` with the static message

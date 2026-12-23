@@ -206,6 +206,44 @@ impl HubLogger {
         self.write_value(value)
     }
 
+    /// Log one sanitized session role-change outcome.
+    ///
+    /// Only the Session key, role, outcome variant, and provider for a
+    /// missing provider key are accepted; targets, key material, prompts, and
+    /// raw errors never reach the log line.
+    pub fn log_session_role_change(
+        &self,
+        level: &str,
+        role: &str,
+        session_key: &str,
+        outcome: &str,
+        provider: Option<&str>,
+    ) -> Result<(), HubError> {
+        let mut value = json!({
+            "timestamp": timestamp_now(),
+            "level": level,
+            "event": "session_role_change",
+            "role": role,
+            "sessionKey": session_key,
+            "outcome": outcome,
+        });
+        if let Some(provider) = provider {
+            value["provider"] = Value::String(provider.to_string());
+        }
+        self.write_value(value)
+    }
+
+    /// Log a sanitized session role notification failure reason.
+    pub fn log_session_role_notify_error(&self, role: &str, reason: &str) -> Result<(), HubError> {
+        self.write_value(json!({
+            "timestamp": timestamp_now(),
+            "level": "warn",
+            "event": "session_role_notify_error",
+            "role": role,
+            "reason": reason,
+        }))
+    }
+
     fn lock(&self) -> MutexGuard<'_, LoggerState> {
         self.inner.lock().unwrap_or_else(|err| err.into_inner())
     }

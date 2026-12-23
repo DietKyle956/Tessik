@@ -66,8 +66,8 @@ pub use host_tool::{
 pub use model_roles::{
     MAX_MODEL_ID_BYTES, ModelRoleValidationError, default_chat_assignment, default_role_assignment,
     parse_model_role_overrides, repin_role_assignment, resolve_model_roles,
-    validate_model_role_overrides, validate_role_assignment, validate_role_override,
-    validate_role_override_role,
+    validate_chat_assignment, validate_model_role_overrides, validate_role_assignment,
+    validate_role_override, validate_role_override_role,
 };
 pub use session::{
     OpenSessionRecord, RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError,

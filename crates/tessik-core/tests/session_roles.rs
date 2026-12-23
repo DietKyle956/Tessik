@@ -74,6 +74,28 @@ fn from_role_assignment_converts_valid_chat_assignments() {
         ),
         Ok(target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Low))
     );
+    assert_eq!(
+        SessionTarget::from_role_assignment(
+            ModelRole::Drone,
+            &assignment(
+                Provider::Deepseek,
+                "deepseek-v4-flash",
+                Some(ThinkingLevel::High)
+            )
+        ),
+        Ok(target(
+            Provider::Deepseek,
+            "deepseek-v4-flash",
+            ThinkingLevel::High
+        ))
+    );
+    assert_eq!(
+        SessionTarget::from_role_assignment(
+            ModelRole::SpecialCircumstances,
+            &assignment(Provider::Zai, "glm-5.3-flashx", Some(ThinkingLevel::Max))
+        ),
+        Ok(target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Max))
+    );
 }
 
 #[test]
@@ -112,26 +134,6 @@ fn from_role_assignment_refuses_invalid_and_cross_kind_assignments() {
         ),
         Err(SessionTargetError::InvalidAssignment(
             ModelRoleValidationError::InvalidModelId
-        ))
-    );
-}
-
-#[test]
-fn target_validation_rejects_non_chat_providers_and_invalid_model_ids() {
-    assert_eq!(
-        target(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::High).validate(),
-        Ok(())
-    );
-    assert_eq!(
-        target(Provider::LocalJev, "jev-1.14", ThinkingLevel::High).validate(),
-        Err(SessionTargetError::InvalidAssignment(
-            ModelRoleValidationError::ChatProviderRequired
-        ))
-    );
-    assert_eq!(
-        target(Provider::Zai, "", ThinkingLevel::High).validate(),
-        Err(SessionTargetError::InvalidAssignment(
-            ModelRoleValidationError::EmptyModelId
         ))
     );
 }

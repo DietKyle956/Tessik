@@ -142,6 +142,23 @@ pub fn repin_role_assignment(
     }
 }
 
+/// Validate a chat role assignment against the shared chat provider, thinking
+/// level, and model id rules.
+///
+/// Role-neutral: every chat role (`mind`, `drone`, `special_circumstances`)
+/// uses the same rules.
+pub fn validate_chat_assignment(
+    assignment: &RoleAssignment,
+) -> Result<(), ModelRoleValidationError> {
+    if !assignment.provider.is_chat() {
+        return Err(ModelRoleValidationError::ChatProviderRequired);
+    }
+    if assignment.thinking_level.is_none() {
+        return Err(ModelRoleValidationError::ThinkingLevelRequired);
+    }
+    validate_model_id(&assignment.model_id)
+}
+
 /// Validate one role assignment against its role's provider and thinking rules.
 pub fn validate_role_assignment(
     role: ModelRole,
@@ -149,12 +166,7 @@ pub fn validate_role_assignment(
 ) -> Result<(), ModelRoleValidationError> {
     match role {
         ModelRole::Mind | ModelRole::Drone | ModelRole::SpecialCircumstances => {
-            if !assignment.provider.is_chat() {
-                return Err(ModelRoleValidationError::ChatProviderRequired);
-            }
-            if assignment.thinking_level.is_none() {
-                return Err(ModelRoleValidationError::ThinkingLevelRequired);
-            }
+            validate_chat_assignment(assignment)
         }
         ModelRole::SubMind => {
             if assignment.provider != Provider::LocalJev {
@@ -163,9 +175,9 @@ pub fn validate_role_assignment(
             if assignment.thinking_level.is_some() {
                 return Err(ModelRoleValidationError::ThinkingLevelNotAllowed);
             }
+            validate_model_id(&assignment.model_id)
         }
     }
-    validate_model_id(&assignment.model_id)
 }
 
 /// Validate a `set_role_override` command at the wire boundary.
