@@ -1630,6 +1630,7 @@ mod unix {
                 provider: Provider::Deepseek
             }
         );
+        assert_eq!(missing.auth_missing_provider(), Some(Provider::Deepseek));
         assert_eq!(
             missing_keychain.loaded_accounts(),
             vec!["deepseek".to_string()],
@@ -1663,6 +1664,15 @@ mod unix {
                 provider: Provider::Deepseek
             }
         );
+        assert_eq!(
+            unavailable.auth_missing_provider(),
+            Some(Provider::Deepseek)
+        );
+        let keychain_failure = LaunchError::KeychainFailure {
+            provider: Provider::Deepseek,
+            error: KeychainError::Load,
+        };
+        assert_eq!(keychain_failure.auth_missing_provider(), None);
         assert_eq!(
             unavailable_keychain.loaded_accounts(),
             vec!["deepseek".to_string()]

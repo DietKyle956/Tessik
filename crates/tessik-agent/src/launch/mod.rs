@@ -244,3 +244,16 @@ impl std::error::Error for LaunchError {
         }
     }
 }
+
+impl LaunchError {
+    /// Provider whose missing or unavailable key makes this an `auth_missing`
+    /// condition, excluding other keychain failures.
+    pub fn auth_missing_provider(&self) -> Option<Provider> {
+        match self {
+            Self::MissingProviderKey { provider } | Self::KeychainUnavailable { provider } => {
+                Some(*provider)
+            }
+            _ => None,
+        }
+    }
+}

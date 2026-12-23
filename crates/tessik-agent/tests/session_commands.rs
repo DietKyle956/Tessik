@@ -9,29 +9,33 @@ mod common;
 
 #[cfg(unix)]
 mod unix {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use crate::common::{CONTRACT_EVENT_TYPES, NoopHandler, RAW_ONLY_FRAME_TYPES};
     use serde_json::{Value, json};
+    use tessik_agent::SessionTargetOutcome;
     use tessik_agent::launch::{
         HostEnvironment, LaunchError, LaunchPlan, SessionModel, SessionProfile, SessionRequest,
     };
     use tessik_agent::omp::{OmpCapabilities, VerifiedOmpBinary};
     use tessik_agent::rpc::connection::{DisposeOptions, DisposeTiming};
-    use tessik_agent::rpc::error::CommandKind;
+    use tessik_agent::rpc::error::{CommandKind, RpcFailure};
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_agent::session::{
         Session, SessionCommandError, SessionEventError, SessionState, SteerOutcome,
     };
-    use tessik_contract::{Provider, SessionEvent, SessionStatusState, ThinkingLevel};
-    use tessik_core::HostToolScope;
+    use tessik_contract::{
+        ModelRole, ModelRoleOverrides, Provider, RoleAssignment, SessionEvent, SessionStatusState,
+        ThinkingLevel,
+    };
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
+    use tessik_core::{HostToolScope, SessionTarget, resolve_session_target};
 
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
@@ -39,7 +43,9 @@ mod unix {
     const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
     struct FakeKeychain {
-        entries: BTreeMap<String, Secret>,
+        entries: Mutex<BTreeMap<String, Secret>>,
+        unavailable: Mutex<HashSet<String>>,
+        load_failures: Mutex<HashSet<String>>,
     }
 
     impl FakeKeychain {
@@ -50,7 +56,36 @@ mod unix {
                 "zai".to_string(),
                 Secret::new("sk-zai-session-commands-sentinel"),
             );
-            Self { entries }
+            Self {
+                entries: Mutex::new(entries),
+                unavailable: Mutex::new(HashSet::new()),
+                load_failures: Mutex::new(HashSet::new()),
+            }
+        }
+
+        fn remove(&self, account: &str) {
+            self.entries
+                .lock()
+                .expect("keychain entries")
+                .remove(account);
+        }
+
+        fn set_unavailable(&self, account: &str, unavailable: bool) {
+            let mut accounts = self.unavailable.lock().expect("keychain unavailable");
+            if unavailable {
+                accounts.insert(account.to_string());
+            } else {
+                accounts.remove(account);
+            }
+        }
+
+        fn set_load_failure(&self, account: &str, failing: bool) {
+            let mut accounts = self.load_failures.lock().expect("keychain load failures");
+            if failing {
+                accounts.insert(account.to_string());
+            } else {
+                accounts.remove(account);
+            }
         }
     }
 
@@ -60,7 +95,25 @@ mod unix {
         }
 
         fn load(&self, account: &str) -> Result<Secret, KeychainError> {
+            if self
+                .unavailable
+                .lock()
+                .expect("keychain unavailable")
+                .contains(account)
+            {
+                return Err(KeychainError::Unavailable);
+            }
+            if self
+                .load_failures
+                .lock()
+                .expect("keychain load failures")
+                .contains(account)
+            {
+                return Err(KeychainError::Load);
+            }
             self.entries
+                .lock()
+                .expect("keychain entries")
                 .get(account)
                 .cloned()
                 .ok_or(KeychainError::NotFound)
@@ -94,15 +147,40 @@ mod unix {
         }
 
         fn open(&self, native_mid_turn_steering: bool) -> Session<'_> {
-            let tessik_home = self.tessik_home();
-            let request = SessionRequest::new(
-                &tessik_home,
+            self.open_with(
                 "session-commands",
                 SessionProfile::mind(),
                 SessionModel::new(Provider::Deepseek, "deepseek-v4-flash", "high").expect("model"),
-                "system prompt",
                 None,
+                native_mid_turn_steering,
+            )
+        }
+
+        fn open_with(
+            &self,
+            session_id: &str,
+            profile: SessionProfile,
+            model: SessionModel,
+            drone_cwd: Option<&Path>,
+            native_mid_turn_steering: bool,
+        ) -> Session<'_> {
+            let tessik_home = self.tessik_home();
+            let request = SessionRequest::new(
+                &tessik_home,
+                session_id,
+                profile,
+                model,
+                "system prompt",
+                drone_cwd,
             );
+            let scope = if profile.is_mind() {
+                HostToolScope::Mind
+            } else {
+                HostToolScope::Drone {
+                    task_id: "task-commands".to_string(),
+                    drone_id: "drone-commands".to_string(),
+                }
+            };
             Session::open(
                 request,
                 HostEnvironment::new(
@@ -119,9 +197,7 @@ mod unix {
                 },
                 &self.keychain,
                 Vec::new(),
-                Arc::new(NoopHandler {
-                    scope: HostToolScope::Mind,
-                }),
+                Arc::new(NoopHandler { scope }),
                 self.store.clone(),
                 RpcLimits::default(),
             )
@@ -229,6 +305,292 @@ mod unix {
             "type": "session_status",
             "content": {"state": state},
         }))
+    }
+
+    fn target(provider: Provider, model_id: &str, thinking_level: ThinkingLevel) -> SessionTarget {
+        SessionTarget {
+            provider,
+            model_id: model_id.to_string(),
+            thinking_level,
+        }
+    }
+
+    fn transcript_events(session: &Session<'_>) -> Vec<Value> {
+        let path = session.prepared().paths().transcript_path.clone();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => panic!("failed to read transcript {}: {error}", path.display()),
+        };
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("transcript line JSON"))
+            .collect()
+    }
+
+    fn transcript_model_changed(session: &Session<'_>) -> Vec<Value> {
+        transcript_events(session)
+            .into_iter()
+            .filter(|event| event["type"] == "model_changed")
+            .map(|event| event["content"].clone())
+            .collect()
+    }
+
+    fn expect_no_event(session: &mut Session<'_>) {
+        let result = session.next_event(Duration::from_millis(150));
+        assert!(
+            matches!(result, Err(SessionEventError::Timeout { .. })),
+            "expected no queued event, got {result:?}"
+        );
+    }
+
+    fn observation_pid(observation: &Value) -> u32 {
+        u32::try_from(observation["pid"].as_u64().expect("observation pid")).expect("pid fits u32")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_alive(pid: u32) -> bool {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next())
+                .is_some_and(|state| state != 'Z' && state != 'X'),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn pid_alive(pid: u32) -> bool {
+        use nix::errno::Errno;
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+
+        match kill(Pid::from_raw(pid as i32), None) {
+            Ok(()) | Err(Errno::EPERM) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn wait_for_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if !pid_alive(pid) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn single_native_file(session: &Session<'_>) -> PathBuf {
+        let dir = session.prepared().paths().native_session_dir.clone();
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("read native session dir")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+            .filter(|path| path.is_file())
+            .collect();
+        files.sort();
+        assert_eq!(
+            files.len(),
+            1,
+            "expected exactly one native session file in {}: {files:?}",
+            dir.display()
+        );
+        files.remove(0)
+    }
+
+    fn env_key_names(observation: &Value) -> Vec<&str> {
+        observation["envKeys"]
+            .as_array()
+            .expect("envKeys array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_resolved_role_session(
+        world: &TestWorld,
+        session_id: &str,
+        role: ModelRole,
+        profile: SessionProfile,
+        worktree: Option<&Path>,
+        overrides: &ModelRoleOverrides,
+        expected: &SessionTarget,
+    ) {
+        let resolved = resolve_session_target(role, overrides).expect("resolve role target");
+        assert_eq!(&resolved, expected, "resolved target for {role:?}");
+        let model = SessionModel::new(
+            resolved.provider,
+            &resolved.model_id,
+            resolved.thinking_level.as_str(),
+        )
+        .expect("resolved Session model");
+        let mut session = world.open_with(session_id, profile, model, worktree, true);
+        let obs_path = observation_path(&session);
+        let builtin = if profile.is_mind() {
+            json!([])
+        } else {
+            json!([
+                {"name": "read"},
+                {"name": "bash"},
+                {"name": "edit"},
+                {"name": "write"},
+            ])
+        };
+        let scenario = json!({
+            "getState": {
+                "statefulTools": true,
+                "builtinTools": builtin,
+            },
+            "onCommand": {
+                "prompt": [
+                    emit(json!({"type": "turn_start"})),
+                    emit(json!({"type": "turn_end"})),
+                ],
+            },
+        });
+        write_scenario(&session, &scenario);
+        session.prompt("spawn").expect("role session starts");
+
+        let observation = read_observation(&obs_path);
+        let provider_cli = match expected.provider {
+            Provider::Deepseek => "deepseek",
+            Provider::Zai => "zai",
+            Provider::LocalJev => panic!("LocalJev has no OMP Session"),
+        };
+        let selector = format!("{provider_cli}/{}", expected.model_id);
+        assert_eq!(
+            observation["flags"]["model"].as_str(),
+            Some(selector.as_str())
+        );
+        assert_eq!(
+            observation["flags"]["thinking"].as_str(),
+            Some(expected.thinking_level.as_str())
+        );
+        let argv: Vec<&str> = observation["argv"]
+            .as_array()
+            .expect("argv array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let flag_value = |name: &str| {
+            let index = argv
+                .iter()
+                .position(|arg| *arg == name)
+                .unwrap_or_else(|| panic!("missing {name} in {argv:?}"));
+            argv[index + 1]
+        };
+        assert_eq!(flag_value("--model"), selector.as_str());
+        assert_eq!(flag_value("--thinking"), expected.thinking_level.as_str());
+        if profile.is_mind() {
+            assert!(argv.contains(&"--no-tools"));
+        } else {
+            assert_eq!(flag_value("--tools"), "read,bash,edit,write");
+        }
+        for arg in &argv {
+            assert!(!arg.contains(SENTINEL_KEY));
+            assert!(!arg.contains("sk-zai-session-commands-sentinel"));
+        }
+
+        let (active_env, other_env) = match expected.provider {
+            Provider::Deepseek => ("DEEPSEEK_API_KEY", "ZAI_API_KEY"),
+            Provider::Zai => ("ZAI_API_KEY", "DEEPSEEK_API_KEY"),
+            Provider::LocalJev => panic!("LocalJev has no OMP Session"),
+        };
+        let env_keys = env_key_names(&observation);
+        assert!(
+            env_keys.contains(&active_env),
+            "missing {active_env}: {env_keys:?}"
+        );
+        assert!(
+            !env_keys.contains(&other_env),
+            "other provider key leaked: {env_keys:?}"
+        );
+        let overlay = session.prepared().overlay();
+        assert!(
+            overlay
+                .model_roles
+                .values()
+                .all(|role_selector| role_selector == &selector),
+            "helper roles must pin to {selector}: {:?}",
+            overlay.model_roles
+        );
+        assert!(!overlay.retry_enabled);
+        assert!(!overlay.retry_model_fallback);
+        assert_eq!(overlay.compaction_threshold_tokens, 250_000);
+
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+        session.dispose();
+    }
+
+    #[test]
+    fn new_session_spawn_missing_or_unavailable_key_surfaces_auth_missing_without_spawn() {
+        fn missing(keychain: &FakeKeychain) {
+            keychain.remove("deepseek");
+        }
+        fn unavailable(keychain: &FakeKeychain) {
+            keychain.set_unavailable("deepseek", true);
+        }
+        for (label, configure) in [
+            ("missing", missing as fn(&FakeKeychain)),
+            ("unavailable", unavailable as fn(&FakeKeychain)),
+        ] {
+            let world = TestWorld::new();
+            configure(&world.keychain);
+            let mut session = world.open(true);
+            let obs_path = observation_path(&session);
+
+            let error = session
+                .prompt("start")
+                .expect_err("spawn must fail before any provider request");
+            assert_eq!(
+                error,
+                SessionCommandError::AuthMissing {
+                    provider: Provider::Deepseek,
+                },
+                "{label}"
+            );
+            assert_eq!(error.code(), Some("auth_missing"), "{label}");
+            assert!(!error.to_string().contains(SENTINEL_KEY), "{label}");
+            assert!(!session.is_spawned(), "{label}");
+            assert_eq!(session.state(), SessionState::Prepared, "{label}");
+            assert_eq!(
+                session.model().provider,
+                Provider::Deepseek,
+                "{label} must not switch providers"
+            );
+            assert!(
+                !obs_path.exists(),
+                "{label} key must fail before spawning the child"
+            );
+        }
+    }
+
+    #[test]
+    fn keychain_failure_during_spawn_stays_a_launch_error() {
+        let world = TestWorld::new();
+        world.keychain.set_load_failure("deepseek", true);
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+
+        let error = session
+            .prompt("start")
+            .expect_err("keychain failure is distinct from auth_missing");
+        assert_eq!(
+            error,
+            SessionCommandError::Launch(LaunchError::KeychainFailure {
+                provider: Provider::Deepseek,
+                error: KeychainError::Load,
+            })
+        );
+        assert_eq!(error.code(), None);
+        assert!(!session.is_spawned());
+        assert!(!obs_path.exists());
     }
 
     #[test]
@@ -1054,9 +1416,14 @@ mod unix {
             next_checked(&mut session),
             expected(json!({
                 "type": "model_changed",
-                "content": {"provider": "deepseek", "modelId": "deepseek-v4-pro"},
+                "content": {
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "high",
+                },
             }))
         );
+        expect_no_event(&mut session);
 
         session
             .set_thinking_level("low")
@@ -1073,6 +1440,34 @@ mod unix {
             .collect();
         assert_eq!(thinking.len(), 1);
         assert_eq!(thinking[0]["level"], "low");
+
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "model_changed",
+                "content": {
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "low",
+                },
+            }))
+        );
+        expect_no_event(&mut session);
+        assert_eq!(
+            transcript_model_changed(&session),
+            vec![
+                json!({
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "high",
+                }),
+                json!({
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "low",
+                }),
+            ]
+        );
 
         let host = HostEnvironment::new(
             "Command Author",
@@ -1104,6 +1499,755 @@ mod unix {
         assert_eq!(flag_value("--thinking"), "low");
 
         session.dispose();
+    }
+
+    #[test]
+    fn apply_role_target_noop_and_unstarted_updates_prepared_without_spawn_or_event() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial_target = target(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::High);
+        assert_eq!(
+            session.apply_role_target(&initial_target),
+            Ok(SessionTargetOutcome::Unchanged)
+        );
+        assert!(!session.is_spawned());
+        assert!(!obs_path.exists());
+        assert!(transcript_model_changed(&session).is_empty());
+
+        let same_provider = target(Provider::Deepseek, "deepseek-v4-pro", ThinkingLevel::Low);
+        assert_eq!(
+            session.apply_role_target(&same_provider),
+            Ok(SessionTargetOutcome::Applied)
+        );
+        let expected_model =
+            SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "low").expect("model");
+        assert_eq!(session.model(), &expected_model);
+        assert_eq!(session.prepared().model(), &expected_model);
+        assert!(
+            session
+                .prepared()
+                .overlay_yaml()
+                .contains("deepseek/deepseek-v4-pro")
+        );
+        assert!(!session.is_spawned());
+        assert!(!obs_path.exists());
+        assert!(transcript_model_changed(&session).is_empty());
+
+        world.keychain.remove("zai");
+        let provider_change = target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Medium);
+        assert_eq!(
+            session.apply_role_target(&provider_change),
+            Ok(SessionTargetOutcome::Applied)
+        );
+        let expected_model =
+            SessionModel::new(Provider::Zai, "glm-5.3-flashx", "medium").expect("model");
+        assert_eq!(session.model(), &expected_model);
+        assert_eq!(session.prepared().model(), &expected_model);
+        assert!(
+            session
+                .prepared()
+                .overlay_yaml()
+                .contains("zai/glm-5.3-flashx")
+        );
+        assert!(!session.is_spawned());
+        assert!(!obs_path.exists());
+        assert!(transcript_model_changed(&session).is_empty());
+    }
+
+    #[test]
+    fn apply_role_target_refuses_busy_turn_then_applies_combined_same_provider_change_at_idle() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial = session.model().clone();
+        let mut scenario = base_scenario();
+        scenario["setModel"] = json!({"reply": "success"});
+        scenario["setThinkingLevel"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                {"op": "delay", "ms": 250},
+                emit(json!({"type": "turn_end"})),
+            ],
+            "set_model": [
+                emit(json!({
+                    "type": "model_changed",
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                })),
+            ],
+        });
+        write_scenario(&session, &scenario);
+        let desired = target(Provider::Deepseek, "deepseek-v4-pro", ThinkingLevel::Low);
+        let provider_change = target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::High);
+
+        session.prompt("hold").expect("prompt accepted");
+        assert_eq!(
+            session.apply_role_target(&desired),
+            Err(SessionCommandError::PromptInFlight)
+        );
+        assert_eq!(
+            session.apply_role_target(&provider_change),
+            Err(SessionCommandError::PromptInFlight)
+        );
+        assert_eq!(session.model(), &initial);
+
+        assert_eq!(next_checked(&mut session), busy_event());
+        let pid_before = observation_pid(&read_observation(&obs_path));
+        assert_eq!(
+            session.apply_role_target(&desired),
+            Err(SessionCommandError::NotIdle {
+                status: SessionStatusState::Busy,
+            })
+        );
+        assert_eq!(
+            session.apply_role_target(&provider_change),
+            Err(SessionCommandError::NotIdle {
+                status: SessionStatusState::Busy,
+            })
+        );
+        assert_eq!(session.model(), &initial);
+        assert_eq!(
+            observation_pid(&read_observation(&obs_path)),
+            pid_before,
+            "busy refusals must not respawn the child"
+        );
+
+        let observation = read_observation(&obs_path);
+        let types = command_types(&observation);
+        assert!(
+            types
+                .iter()
+                .all(|kind| kind != "set_model" && kind != "set_thinking_level" && kind != "abort"),
+            "busy refusal must not mutate, abort, or send RPCs: {types:?}"
+        );
+
+        assert_eq!(next_checked(&mut session), idle_event());
+        assert_eq!(
+            session.apply_role_target(&desired),
+            Ok(SessionTargetOutcome::Applied)
+        );
+        let expected_model =
+            SessionModel::new(Provider::Deepseek, "deepseek-v4-pro", "low").expect("model");
+        assert_eq!(session.model(), &expected_model);
+        assert_eq!(session.prepared().model(), &expected_model);
+
+        let observation = read_observation(&obs_path);
+        let set_models: Vec<&Value> = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "set_model")
+            .collect();
+        assert_eq!(set_models.len(), 1);
+        assert_eq!(set_models[0]["modelId"], "deepseek-v4-pro");
+        let thinking: Vec<&Value> = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "set_thinking_level")
+            .collect();
+        assert_eq!(thinking.len(), 1);
+        assert_eq!(thinking[0]["level"], "low");
+        let types = command_types(&observation);
+        let model_index = types
+            .iter()
+            .position(|kind| kind == "set_model")
+            .expect("set_model recorded");
+        let thinking_index = types
+            .iter()
+            .position(|kind| kind == "set_thinking_level")
+            .expect("set_thinking_level recorded");
+        assert!(model_index < thinking_index);
+
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "model_changed",
+                "content": {
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "low",
+                },
+            }))
+        );
+        expect_no_event(&mut session);
+        assert_eq!(
+            transcript_model_changed(&session),
+            vec![json!({
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-pro",
+                "thinkingLevel": "low",
+            })]
+        );
+    }
+
+    #[test]
+    fn apply_role_target_compensates_earlier_rpc_when_later_rpc_is_refused() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial = session.model().clone();
+        let mut scenario = base_scenario();
+        scenario["setModel"] = json!({"reply": "success"});
+        scenario["setThinkingLevel"] = json!({"reply": "refuse"});
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+            "set_model": [
+                emit(json!({
+                    "type": "model_changed",
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                })),
+            ],
+        });
+        write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+
+        let desired = target(Provider::Deepseek, "deepseek-v4-pro", ThinkingLevel::Low);
+        let error = session
+            .apply_role_target(&desired)
+            .expect_err("later RPC refused");
+        assert_eq!(
+            error,
+            SessionCommandError::CommandRefused {
+                command: CommandKind::SetThinkingLevel,
+            }
+        );
+        assert_eq!(session.model(), &initial);
+        assert_eq!(session.prepared().model(), &initial);
+
+        let observation = read_observation(&obs_path);
+        let calls: Vec<(String, String)> = control_commands(&observation)
+            .iter()
+            .filter_map(|command| {
+                let value = match command["type"].as_str()? {
+                    "set_model" => command["modelId"].as_str()?,
+                    "set_thinking_level" => command["level"].as_str()?,
+                    _ => return None,
+                };
+                Some((command["type"].as_str()?.to_string(), value.to_string()))
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("set_model".to_string(), "deepseek-v4-pro".to_string()),
+                ("set_thinking_level".to_string(), "low".to_string()),
+                ("set_model".to_string(), "deepseek-v4-flash".to_string()),
+            ]
+        );
+        expect_no_event(&mut session);
+        assert!(transcript_model_changed(&session).is_empty());
+    }
+
+    #[test]
+    fn unsolicited_model_changed_clears_stale_suppression_and_persists() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let mut scenario = base_scenario();
+        scenario["setModel"] = json!({"reply": "success"});
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+            "set_model": [
+                emit(json!({
+                    "type": "model_changed",
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "low",
+                })),
+                emit(json!({
+                    "type": "model_changed",
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                })),
+            ],
+        });
+        write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+
+        session
+            .set_model(Provider::Deepseek, "deepseek-v4-pro")
+            .expect("model change applies");
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "model_changed",
+                "content": {
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "high",
+                },
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "model_changed",
+                "content": {
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "low",
+                },
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "model_changed",
+                "content": {"provider": "deepseek", "modelId": "deepseek-v4-pro"},
+            }))
+        );
+        expect_no_event(&mut session);
+        assert_eq!(
+            transcript_model_changed(&session),
+            vec![
+                json!({
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "high",
+                }),
+                json!({
+                    "provider": "deepseek",
+                    "modelId": "deepseek-v4-pro",
+                    "thinkingLevel": "low",
+                }),
+                json!({"provider": "deepseek", "modelId": "deepseek-v4-pro"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn post_crash_turn_missing_or_unavailable_key_surfaces_auth_missing_without_respawn() {
+        fn missing(keychain: &FakeKeychain) {
+            keychain.remove("deepseek");
+        }
+        fn unavailable(keychain: &FakeKeychain) {
+            keychain.set_unavailable("deepseek", true);
+        }
+        for (label, configure) in [
+            ("missing", missing as fn(&FakeKeychain)),
+            ("unavailable", unavailable as fn(&FakeKeychain)),
+        ] {
+            let world = TestWorld::new();
+            let mut session = world.open(true);
+            let obs_path = observation_path(&session);
+            let mut scenario = base_scenario();
+            scenario["onCommand"] = json!({
+                "prompt": [
+                    emit(json!({"type": "turn_start"})),
+                    {"op": "crash", "code": 7},
+                ],
+            });
+            write_scenario(&session, &scenario);
+            session.prompt("crash").expect("prompt accepted");
+            assert_eq!(next_checked(&mut session), busy_event());
+            assert_eq!(next_checked(&mut session), status_event("exited"));
+            assert_eq!(
+                next_checked(&mut session),
+                expected(json!({
+                    "type": "process_exited",
+                    "content": {"exitCode": 7},
+                }))
+            );
+            assert_eq!(
+                session.next_event(EVENT_TIMEOUT),
+                Err(SessionEventError::Rpc(RpcFailure::ProcessExited {
+                    code: Some(7),
+                }))
+            );
+            assert!(!session.is_spawned());
+            let pid_before = read_observation(&obs_path)["pid"].clone();
+
+            configure(&world.keychain);
+            let error = session.prompt("next").expect_err("respawn must fail");
+            assert_eq!(
+                error,
+                SessionCommandError::AuthMissing {
+                    provider: Provider::Deepseek,
+                },
+                "{label}"
+            );
+            assert_eq!(error.code(), Some("auth_missing"), "{label}");
+            assert_eq!(session.model().provider, Provider::Deepseek, "{label}");
+            assert_eq!(
+                read_observation(&obs_path)["pid"],
+                pid_before,
+                "{label}: no child may spawn without the provider key"
+            );
+            assert!(!session.is_spawned(), "{label}");
+        }
+    }
+
+    #[test]
+    fn provider_role_change_respawns_resumes_and_persists_model_changed() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+        let old_observation = read_observation(&obs_path);
+        let old_pid = observation_pid(&old_observation);
+        assert!(pid_alive(old_pid));
+        let native_file = single_native_file(&session);
+
+        let desired = target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Medium);
+        assert_eq!(
+            session.apply_role_target(&desired),
+            Ok(SessionTargetOutcome::Respawned)
+        );
+        let expected_model =
+            SessionModel::new(Provider::Zai, "glm-5.3-flashx", "medium").expect("model");
+        assert_eq!(session.model(), &expected_model);
+        assert_eq!(session.prepared().model(), &expected_model);
+        assert!(session.is_spawned());
+        assert!(wait_for_dead(old_pid, Duration::from_secs(5)));
+
+        let observation = read_observation(&obs_path);
+        assert_ne!(observation_pid(&observation), old_pid);
+        assert_eq!(
+            observation["flags"]["model"].as_str(),
+            Some("zai/glm-5.3-flashx")
+        );
+        assert_eq!(observation["flags"]["thinking"].as_str(), Some("medium"));
+        assert_eq!(
+            observation["flags"]["resume"].as_str(),
+            Some(native_file.to_string_lossy().as_ref())
+        );
+        let env_keys = env_key_names(&observation);
+        assert!(env_keys.contains(&"ZAI_API_KEY"));
+        assert!(!env_keys.contains(&"DEEPSEEK_API_KEY"));
+
+        let overlay = session.prepared().overlay();
+        assert!(!overlay.retry_enabled);
+        assert!(!overlay.retry_model_fallback);
+        assert!(overlay.retry_fallback_chains.is_empty());
+        assert!(!overlay.model_roles.is_empty());
+        assert!(
+            overlay
+                .model_roles
+                .values()
+                .all(|selector| selector == "zai/glm-5.3-flashx"),
+            "all helper roles must pin to the new model: {:?}",
+            overlay.model_roles
+        );
+        assert!(overlay.compaction_enabled);
+        assert_eq!(overlay.compaction_threshold_tokens, 250_000);
+        let overlay_path = session.prepared().paths().overlay_path.clone();
+        assert_eq!(
+            fs::read_to_string(&overlay_path).expect("overlay readable"),
+            session.prepared().overlay_yaml()
+        );
+        assert!(
+            session
+                .prepared()
+                .overlay_yaml()
+                .contains("zai/glm-5.3-flashx")
+        );
+
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "model_changed",
+                "content": {
+                    "provider": "zai",
+                    "modelId": "glm-5.3-flashx",
+                    "thinkingLevel": "medium",
+                },
+            }))
+        );
+        expect_no_event(&mut session);
+        assert_eq!(
+            transcript_model_changed(&session),
+            vec![json!({
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "medium",
+            })]
+        );
+    }
+
+    #[test]
+    fn provider_role_change_resume_failure_renews_fresh_then_persists_model_changed() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial_session_id = session.session_id().to_string();
+        let mut scenario = base_scenario();
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+        let old_pid = observation_pid(&read_observation(&obs_path));
+        assert!(pid_alive(old_pid));
+
+        let mut failing = base_scenario();
+        failing["failResume"] = json!(true);
+        failing["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &failing);
+
+        let desired = target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::High);
+        assert_eq!(
+            session.apply_role_target(&desired),
+            Ok(SessionTargetOutcome::Respawned)
+        );
+        assert!(wait_for_dead(old_pid, Duration::from_secs(5)));
+        assert_ne!(
+            session.session_id(),
+            initial_session_id,
+            "failed resume must renew the Session row"
+        );
+        let observation = read_observation(&obs_path);
+        assert!(
+            observation["flags"]["resume"].is_null(),
+            "renewed child must start a fresh native session"
+        );
+        assert_eq!(
+            observation["flags"]["model"].as_str(),
+            Some("zai/glm-5.3-flashx")
+        );
+        assert_eq!(observation["flags"]["thinking"].as_str(), Some("high"));
+        let env_keys = env_key_names(&observation);
+        assert!(env_keys.contains(&"ZAI_API_KEY"));
+        assert!(!env_keys.contains(&"DEEPSEEK_API_KEY"));
+
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "model_changed",
+                "content": {
+                    "provider": "zai",
+                    "modelId": "glm-5.3-flashx",
+                    "thinkingLevel": "high",
+                },
+            }))
+        );
+        expect_no_event(&mut session);
+        assert_eq!(
+            transcript_model_changed(&session),
+            vec![json!({
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high",
+            })]
+        );
+    }
+
+    #[test]
+    fn provider_role_change_missing_or_unavailable_key_leaves_session_child_and_events_untouched() {
+        fn missing(keychain: &FakeKeychain) {
+            keychain.remove("zai");
+        }
+        fn unavailable(keychain: &FakeKeychain) {
+            keychain.set_unavailable("zai", true);
+        }
+        for (label, configure) in [
+            ("missing", missing as fn(&FakeKeychain)),
+            ("unavailable", unavailable as fn(&FakeKeychain)),
+        ] {
+            let world = TestWorld::new();
+            let mut session = world.open(true);
+            let obs_path = observation_path(&session);
+            let mut scenario = base_scenario();
+            scenario["onCommand"] = json!({
+                "prompt": [
+                    emit(json!({"type": "turn_start"})),
+                    emit(json!({"type": "turn_end"})),
+                ],
+            });
+            write_scenario(&session, &scenario);
+            session.prompt("start").expect("started");
+            assert_eq!(next_checked(&mut session), busy_event());
+            assert_eq!(next_checked(&mut session), idle_event());
+            let initial = session.model().clone();
+            let observation_before = read_observation(&obs_path);
+            let pid = observation_pid(&observation_before);
+            assert!(pid_alive(pid));
+
+            configure(&world.keychain);
+            let desired = target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::High);
+            let error = session
+                .apply_role_target(&desired)
+                .expect_err("new provider key is required before dispose");
+            assert_eq!(
+                error,
+                SessionCommandError::AuthMissing {
+                    provider: Provider::Zai,
+                },
+                "{label}"
+            );
+            assert_eq!(error.code(), Some("auth_missing"), "{label}");
+            assert_eq!(session.model(), &initial, "{label}");
+            assert_eq!(session.prepared().model(), &initial, "{label}");
+            assert!(session.is_spawned(), "{label}");
+            assert!(pid_alive(pid), "{label}: old child must stay alive");
+            assert_eq!(
+                observation_pid(&read_observation(&obs_path)),
+                pid,
+                "{label}: no new child may spawn"
+            );
+            let observation = read_observation(&obs_path);
+            let types = command_types(&observation);
+            assert!(
+                types.iter().all(|kind| kind != "set_model"
+                    && kind != "set_thinking_level"
+                    && kind != "abort"),
+                "{label}: no RPC or abort allowed: {types:?}"
+            );
+            expect_no_event(&mut session);
+            assert!(transcript_model_changed(&session).is_empty(), "{label}");
+            session.dispose();
+        }
+    }
+
+    #[test]
+    fn provider_role_change_keychain_failure_stays_distinct_and_untouched() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+        session.prompt("start").expect("started");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+        let initial = session.model().clone();
+        let observation_before = read_observation(&obs_path);
+        let pid = observation_pid(&observation_before);
+
+        world.keychain.set_load_failure("zai", true);
+        let desired = target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::High);
+        let error = session
+            .apply_role_target(&desired)
+            .expect_err("keychain failure is not auth_missing");
+        assert_eq!(
+            error,
+            SessionCommandError::Launch(LaunchError::KeychainFailure {
+                provider: Provider::Zai,
+                error: KeychainError::Load,
+            })
+        );
+        assert_eq!(error.code(), None);
+        assert_eq!(session.model(), &initial);
+        assert_eq!(session.prepared().model(), &initial);
+        assert!(session.is_spawned());
+        assert!(pid_alive(pid));
+        assert_eq!(observation_pid(&read_observation(&obs_path)), pid);
+        expect_no_event(&mut session);
+        assert!(transcript_model_changed(&session).is_empty());
+        session.dispose();
+    }
+
+    #[test]
+    fn new_sessions_resolve_role_defaults_and_overrides_into_explicit_spawn_models_and_keys() {
+        let world = TestWorld::new();
+        let worktree = world.dir.path().join("role-worktree");
+        fs::create_dir_all(&worktree).expect("role worktree");
+        let defaults = ModelRoleOverrides::default();
+        spawn_resolved_role_session(
+            &world,
+            "role-default-mind",
+            ModelRole::Mind,
+            SessionProfile::mind(),
+            None,
+            &defaults,
+            &target(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::High),
+        );
+        spawn_resolved_role_session(
+            &world,
+            "role-default-drone",
+            ModelRole::Drone,
+            SessionProfile::drone(),
+            Some(&worktree),
+            &defaults,
+            &target(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::High),
+        );
+        spawn_resolved_role_session(
+            &world,
+            "role-default-special",
+            ModelRole::SpecialCircumstances,
+            SessionProfile::drone(),
+            Some(&worktree),
+            &defaults,
+            &target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::High),
+        );
+
+        let overrides = ModelRoleOverrides {
+            mind: Some(RoleAssignment {
+                provider: Provider::Zai,
+                model_id: "glm-5.3-flashx".to_string(),
+                thinking_level: Some(ThinkingLevel::Low),
+            }),
+            drone: Some(RoleAssignment {
+                provider: Provider::Deepseek,
+                model_id: "deepseek-v4-pro".to_string(),
+                thinking_level: Some(ThinkingLevel::Medium),
+            }),
+            special_circumstances: Some(RoleAssignment {
+                provider: Provider::Zai,
+                model_id: "glm-5.3-flashx".to_string(),
+                thinking_level: Some(ThinkingLevel::Xhigh),
+            }),
+        };
+        spawn_resolved_role_session(
+            &world,
+            "role-override-mind",
+            ModelRole::Mind,
+            SessionProfile::mind(),
+            None,
+            &overrides,
+            &target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Low),
+        );
+        spawn_resolved_role_session(
+            &world,
+            "role-override-drone",
+            ModelRole::Drone,
+            SessionProfile::drone(),
+            Some(&worktree),
+            &overrides,
+            &target(Provider::Deepseek, "deepseek-v4-pro", ThinkingLevel::Medium),
+        );
+        spawn_resolved_role_session(
+            &world,
+            "role-override-special",
+            ModelRole::SpecialCircumstances,
+            SessionProfile::drone(),
+            Some(&worktree),
+            &overrides,
+            &target(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Xhigh),
+        );
     }
 
     #[test]

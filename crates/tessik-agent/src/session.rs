@@ -15,14 +15,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tessik_contract::{
-    Provider, SessionEvent, SessionProcessExited, SessionRenewedReason,
+    Provider, SessionEvent, SessionModelChanged, SessionProcessExited, SessionRenewedReason,
     SessionRenewedResumeFailure, SessionStatusState, SessionSteeringUpdated, ThinkingLevel,
 };
-use tessik_core::keychain::Keychain;
+use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::redaction::Redactor;
 use tessik_core::{
-    HostToolHandler, OpenSessionRecord, RenewSessionRecord, SessionLedger, SessionLedgerError,
-    SessionRecord, SessionRowStatus, new_session_id, validate_open_session_record,
+    HostToolHandler, OpenSessionRecord, RenewSessionRecord, RoleChangePlan, SessionLedger,
+    SessionLedgerError, SessionRecord, SessionRowStatus, SessionTarget, new_session_id,
+    plan_role_change, provider_key_account, validate_open_session_record,
 };
 
 use crate::host_tool::{HostToolBridge, HostToolCancelReason, HostToolFailure};
@@ -258,6 +259,17 @@ impl From<LaunchError> for SessionEventError {
     }
 }
 
+/// Outcome of applying a resolved model-role target to a Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionTargetOutcome {
+    /// The Session already matched the target; nothing changed.
+    Unchanged,
+    /// The Session's model or thinking level was updated in place.
+    Applied,
+    /// The provider changed and the child was disposed and respawned.
+    Respawned,
+}
+
 /// Outcome of steering an active Session turn.
 ///
 /// Native mid-turn steering is capability-gated by the verified OMP binary.
@@ -316,11 +328,28 @@ pub enum SessionCommandError {
     /// by a first prompt or dispatch. No child was spawned and no wire command
     /// was sent.
     NotStarted,
+    /// The selected provider key is missing or the keychain is unavailable.
+    /// No provider request, spawn, or provider switch was performed.
+    AuthMissing {
+        /// Provider whose key is absent or unavailable.
+        provider: Provider,
+    },
     /// The child answered the command with `success: false`.
     CommandRefused {
         /// Command the child refused.
         command: CommandKind,
     },
+}
+
+impl SessionCommandError {
+    /// Stable machine-readable error code for a typed command failure, when
+    /// the contract defines one.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::AuthMissing { .. } => Some("auth_missing"),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for SessionCommandError {
@@ -337,6 +366,7 @@ impl fmt::Display for SessionCommandError {
             Self::NotIdle { .. } => formatter.write_str("session must be idle for this command"),
             Self::PromptInFlight => formatter.write_str("session has a prompt in flight"),
             Self::NotStarted => formatter.write_str("session is not started"),
+            Self::AuthMissing { .. } => formatter.write_str("provider key is missing"),
             Self::CommandRefused { command } => {
                 write!(formatter, "session command {command} was refused")
             }
@@ -356,7 +386,10 @@ impl std::error::Error for SessionCommandError {
 
 impl From<LaunchError> for SessionCommandError {
     fn from(error: LaunchError) -> Self {
-        Self::Launch(error)
+        match error.auth_missing_provider() {
+            Some(provider) => Self::AuthMissing { provider },
+            None => Self::Launch(error),
+        }
     }
 }
 
@@ -407,6 +440,10 @@ pub struct Session<'a> {
     drone_id: Option<String>,
     terminal: Option<TerminalFailure>,
     terminal_reported: bool,
+    /// Host-applied model switches whose inbound OMP `model_changed` echoes
+    /// must be suppressed once when they match provider, model, and thinking
+    /// level (absent inbound thinking level also matches).
+    suppressed_model_echoes: Vec<SessionModel>,
 }
 
 impl<'a> Session<'a> {
@@ -511,6 +548,7 @@ impl<'a> Session<'a> {
             drone_id: request.drone_id.map(str::to_owned),
             terminal: None,
             terminal_reported: false,
+            suppressed_model_echoes: Vec::new(),
         })
     }
 
@@ -522,8 +560,9 @@ impl<'a> Session<'a> {
     /// Current validated model selection for the Session.
     ///
     /// Initialized from the prepared request model and updated only after a
-    /// same-provider [`Session::set_model`] or [`Session::set_thinking_level`]
-    /// command succeeds. A provider change requires caller-owned respawn.
+    /// successful [`Session::set_model`], [`Session::set_thinking_level`], or
+    /// [`Session::apply_role_target`]. Provider changes through `set_model`
+    /// require caller-owned respawn; `apply_role_target` respawns directly.
     pub fn model(&self) -> &SessionModel {
         &self.model
     }
@@ -604,6 +643,7 @@ impl<'a> Session<'a> {
         self.terminal_reported = false;
         self.prompt_in_flight = false;
         self.last_steering = None;
+        self.suppressed_model_echoes.clear();
         self.normalizer.mark_restarted();
         Ok(())
     }
@@ -980,6 +1020,21 @@ impl<'a> Session<'a> {
                         let batch = self.normalizer.normalize(&frame);
                         let mut events = Vec::with_capacity(batch.events.len());
                         for event in batch.events {
+                            if let SessionEvent::ModelChanged(payload) = &event
+                                && !self.suppressed_model_echoes.is_empty()
+                            {
+                                let matches = self.suppressed_model_echoes.iter().any(|expected| {
+                                    payload.provider == expected.provider
+                                        && payload.model_id == expected.model_id
+                                        && payload
+                                            .thinking_level
+                                            .is_none_or(|level| level == expected.thinking_level)
+                                });
+                                if matches {
+                                    continue;
+                                }
+                                self.suppressed_model_echoes.clear();
+                            }
                             match &event {
                                 SessionEvent::SteeringUpdated(snapshot) => {
                                     // Suppress only identical consecutive
@@ -1209,10 +1264,7 @@ impl<'a> Session<'a> {
         if self.connection.is_none() {
             return self.apply_model_target(target);
         }
-        self.send_checked_command(CommandKind::SetModel, |connection| {
-            connection.set_model(target.provider_cli_id(), &target.model_id)
-        })?;
-        self.apply_model_target(target)
+        self.apply_live_model_change(target, true, false)
     }
 
     /// Change the thinking level within the Session's current provider and
@@ -1237,10 +1289,199 @@ impl<'a> Session<'a> {
         if self.connection.is_none() {
             return self.apply_model_target(target);
         }
-        self.send_checked_command(CommandKind::SetThinkingLevel, |connection| {
-            connection.set_thinking_level(target.thinking_level.as_str())
+        self.apply_live_model_change(target, false, true)
+    }
+
+    /// Apply a resolved model-role target to this Session (ADR 0005).
+    ///
+    /// The target is validated before any mutation. Identical targets return
+    /// [`SessionTargetOutcome::Unchanged`] without requiring idle, spawning,
+    /// wire traffic, or an event. Before the first spawn a changed target
+    /// updates the prepared model, overlay, and stored model without spawning;
+    /// a provider change applies without preflighting its key because the next
+    /// spawn performs the key load and surfaces `auth_missing` when absent.
+    /// Once live, same-provider changes require an idle Session with no prompt
+    /// in flight and use `set_model`/`set_thinking_level`, while a provider
+    /// change preflights the new provider key, disposes and respawns the
+    /// child, and resumes the native Session file through the ADR 0004 flow.
+    /// Live success persists and queues one `model_changed` event.
+    pub fn apply_role_target(
+        &mut self,
+        target: &SessionTarget,
+    ) -> Result<SessionTargetOutcome, SessionCommandError> {
+        let target_model = SessionModel {
+            provider: target.provider,
+            model_id: target.model_id.clone(),
+            thinking_level: target.thinking_level,
+        };
+        target_model.validate().map_err(map_model_validation)?;
+        let current = SessionTarget {
+            provider: self.model.provider,
+            model_id: self.model.model_id.clone(),
+            thinking_level: self.model.thinking_level,
+        };
+        match plan_role_change(&current, target) {
+            RoleChangePlan::NoChange => Ok(SessionTargetOutcome::Unchanged),
+            RoleChangePlan::SetModel { .. }
+            | RoleChangePlan::SetThinkingLevel { .. }
+            | RoleChangePlan::SetModelAndThinking { .. } => {
+                self.apply_same_provider_role_target(target_model)
+            }
+            RoleChangePlan::RespawnProvider { .. } => self.apply_provider_role_target(target_model),
+        }
+    }
+
+    fn apply_same_provider_role_target(
+        &mut self,
+        target: SessionModel,
+    ) -> Result<SessionTargetOutcome, SessionCommandError> {
+        if self.connection.is_none() {
+            self.apply_model_target(target)?;
+            return Ok(SessionTargetOutcome::Applied);
+        }
+        self.require_idle()?;
+        let send_model = self.model.model_id != target.model_id;
+        let send_thinking = self.model.thinking_level != target.thinking_level;
+        self.apply_live_model_change(target, send_model, send_thinking)?;
+        Ok(SessionTargetOutcome::Applied)
+    }
+
+    fn apply_provider_role_target(
+        &mut self,
+        target: SessionModel,
+    ) -> Result<SessionTargetOutcome, SessionCommandError> {
+        if self.connection.is_none() {
+            self.apply_model_target(target)?;
+            return Ok(SessionTargetOutcome::Applied);
+        }
+        self.require_idle()?;
+        self.preflight_provider_key(target.provider)?;
+        let previous = self.model.clone();
+        self.apply_model_target(target.clone())?;
+        self.dispose_child_for_respawn();
+        if let Err(error) = self.ensure_started() {
+            let _ = self.apply_model_target(previous);
+            return Err(error.into());
+        }
+        let event = model_changed_event(&target);
+        if let Err(error) =
+            append_transcript_events(self.prepared.paths(), std::slice::from_ref(&event))
+        {
+            let _ = self.apply_model_target(previous);
+            self.dispose_child_for_respawn();
+            return Err(error.into());
+        }
+        self.suppressed_model_echoes.clear();
+        self.suppressed_model_echoes.push(target);
+        self.pending_outputs.push_back(PendingOutput::Event(event));
+        Ok(SessionTargetOutcome::Respawned)
+    }
+
+    fn preflight_provider_key(&mut self, provider: Provider) -> Result<(), SessionCommandError> {
+        let account = provider_key_account(provider).ok_or(SessionCommandError::Launch(
+            LaunchError::UnsupportedProvider(provider),
+        ))?;
+        let secret = self.keychain.load(account).map_err(|error| match error {
+            KeychainError::NotFound | KeychainError::Unavailable => {
+                SessionCommandError::AuthMissing { provider }
+            }
+            other => SessionCommandError::Launch(LaunchError::KeychainFailure {
+                provider,
+                error: other,
+            }),
         })?;
-        self.apply_model_target(target)
+        self.redactor.register_secret(secret.clone());
+        self.normalizer.register_secret(secret.clone());
+        self.host_tool_bridge.register_secret(secret);
+        Ok(())
+    }
+
+    /// Dispose a live child for provider respawn without queueing or
+    /// persisting a user-visible terminated/disposed transition, resetting
+    /// transport-bound state for the replacement child while preserving
+    /// already-pending outputs.
+    fn dispose_child_for_respawn(&mut self) {
+        self.prompt_in_flight = false;
+        self.host_tool_bridge
+            .cancel_all(HostToolCancelReason::Disposed);
+        if let Some(connection) = self.connection.take() {
+            connection.dispose();
+        }
+        self.terminal = None;
+        self.terminal_reported = false;
+        self.last_steering = None;
+        self.suppressed_model_echoes.clear();
+        self.normalizer.mark_restarted();
+    }
+
+    fn apply_live_model_change(
+        &mut self,
+        target: SessionModel,
+        send_model: bool,
+        send_thinking: bool,
+    ) -> Result<(), SessionCommandError> {
+        let previous = self.model.clone();
+        let mut model_applied = false;
+        if send_model {
+            self.send_checked_command(CommandKind::SetModel, |connection| {
+                connection.set_model(target.provider_cli_id(), &target.model_id)
+            })?;
+            model_applied = true;
+        }
+        if send_thinking
+            && let Err(error) = self
+                .send_checked_command(CommandKind::SetThinkingLevel, |connection| {
+                    connection.set_thinking_level(target.thinking_level.as_str())
+                })
+        {
+            if model_applied {
+                self.compensate_model_change(&target, &previous, true, false);
+            }
+            return Err(error);
+        }
+        if let Err(error) = self.apply_model_target(target.clone()) {
+            self.compensate_model_change(&target, &previous, model_applied, send_thinking);
+            return Err(error);
+        }
+        let event = model_changed_event(&target);
+        if let Err(error) =
+            append_transcript_events(self.prepared.paths(), std::slice::from_ref(&event))
+        {
+            let _ = self.apply_model_target(previous.clone());
+            self.compensate_model_change(&target, &previous, model_applied, send_thinking);
+            return Err(error.into());
+        }
+        self.suppressed_model_echoes.clear();
+        self.suppressed_model_echoes.push(target);
+        self.pending_outputs.push_back(PendingOutput::Event(event));
+        Ok(())
+    }
+
+    fn compensate_model_change(
+        &mut self,
+        target: &SessionModel,
+        previous: &SessionModel,
+        restore_model: bool,
+        restore_thinking: bool,
+    ) {
+        if restore_model {
+            self.suppressed_model_echoes.clear();
+            self.suppressed_model_echoes.push(target.clone());
+        }
+        if restore_thinking {
+            let _ = self.send_checked_command(CommandKind::SetThinkingLevel, |connection| {
+                connection.set_thinking_level(previous.thinking_level.as_str())
+            });
+        }
+        if restore_model
+            && self
+                .send_checked_command(CommandKind::SetModel, |connection| {
+                    connection.set_model(previous.provider_cli_id(), &previous.model_id)
+                })
+                .is_ok()
+        {
+            self.suppressed_model_echoes.push(previous.clone());
+        }
     }
 
     fn require_idle(&self) -> Result<(), SessionCommandError> {
@@ -1423,6 +1664,14 @@ fn validate_message(message: &str) -> Result<(), SessionCommandError> {
 
 fn command_succeeded(result: &Value) -> bool {
     result.get("success").and_then(Value::as_bool) == Some(true)
+}
+
+fn model_changed_event(target: &SessionModel) -> SessionEvent {
+    SessionEvent::ModelChanged(SessionModelChanged {
+        provider: target.provider,
+        model_id: target.model_id.clone(),
+        thinking_level: Some(target.thinking_level),
+    })
 }
 
 fn map_model_validation(error: LaunchError) -> SessionCommandError {

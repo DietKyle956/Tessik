@@ -93,6 +93,14 @@ mod unix {
                 "content": {"provider": "deepseek", "modelId": "deepseek-v4-flash"}
             })),
             event_from_json(json!({
+                "type": "model_changed",
+                "content": {
+                    "provider": "zai",
+                    "modelId": "glm-5.3-flashx",
+                    "thinkingLevel": "high"
+                }
+            })),
+            event_from_json(json!({
                 "type": "notice",
                 "content": {"level": "warning", "message": "heads up"}
             })),

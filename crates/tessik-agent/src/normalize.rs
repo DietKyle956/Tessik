@@ -14,9 +14,10 @@ use tessik_contract::{
     SessionModelChanged, SessionNotice, SessionPendingTool, SessionSnapshotPayload,
     SessionStatusPayload, SessionStatusState, SessionSteeringUpdated, SessionTextBlock,
     SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted, SessionTruncationMarker,
-    SessionTurnFailed, SessionUsage, SessionUserMessage, ToolOrigin,
+    SessionTurnFailed, SessionUsage, SessionUserMessage, ThinkingLevel, ToolOrigin,
 };
 use tessik_core::redaction::{Redactor, redact_and_cap};
+use tessik_core::secret::Secret;
 
 use crate::rpc::protocol::{
     AGENT_END_FRAME_TYPE, PROMPT_RESULT_FRAME_TYPE, SESSION_SETTLED_FIELD,
@@ -148,6 +149,11 @@ impl SessionNormalizer {
     /// Typed audit entries recorded for built-in tool execution frames.
     pub fn tool_audits(&self) -> &[ToolAuditEntry] {
         &self.tool_audits
+    }
+
+    /// Register a provider secret so later normalized frames redact it.
+    pub(crate) fn register_secret(&mut self, secret: Secret) {
+        self.redactor.register_secret(secret);
     }
 
     /// Mark the child exited and clear in-flight state.
@@ -527,11 +533,15 @@ impl SessionNormalizer {
         let Some(model_id) = nonempty_str(frame, "modelId").map(str::to_owned) else {
             return NormalizedBatch::default();
         };
+        let thinking_level = frame
+            .get("thinkingLevel")
+            .and_then(Value::as_str)
+            .and_then(ThinkingLevel::parse);
         NormalizedBatch {
             events: vec![SessionEvent::ModelChanged(SessionModelChanged {
                 provider,
                 model_id,
-                thinking_level: None,
+                thinking_level,
             })],
             usage: None,
         }

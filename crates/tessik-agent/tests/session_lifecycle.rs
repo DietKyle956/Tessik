@@ -15,6 +15,7 @@ mod unix {
 
     use crate::common::NoopHandler;
     use serde_json::{Value, json};
+    use tessik_agent::SessionTargetOutcome;
     use tessik_agent::launch::{HostEnvironment, SessionModel, SessionProfile, SessionRequest};
     use tessik_agent::lifecycle::{
         HUB_SHUTDOWN_WINDOW, LifecycleError, LifecycleRegistry, LifecycleState,
@@ -23,10 +24,10 @@ mod unix {
     use tessik_agent::rpc::limits::{RpcLimits, WRITER_DRAIN_TIMEOUT};
     use tessik_agent::rpc::{DisposeOptions, DisposeTiming};
     use tessik_agent::session::{Session, SessionState};
-    use tessik_contract::Provider;
+    use tessik_contract::{Provider, ThinkingLevel};
     use tessik_core::keychain::{Keychain, KeychainError};
     use tessik_core::secret::Secret;
-    use tessik_core::{HostToolHandler, HostToolScope};
+    use tessik_core::{HostToolHandler, HostToolScope, SessionTarget};
 
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
@@ -915,6 +916,56 @@ mod unix {
             .expect("drone dispatch");
         assert!(registry.is_spawned("mind"));
         assert!(registry.is_spawned("drone"));
+    }
+
+    #[test]
+    fn registry_applies_role_target_and_preserves_unknown_and_ended_errors() {
+        let world = TestWorld::new();
+        let mind = world.open("mind-role-target", SessionProfile::mind(), None, None);
+        let obs_path = world.observation_path(&mind);
+        world.write_scenario(&mind, json!({}));
+        let mut registry = LifecycleRegistry::new();
+        registry.register_mind("mind", mind).expect("register mind");
+
+        let initial = SessionTarget {
+            provider: Provider::Deepseek,
+            model_id: "deepseek-v4-flash".to_string(),
+            thinking_level: ThinkingLevel::High,
+        };
+        assert_eq!(
+            registry.apply_role_target("unknown", &initial),
+            Err(LifecycleError::UnknownSession)
+        );
+        assert_eq!(
+            registry.apply_role_target("mind", &initial),
+            Ok(SessionTargetOutcome::Unchanged)
+        );
+
+        let updated = SessionTarget {
+            provider: Provider::Deepseek,
+            model_id: "deepseek-v4-pro".to_string(),
+            thinking_level: ThinkingLevel::Low,
+        };
+        assert_eq!(
+            registry.apply_role_target("mind", &updated),
+            Ok(SessionTargetOutcome::Applied)
+        );
+        let session = registry.session("mind").expect("mind session");
+        assert_eq!(session.model().model_id, "deepseek-v4-pro");
+        assert_eq!(session.model().thinking_level, ThinkingLevel::Low);
+        assert!(!registry.is_spawned("mind"));
+        assert!(
+            !obs_path.exists(),
+            "unstarted role target application must not spawn"
+        );
+
+        registry
+            .apply_state("mind", LifecycleState::Terminal)
+            .expect("terminal transition");
+        assert_eq!(
+            registry.apply_role_target("mind", &updated),
+            Err(LifecycleError::SessionEnded)
+        );
     }
 
     #[test]

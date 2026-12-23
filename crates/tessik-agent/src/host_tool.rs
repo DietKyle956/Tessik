@@ -23,6 +23,7 @@ use std::sync::Condvar;
 
 use serde_json::{Map, Value, json};
 use tessik_core::redaction::Redactor;
+use tessik_core::secret::Secret;
 use tessik_core::{
     HostToolCall, HostToolHandler, HostToolRefusal, HostToolRefusalCode, HostToolScope,
     dispatch_host_tool,
@@ -211,7 +212,7 @@ struct BridgeState {
 /// Per-Session host tool bridge shared between the event loop and workers.
 pub(crate) struct HostToolBridge {
     handler: Arc<dyn HostToolHandler>,
-    redactor: Redactor,
+    redactor: Mutex<Redactor>,
     expected_kind: SessionKind,
     max_pending: usize,
     call_timeout: Duration,
@@ -239,7 +240,7 @@ impl HostToolBridge {
     ) -> Self {
         Self {
             handler,
-            redactor,
+            redactor: Mutex::new(redactor),
             expected_kind,
             max_pending: limits.max_pending_host_tool_calls,
             call_timeout: limits.host_tool_call_timeout,
@@ -258,6 +259,14 @@ impl HostToolBridge {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Register a provider secret so later host tool results redact it.
+    pub(crate) fn register_secret(&self, secret: Secret) {
+        self.redactor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_secret(secret);
     }
 
     fn push_failure(&self, failure: HostToolFailure) {
@@ -560,7 +569,13 @@ impl HostToolBridge {
         body: ResultBody<'_>,
         connection: &S,
     ) {
-        let frame = build_result_frame(call_id, tool_call_id, body, &self.redactor);
+        let frame = {
+            let redactor = self
+                .redactor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            build_result_frame(call_id, tool_call_id, body, &redactor)
+        };
         if let Err(failure) = connection.send_frame(frame) {
             self.push_failure(HostToolFailure::DeliveryFailed {
                 call_id: call_id.to_string(),

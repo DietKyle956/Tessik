@@ -17,7 +17,7 @@ use tessik_contract::{
     SessionDelta, SessionEvent, SessionModelChanged, SessionNotice, SessionPendingTool,
     SessionSnapshotPayload, SessionStatusPayload, SessionStatusState, SessionSteeringUpdated,
     SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted,
-    SessionUsage, SessionUserMessage, ToolOrigin,
+    SessionUsage, SessionUserMessage, ThinkingLevel, ToolOrigin,
 };
 use tessik_core::Secret;
 use tessik_core::redaction::Redactor;
@@ -1464,6 +1464,35 @@ fn auto_compaction_end_falls_back_to_start_action_and_keeps_reported_zero_tokens
     );
     let serialized = serde_json::to_value(&end.events[0]).expect("serialize");
     assert!(serialized["content"].get("tokensAfter").is_none());
+}
+
+#[test]
+fn model_changed_parses_optional_valid_thinking_level_and_ignores_invalid() {
+    for (raw, expected_level) in [
+        (json!("low"), Some(ThinkingLevel::Low)),
+        (json!("high"), Some(ThinkingLevel::High)),
+        (json!("turbo"), None),
+        (json!(7), None),
+        (json!(null), None),
+    ] {
+        let mut normalizer = normalizer();
+        let batch = normalizer.normalize(&json!({
+            "type": "model_changed",
+            "provider": "deepseek",
+            "modelId": "deepseek-v4-pro",
+            "thinkingLevel": raw,
+        }));
+        assert_eq!(
+            batch.events,
+            vec![SessionEvent::ModelChanged(SessionModelChanged {
+                provider: Provider::Deepseek,
+                model_id: "deepseek-v4-pro".to_string(),
+                thinking_level: expected_level,
+            })],
+            "raw thinkingLevel {raw}"
+        );
+        assert_no_raw_tags(&batch);
+    }
 }
 
 #[test]

@@ -12,10 +12,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use tessik_core::SessionTarget;
+
 use crate::launch::SessionLiveness;
 use crate::rpc::connection::RpcConnection;
 use crate::rpc::{DisposeOptions, DisposeOutcome};
-use crate::session::{Session, SessionCommandError};
+use crate::session::{Session, SessionCommandError, SessionTargetOutcome};
 
 pub use crate::rpc::limits::HUB_SHUTDOWN_WINDOW;
 
@@ -244,6 +246,29 @@ impl<'a> LifecycleRegistry<'a> {
         }
         entry.session.prompt(message)?;
         Ok(())
+    }
+
+    /// Apply a resolved model-role target to the registered Session.
+    ///
+    /// Unknown keys return [`LifecycleError::UnknownSession`] and terminal
+    /// Sessions return [`LifecycleError::SessionEnded`] before any target
+    /// resolution or spawn. The Session owns the same-provider RPC and
+    /// provider-change respawn behavior documented on
+    /// [`Session::apply_role_target`].
+    pub fn apply_role_target(
+        &mut self,
+        key: &str,
+        target: &SessionTarget,
+    ) -> Result<SessionTargetOutcome, LifecycleError> {
+        let entry = self
+            .entries
+            .get_mut(key)
+            .ok_or(LifecycleError::UnknownSession)?;
+        if entry.ended {
+            return Err(LifecycleError::SessionEnded);
+        }
+        let outcome = entry.session.apply_role_target(target)?;
+        Ok(outcome)
     }
 
     /// Apply a caller-reported liveness state.
