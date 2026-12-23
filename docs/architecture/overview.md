@@ -12,17 +12,18 @@ summary; decisions live in [docs/adr/](../adr/) and vocabulary lives in
 ## System shape
 
 - **Hub** - one foreground `tessik-hub` process per home owns the SQLite Record
-  under `<TESSIK_HOME>/hub.db`, the loopback HTTP and WebSocket API, the Card
-  frame listeners, Artifact storage, structured logging, and OMP runtime
-  availability. The Desktop shell supervises a local Hub as a sidecar; other
-  Views attach over loopback (ADR 0001, 0009).
+  under `<TESSIK_HOME>/hub.db`, the loopback HTTP and WebSocket API, the
+  `CardFrameRegistry` per-Card frame listener seam, Artifact storage, structured
+  logging, and OMP runtime availability (ADR 0001, 0009).
 - **Record and Events** - every mutation is one writer-thread transaction that
   covers state, durable Events, and a command receipt, with events published
   only after commit (ADR 0002, 0003).
 - **Cards and frames** - a Card is a durable decision or note addressed to the
-  Citizen; its freeform body renders only inside an opaque sandbox served by a
-  per-card loopback listener, while host chrome holds effect-bearing actions
-  (ADR 0006, 0009, 0011).
+  Citizen; `tessik-hub` provides `CardFrameRegistry`, the mounted-frame seam
+  that serves a scripted Card body from an opaque per-Card ephemeral loopback
+  listener with a CSP, while host chrome holds effect-bearing actions. The
+  loopback API exposes no frame-mount route, and the card harness and tests use
+  the seam (ADR 0006, 0009, 0011).
 - **OMP runtime** - `tessik-agent` owns every OMP child process, the pinned
   binary manifest, the mandatory RPC v2 handshake, per-Session isolation, and
   raw-frame normalization into the contract `SessionEvent` union (ADR 0004,
@@ -58,10 +59,10 @@ Implemented behavior, scoped by component:
 - **Hub** - `tessik-hub` implements the foreground lifecycle, home and lock
   handling, strict configuration, bootstrap token and `hub.json` discovery,
   structured redacted logging, the loopback HTTP and WebSocket server, Card and
-  Artifact reads, Card frame listeners, Artifact storage and garbage
-  collection, the keychain backend, the Unavailable host-effect handler seam,
-  and the cached OMP startup capability probe (ADR 0001, 0004, 0006, 0009,
-  0011).
+  Artifact reads, the `CardFrameRegistry` per-Card frame listener seam, Artifact
+  storage and garbage collection, the keychain backend, the Unavailable
+  host-effect handler seam, and the cached OMP startup capability probe
+  (ADR 0001, 0004, 0006, 0009, 0011).
 - **Agent runtime** - `tessik-agent` implements pinned OMP binary resolution
   and verification, launch preparation and environment sanitization, strict
   Session overlays, RPC v2 framing and connection transport, the host-tool
@@ -72,7 +73,7 @@ Implemented behavior, scoped by component:
 - **Dev tooling** - `xtask` implements `gen`, `check-gen`, `check-docs`,
   `card-harness`, `omp-manifest`, and `omp-probe`.
 
-Reserved areas, with no behavior yet:
+Reserved areas, with no implemented behavior:
 
 - `tessik-connect`, `tessik-relay`, and `tessik-push` are placeholder crates
   reserved for paired TLS, relay, and push connectivity (ADR 0010, 0011).

@@ -83,7 +83,7 @@ reason string. Probe failures map to stable categories such as
 `timeout`, and `rpc`; manifest and executable failures use `manifest_invalid`
 and `hub_executable_unavailable`. The Hub keeps serving; the runtime state
 exposes the typed unavailable reason so OMP-dependent consumers can refuse with
-the contract error code `runtime_unavailable` (mapped by the server to HTTP
+the contract error code `runtime_unavailable` (mapped by the Hub to HTTP
 `503`). The Hub logs a sanitized `omp_runtime_probe` event with outcome
 `available` or `unavailable` and the reason, never a path or raw diagnostic.
 

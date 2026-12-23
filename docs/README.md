@@ -27,7 +27,9 @@ new numbered record.
 
 ## Research notes
 
-Research notes live under [docs/research/](research/).
+Research notes live under [docs/research/](research/), including the
+[Infinitary product brief](research/infinitary-product-brief.md) - Infinitary
+product background, a research brief rather than a Tessik decision record.
 
 ## Root documents
 
@@ -35,7 +37,6 @@ Research notes live under [docs/research/](research/).
 - [AGENTS.md](../AGENTS.md) - Agent operating instructions.
 - [CODING_STANDARDS.md](../CODING_STANDARDS.md) - Code, testing, and documentation standards.
 - [GLOSSARY.md](../GLOSSARY.md) - Canonical vocabulary.
-- [research/infinitary-product-brief.md](research/infinitary-product-brief.md) - Infinitary product background, a research brief rather than a Tessik decision record.
 
 Research notes, including the Infinitary product brief, are exempt from the
 living-page rule and the ownership index; the living-page rule for every

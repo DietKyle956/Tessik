@@ -33,40 +33,36 @@ structured evidence picture references and check rows.
 
 ### Bounds
 
-Numeric limits live once in `tessik-contract`:
-
-| Limit | Value |
-| --- | --- |
-| Card body size | 65,536 bytes |
-| Card title length | 200 characters |
-| Action label length | 120 characters |
-| Actions per decision Card | 4 |
-| Evidence pictures per Card | 12 |
-| Evidence check rows per Card | 32 |
-| Evidence text field size | 4,096 bytes |
-| Thread message body size | 8,192 bytes |
-| Inline body scripts hashed in a frame CSP | 32 |
-| Named body questions | 64 |
-| Bridge value size | 4,096 bytes |
-| Expand state size | 4,096 bytes |
-| Mounted Card frames | 8 |
-| Effect failure message size | 1,024 bytes |
+Numeric bounds live once as `tessik-contract` constants and are covered by
+shared fixtures;
+[ADR 0006](../adr/0006-cards-evidence-and-rendering-contract.md) owns the Card
+and frame limits. The implemented constants cover body size
+(`CARD_BODY_MAX_BYTES`, 65,536 bytes), title length (200 characters), action
+label length (120 characters), actions per decision (4), evidence pictures
+(12), evidence check rows (32), evidence text fields (4,096 bytes), thread
+message body (`CARD_MESSAGE_BODY_MAX_BYTES`, 8,192 bytes), hashed inline body
+scripts (32), named body questions (64), bridge value size (4,096 bytes),
+expand state size (4,096 bytes), mounted Card frames
+(`CARD_MOUNTED_FRAMES_MAX`, 8), and effect failure message size
+(`CARD_EFFECT_ERROR_MAX_BYTES`, 1,024 bytes).
 
 ### Actions and effects
 
 An action is `{id, label, default?, danger?, declines?, effect?}`. Action ids
 are opaque labels with no host semantics; labels are bounded plain text that
-refuse control characters. A decision carries 1 to 4 actions and exactly one
-`default: true`. `danger` styles a destructive choice and `declines` marks the
-author's own decline option. Notes are never answerable.
+refuse control characters. A decision carries 1 to 4 actions with exactly one
+`default: true`; `danger` styles a destructive choice, `declines` marks the
+author's own decline option, and notes are never answerable
+([ADR 0006](../adr/0006-cards-evidence-and-rendering-contract.md)).
 
-`CardEffect` is the closed typed set of four cut-off recovery effects from
-[ADR 0005](../adr/0005-model-roles-providers-and-failure-handling.md):
-`open_provider_settings`, `retry_turn`, `use_other_provider`, and
-`start_new_session`. Unknown effect kinds are refused on decode and at
-authoring. Effect-bearing actions are allowed only on host-authored Cards;
-Mind- and Drone-authored Cards declare only effect-free replies. The host
-dispatches on the typed effect kind, never on the action id.
+`CardEffect` is the closed typed union in `tessik-contract`;
+[ADR 0005](../adr/0005-model-roles-providers-and-failure-handling.md) owns the
+four cut-off recovery effects (`open_provider_settings`, `retry_turn`,
+`use_other_provider`, `start_new_session`). Unknown effect kinds are refused
+on decode and at authoring. Effect-bearing actions are allowed only on
+host-authored Cards; Mind- and Drone-authored Cards declare only effect-free
+replies, and the host dispatches on the typed effect kind, never on the action
+id.
 
 ### Evidence
 
@@ -280,25 +276,22 @@ Swift bridge bundle. `cargo xtask check-gen` fails on drift, and
 fails the build when it disagrees with the pinned constant. The core CSP
 builder derives the bridge script source from that pinned hash.
 
-The browser and Desktop host use the shared TypeScript bundle; Neural Lace
-bundles the same generated bridge into its per-Card webview host, so there is
-no second hand-written bridge implementation. Platform-specific host chrome,
-`srcdoc` versus per-card origin behavior, and native webview containment rules
-are fixed by ADR 0006 and ADR 0009.
+Generated bridge artifacts exist for the TypeScript and Swift contract
+surfaces: `desktop/ui/src/generated/bridge.ts` and
+`desktop/ui/src/generated/bridgeConstants.ts` carry the bridge script, shared
+protocol constants, and `frameBridgeSha256`, and
+`ios/Sources/TessikContract/GeneratedBridge.swift` carries the Swift
+`frameBridgeSha256` and base64-encoded bridge bundle. The shared TypeScript
+bridge runtime modules live in `desktop/ui/src/bridge/`. No Desktop host or
+Neural Lace app is implemented yet: `desktop/src-tauri` is an empty
+placeholder, `desktop/ui` holds the generated contract and bridge files, the
+shared TypeScript bridge runtime, and tests, and `ios` holds the Swift
+contract and bridge package with tests. There is no second hand-written bridge
+implementation. Platform-specific host chrome, `srcdoc` versus per-card origin
+behavior, and native webview containment rules are fixed by ADR 0006 and
+ADR 0009.
 
 ### Per-card loopback listener
 
-The Hub library module `crates/tessik-hub/src/card_frame.rs` provides
-`CardFrameRegistry`, the mounted-frame seam for scripted Card bodies. A mount
-assembles a scripted document, acquires one of 8 mount permits, generates a
-256-bit random path token encoded as unpadded base64url, and binds an
-ephemeral listener on `127.0.0.1:0` inside loopback. The listener serves only
-`GET` with no query, requires the exact `Host: 127.0.0.1:<port>`, compares the
-path token in constant time, and returns the assembled HTML with its CSP
-header, `Content-Type: text/html; charset=utf-8`, `nosniff`, `no-store`, and
-`no-referrer`. Every other request returns a minimal 404 with `nosniff`,
-`no-store`, and `no-referrer`. The handle exposes its port and URL, redacts
-the URL from `Debug`, and aborts the server task and releases the permit on
-shutdown or drop. The registry is a library seam used by the card containment
-harness and tests; the loopback API does not currently expose a frame-mount
-route.
+Scripted Card bodies mount through the Hub's per-Card frame loopback listener
+described in [Hub API](hub-api.md#per-card-frame-listener).

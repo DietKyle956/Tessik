@@ -34,11 +34,12 @@ performs the host, origin, and bearer checks inside the upgraded connection.
   required. A missing, wrong, or duplicate value returns `403` with code
   `forbidden` and message `invalid host`, including on unknown paths and
   methods.
-- **Origin:** no `Origin` header is accepted, or exactly one `Origin` equal to
-  `tauri://localhost`, `http://tauri.localhost`, or the configured
-  `dev_origin`. Any other origin or multiple headers return `403` with code
-  `forbidden` and message `invalid origin`. There is no CORS layer or
-  wildcard origin.
+- **Origin:** no `Origin` header is accepted, or exactly one `Origin` matching
+  the exact allowlist fixed by
+  [ADR 0009](../adr/0009-desktop-app-and-shared-design-system.md) and
+  [ADR 0011](../adr/0011-security-secrets-and-local-only-posture.md). Any
+  other origin or multiple headers return `403` with code `forbidden` and
+  message `invalid origin`. There is no CORS layer or wildcard origin.
 - **Protocol version:** an absent `X-Tessik-Protocol-Version` header is
   accepted. A present header must be a single strict `major.minor.patch`
   string with the same major as `PROTOCOL_VERSION`; additive same-major values
@@ -209,17 +210,28 @@ The response includes:
 Card scripted bodies use separate per-Card ephemeral loopback listeners, not
 Hub API routes ([ADR 0006](../adr/0006-cards-evidence-and-rendering-contract.md),
 [ADR 0009](../adr/0009-desktop-app-and-shared-design-system.md),
-[ADR 0011](../adr/0011-security-secrets-and-local-only-posture.md)). Each
-mounted document binds `127.0.0.1:0` with a random 256-bit base64url path
-token, serves only `GET`, requires the exact `Host: 127.0.0.1:<port>` and an
-exact path token compared in constant time, rejects query strings and
-absolute-form targets, and serves only that Card's assembled document. The
-response sets the assembled CSP, `text/html; charset=utf-8`, `nosniff`,
-`no-store`, and `no-referrer`. At most 8 frames mount at once
-(`CARD_MOUNTED_FRAMES_MAX`); a mount above the limit fails without binding,
-and the listener task is aborted on handle drop or shutdown. The path token is
-never logged or rendered in `Debug` output; disallowed requests receive a
-plain `404 not found` response.
+[ADR 0011](../adr/0011-security-secrets-and-local-only-posture.md)). The Hub
+library module `crates/tessik-hub/src/card_frame.rs` provides
+`CardFrameRegistry`, the mounted-frame seam for scripted Card bodies. A mount
+assembles a scripted document, acquires one of `CARD_MOUNTED_FRAMES_MAX` (8)
+mount permits, generates a 256-bit random path token encoded as unpadded
+base64url, and binds an ephemeral listener on `127.0.0.1:0` inside loopback.
+
+The listener serves only `GET`, requires the exact `Host: 127.0.0.1:<port>`
+header, compares the exact path token in constant time, rejects query strings
+and absolute-form targets, and serves only that Card's assembled document.
+The response returns the assembled HTML with its CSP header,
+`Content-Type: text/html; charset=utf-8`, `nosniff`, `no-store`, and
+`no-referrer`. Disallowed requests receive a minimal `404` with body
+`not found`, `Content-Type: text/plain; charset=utf-8`, `nosniff`,
+`no-store`, and `no-referrer`.
+
+A mount above the 8-frame limit fails without binding. The handle exposes its
+port and URL, redacts the URL from `Debug` output, and aborts the listener
+task and releases the mount permit on shutdown or drop. The path token is
+never logged. The registry is a library seam used by the card containment
+harness and tests; the loopback API does not currently expose a frame-mount
+route.
 
 ## WebSocket
 
@@ -319,24 +331,12 @@ tests:
 
 HTTP errors and non-fatal WebSocket error frames use the single contract
 `ErrorEnvelope` with `retryable: false` and a populated `requestId`; a
-WebSocket error frame is `{kind: "error", error: {...}}`. HTTP status mapping
-is:
-
-| Code | HTTP status |
-| --- | --- |
-| `invalid_command`, `unsupported_topic`, `subscription_limit` | `400` |
-| `unauthorized` | `401` |
-| `forbidden` | `403` |
-| `not_found` | `404` |
-| `conflict` | `409` |
-| `range_not_satisfiable` | `416` |
-| `protocol_incompatible` | `426` |
-| `rate_limited` | `429` |
-| `internal` | `500` |
-| `runtime_unavailable` | `503` |
-
-Error messages never include internal paths, SQL, tokens, query strings, or
-secrets. Error code, envelope, version, and client compatibility rules are
-owned by [ADR 0003](../adr/0003-hub-view-contract.md); generated TypeScript
-and Swift contract types come from `xtask gen` as described in
+WebSocket error frame is `{kind: "error", error: {...}}`. Error code, envelope,
+HTTP status mapping, version, and client compatibility rules are owned by
+[ADR 0003](../adr/0003-hub-view-contract.md); implementation-specific surfaces
+add `400` for `unsupported_topic` and `subscription_limit`, `416`
+`range_not_satisfiable` for artifact range failures, and `503`
+`runtime_unavailable` when the OMP runtime is unavailable. Error messages never
+include internal paths, SQL, tokens, query strings, or secrets. Generated
+TypeScript and Swift contract types come from `xtask gen` as described in
 [Workspace architecture](workspace.md).

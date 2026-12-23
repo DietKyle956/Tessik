@@ -17,13 +17,13 @@ workspace lint `unsafe_code = "deny"`.
 | Crate | Path | Implemented ownership boundary | Workspace dependencies |
 | --- | --- | --- | --- |
 | `tessik-contract` | `crates/tessik-contract` | The single home of wire types, protocol version, error codes, event payloads, Card and frame types, Session event types, shared numeric bounds, bridge envelope types, and canonical fixtures. Split into `lib.rs`, `bridge.rs`, `card.rs`, `frame.rs`, and `session.rs`. | None |
-| `tessik-core` | `crates/tessik-core` | Pure domain and security logic: domain types, validation, transition gates, derived-state queries, Card and frame assembly, host-tool authorization, Session ledger validation, prompt and tool policy, secret wrapper, keychain seam, egress allowlist, and redaction. Performs no filesystem, network, process, keychain, or ambient time/ID I/O. | `tessik-contract` |
+| `tessik-core` | `crates/tessik-core` | Pure domain and security logic: domain types, validation, transition gates, derived-state queries, Card and frame assembly, host-tool authorization, Session ledger validation, prompt and tool policy, secret wrapper, keychain seam, egress allowlist, and redaction. Performs no filesystem, network, process, or keychain I/O, but mints UUIDv7 identifiers with `Uuid::now_v7()`. | `tessik-contract` |
 | `tessik-store` | `crates/tessik-store` | Sole owner of SQLite and hand-written SQL: one writer thread, a read-only pool, commit-then-emit transactions, and embedded forward-only migrations under `<TESSIK_HOME>/hub.db`. | `tessik-core`, `tessik-contract` |
-| `tessik-connect` | `crates/tessik-connect` | Doc-comment-only placeholder for shared connectivity primitives. No behavior is implemented yet. | None |
+| `tessik-connect` | `crates/tessik-connect` | Doc-comment-only placeholder for shared connectivity primitives. | None |
 | `tessik-agent` | `crates/tessik-agent` | The OMP runtime adapter: pinned OMP manifest parsing and binary verification, RPC v2 framing and codec, child-pipe connection and queues, Session lifecycle, launch isolation, normalization, transcript handling, and the scripted stand-in binary used by tests. Raw OMP events are normalized into contract `SessionEvent` values. | `tessik-contract`, `tessik-core` |
-| `tessik-hub` | `crates/tessik-hub` | The foreground Hub process: home and lock handling, configuration, bootstrap token, loopback HTTP and WebSocket server, Card frame listeners, artifact handling, publisher, runtime lifecycle, keychain backend, structured logging, and effect handling. Modules: `artifacts`, `card_frame`, `config`, `effects`, `error`, `home`, `keychain`, `logging`, `publisher`, `runtime`, `server`, `token`, `ws`. | `tessik-agent`, `tessik-contract`, `tessik-core`, `tessik-store` |
-| `tessik-relay` | `crates/tessik-relay` | Doc-comment-only placeholder for the minimal-dependency opaque relay tunnel. No behavior is implemented yet. | None |
-| `tessik-push` | `crates/tessik-push` | Doc-comment-only placeholder for the push gateway. No behavior is implemented yet. | None |
+| `tessik-hub` | `crates/tessik-hub` | The foreground Hub process: home and lock handling, configuration, bootstrap token, loopback HTTP and WebSocket server, the `CardFrameRegistry` per-Card frame listener seam, artifact handling, publisher, runtime lifecycle, keychain backend, structured logging, and effect handling. Modules: `artifacts`, `card_frame`, `config`, `effects`, `error`, `home`, `keychain`, `logging`, `publisher`, `runtime`, `server`, `token`, `ws`. | `tessik-agent`, `tessik-contract`, `tessik-core`, `tessik-store` |
+| `tessik-relay` | `crates/tessik-relay` | Doc-comment-only placeholder for the minimal-dependency opaque relay tunnel. | None |
+| `tessik-push` | `crates/tessik-push` | Doc-comment-only placeholder for the push gateway. | None |
 | `tessik-cli` | `crates/tessik-cli` | Same-user non-browser CLI. Implements only `tessik-cli status`: read `hub.json`, authenticate with the bootstrap bearer token over loopback, and query `/api/meta` and `/api/snapshot` through the contract protocol. | `tessik-contract` |
 | `xtask` | `xtask` | Dev and CI tooling: `gen`, `check-gen`, `check-docs`, `card-harness --check`, `omp-manifest` check and update, and `omp-probe`. Invoked through the Cargo alias `cargo xtask` in `.cargo/config.toml`. Dev-only; no runtime crate depends on it. | `tessik-agent`, `tessik-contract`, `tessik-core`, `tessik-store`, `tessik-hub` |
 
@@ -34,20 +34,18 @@ Desktop and shared design decisions in
 Neural Lace and connectivity decisions in
 [ADR 0010](../adr/0010-neural-lace-iphone-app-and-connectivity.md).
 
-### Reserved and placeholder areas
+### Placeholder areas
 
-The following seams deliberately contain no implementation yet:
+The following repository seams contain only a doc comment or `.gitkeep`:
 
 - `tessik-connect`, `tessik-relay`, and `tessik-push` are doc-comment-only
   crate placeholders. Their intended boundaries are recorded in their crate
   docs and [ADR 0010](../adr/0010-neural-lace-iphone-app-and-connectivity.md).
-- `desktop/src-tauri` contains only `.gitkeep`; there is no Tauri shell
-  package yet.
-- `design` contains only `.gitkeep`; there are no design token or message
-  catalog sources yet.
+- `desktop/src-tauri` contains only `.gitkeep`.
+- `design` contains only `.gitkeep`.
 
-The OMP adapter in `tessik-agent` and the `status` command in `tessik-cli`
-are implemented, not placeholders.
+See [Architecture overview](overview.md#implemented-and-reserved) for the
+implemented-versus-reserved status summary.
 
 ## Repository layout
 
@@ -59,16 +57,16 @@ are implemented, not placeholders.
   `bridgeConstants.ts` with tests; `desktop/ui/src/bridge/` contains the
   shared bridge runtime modules and tests;
   `desktop/ui/scripts/build-bridge.ts` builds the bridge bundle. It is not a
-  React UI application yet.
-- `desktop/src-tauri`: empty placeholder for the future Tauri shell.
+  React UI application.
+- `desktop/src-tauri`: empty placeholder directory for the Tauri shell.
 - `ios`: Swift 6 package with one library product, `TessikContract`, holding
   `Generated.swift` and `GeneratedBridge.swift` plus Swift contract and
-  bridge tests. It contains no Neural Lace app or UI modules yet.
+  bridge tests. It contains no Neural Lace app or UI modules.
 - `resources/bridge/bridge.js`: the canonical self-contained Card bridge
   bundle that xtask pins into generated files.
 - `resources/omp/manifest.json`: the pinned standalone OMP manifest, with a
-  per-target version, protocol version, URLs, SHA-256 hashes, and capability
-  flags.
+  top-level `version` and `protocol`, per-target `url` and `sha256` entries,
+  and capability flags.
 - `contract/fixtures/`: canonical compact single-line JSON fixtures with
   alphabetically sorted keys and a trailing newline, covering requests,
   responses, commands, events, errors, WebSocket frames, cards, sessions, and

@@ -140,13 +140,10 @@ declares the Activity-visible subset once; currently it contains
 maximum 500), and `projectId`, `taskId`, `droneId`, `cardId`, and `sessionId`
 filters, rejecting unknown or duplicate query keys.
 
-Events are emitted only after commit. The Hub publishes committed events to a
-bounded broadcast publisher. On WebSocket `/ws`, a client `hello` supplies the
-last seen `afterSeq`; the Hub subscribes before reading the snapshot, rejects
-a mismatched record id or out-of-range cursor with a resync frame, sends a
-welcome with the current sequence, and replays committed events from
-`after_seq` up to the snapshot sequence in bounded batches (at most 256 events
-or 1 MiB serialized per batch). Live events follow with no gap or duplicate.
+Events are emitted only after commit. The Hub publishes committed events from
+a bounded broadcast publisher after the store transaction commits. WebSocket
+`hello` handshake, replay, and live delivery rules are owned by
+[Hub API](hub-api.md#handshake-and-replay).
 
 ## Card persistence
 
@@ -204,20 +201,10 @@ payloads, or Card JSON. The Hub serves artifacts through the authenticated
 attachment filename, ETag set to the SHA-256, `Accept-Ranges: bytes`, `nosniff`,
 `no-store`, and single-range `206` or `416` handling.
 
-### Artifact garbage collection
-
-The store lists unlinked artifacts created strictly before a cutoff and
-deletes metadata only when no links exist. `ArtifactStore::collect_garbage`
-computes the cutoff as `now - ARTIFACT_GC_GRACE_MS` (24 hours), scans the
-artifact tree without following symlinks, deletes stale unlinked metadata, and
-removes the corresponding blob when no metadata for that digest remains. It
-also removes abandoned temp files (`.artifact.tmp-` prefix) and metadata-less
-blobs whose modification time is older than the cutoff. Unsafe artifact paths
-fail closed before any deletion. `cleanup_orphan_temp_files` removes orphan
-temp files at startup. The Hub runs startup artifact GC before serving and a
-periodic GC task every `ARTIFACT_GC_PERIOD_MS` (1 hour); a debug-only test
-environment override exists for the period. Both constants live in
-`tessik-core`.
+The store provides unlinked-artifact queries and link-checked metadata
+deletion for artifact garbage collection; the grace period, startup and
+periodic passes, and tree cleanup rules are owned by
+[Hub process](hub-process.md#artifact-storage-and-garbage-collection).
 
 ## Session ledger
 
@@ -249,9 +236,10 @@ transcripts, token deltas, and native OMP files stay outside `hub.db`.
 
 The store has no automatic pruning of `events`, Cards, revisions, messages,
 resolutions, Sessions, or linked artifacts; these remain until an explicit
-purge. The only automatic cleanup is artifact garbage collection for
-unreferenced metadata and blobs past the grace period, orphan temp-file
-removal, and the clean-shutdown marker lifecycle. Hub logs rotate outside the
-database. No erase-all operation is implemented in the store or Hub API.
+purge. The only automatic cleanup is the artifact
+garbage collection and orphan temp-file removal described in
+[Hub process](hub-process.md#artifact-storage-and-garbage-collection), plus
+the clean-shutdown marker lifecycle. Hub logs rotate outside the database. No
+erase-all operation is implemented in the store or Hub API.
 Egress policy is closed and owned by `tessik-core` per ADR 0011; the store
 performs local SQLite and filesystem work only.

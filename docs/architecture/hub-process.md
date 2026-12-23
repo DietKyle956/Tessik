@@ -193,8 +193,10 @@ operation's `Store`, `Load`, or `Delete` variant. Secret values pass straight
 to the platform store and never appear in logs or error messages. Operations
 are synchronous and may block on OS keychain or D-Bus I/O, so async callers
 run them on a blocking worker. The seam has no plaintext fallback and the
-in-memory backend exists only under test builds. `OsKeychain` is not wired
-into Hub startup because its provider and sync consumers have not landed.
+in-memory backend exists only under test builds. Hub startup constructs no
+`OsKeychain` and does not depend on a platform keychain, so an unavailable
+platform store never blocks startup. Callers initialize the backend with
+`OsKeychain::init` and run its synchronous operations on a blocking worker.
 
 ## Artifact storage and garbage collection
 
