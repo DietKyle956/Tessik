@@ -4,18 +4,14 @@
 //! authenticated `/api/snapshot` read. Writes use the same protocol gate and
 //! then post one `tessik-contract` `CommandRequest` to `/api/commands`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use tessik_contract::{
     ClearRoleOverride, Command, CommandRequest, CommandResponse, CommandResult, RoleAssignment,
     SetRoleOverride,
 };
+use uuid::Uuid;
 
 use crate::error::CliError;
 use crate::protocol::HubSession;
-
-static COMMAND_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn run_get() -> Result<String, CliError> {
     let snapshot = HubSession::connect()?.snapshot()?;
@@ -91,12 +87,7 @@ fn send_command(command: Command) -> Result<CommandResponse, CliError> {
 }
 
 fn generate_command_id() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let counter = COMMAND_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("cli-{millis}-{}-{counter}", std::process::id())
+    Uuid::now_v7().to_string()
 }
 
 fn format_assignment(assignment: &RoleAssignment) -> String {

@@ -167,9 +167,9 @@ Both perform a pre-auth protocol gate before sending any authenticated request:
 2. Send an unauthenticated `GET /api/meta`, require a 2xx response, decode the
    contract `MetaResponse`, and enforce the protocol major version check. A
    mismatch returns `protocol_incompatible` before the bearer token is sent.
-3. Generate a fresh command id for this invocation (`cli-<unix-ms>-<pid>-<counter>`
-   with a per-process counter). Each invocation uses a new command id, so the
-   CLI performs no automatic retry replay.
+3. Generate a fresh command id for this invocation as a client-generated
+   UUIDv7 string (lowercase hyphenated form, 36 characters). Each invocation
+   uses a new command id, so the CLI performs no automatic retry replay.
 4. Serialize a contract `CommandRequest` with `commandId` and the appropriate
    command union member:
    - `set`: `{"type":"set_role_override","content":{"role":...,"provider":...}}`

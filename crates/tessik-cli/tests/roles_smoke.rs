@@ -81,6 +81,26 @@ impl Sandbox {
     }
 }
 
+fn assert_uuid_v7(value: &str) {
+    assert_eq!(value.len(), 36, "UUIDv7 must be 36 characters: {value}");
+    let bytes = value.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            assert_eq!(*byte, b'-', "UUIDv7 must be hyphenated: {value}");
+        } else {
+            assert!(
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(byte),
+                "UUIDv7 must be lowercase hex: {value}"
+            );
+        }
+    }
+    assert_eq!(bytes[14], b'7', "UUIDv7 version nibble: {value}");
+    assert!(
+        matches!(bytes[19], b'8' | b'9' | b'a' | b'b'),
+        "UUIDv7 RFC variant bits: {value}"
+    );
+}
+
 fn stdout_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -490,7 +510,7 @@ fn set_repin_posts_minimal_command_body_with_exact_headers() {
 
     let body = post.json_body();
     let command_id = body["commandId"].as_str().expect("commandId");
-    assert!(!command_id.trim().is_empty(), "commandId must not be blank");
+    assert_uuid_v7(command_id);
     assert_eq!(
         body["command"],
         json!({
@@ -498,6 +518,45 @@ fn set_repin_posts_minimal_command_body_with_exact_headers() {
             "content": {"role": "mind", "provider": "zai"}
         }),
         "omitted model and thinking level must stay absent"
+    );
+}
+
+#[test]
+fn set_generates_distinct_uuidv7_command_ids_across_invocations() {
+    let sandbox = Sandbox::new();
+    let marker = format!("roles_set_unique_{}", std::process::id());
+    let server = command_server(json!({
+        "type": "role_override_set",
+        "content": {
+            "role": "mind",
+            "assignment": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "high"
+            }
+        }
+    }));
+    write_hub_json_for(&sandbox, &server.base_url(), &marker);
+
+    for _ in 0..2 {
+        let output = sandbox.run(&["settings", "roles", "set", "mind", "zai"]);
+        let stderr = stderr_of(&output);
+        assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+        assert_eq!(stderr, "");
+        assert_eq!(stdout_of(&output), "mind: zai/glm-5.3-flashx/high\n");
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    let first = requests[1].json_body();
+    let second = requests[3].json_body();
+    let first_id = first["commandId"].as_str().expect("commandId");
+    let second_id = second["commandId"].as_str().expect("commandId");
+    assert_uuid_v7(first_id);
+    assert_uuid_v7(second_id);
+    assert_ne!(
+        first_id, second_id,
+        "each invocation must use a distinct commandId"
     );
 }
 
