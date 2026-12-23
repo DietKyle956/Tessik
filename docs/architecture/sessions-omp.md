@@ -117,9 +117,14 @@ A Session request carries an absolute `TESSIK_HOME`, a Session id that is a
 single safe path component, a Mind or Drone profile, a validated model
 selection, the static system prompt, and the Drone working directory. The id
 rejects empty values, `.`, `..`, path separators, NUL, and control characters.
-`SessionModel` accepts only the DeepSeek and z.ai providers, rejects
-`local_jev`, and requires non-empty model ids and thinking levels without
-whitespace or control characters. A Mind request rejects a Drone working
+`SessionModel` accepts only the `deepseek` and `zai` providers, rejects
+`local_jev` (and the reserved `sub_mind` role, which is not an OMP chat role),
+and requires non-empty model ids without whitespace or control characters. Its
+thinking level is the shared `tessik-contract` `ThinkingLevel` enum, a closed
+set of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `auto`
+pinned to OMP 18.12.6; unknown levels are refused. Both `tessik-core` model
+role assignment validation and `tessik-agent` `SessionModel` validation use
+this same shared enum. A Mind request rejects a Drone working
 directory; a Drone request requires an absolute, existing, non-symlink
 directory that is not a file.
 

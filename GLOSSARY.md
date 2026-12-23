@@ -32,6 +32,10 @@ _Avoid_: Reviewer, auditor, reviewer model
 A bounded one-shot model role that answers one closed-set typed question for the Hub without holding a Session or tools.
 _Avoid_: Decision model, classifier, judge
 
+**Thinking level**:
+The reasoning-effort setting a chat model role assigns to its provider; the Sub-Mind has none.
+_Avoid_: Reasoning effort, thinking budget
+
 **Cut-off**:
 A typed provider failure that pauses the affected Session until it is retried, switched, or resolved by the Citizen's action.
 _Avoid_: Error, crash, quota limit
@@ -107,6 +111,10 @@ _Avoid_: Workspace, checkout, clone
 **Card**:
 A durable item addressed to the Citizen: a decision when it carries actions, or a note when it does not; threads, revisions, and read or answered state attach to it.
 _Avoid_: Message, notification, prompt
+
+**Card effect**:
+A typed host operation attached to a host-authored Card action and run when the Citizen resolves that action.
+_Avoid_: Action handler, side effect
 
 **Card revision**:
 One immutable version of a Card's content; updating an open Card creates a new revision, and an answered or withdrawn Card keeps the revision it closed with.
