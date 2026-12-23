@@ -168,10 +168,47 @@ action against the current Card revision is validated before any write.
 The implemented commands are:
 
 - `set_hub_name` with `{hubName}` updates the stored Hub name.
+- `set_role_override` with `{role, provider, modelId?, thinkingLevel?}` sets
+  one sparse chat-role override and returns `role_override_set {role,
+  assignment}`.
+- `clear_role_override` with `{role}` clears one sparse chat-role override
+  (clearing an unset role succeeds) and returns `role_override_cleared {role}`.
 - `answer_card` with `{cardId, actionId, answers?}` resolves a decision Card.
 - `withdraw_card` with `{cardId}` withdraws a Card.
 - `reply_to_card` with `{cardId, body}` appends an immutable reply.
 - `mark_card_read` with `{cardId}` sets read state once.
+
+Role override commands validate before acquiring the command lock or writing
+anything. Validation failures return `400` `invalid_command` with the
+payload-free `tessik-core` message and leave settings, events, and receipts
+unchanged:
+
+- `role` must be `mind`, `drone`, or `special_circumstances`; unknown roles
+  return `unknown model role` and `sub_mind` returns `sub_mind overrides are
+  not supported in V1` for both set and clear.
+- `provider` must be `deepseek` or `zai`; unknown providers return
+  `unknown model provider`, and `local_jev` (or another non-chat provider)
+  returns `chat model roles require provider deepseek or zai`.
+- `modelId` is optional: omitting it re-pins the role to the provider's
+  default chat model. A supplied id must be non-empty, at most 128 bytes, and
+  contain no whitespace or control characters (`modelId must not be empty`,
+  `modelId must be at most 128 bytes`, `modelId must be a string without
+  whitespace or control characters`).
+- `thinkingLevel` is optional: omitting it uses `high`; any value outside the
+  closed `ThinkingLevel` set returns `invalid thinking level`.
+
+A successful `set_role_override` stores the sparse `model_roles` setting
+(`{roleAssignment}` keyed by snake_case role name, with camelCase
+`{provider, modelId, thinkingLevel?}` assignment), the durable
+`model_role_changed` event, and the command receipt in one writer
+transaction. `clear_role_override` removes only that role key (storing `{}`
+when no overrides remain) in the same atomic transaction and still emits the
+clear event when the role was unset. Set event payloads carry `role`,
+`provider`, `modelId`, and `thinkingLevel`; clear event payloads carry only
+`role`. Overrides succeed without a configured provider key and never alter
+`providerStatus` or key verification state. The snapshot projection resolves
+the sparse overrides over core defaults, so clearing a role restores that
+role's default assignment.
 
 The loopback API exposes no emit or revise commands; Card authoring is the
 host-tool and store seam. `withdraw_card` from a View acts as the Host author

@@ -7,7 +7,8 @@ use tessik_contract::{
 use tessik_core::{
     MAX_MODEL_ID_BYTES, ModelRoleValidationError, default_chat_assignment, default_role_assignment,
     parse_model_role_overrides, repin_role_assignment, resolve_model_roles,
-    validate_model_role_overrides, validate_role_assignment,
+    validate_model_role_overrides, validate_role_assignment, validate_role_override,
+    validate_role_override_role,
 };
 
 fn assignment(
@@ -730,4 +731,206 @@ fn error_messages_are_static_and_display_matches() {
         let as_error: &dyn Error = &error;
         assert_eq!(as_error.to_string(), expected);
     }
+}
+
+#[test]
+fn validate_role_override_accepts_explicit_assignment() {
+    let (role, resolved) = validate_role_override(
+        "mind",
+        "deepseek",
+        Some("deepseek-reasoner"),
+        Some("medium"),
+    )
+    .expect("valid explicit override");
+    assert_eq!(role, ModelRole::Mind);
+    assert_eq!(
+        resolved,
+        assignment(
+            Provider::Deepseek,
+            "deepseek-reasoner",
+            Some(ThinkingLevel::Medium)
+        )
+    );
+
+    let (role, resolved) =
+        validate_role_override("drone", "zai", Some("glm-5.3-flashx"), Some("off"))
+            .expect("valid explicit zai override");
+    assert_eq!(role, ModelRole::Drone);
+    assert_eq!(
+        resolved,
+        assignment(Provider::Zai, "glm-5.3-flashx", Some(ThinkingLevel::Off))
+    );
+
+    let (role, resolved) = validate_role_override(
+        "special_circumstances",
+        "zai",
+        Some("glm-5.3-flashx"),
+        Some("max"),
+    )
+    .expect("valid explicit special_circumstances override");
+    assert_eq!(role, ModelRole::SpecialCircumstances);
+    assert_eq!(
+        resolved,
+        assignment(Provider::Zai, "glm-5.3-flashx", Some(ThinkingLevel::Max))
+    );
+}
+
+#[test]
+fn validate_role_override_provider_only_repin_uses_defaults_and_high() {
+    let chat_roles = [
+        ("mind", ModelRole::Mind),
+        ("drone", ModelRole::Drone),
+        ("special_circumstances", ModelRole::SpecialCircumstances),
+    ];
+    for (label, expected_role) in chat_roles {
+        let (role, deepseek) = validate_role_override(label, "deepseek", None, None)
+            .unwrap_or_else(|error| panic!("deepseek repin for {label} failed: {error}"));
+        assert_eq!(role, expected_role);
+        assert_eq!(
+            deepseek,
+            assignment(
+                Provider::Deepseek,
+                "deepseek-v4-flash",
+                Some(ThinkingLevel::High)
+            ),
+            "deepseek default for {label}"
+        );
+
+        let (role, zai) = validate_role_override(label, "zai", None, None)
+            .unwrap_or_else(|error| panic!("zai repin for {label} failed: {error}"));
+        assert_eq!(role, expected_role);
+        assert_eq!(
+            zai,
+            assignment(Provider::Zai, "glm-5.3-flashx", Some(ThinkingLevel::High)),
+            "zai default for {label}"
+        );
+    }
+}
+
+#[test]
+fn validate_role_override_explicit_model_keeps_default_high() {
+    let (role, resolved) = validate_role_override("mind", "zai", Some("glm-custom"), None)
+        .expect("explicit model with default thinking");
+    assert_eq!(role, ModelRole::Mind);
+    assert_eq!(
+        resolved,
+        assignment(Provider::Zai, "glm-custom", Some(ThinkingLevel::High))
+    );
+
+    let (role, resolved) = validate_role_override(
+        "special_circumstances",
+        "deepseek",
+        Some("deepseek-custom"),
+        None,
+    )
+    .expect("explicit model with default thinking");
+    assert_eq!(role, ModelRole::SpecialCircumstances);
+    assert_eq!(
+        resolved,
+        assignment(
+            Provider::Deepseek,
+            "deepseek-custom",
+            Some(ThinkingLevel::High)
+        )
+    );
+}
+
+#[test]
+fn validate_role_override_refuses_unknown_role_and_provider() {
+    assert_eq!(
+        validate_role_override("unknown", "deepseek", None, None),
+        Err(ModelRoleValidationError::UnknownRole)
+    );
+    assert_eq!(
+        validate_role_override("Mind", "deepseek", None, None),
+        Err(ModelRoleValidationError::UnknownRole)
+    );
+    assert_eq!(
+        validate_role_override("mind", "unknown", None, None),
+        Err(ModelRoleValidationError::UnknownProvider)
+    );
+    assert_eq!(
+        validate_role_override("mind", "Deepseek", None, None),
+        Err(ModelRoleValidationError::UnknownProvider)
+    );
+}
+
+#[test]
+fn validate_role_override_refuses_cross_kind_providers() {
+    assert_eq!(
+        validate_role_override("mind", "local_jev", None, None),
+        Err(ModelRoleValidationError::ChatProviderRequired)
+    );
+    assert_eq!(
+        validate_role_override("drone", "local_jev", Some("jev-1.14"), None),
+        Err(ModelRoleValidationError::ChatProviderRequired)
+    );
+    assert_eq!(
+        validate_role_override("special_circumstances", "local_jev", None, Some("high")),
+        Err(ModelRoleValidationError::ChatProviderRequired)
+    );
+    assert_eq!(
+        validate_role_override("sub_mind", "local_jev", None, None),
+        Err(ModelRoleValidationError::SubMindOverrideForbidden)
+    );
+    assert_eq!(
+        validate_role_override("sub_mind", "deepseek", Some("glm-5.3-flashx"), Some("high")),
+        Err(ModelRoleValidationError::SubMindOverrideForbidden)
+    );
+}
+
+#[test]
+fn validate_role_override_refuses_invalid_thinking_level() {
+    for level in ["", "bogus", "High", "none"] {
+        assert_eq!(
+            validate_role_override("mind", "deepseek", None, Some(level)),
+            Err(ModelRoleValidationError::InvalidThinkingLevel),
+            "thinking level {level:?}"
+        );
+    }
+}
+
+#[test]
+fn validate_role_override_refuses_invalid_model_ids() {
+    assert_eq!(
+        validate_role_override("mind", "deepseek", Some(""), None),
+        Err(ModelRoleValidationError::EmptyModelId)
+    );
+    let oversized = "a".repeat(MAX_MODEL_ID_BYTES + 1);
+    assert_eq!(
+        validate_role_override("mind", "deepseek", Some(&oversized), None),
+        Err(ModelRoleValidationError::OversizedModelId)
+    );
+    for model_id in [" ", "deepseek flash", "deepseek\tflash", "deepseek\nflash"] {
+        assert_eq!(
+            validate_role_override("mind", "deepseek", Some(model_id), None),
+            Err(ModelRoleValidationError::InvalidModelId),
+            "model id {model_id:?}"
+        );
+    }
+    let max_length = "a".repeat(MAX_MODEL_ID_BYTES);
+    assert!(validate_role_override("mind", "deepseek", Some(&max_length), None).is_ok());
+}
+
+#[test]
+fn validate_role_override_role_accepts_chat_roles_and_refuses_sub_mind() {
+    for (label, expected) in [
+        ("mind", ModelRole::Mind),
+        ("drone", ModelRole::Drone),
+        ("special_circumstances", ModelRole::SpecialCircumstances),
+    ] {
+        assert_eq!(validate_role_override_role(label), Ok(expected));
+    }
+    assert_eq!(
+        validate_role_override_role("sub_mind"),
+        Err(ModelRoleValidationError::SubMindOverrideForbidden)
+    );
+    assert_eq!(
+        validate_role_override_role("unknown"),
+        Err(ModelRoleValidationError::UnknownRole)
+    );
+    assert_eq!(
+        validate_role_override_role("Mind"),
+        Err(ModelRoleValidationError::UnknownRole)
+    );
 }

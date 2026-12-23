@@ -3,8 +3,9 @@
 `tessik-cli` is the same-user command-line View and operator entry point
 against the Hub. It reads `hub.json`, authenticates with the bootstrap bearer
 token over loopback, and speaks only the `tessik-contract` wire protocol. It
-keeps no Record and performs no writes. The View posture and loopback
-authentication rules live in
+keeps no Record and does not store Hub state itself; operator changes are
+submitted as typed `CommandRequest` writes to the Hub. The View posture and
+loopback authentication rules live in
 [ADR 0003](../adr/0003-hub-view-contract.md),
 [ADR 0009](../adr/0009-desktop-app-and-shared-design-system.md), and
 [ADR 0011](../adr/0011-security-secrets-and-local-only-posture.md). The Hub
@@ -13,18 +14,29 @@ process itself is described in [Hub process](hub-process.md) and its routes in
 
 ## Command surface
 
-The CLI implements one command: `status`. Argument handling is strict: the
-argument list after the program name must contain exactly one entry equal to
-`status`. No arguments, an unknown command, extra arguments, and flag-style
-invocations are all rejected with `InvalidUsage`. There is no help command,
-version flag, command parser, configuration command, or other command.
+The CLI implements these commands:
 
-On success, the CLI writes the status text to stdout and exits with code `0`;
-stderr is empty. Writing stdout failure exits with code `1` without a message.
-On any error, the CLI writes one line to stderr in the form
-`<code>: <message>` and exits with code `1`; stdout stays empty. Error messages
-are static and never include tokens, request headers, response bodies, envelope
-messages, raw `hub.json` contents, or filesystem paths.
+- `status` - one argument.
+- `settings roles get` - three arguments.
+- `settings roles set <role> <provider> [<model_id> [<thinking_level>]]` -
+  five, six, or seven arguments. `model_id` is optional; `thinking_level` is
+  accepted only when `model_id` is present.
+- `settings roles clear <role>` - four arguments.
+
+Argument handling is strict: the argument list after the program name must
+match one of those shapes exactly, and every argument must be valid UTF-8.
+Missing arguments, extra arguments, an unknown command or subcommand, and
+flag-style or flag-like invocations are all rejected with `InvalidUsage`.
+There is no help command, version flag, general command parser, or
+configuration file editing command.
+
+On success, the CLI writes the command output to stdout and exits with code
+`0`; stderr is empty. Writing stdout failure exits with code `1` without a
+message. On any error, the CLI writes one line to stderr in the form
+`<code>: <message>` and exits with code `1`; stdout stays empty. Error
+messages are static and never include tokens, request headers, request
+bodies, response bodies, envelope messages, raw `hub.json` contents, or
+filesystem paths.
 
 | Code | Message | Cause |
 | --- | --- | --- |
@@ -34,9 +46,11 @@ messages, raw `hub.json` contents, or filesystem paths.
 | `auth_failed` | `authentication failed` | The Hub answers `401` or an `unauthorized` error envelope. |
 | `hub_forbidden` | `hub forbade the request` | The Hub answers `403` or a `forbidden` error envelope. |
 | `protocol_incompatible` | `hub protocol is incompatible` | The Hub answers `426`, returns `protocol_incompatible`, or reports a protocol major version the CLI does not match. |
-| `hub_error` | `hub returned an error` | The Hub returns another non-2xx status. |
-| `invalid_response` | `hub returned an invalid response` | The HTTP status line, headers, body framing, size bounds, or JSON payload is invalid. |
-| `invalid_usage` | `usage: tessik-cli status` | The argument list is not exactly `status`. |
+| `invalid_command` | `command was refused` | The Hub answers `400` with the `invalid_command` error envelope code. |
+| `conflict` | `command conflicted` | The Hub answers `409` with the `conflict` error envelope code. |
+| `hub_error` | `hub returned an error` | The Hub returns any other non-2xx status. |
+| `invalid_response` | `hub returned an invalid response` | The HTTP status line, headers, body framing, size bounds, or JSON payload is invalid, or a command response does not correlate with the request. |
+| `invalid_usage` | `usage: tessik-cli status \| settings roles get \| settings roles set <role> <provider> [<model_id> [<thinking_level>]] \| settings roles clear <role>` | The argument list does not match one of the supported command shapes. |
 
 ## Home discovery and `hub.json`
 
@@ -60,13 +74,16 @@ The parsed token is held in a configuration value whose `Debug` renders it as
 `[redacted]`; it is sent only in the authenticated request header and never
 written to stdout, stderr, or error text.
 
-## HTTP client and `status` flow
+## HTTP client
 
 The CLI uses a minimal HTTP/1.1 client over `std::net::TcpStream` to
-`127.0.0.1:<port>`. It sends `GET` only, with a five-second connect timeout and
-five-second read and write timeouts. Every request carries the exact
-`Host: 127.0.0.1:<port>` header, `Accept: application/json`, and
-`Connection: close`, and sends no `Origin` header. Only `/api/snapshot` carries
+`127.0.0.1:<port>`, with a five-second connect timeout and five-second read
+and write timeouts. It sends `GET` for reads and `POST` with a JSON body for
+commands. Every request carries the exact `Host: 127.0.0.1:<port>` header,
+`Accept: application/json`, and `Connection: close`, and sends no `Origin`
+header. Every `POST` also sends `Content-Type: application/json` and an exact
+`Content-Length` for the serialized command body. Only authenticated routes
+(`/api/snapshot` and `/api/commands`) carry
 `Authorization: Bearer <token>`; `/api/meta` is unauthenticated.
 
 Response parsing enforces a 64 KiB header cap and a 16 MiB body cap, validates
@@ -74,7 +91,17 @@ an HTTP/1.x status line and three-digit status, rejects duplicate
 `Content-Length` headers, and supports `Content-Length`, chunked transfer
 encoding, and close-delimited bodies. Malformed status lines, headers, chunk
 framing, oversized values, and truncated bodies map to `invalid_response`;
-transport read and write failures map to `hub_unreachable`.
+transport read and write failures map to `hub_unreachable`. Request bodies and
+headers are never included in error messages.
+
+A non-2xx response is classified from the status and, when present, the typed
+contract error code: `401` or `unauthorized` is `auth_failed`, `403` or
+`forbidden` is `hub_forbidden`, `426` or `protocol_incompatible` is
+`protocol_incompatible`, `400` with `invalid_command` is `invalid_command`,
+`409` with `conflict` is `conflict`, and every other non-2xx response is
+`hub_error`. The response body and envelope message are never echoed.
+
+## `status` flow
 
 `status` performs this sequence:
 
@@ -101,14 +128,98 @@ recordId: <snapshot recordId>
 cursor: <snapshot seq>
 ```
 
-Every line ends with a newline. Unknown JSON fields in the decoded contract
-types are ignored, as required by the additive wire contract (ADR 0003). A
-non-2xx response is classified from the status and, when present, the typed
-contract error code: `401` or `unauthorized` is `auth_failed`, `403` or
-`forbidden` is `hub_forbidden`, `426` or `protocol_incompatible` is
-`protocol_incompatible`, and every other non-2xx response is `hub_error`. The
-response body and envelope message are never echoed.
+## `settings roles get` flow
 
-The CLI has no write commands, WebSocket client, token refresh, interactive
-output, or alternate transport. Its only behavior is the `status` read flow
-described above.
+`settings roles get` follows the same read path as `status`:
+
+1. Resolve the home, read and validate `hub.json`.
+2. Send an unauthenticated `GET /api/meta`, require a 2xx response, decode the
+   contract `MetaResponse`, and enforce the protocol major version check
+   before the bearer token is sent.
+3. Send authenticated `GET /api/snapshot`, decode the contract `Snapshot`, and
+   check the snapshot protocol major version again.
+4. Read the Hub-projected resolved assignments from `settings.modelRoles` and
+   the sparse overrides from `settings.modelRoleOverrides`. A snapshot with no
+   resolved `modelRoles` fails with `invalid_response`.
+5. Print the three chat roles in fixed order, one line per role:
+
+```text
+mind: <provider>/<model_id>/<thinking_level> <override|default>
+drone: <provider>/<model_id>/<thinking_level> <override|default>
+special_circumstances: <provider>/<model_id>/<thinking_level> <override|default>
+```
+
+The assignment printed for each role is the resolved active assignment
+(override when present, otherwise the built-in default). The trailing marker
+is `override` when `settings.modelRoleOverrides` contains that role and
+`default` otherwise. Each line ends with a newline, including the last. If an
+assignment has no thinking level, the trailing `/` and level are omitted.
+Output contains only contract role, provider, model, thinking-level, and
+marker values; it never contains tokens, keychain values, provider keys, or
+envelope messages.
+
+## `settings roles set` and `settings roles clear` flows
+
+`settings roles set` and `settings roles clear` are the CLI's write commands.
+Both perform a pre-auth protocol gate before sending any authenticated request:
+
+1. Resolve the home and read and validate `hub.json`.
+2. Send an unauthenticated `GET /api/meta`, require a 2xx response, decode the
+   contract `MetaResponse`, and enforce the protocol major version check. A
+   mismatch returns `protocol_incompatible` before the bearer token is sent.
+3. Generate a fresh command id for this invocation (`cli-<unix-ms>-<pid>-<counter>`
+   with a per-process counter). Each invocation uses a new command id, so the
+   CLI performs no automatic retry replay.
+4. Serialize a contract `CommandRequest` with `commandId` and the appropriate
+   command union member:
+   - `set`: `{"type":"set_role_override","content":{"role":...,"provider":...}}`
+     plus `modelId` and/or `thinkingLevel` only when those optional arguments
+     were supplied.
+   - `clear`: `{"type":"clear_role_override","content":{"role":...}}`.
+5. Send authenticated `POST /api/commands` with the JSON body and bearer
+   token, require a 2xx response, and decode the contract `CommandResponse`.
+6. Verify `commandId` in the response equals the generated command id and that
+   `result` is the matching result variant (`role_override_set` for set,
+   `role_override_cleared` for clear). Any mismatch, other result variant, or
+   malformed payload returns `invalid_response`.
+
+The Hub validates the role, provider, model id, and thinking level before
+storing anything. Refusals arrive as HTTP `400` with the `invalid_command`
+code and surface as `invalid_command: command was refused`; a reused command
+id with a different payload arrives as HTTP `409` with the `conflict` code and
+surfaces as `conflict: command conflicted`. No validation failure changes
+settings, events, or command receipts.
+
+On success, output is derived only from the typed command result:
+
+```text
+<role>: <provider>/<model_id>/<thinking_level>
+```
+
+for `set` (omitting a trailing `/` and level when the assignment has no
+thinking level), and:
+
+```text
+<role>: cleared
+```
+
+for `clear`. Clearing a role that has no override succeeds and returns the
+cleared result. Each output ends with a newline. The Hub owns default
+resolution for omitted optional arguments (provider default model and `high`
+thinking level) and returns the resolved assignment in the result, which is
+what the CLI prints.
+
+## Sanitization guarantees
+
+The CLI never writes the bootstrap token, request headers, request bodies,
+response bodies, envelope messages, raw `hub.json` bytes, or filesystem paths
+to stdout, stderr, or error text. The token appears only in the
+`Authorization: Bearer` header of authenticated `/api/snapshot` and
+`/api/commands` requests, and its `Debug` rendering is `[redacted]`. Error
+output is always one static `<code>: <message>` line. Role command output
+contains only the fixed labels and typed contract values described above;
+provider keys and keychain values are never requested or printed.
+
+The CLI has no WebSocket client, token refresh, interactive output, or
+alternate transport. Its behavior is limited to the `status` read flow and the
+`settings roles get|set|clear` flows described above.

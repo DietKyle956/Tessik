@@ -7,6 +7,7 @@
 mod discovery;
 mod error;
 mod http;
+mod roles;
 mod status;
 
 use std::ffi::OsString;
@@ -15,8 +16,31 @@ pub use error::CliError;
 
 /// Run the CLI with arguments after the program name and return stdout text.
 pub fn run(args: &[OsString]) -> Result<String, CliError> {
-    if args.len() != 1 || args[0] != "status" {
-        return Err(CliError::InvalidUsage);
+    let mut text = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.to_str() {
+            Some(value) => text.push(value),
+            None => return Err(CliError::InvalidUsage),
+        }
     }
-    status::run_status()
+
+    match text.as_slice() {
+        ["status"] => status::run_status(),
+        ["settings", "roles", "get"] => roles::run_get(),
+        ["settings", "roles", "set", role, provider] => roles::run_set(role, provider, None, None),
+        ["settings", "roles", "set", role, provider, model_id] => {
+            roles::run_set(role, provider, Some(model_id), None)
+        }
+        [
+            "settings",
+            "roles",
+            "set",
+            role,
+            provider,
+            model_id,
+            thinking_level,
+        ] => roles::run_set(role, provider, Some(model_id), Some(thinking_level)),
+        ["settings", "roles", "clear", role] => roles::run_clear(role),
+        _ => Err(CliError::InvalidUsage),
+    }
 }

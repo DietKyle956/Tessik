@@ -6,11 +6,13 @@ use std::thread;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tempfile::tempdir;
 use tessik_contract::{
-    ActorKind, CommandResult, EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet,
+    ActorKind, CommandResult, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED, EventActor,
+    EventPayload, EventRefs, HubNameSet, ModelRole, Provider, RoleAssignment, RoleOverrideCleared,
+    RoleOverrideSet, ThinkingLevel,
 };
 use tessik_store::{
-    EventsQuery, META_CLEAN_SHUTDOWN, NewEvent, SUPPORTED_SCHEMA_VERSION, Store, StoreError,
-    StoredEvent,
+    ClearRoleOverrideInput, EventsQuery, META_CLEAN_SHUTDOWN, NewEvent, SUPPORTED_SCHEMA_VERSION,
+    SetRoleOverrideInput, Store, StoreError, StoredEvent,
 };
 
 fn event(event_type: &str, created_at_ms: i64, refs: EventRefs, payload: EventPayload) -> NewEvent {
@@ -1493,6 +1495,536 @@ fn concurrent_readers_observe_monotonic_state_while_writer_commits_commands() {
         command_count
     );
     store.close_clean().expect("close clean");
+}
+
+fn role_assignment(
+    provider: Provider,
+    model_id: &str,
+    thinking_level: ThinkingLevel,
+) -> RoleAssignment {
+    RoleAssignment {
+        provider,
+        model_id: model_id.to_string(),
+        thinking_level: Some(thinking_level),
+    }
+}
+
+fn set_role_input(
+    command_id: &str,
+    payload_hash: &str,
+    role: ModelRole,
+    assignment: RoleAssignment,
+    created_at_ms: i64,
+) -> SetRoleOverrideInput {
+    SetRoleOverrideInput {
+        command_id: command_id.to_string(),
+        payload_hash: payload_hash.to_string(),
+        role,
+        assignment,
+        created_at_ms,
+    }
+}
+
+fn clear_role_input(
+    command_id: &str,
+    payload_hash: &str,
+    role: ModelRole,
+    created_at_ms: i64,
+) -> ClearRoleOverrideInput {
+    ClearRoleOverrideInput {
+        command_id: command_id.to_string(),
+        payload_hash: payload_hash.to_string(),
+        role,
+        created_at_ms,
+    }
+}
+
+fn role_changed_payload(
+    role: &str,
+    provider: Option<&str>,
+    model_id: Option<&str>,
+    thinking_level: Option<&str>,
+) -> EventPayload {
+    let mut fields = BTreeMap::new();
+    fields.insert("role".to_string(), serde_json::json!(role));
+    if let Some(provider) = provider {
+        fields.insert("provider".to_string(), serde_json::json!(provider));
+    }
+    if let Some(model_id) = model_id {
+        fields.insert("modelId".to_string(), serde_json::json!(model_id));
+    }
+    if let Some(thinking_level) = thinking_level {
+        fields.insert(
+            "thinkingLevel".to_string(),
+            serde_json::json!(thinking_level),
+        );
+    }
+    EventPayload::from_fields(fields)
+}
+
+#[test]
+fn set_role_override_commits_sparse_setting_event_and_receipt() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let assignment = role_assignment(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Low);
+
+    let outcome = store
+        .set_role_override(set_role_input(
+            "cmd-role-1",
+            "hash-role-1",
+            ModelRole::Mind,
+            assignment.clone(),
+            1_500,
+        ))
+        .expect("set role override");
+
+    let expected_result = CommandResult::RoleOverrideSet(RoleOverrideSet {
+        role: ModelRole::Mind,
+        assignment: assignment.clone(),
+    });
+    assert_eq!(outcome.result, expected_result);
+    let expected_event = StoredEvent {
+        seq: 1,
+        event_type: EVENT_MODEL_ROLE_CHANGED.to_string(),
+        actor: EventActor {
+            kind: ActorKind::Host,
+        },
+        created_at_ms: 1_500,
+        refs: EventRefs::default(),
+        payload: role_changed_payload("mind", Some("zai"), Some("glm-5.3-flashx"), Some("low")),
+    };
+    assert_eq!(outcome.committed_events, vec![expected_event.clone()]);
+
+    let expected_sparse = serde_json::json!({
+        "mind": {
+            "provider": "zai",
+            "modelId": "glm-5.3-flashx",
+            "thinkingLevel": "low",
+        }
+    });
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(snapshot.settings.get("model_roles"), Some(&expected_sparse));
+    let events = store.events(&query()).expect("events");
+    assert_eq!(events, vec![expected_event]);
+
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(&db).expect("direct open");
+    let (value_json, updated_at): (String, i64) = conn
+        .query_row(
+            "SELECT value_json, updated_at FROM settings WHERE key = 'model_roles'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("settings row");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&value_json).expect("stored JSON"),
+        expected_sparse
+    );
+    assert_eq!(updated_at, 1_500);
+    let (payload_hash, result_json): (String, String) = conn
+        .query_row(
+            "SELECT payload_hash, result_json FROM command_receipts WHERE command_id = 'cmd-role-1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("receipt row");
+    assert_eq!(payload_hash, "hash-role-1");
+    assert_eq!(
+        serde_json::from_str::<CommandResult>(&result_json).expect("stored result"),
+        expected_result
+    );
+}
+
+#[test]
+fn clear_role_override_removes_only_that_role_and_keeps_others() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+    let mind = role_assignment(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Low);
+    let drone = role_assignment(
+        Provider::Deepseek,
+        "deepseek-v4-flash",
+        ThinkingLevel::Medium,
+    );
+
+    store
+        .set_role_override(set_role_input(
+            "cmd-set-mind",
+            "hash-set-mind",
+            ModelRole::Mind,
+            mind,
+            100,
+        ))
+        .expect("set mind");
+    store
+        .set_role_override(set_role_input(
+            "cmd-set-drone",
+            "hash-set-drone",
+            ModelRole::Drone,
+            drone.clone(),
+            200,
+        ))
+        .expect("set drone");
+
+    let cleared = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear-mind",
+            "hash-clear-mind",
+            ModelRole::Mind,
+            300,
+        ))
+        .expect("clear mind");
+    assert_eq!(
+        cleared.result,
+        CommandResult::RoleOverrideCleared(RoleOverrideCleared {
+            role: ModelRole::Mind,
+        })
+    );
+    assert_eq!(cleared.committed_events.len(), 1);
+    assert_eq!(
+        cleared.committed_events[0].event_type,
+        EVENT_MODEL_ROLE_CHANGED
+    );
+    assert_eq!(
+        cleared.committed_events[0].payload,
+        role_changed_payload("mind", None, None, None)
+    );
+
+    let snapshot = store.snapshot().expect("snapshot after clearing mind");
+    assert_eq!(snapshot.seq, 3);
+    assert_eq!(
+        snapshot.settings.get("model_roles"),
+        Some(&serde_json::json!({
+            "drone": {
+                "provider": "deepseek",
+                "modelId": "deepseek-v4-flash",
+                "thinkingLevel": "medium",
+            }
+        }))
+    );
+
+    let cleared_drone = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear-drone",
+            "hash-clear-drone",
+            ModelRole::Drone,
+            400,
+        ))
+        .expect("clear drone");
+    assert_eq!(
+        cleared_drone.committed_events[0].payload,
+        role_changed_payload("drone", None, None, None)
+    );
+    assert_eq!(
+        store
+            .snapshot()
+            .expect("snapshot empty")
+            .settings
+            .get("model_roles"),
+        Some(&serde_json::json!({}))
+    );
+
+    // Clearing an already unset role succeeds and still emits the clear event.
+    let cleared_unset = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear-mind-again",
+            "hash-clear-mind-again",
+            ModelRole::Mind,
+            500,
+        ))
+        .expect("clear unset role");
+    assert_eq!(
+        cleared_unset.committed_events[0].payload,
+        role_changed_payload("mind", None, None, None)
+    );
+    assert_eq!(
+        store
+            .snapshot()
+            .expect("snapshot still empty")
+            .settings
+            .get("model_roles"),
+        Some(&serde_json::json!({}))
+    );
+    assert_eq!(seqs(&store, &query()), vec![1, 2, 3, 4, 5]);
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn role_override_replays_and_conflicts_without_writing() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+    let mind = role_assignment(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Low);
+    let first = store
+        .set_role_override(set_role_input(
+            "cmd-replay",
+            "hash-a",
+            ModelRole::Mind,
+            mind.clone(),
+            100,
+        ))
+        .expect("first set");
+    assert_eq!(first.committed_events.len(), 1);
+
+    let replay = store
+        .set_role_override(set_role_input(
+            "cmd-replay",
+            "hash-a",
+            ModelRole::Drone,
+            role_assignment(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::High),
+            999,
+        ))
+        .expect("replay set");
+    assert_eq!(replay.result, first.result);
+    assert!(replay.committed_events.is_empty());
+
+    let conflict = store
+        .set_role_override(set_role_input(
+            "cmd-replay",
+            "hash-b",
+            ModelRole::Mind,
+            mind.clone(),
+            200,
+        ))
+        .expect_err("different payload conflicts");
+    assert!(matches!(conflict, StoreError::Conflict));
+    assert_eq!(conflict.to_string(), "command id conflict");
+
+    let snapshot = store.snapshot().expect("snapshot unchanged");
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.settings.get("model_roles"),
+        Some(&serde_json::json!({
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "low",
+            }
+        }))
+    );
+    assert_eq!(seqs(&store, &query()), vec![1]);
+
+    let cleared = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear-replay",
+            "hash-clear-a",
+            ModelRole::Mind,
+            300,
+        ))
+        .expect("clear");
+    let clear_replay = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear-replay",
+            "hash-clear-a",
+            ModelRole::Drone,
+            999,
+        ))
+        .expect("clear replay");
+    assert_eq!(clear_replay.result, cleared.result);
+    assert!(clear_replay.committed_events.is_empty());
+    let clear_conflict = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear-replay",
+            "hash-clear-b",
+            ModelRole::Mind,
+            400,
+        ))
+        .expect_err("clear conflict");
+    assert!(matches!(clear_conflict, StoreError::Conflict));
+    assert_eq!(seqs(&store, &query()), vec![1, 2]);
+
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(dir.path().join("hub.db")).expect("direct open");
+    let receipt_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM command_receipts", [], |row| {
+            row.get(0)
+        })
+        .expect("receipt count");
+    assert_eq!(receipt_count, 2);
+}
+
+#[test]
+fn role_override_refuses_malformed_persisted_settings_without_writes() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+    store
+        .set_setting("model_roles", r#""SENTINEL""#, 10)
+        .expect("seed malformed setting");
+
+    let error = store
+        .set_role_override(set_role_input(
+            "cmd-set",
+            "hash-set",
+            ModelRole::Mind,
+            role_assignment(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Low),
+            100,
+        ))
+        .expect_err("malformed model_roles refuses set");
+    assert!(matches!(error, StoreError::InvalidInput(_)));
+
+    let clear_error = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear",
+            "hash-clear",
+            ModelRole::Mind,
+            200,
+        ))
+        .expect_err("malformed model_roles refuses clear");
+    assert!(matches!(clear_error, StoreError::InvalidInput(_)));
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 0);
+    assert_eq!(
+        snapshot.settings.get("model_roles"),
+        Some(&serde_json::json!("SENTINEL"))
+    );
+    assert!(store.events(&query()).expect("events").is_empty());
+
+    // A structurally valid object with an unknown role is equally malformed.
+    store
+        .set_setting(
+            "model_roles",
+            r#"{"bogus":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"low"}}"#,
+            20,
+        )
+        .expect("seed unknown role");
+    let unknown_role = store
+        .clear_role_override(clear_role_input(
+            "cmd-clear-2",
+            "hash-clear-2",
+            ModelRole::Mind,
+            300,
+        ))
+        .expect_err("unknown stored role refuses clear");
+    assert!(matches!(unknown_role, StoreError::InvalidInput(_)));
+    assert_eq!(store.snapshot().expect("snapshot").seq, 0);
+
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(dir.path().join("hub.db")).expect("direct open");
+    let receipt_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM command_receipts", [], |row| {
+            row.get(0)
+        })
+        .expect("receipt count");
+    assert_eq!(receipt_count, 0);
+}
+
+#[test]
+fn role_override_refuses_invalid_fields_before_writer() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+    let assignment = role_assignment(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Low);
+
+    for input in [
+        set_role_input("", "hash", ModelRole::Mind, assignment.clone(), 100),
+        set_role_input("cmd", "", ModelRole::Mind, assignment.clone(), 100),
+        set_role_input("cmd", "hash", ModelRole::Mind, assignment.clone(), -1),
+    ] {
+        assert!(matches!(
+            store.set_role_override(input),
+            Err(StoreError::InvalidInput(_))
+        ));
+    }
+    for input in [
+        clear_role_input("", "hash", ModelRole::Mind, 100),
+        clear_role_input("cmd", "", ModelRole::Mind, 100),
+        clear_role_input("cmd", "hash", ModelRole::Mind, -1),
+    ] {
+        assert!(matches!(
+            store.clear_role_override(input),
+            Err(StoreError::InvalidInput(_))
+        ));
+    }
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 0);
+    assert!(snapshot.settings.is_empty());
+    assert!(store.events(&query()).expect("events").is_empty());
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(dir.path().join("hub.db")).expect("direct open");
+    let receipt_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM command_receipts", [], |row| {
+            row.get(0)
+        })
+        .expect("receipt count");
+    assert_eq!(receipt_count, 0);
+}
+
+#[test]
+fn role_override_settings_and_receipts_survive_reopen() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let mind = role_assignment(Provider::Zai, "glm-5.3-flashx", ThinkingLevel::Low);
+    let first = store
+        .set_role_override(set_role_input(
+            "cmd-persist",
+            "hash-persist",
+            ModelRole::Mind,
+            mind.clone(),
+            100,
+        ))
+        .expect("set override");
+    store.close_clean().expect("close clean");
+
+    let reopened = Store::open(&db).expect("reopen store");
+    let snapshot = reopened.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 1);
+    assert_eq!(
+        snapshot.settings.get("model_roles"),
+        Some(&serde_json::json!({
+            "mind": {
+                "provider": "zai",
+                "modelId": "glm-5.3-flashx",
+                "thinkingLevel": "low",
+            }
+        }))
+    );
+    let replay = reopened
+        .set_role_override(set_role_input(
+            "cmd-persist",
+            "hash-persist",
+            ModelRole::Mind,
+            mind,
+            100,
+        ))
+        .expect("replay after reopen");
+    assert_eq!(replay.result, first.result);
+    assert!(replay.committed_events.is_empty());
+    assert_eq!(seqs(&reopened, &query()), vec![1]);
+
+    let cleared = reopened
+        .clear_role_override(clear_role_input(
+            "cmd-clear-persist",
+            "hash-clear-persist",
+            ModelRole::Mind,
+            200,
+        ))
+        .expect("clear override");
+    assert_eq!(cleared.committed_events.len(), 1);
+    reopened.close_clean().expect("close clean");
+
+    let reopened_again = Store::open(&db).expect("reopen after clear");
+    assert_eq!(reopened_again.snapshot().expect("snapshot").seq, 2);
+    assert_eq!(
+        reopened_again
+            .snapshot()
+            .expect("snapshot")
+            .settings
+            .get("model_roles"),
+        Some(&serde_json::json!({}))
+    );
+    let clear_replay = reopened_again
+        .clear_role_override(clear_role_input(
+            "cmd-clear-persist",
+            "hash-clear-persist",
+            ModelRole::Mind,
+            200,
+        ))
+        .expect("clear replay after reopen");
+    assert_eq!(clear_replay.result, cleared.result);
+    assert!(clear_replay.committed_events.is_empty());
+    reopened_again.close_clean().expect("close clean");
 }
 
 #[test]

@@ -77,6 +77,27 @@ final class DispatchTests: XCTestCase {
         XCTAssertNil(event.refs.sessionId)
     }
 
+    func testDispatchServerModelRoleChangedEventFrame() throws {
+        let frameJSON = try eventFrameJSON(eventFixture: "model_role_changed_event.json")
+        guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
+            XCTFail("expected event outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "event")
+        XCTAssertEqual(frame.event.seq, 1)
+        XCTAssertEqual(frame.event.type, "model_role_changed")
+
+        guard case .modelRoleChanged(let event) = outcome else {
+            XCTFail("expected model_role_changed event outcome")
+            return
+        }
+        XCTAssertEqual(event.payload.role, .specialCircumstances)
+        XCTAssertEqual(event.payload.provider, .zai)
+        XCTAssertEqual(event.payload.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(event.payload.thinkingLevel, .high)
+    }
+
     func testDispatchServerSessionRenewedEventFrame() throws {
         let frameJSON = try eventFrameJSON(eventFixture: "session_renewed_event.json")
         guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
@@ -326,6 +347,49 @@ final class DispatchTests: XCTestCase {
         XCTAssertEqual(event.seq, 1)
         XCTAssertEqual(event.type, "hub_name_set")
         XCTAssertEqual(event.payload.hubName, "Studio")
+    }
+
+    func testDispatchModelRoleChangedEventFixture() throws {
+        let fixtureText = try loadFixture("model_role_changed_event.json")
+        guard case .modelRoleChanged(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected modelRoleChanged outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 1)
+        XCTAssertEqual(event.type, "model_role_changed")
+        XCTAssertEqual(event.payload.role, .specialCircumstances)
+        XCTAssertEqual(event.payload.provider, .zai)
+        XCTAssertEqual(event.payload.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(event.payload.thinkingLevel, .high)
+    }
+
+    func testDispatchModelRoleChangedClearedEventFixture() throws {
+        let fixtureText = try loadFixture("model_role_changed_cleared_event.json")
+        guard case .modelRoleChanged(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected modelRoleChanged outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 2)
+        XCTAssertEqual(event.type, "model_role_changed")
+        XCTAssertEqual(event.payload.role, .mind)
+        XCTAssertNil(event.payload.provider)
+        XCTAssertNil(event.payload.modelId)
+        XCTAssertNil(event.payload.thinkingLevel)
+    }
+
+    func testDispatchMalformedModelRoleChangedEventPayloadRequestsResync() throws {
+        let raw = try mutatedFixture("model_role_changed_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["role"] = "future_role"
+            root["payload"] = payload
+        }
+        guard case .snapshotResync(let reason) = dispatchEvent(json: raw) else {
+            XCTFail("expected snapshotResync outcome")
+            return
+        }
+        XCTAssertTrue(reason.contains("event_payload_decode_failed"))
     }
 
     func testDispatchSessionRenewedEventFixture() throws {
@@ -699,6 +763,76 @@ final class DispatchTests: XCTestCase {
         XCTAssertEqual(payload.hubName, "Studio")
     }
 
+    func testDispatchSetRoleOverrideCommandFixture() throws {
+        let fixtureText = try loadFixture("set_role_override_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+        let commandJSON = try encodeCommandJSON(request.command)
+
+        guard case .command(let command) = dispatchCommand(json: commandJSON) else {
+            XCTFail("expected command outcome")
+            return
+        }
+        guard case .setRoleOverride(let payload) = command else {
+            XCTFail("expected setRoleOverride command")
+            return
+        }
+        XCTAssertEqual(payload.role, "special_circumstances")
+        XCTAssertEqual(payload.provider, "zai")
+        XCTAssertEqual(payload.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(payload.thinkingLevel, "high")
+    }
+
+    func testDispatchClearRoleOverrideCommandFixture() throws {
+        let fixtureText = try loadFixture("clear_role_override_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+        let commandJSON = try encodeCommandJSON(request.command)
+
+        guard case .command(let command) = dispatchCommand(json: commandJSON) else {
+            XCTFail("expected command outcome")
+            return
+        }
+        guard case .clearRoleOverride(let payload) = command else {
+            XCTFail("expected clearRoleOverride command")
+            return
+        }
+        XCTAssertEqual(payload.role, "mind")
+    }
+
+    func testDispatchRoleOverrideSetResultFixture() throws {
+        let fixtureText = try loadFixture("role_override_set_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+        let resultJSON = try encodeCommandResultJSON(response.result)
+
+        guard case .result(let result) = dispatchCommandResult(json: resultJSON) else {
+            XCTFail("expected command result outcome")
+            return
+        }
+        guard case .roleOverrideSet(let payload) = result else {
+            XCTFail("expected roleOverrideSet result")
+            return
+        }
+        XCTAssertEqual(payload.role, .specialCircumstances)
+        XCTAssertEqual(payload.assignment.provider, .zai)
+        XCTAssertEqual(payload.assignment.modelId, "glm-5.3-flashx")
+        XCTAssertEqual(payload.assignment.thinkingLevel, .high)
+    }
+
+    func testDispatchRoleOverrideClearedResultFixture() throws {
+        let fixtureText = try loadFixture("role_override_cleared_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+        let resultJSON = try encodeCommandResultJSON(response.result)
+
+        guard case .result(let result) = dispatchCommandResult(json: resultJSON) else {
+            XCTFail("expected command result outcome")
+            return
+        }
+        guard case .roleOverrideCleared(let payload) = result else {
+            XCTFail("expected roleOverrideCleared result")
+            return
+        }
+        XCTAssertEqual(payload.role, .mind)
+    }
+
     func testDispatchAnswerCardCommandFixture() throws {
         let fixtureText = try loadFixture("answer_card_command.json")
         let request = try decodeCommandRequest(fixtureText)
@@ -906,6 +1040,36 @@ final class DispatchTests: XCTestCase {
             json: #"{"type":"card_read","content":{}}"#
         ) else {
             XCTFail("expected failure outcome for missing card_read cardId")
+            return
+        }
+    }
+
+    func testDispatchMalformedRoleOverrideCommandAndResultPayloadsFail() {
+        guard case .failure = dispatchCommand(
+            json: #"{"type":"set_role_override"}"#
+        ) else {
+            XCTFail("expected failure outcome for missing set_role_override content")
+            return
+        }
+
+        guard case .failure = dispatchCommand(
+            json: #"{"type":"set_role_override","content":{"role":42,"provider":"zai"}}"#
+        ) else {
+            XCTFail("expected failure outcome for wrong set_role_override role type")
+            return
+        }
+
+        guard case .failure = dispatchCommandResult(
+            json: #"{"type":"role_override_set","content":{"role":"special_circumstances"}}"#
+        ) else {
+            XCTFail("expected failure outcome for missing role_override_set assignment")
+            return
+        }
+
+        guard case .failure = dispatchCommandResult(
+            json: #"{"type":"role_override_cleared","content":{"role":"future_role"}}"#
+        ) else {
+            XCTFail("expected failure outcome for unknown role_override_cleared role")
             return
         }
     }

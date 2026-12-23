@@ -1,10 +1,10 @@
 //! `tessik-cli status` flow: discovery, meta probe, snapshot read, output.
 
 use serde::de::DeserializeOwned;
-use tessik_contract::{ErrorCode, ErrorEnvelope, MetaResponse, Snapshot, protocol_major_matches};
+use tessik_contract::{MetaResponse, Snapshot, protocol_major_matches};
 
 use crate::discovery;
-use crate::error::CliError;
+use crate::error::{self, CliError};
 use crate::http;
 
 pub(crate) fn run_status() -> Result<String, CliError> {
@@ -34,23 +34,11 @@ pub(crate) fn run_status() -> Result<String, CliError> {
     ))
 }
 
-fn decode_success<T: DeserializeOwned>(response: &http::Response) -> Result<T, CliError> {
+pub(crate) fn decode_success<T: DeserializeOwned>(
+    response: &http::Response,
+) -> Result<T, CliError> {
     if !(200..300).contains(&response.status) {
-        return Err(classify_error(response));
+        return Err(error::classify_error(response));
     }
     serde_json::from_slice(&response.body).map_err(|_| CliError::InvalidResponse)
-}
-
-fn classify_error(response: &http::Response) -> CliError {
-    // Only the typed error code is used for classification; envelope messages
-    // and bodies are never echoed to the CLI surfaces.
-    let code = serde_json::from_slice::<ErrorEnvelope>(&response.body)
-        .ok()
-        .map(|envelope| envelope.error.code);
-    match (response.status, code) {
-        (401, _) | (_, Some(ErrorCode::Unauthorized)) => CliError::AuthFailed,
-        (403, _) | (_, Some(ErrorCode::Forbidden)) => CliError::HubForbidden,
-        (426, _) | (_, Some(ErrorCode::ProtocolIncompatible)) => CliError::ProtocolIncompatible,
-        _ => CliError::HubError,
-    }
 }

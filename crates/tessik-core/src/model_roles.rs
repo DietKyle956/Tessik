@@ -168,6 +168,60 @@ pub fn validate_role_assignment(
     validate_model_id(&assignment.model_id)
 }
 
+/// Validate a `set_role_override` command at the wire boundary.
+///
+/// Parses raw role, provider, and thinking-level strings into typed values.
+/// `sub_mind` overrides are forbidden in V1. A missing model id or thinking
+/// level falls back to the provider's default chat model and `high`.
+pub fn validate_role_override(
+    role: &str,
+    provider: &str,
+    model_id: Option<&str>,
+    thinking_level: Option<&str>,
+) -> Result<(ModelRole, RoleAssignment), ModelRoleValidationError> {
+    let role = ModelRole::parse(role).ok_or(ModelRoleValidationError::UnknownRole)?;
+    if role == ModelRole::SubMind {
+        return Err(ModelRoleValidationError::SubMindOverrideForbidden);
+    }
+    let provider = Provider::parse(provider).ok_or(ModelRoleValidationError::UnknownProvider)?;
+    if !provider.is_chat() {
+        return Err(ModelRoleValidationError::ChatProviderRequired);
+    }
+    let default_assignment =
+        default_chat_assignment(provider).ok_or(ModelRoleValidationError::ChatProviderRequired)?;
+    let model_id = match model_id {
+        Some(model_id) => {
+            validate_model_id(model_id)?;
+            model_id.to_string()
+        }
+        None => default_assignment.model_id,
+    };
+    let thinking_level = match thinking_level {
+        Some(thinking_level) => ThinkingLevel::parse(thinking_level)
+            .ok_or(ModelRoleValidationError::InvalidThinkingLevel)?,
+        None => ThinkingLevel::High,
+    };
+    let assignment = RoleAssignment {
+        provider,
+        model_id,
+        thinking_level: Some(thinking_level),
+    };
+    validate_role_assignment(role, &assignment)?;
+    Ok((role, assignment))
+}
+
+/// Validate a `clear_role_override` command's role at the wire boundary.
+///
+/// Parses the raw role string and refuses `sub_mind`, which has no V1
+/// overrides.
+pub fn validate_role_override_role(role: &str) -> Result<ModelRole, ModelRoleValidationError> {
+    let role = ModelRole::parse(role).ok_or(ModelRoleValidationError::UnknownRole)?;
+    if role == ModelRole::SubMind {
+        return Err(ModelRoleValidationError::SubMindOverrideForbidden);
+    }
+    Ok(role)
+}
+
 /// Validate every present override in a sparse override set.
 pub fn validate_model_role_overrides(
     overrides: &ModelRoleOverrides,

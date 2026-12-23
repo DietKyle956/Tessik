@@ -364,6 +364,38 @@ impl EventPayload {
         Self { fields }
     }
 
+    /// Creates the payload for a `model_role_changed` event.
+    ///
+    /// The payload always carries `role`; a set override adds `provider`,
+    /// `modelId`, and `thinkingLevel`, while a cleared override carries only
+    /// `role`.
+    pub fn from_model_role_changed(payload: &ModelRoleChangedPayload) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "role".to_string(),
+            serde_json::Value::String(payload.role.as_str().to_string()),
+        );
+        if let Some(provider) = payload.provider {
+            fields.insert(
+                "provider".to_string(),
+                serde_json::Value::String(provider.as_str().to_string()),
+            );
+        }
+        if let Some(model_id) = &payload.model_id {
+            fields.insert(
+                "modelId".to_string(),
+                serde_json::Value::String(model_id.clone()),
+            );
+        }
+        if let Some(thinking_level) = payload.thinking_level {
+            fields.insert(
+                "thinkingLevel".to_string(),
+                serde_json::Value::String(thinking_level.as_str().to_string()),
+            );
+        }
+        Self { fields }
+    }
+
     /// Creates the payload for a `session_renewed` event.
     ///
     /// The payload carries the compact `previousSessionId`, `sessionId`, and
@@ -805,6 +837,8 @@ pub enum Command {
     WithdrawCard(WithdrawCard),
     ReplyToCard(ReplyToCard),
     MarkCardRead(MarkCardRead),
+    SetRoleOverride(SetRoleOverride),
+    ClearRoleOverride(ClearRoleOverride),
 }
 
 /// Payload for changing the Hub's displayed name.
@@ -813,6 +847,35 @@ pub enum Command {
 #[serde(rename_all = "camelCase")]
 pub struct HubNameSet {
     pub hub_name: String,
+}
+
+/// Payload for setting a per-role model override.
+///
+/// Wire fields stay raw strings so `tessik-core` validation returns typed
+/// refusals for unknown roles, providers, and thinking levels.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetRoleOverride {
+    /// Canonical role label.
+    pub role: String,
+    /// Canonical provider label.
+    pub provider: String,
+    /// Optional provider model id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Optional thinking level label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+}
+
+/// Payload for clearing a per-role model override.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearRoleOverride {
+    /// Canonical role label.
+    pub role: String,
 }
 
 /// Command response correlated with the originating command id.
@@ -836,6 +899,28 @@ pub enum CommandResult {
     CardWithdrawn(CardWithdrawn),
     CardReplied(CardReplied),
     CardRead(CardRead),
+    RoleOverrideSet(RoleOverrideSet),
+    RoleOverrideCleared(RoleOverrideCleared),
+}
+
+/// Result of setting a per-role model override.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleOverrideSet {
+    /// Resolved role slot that was set.
+    pub role: ModelRole,
+    /// Assignment applied to the role.
+    pub assignment: RoleAssignment,
+}
+
+/// Result of clearing a per-role model override.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleOverrideCleared {
+    /// Resolved role slot that was cleared.
+    pub role: ModelRole,
 }
 
 /// Wire shape of the durable `hub_name_set` event.
@@ -858,3 +943,45 @@ pub struct HubNameSetEvent {
 
 /// Wire event type string for the durable `hub_name_set` event.
 pub const EVENT_HUB_NAME_SET: &str = "hub_name_set";
+
+/// Payload for the durable `model_role_changed` event.
+///
+/// A set override carries the resolved provider, model id, and thinking
+/// level; a cleared override carries only the role.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRoleChangedPayload {
+    /// Role slot whose override changed.
+    pub role: ModelRole,
+    /// Provider for a set override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+    /// Model id for a set override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Thinking level for a set override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
+}
+
+/// Wire shape of the durable `model_role_changed` event.
+///
+/// The generic [`Event`] wire envelope carries the same flat payload fields;
+/// this specialized type makes the event schema explicit for clients and
+/// fixtures.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRoleChangedEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: ModelRoleChangedPayload,
+}
+
+/// Wire event type string for the durable `model_role_changed` event.
+pub const EVENT_MODEL_ROLE_CHANGED: &str = "model_role_changed";
