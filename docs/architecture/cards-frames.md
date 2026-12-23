@@ -118,11 +118,8 @@ Answering a Card records one immutable `card_resolutions` row, sets
 agent author, and stores the command receipt in one writer transaction. The
 first resolution wins: repeating the same command id returns the stored
 result, and a different later answer against an answered or withdrawn Card is
-refused as a conflict. The Hub validates and prepares an answer through the
-read pool, dispatches any typed host effect before commit, and records the
-typed effect result on the resolution. The production Hub wires
-`UnavailableHostEffectHandler`, so effect actions currently record a typed
-failure result rather than performing a host side effect.
+refused as a conflict. Host effect dispatch and `UnavailableHostEffectHandler`
+failure behavior are owned by [Hub API](hub-api.md#commands-and-receipts).
 
 A Card thread holds immutable messages (`card_messages`). Replies never
 resolve or answer a Card, may be appended to open, answered, or withdrawn
@@ -155,20 +152,15 @@ no body, actions, evidence narrative, or message text:
 - `card_replied`: `cardId`, `messageId`, `status`.
 - `card_read`: `cardId`, `status`.
 
-The contract declares the Activity-visible subset once: `card_created`,
-`card_answered`, and `card_withdrawn`. Reads, revisions, and replies remain
-durable for sync and timelines but stay out of Activity.
+The contract declares the Activity-visible subset once; it is owned by
+[Store and events](store-events.md#durable-events). Reads, revisions, and
+replies remain durable for sync and timelines but stay out of Activity.
 
 ### Card loopback API
 
-The Hub exposes read routes for Card detail, a revision scoped to its Card,
-and a paged thread, plus `/api/commands` commands `answer_card`,
-`withdraw_card`, `reply_to_card`, and `mark_card_read`. The Card loopback API
-does not expose emit or revise commands; Card authoring is the host-tool and
-store seam. `withdraw_card` from a View acts as the Host author scope, so it
-can withdraw only Host-authored Cards. The shared authoring methods
-(`emit_card`, `revise_card`, authoring `withdraw_card`, and
-`author_reply_card`) do not record command receipts.
+Card read routes, Card commands, and their receipt and effect-failure behavior
+are owned by [Hub API](hub-api.md#routes) and
+[Hub API](hub-api.md#commands-and-receipts).
 
 ## Host tool gates and authoring authority
 
@@ -282,10 +274,10 @@ surfaces: `desktop/ui/src/generated/bridge.ts` and
 protocol constants, and `frameBridgeSha256`, and
 `ios/Sources/TessikContract/GeneratedBridge.swift` carries the Swift
 `frameBridgeSha256` and base64-encoded bridge bundle. The shared TypeScript
-bridge runtime modules live in `desktop/ui/src/bridge/`. No Desktop host or
-Neural Lace app is implemented yet: `desktop/src-tauri` is an empty
-placeholder, `desktop/ui` holds the generated contract and bridge files, the
-shared TypeScript bridge runtime, and tests, and `ios` holds the Swift
+bridge runtime modules live in `desktop/ui/src/bridge/`. The repository
+carries no Desktop host or Neural Lace app implementation: `desktop/src-tauri`
+holds no host code, `desktop/ui` holds the generated contract and bridge files,
+the shared TypeScript bridge runtime, and tests, and `ios` holds the Swift
 contract and bridge package with tests. There is no second hand-written bridge
 implementation. Platform-specific host chrome, `srcdoc` versus per-card origin
 behavior, and native webview containment rules are fixed by ADR 0006 and

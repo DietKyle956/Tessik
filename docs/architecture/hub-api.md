@@ -148,6 +148,10 @@ The implemented commands are:
 - `reply_to_card` with `{cardId, body}` appends an immutable reply.
 - `mark_card_read` with `{cardId}` sets read state once.
 
+The loopback API exposes no emit or revise commands; Card authoring is the
+host-tool and store seam. `withdraw_card` from a View acts as the Host author
+scope, so it withdraws only Host-authored Cards.
+
 Command semantics follow
 [ADR 0003](../adr/0003-hub-view-contract.md) and
 [ADR 0006](../adr/0006-cards-evidence-and-rendering-contract.md):
@@ -173,10 +177,10 @@ Command semantics follow
 For an effect-bearing `answer_card`, the Hub dispatches on the typed
 `CardEffect` variant (`open_provider_settings`, `retry_turn`,
 `use_other_provider`, or `start_new_session`) through the `HostEffectHandler`
-seam, never on the action id. The handler runs after the store prepares the
-resolution and before the resolution commits; its success or failure is
-stored in the Card resolution. A failure message is bounded to
-`CARD_EFFECT_ERROR_MAX_BYTES` (1024 bytes) with char-boundary truncation and
+seam, never on the action id. The Hub validates and prepares an answer through
+the read pool, dispatches the handler before the resolution commits, and
+stores the typed effect result on the resolution. A failure message is bounded
+to `CARD_EFFECT_ERROR_MAX_BYTES` (1024 bytes) with char-boundary truncation and
 falls back to `effect failed` when empty. A failed effect still commits the
 Card answer, and replay returns the stored failure without invoking the
 handler again. The process wires `UnavailableHostEffectHandler`, so every
@@ -230,8 +234,7 @@ A mount above the 8-frame limit fails without binding. The handle exposes its
 port and URL, redacts the URL from `Debug` output, and aborts the listener
 task and releases the mount permit on shutdown or drop. The path token is
 never logged. The registry is a library seam used by the card containment
-harness and tests; the loopback API does not currently expose a frame-mount
-route.
+harness and tests; the loopback API exposes no frame-mount route.
 
 ## WebSocket
 

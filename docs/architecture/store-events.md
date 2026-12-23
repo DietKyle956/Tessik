@@ -131,8 +131,8 @@ ids, title, and status; bodies, actions, evidence narrative, thread text,
 prompts, transcripts, artifact bytes, and secrets never enter the events
 table. The wire `Event` envelope in `tessik-contract` carries `seq`, `type`,
 `actor`, `createdAt`, `refs`, and a flat payload object. The contract
-declares the Activity-visible subset once; currently it contains
-`card_created`, `card_answered`, and `card_withdrawn`.
+declares the Activity-visible subset once; it contains `card_created`,
+`card_answered`, and `card_withdrawn`.
 
 `Store::events` reads events in ascending `seq` order with optional
 `after_seq`, `before_seq`, and reference filters and a limit. The Hub's
@@ -172,8 +172,8 @@ agent author, and receipt. Wakes are stored in `wakes` with recipient
 (`mind` or `drone`), kind, JSON payload, entity references, status (`pending`,
 `delivered`, or `acknowledged`), optional `batch_id`, and timestamps; Card
 Wakes are inserted as `pending`, and `wakes_for_card` reads them in
-deterministic creation and id order. The store currently provides no Wake
-delivery or acknowledgement mutation.
+deterministic creation and id order. The store provides no Wake delivery or
+acknowledgement mutation.
 
 ## Artifacts
 

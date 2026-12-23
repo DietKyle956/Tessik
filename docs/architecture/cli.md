@@ -11,7 +11,7 @@ authentication rules live in
 process itself is described in [Hub process](hub-process.md) and its routes in
 [Hub API](hub-api.md).
 
-## Implemented command surface
+## Command surface
 
 The CLI implements one command: `status`. Argument handling is strict: the
 argument list after the program name must contain exactly one entry equal to
@@ -40,18 +40,12 @@ messages, raw `hub.json` contents, or filesystem paths.
 
 ## Home discovery and `hub.json`
 
-The CLI resolves the Tessik home with the same rules as the Hub, mirrored
-because `tessik-cli` does not depend on `tessik-hub` (see
-[Workspace architecture](workspace.md)):
-
-- A non-empty `TESSIK_HOME` overrides the default.
-- On Unix other than macOS, a non-empty `XDG_DATA_HOME` yields
-  `<XDG_DATA_HOME>/tessik`; otherwise `<HOME>/.local/share/tessik`.
-- On macOS the default is `<HOME>/Library/Application Support/tessik`.
-- On Windows the default is `<LOCALAPPDATA>/tessik`.
-
-A missing or empty environment value that is required for the default yields
-`hub_json_missing`.
+The CLI resolves the Tessik home with the same `TESSIK_HOME`, `XDG_DATA_HOME`,
+macOS, and Windows rules as the Hub, which owns home resolution (see
+[Home and lock](hub-process.md#home-and-lock)); `tessik-cli` mirrors those
+rules because it does not depend on `tessik-hub` (see
+[Workspace architecture](workspace.md)). A missing or empty environment value
+required for the default yields `hub_json_missing`.
 
 The CLI reads `<home>/hub.json` and requires a regular file (a symlink is
 rejected) no larger than 64 KiB. The JSON is strict with exactly two

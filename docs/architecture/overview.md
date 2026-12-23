@@ -83,10 +83,10 @@ Reserved areas, with no implemented behavior:
   git and worktree operations, forge sync, local check execution, and delivery
   flows are reserved (ADR 0001, 0008, 0012).
 - The Desktop Tauri shell in `desktop/src-tauri` and the React UI application
-  in `desktop/ui` are reserved; `desktop/ui` currently holds generated contract
-  types, the generated bridge runtime, and bridge tests (ADR 0009).
-- The Neural Lace iOS application is reserved; `ios/` currently holds the
-  generated `TessikContract` Swift module and its tests (ADR 0010).
+  in `desktop/ui` are reserved; `desktop/ui` holds generated contract types,
+  the generated bridge runtime, and bridge tests (ADR 0009).
+- The Neural Lace iOS application is reserved; `ios/` holds the generated
+  `TessikContract` Swift module and its tests (ADR 0010).
 - CLI commands beyond `status` are reserved (ADR 0009).
 
 ## Decisions and vocabulary
