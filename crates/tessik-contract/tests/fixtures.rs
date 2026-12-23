@@ -31,30 +31,32 @@ use tessik_contract::{
     CardReadEvent, CardReadPayload, CardReplied, CardRepliedEvent, CardRepliedPayload,
     CardRepliedWakePayload, CardResolution, CardResolutionResult, CardRevisedEvent,
     CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn, CardWithdrawnEvent,
-    CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus, ClientFrame, ClientFrameKind,
-    Command, CommandRequest, CommandResponse, CommandResult, EVENT_CARD_ANSWERED,
+    CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus, ClearRoleOverride, ClientFrame,
+    ClientFrameKind, Command, CommandRequest, CommandResponse, CommandResult, EVENT_CARD_ANSWERED,
     EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED,
-    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_SESSION_RENEWED, ErrorBody, ErrorCode,
-    ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs,
-    EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC,
+    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED, EVENT_SESSION_RENEWED,
+    ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload,
+    EventRefs, EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC,
     FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN,
     FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX,
     HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead, MetaResponse, ModelRole,
-    ModelRoleAssignments, ModelRoleOverrides, NoticeLevel, PROTOCOL_VERSION, Provider,
-    ProviderStatus, ProviderVerification, ReplyToCard, ResyncReason, ResyncRequiredFrame,
-    RoleAssignment, SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
+    ModelRoleAssignments, ModelRoleChangedEvent, ModelRoleChangedPayload, ModelRoleOverrides,
+    NoticeLevel, PROTOCOL_VERSION, Provider, ProviderStatus, ProviderVerification, ReplyToCard,
+    ResyncReason, ResyncRequiredFrame, RoleAssignment, RoleOverrideCleared, RoleOverrideSet,
+    SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
     SESSION_RESULT_JSON_MAX_BYTES, Sequence, ServerFrame, ServerFrameKind, SessionActiveMessage,
     SessionAssistantMessage, SessionContextCompacted, SessionDelta, SessionEvent, SessionKind,
     SessionModelChanged, SessionNotice, SessionPendingTool, SessionProcessExited,
     SessionRenewedEvent, SessionRenewedPayload, SessionRenewedReason, SessionRenewedResumeFailure,
     SessionSnapshotPayload, SessionStatusPayload, SessionStatusState, SessionSteeringUpdated,
     SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted,
-    SessionTruncationMarker, SessionTurnFailed, SessionUsage, SessionUserMessage, Settings,
-    Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame, ThinkingLevel,
-    ToolOrigin, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
-    WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
-    WithdrawCard, bridge_direction, parse_bridge_envelope_strict, parse_protocol_major,
-    protocol_major_matches, validate_bridge_envelope,
+    SessionTruncationMarker, SessionTurnFailed, SessionUsage, SessionUserMessage, SetRoleOverride,
+    Settings, Snapshot, StreamFrame, StreamTopic, StreamTopicKind, SubscribeStreamFrame,
+    ThinkingLevel, ToolOrigin, UnsubscribeStreamFrame, WS_CLOSE_FORBIDDEN,
+    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
+    WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
+    parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
+    validate_bridge_envelope,
 };
 use typeshare::U53;
 
@@ -416,6 +418,199 @@ fn provider_status_fixture_round_trips_and_matches_literals() {
 }
 
 #[test]
+fn set_role_override_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("set_role_override_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::SetRoleOverride(SetRoleOverride {
+            role: "special_circumstances".to_string(),
+            provider: "zai".to_string(),
+            model_id: Some("glm-5.3-flashx".to_string()),
+            thinking_level: Some("high".to_string()),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"set_role_override","content":{"role":"special_circumstances","provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#
+    );
+}
+
+#[test]
+fn clear_role_override_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("clear_role_override_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::ClearRoleOverride(ClearRoleOverride {
+            role: "mind".to_string(),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"clear_role_override","content":{"role":"mind"}}"#
+    );
+}
+
+#[test]
+fn role_override_set_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("role_override_set_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::RoleOverrideSet(RoleOverrideSet {
+            role: ModelRole::SpecialCircumstances,
+            assignment: RoleAssignment {
+                provider: Provider::Zai,
+                model_id: "glm-5.3-flashx".to_string(),
+                thinking_level: Some(ThinkingLevel::High),
+            },
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&response.result).expect("result must encode"),
+        r#"{"type":"role_override_set","content":{"role":"special_circumstances","assignment":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}}"#
+    );
+}
+
+#[test]
+fn role_override_cleared_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse =
+        assert_canonical_round_trip("role_override_cleared_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::RoleOverrideCleared(RoleOverrideCleared {
+            role: ModelRole::Mind,
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&response.result).expect("result must encode"),
+        r#"{"type":"role_override_cleared","content":{"role":"mind"}}"#
+    );
+}
+
+#[test]
+fn model_role_changed_event_fixture_round_trips_and_matches_literals() {
+    let event: ModelRoleChangedEvent = assert_canonical_round_trip("model_role_changed_event.json");
+    assert_eq!(event.seq, sequence(1));
+    assert_eq!(event.event_type, EVENT_MODEL_ROLE_CHANGED);
+    assert_eq!(event.event_type, "model_role_changed");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:50:20.617Z");
+    assert_eq!(event.refs, EventRefs::default());
+    assert_eq!(
+        event.payload,
+        ModelRoleChangedPayload {
+            role: ModelRole::SpecialCircumstances,
+            provider: Some(Provider::Zai),
+            model_id: Some("glm-5.3-flashx".to_string()),
+            thinking_level: Some(ThinkingLevel::High),
+        }
+    );
+}
+
+#[test]
+fn model_role_changed_cleared_event_fixture_round_trips_and_matches_literals() {
+    let event: ModelRoleChangedEvent =
+        assert_canonical_round_trip("model_role_changed_cleared_event.json");
+    assert_eq!(event.seq, sequence(2));
+    assert_eq!(event.event_type, EVENT_MODEL_ROLE_CHANGED);
+    assert_eq!(event.event_type, "model_role_changed");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:51:00.000Z");
+    assert_eq!(event.refs, EventRefs::default());
+    assert_eq!(
+        event.payload,
+        ModelRoleChangedPayload {
+            role: ModelRole::Mind,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+        }
+    );
+}
+
+#[test]
+fn role_override_wire_types_tolerate_unknown_fields_on_decode() {
+    let mut set_command = fixture_value("set_role_override_command.json");
+    set_command["futureRequestField"] = serde_json::json!(true);
+    set_command["command"]["futureCommandField"] = serde_json::json!("ignored");
+    set_command["command"]["content"]["futureContentField"] = serde_json::json!(1);
+    let decoded: CommandRequest =
+        serde_json::from_value(set_command).expect("unknown set_role_override fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandRequest>("set_role_override_command.json")
+    );
+
+    let mut clear_command = fixture_value("clear_role_override_command.json");
+    clear_command["futureRequestField"] = serde_json::json!(true);
+    clear_command["command"]["content"]["futureContentField"] = serde_json::json!(1);
+    let decoded: CommandRequest = serde_json::from_value(clear_command)
+        .expect("unknown clear_role_override fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandRequest>("clear_role_override_command.json")
+    );
+
+    let mut set_response = fixture_value("role_override_set_response.json");
+    set_response["futureResponseField"] = serde_json::json!(true);
+    set_response["result"]["futureResultField"] = serde_json::json!(true);
+    set_response["result"]["content"]["futureContentField"] = serde_json::json!(true);
+    set_response["result"]["content"]["assignment"]["futureAssignmentField"] =
+        serde_json::json!(true);
+    let decoded: CommandResponse =
+        serde_json::from_value(set_response).expect("unknown role_override_set fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandResponse>("role_override_set_response.json")
+    );
+
+    let mut cleared_response = fixture_value("role_override_cleared_response.json");
+    cleared_response["futureResponseField"] = serde_json::json!(true);
+    cleared_response["result"]["content"]["futureContentField"] = serde_json::json!(true);
+    let decoded: CommandResponse = serde_json::from_value(cleared_response)
+        .expect("unknown role_override_cleared fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<CommandResponse>("role_override_cleared_response.json")
+    );
+
+    let mut set_event = fixture_value("model_role_changed_event.json");
+    set_event["futureEventField"] = serde_json::json!(true);
+    set_event["actor"]["futureActorField"] = serde_json::json!(true);
+    set_event["refs"]["futureRefId"] = serde_json::json!("ignored");
+    set_event["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let decoded: ModelRoleChangedEvent =
+        serde_json::from_value(set_event).expect("unknown model_role_changed fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<ModelRoleChangedEvent>("model_role_changed_event.json")
+    );
+
+    let mut cleared_event = fixture_value("model_role_changed_cleared_event.json");
+    cleared_event["futureEventField"] = serde_json::json!(true);
+    cleared_event["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let decoded: ModelRoleChangedEvent = serde_json::from_value(cleared_event)
+        .expect("unknown cleared model_role_changed fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<ModelRoleChangedEvent>("model_role_changed_cleared_event.json")
+    );
+}
+
+#[test]
 fn role_enums_map_between_variant_and_wire_string() {
     let roles = [
         (ModelRole::Mind, "mind"),
@@ -594,6 +789,60 @@ fn event_payload_from_hub_name_set_produces_single_hub_name_field() {
     assert_eq!(
         serde_json::to_string(&payload).expect("payload must encode"),
         r#"{"hubName":"Studio"}"#
+    );
+}
+
+#[test]
+fn event_payload_from_model_role_changed_produces_set_and_clear_fields() {
+    let set_payload = EventPayload::from_model_role_changed(&ModelRoleChangedPayload {
+        role: ModelRole::SpecialCircumstances,
+        provider: Some(Provider::Zai),
+        model_id: Some("glm-5.3-flashx".to_string()),
+        thinking_level: Some(ThinkingLevel::High),
+    });
+    assert_eq!(set_payload.fields.len(), 4);
+    assert_eq!(
+        serde_json::to_string(&set_payload).expect("payload must encode"),
+        r#"{"modelId":"glm-5.3-flashx","provider":"zai","role":"special_circumstances","thinkingLevel":"high"}"#
+    );
+
+    let cleared_payload = EventPayload::from_model_role_changed(&ModelRoleChangedPayload {
+        role: ModelRole::Mind,
+        provider: None,
+        model_id: None,
+        thinking_level: None,
+    });
+    assert_eq!(cleared_payload.fields.len(), 1);
+    assert_eq!(
+        serde_json::to_string(&cleared_payload).expect("payload must encode"),
+        r#"{"role":"mind"}"#
+    );
+}
+
+#[test]
+fn generic_event_decodes_model_role_changed_fixtures_preserving_payload() {
+    let event: Event = decode_fixture("model_role_changed_event.json");
+    assert_eq!(event.event_type, "model_role_changed");
+    assert_eq!(
+        event.payload,
+        EventPayload::from_model_role_changed(&ModelRoleChangedPayload {
+            role: ModelRole::SpecialCircumstances,
+            provider: Some(Provider::Zai),
+            model_id: Some("glm-5.3-flashx".to_string()),
+            thinking_level: Some(ThinkingLevel::High),
+        })
+    );
+
+    let cleared: Event = decode_fixture("model_role_changed_cleared_event.json");
+    assert_eq!(cleared.event_type, "model_role_changed");
+    assert_eq!(
+        cleared.payload,
+        EventPayload::from_model_role_changed(&ModelRoleChangedPayload {
+            role: ModelRole::Mind,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+        })
     );
 }
 
@@ -5296,6 +5545,8 @@ fn activity_visible_event_types_match_visible_card_event_fixtures() {
         "card_replied_event.json",
         "card_read_event.json",
         "hub_name_set_event.json",
+        "model_role_changed_event.json",
+        "model_role_changed_cleared_event.json",
         "session_renewed_event.json",
         "session_renewed_resume_failure_event.json",
     ] {

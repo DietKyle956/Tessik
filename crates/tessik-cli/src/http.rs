@@ -25,15 +25,7 @@ pub(crate) struct Response {
 /// `token` is only attached to authenticated routes (`/api/snapshot`); the
 /// caller passes `None` for the unauthenticated `/api/meta` probe.
 pub(crate) fn get(port: u16, path: &str, token: Option<&str>) -> Result<Response, CliError> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream =
-        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|_| CliError::HubUnreachable)?;
-    stream
-        .set_read_timeout(Some(IO_TIMEOUT))
-        .map_err(|_| CliError::HubUnreachable)?;
-    stream
-        .set_write_timeout(Some(IO_TIMEOUT))
-        .map_err(|_| CliError::HubUnreachable)?;
+    let mut stream = connect(port)?;
 
     let mut request = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n"
@@ -45,12 +37,58 @@ pub(crate) fn get(port: u16, path: &str, token: Option<&str>) -> Result<Response
     }
     request.push_str("\r\n");
 
+    send_request(&mut stream, request.as_bytes())?;
+    read_response(stream)
+}
+
+/// Send a JSON `POST` request to an authenticated Hub route.
+///
+/// Request bodies are never included in error messages; transport failures
+/// map to `hub_unreachable` and response framing errors to
+/// `invalid_response`.
+pub(crate) fn post_json(
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+    body: &[u8],
+) -> Result<Response, CliError> {
+    let mut stream = connect(port)?;
+
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        request.push_str("Authorization: Bearer ");
+        request.push_str(token);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+
+    send_request(&mut stream, request.as_bytes())?;
+    send_request(&mut stream, body)?;
+    read_response(stream)
+}
+
+fn connect(port: u16) -> Result<TcpStream, CliError> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let stream =
+        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|_| CliError::HubUnreachable)?;
     stream
-        .write_all(request.as_bytes())
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|_| CliError::HubUnreachable)?;
+    stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(|_| CliError::HubUnreachable)?;
+    Ok(stream)
+}
+
+fn send_request(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), CliError> {
+    stream
+        .write_all(bytes)
         .map_err(|_| CliError::HubUnreachable)?;
     stream.flush().map_err(|_| CliError::HubUnreachable)?;
-
-    read_response(stream)
+    Ok(())
 }
 
 fn read_response(stream: TcpStream) -> Result<Response, CliError> {

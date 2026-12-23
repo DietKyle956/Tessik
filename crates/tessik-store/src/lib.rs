@@ -21,8 +21,9 @@ use tessik_contract::{
     CardResolution, CardResolutionResult, CardRevisedPayload, CardStatus, CardWithdrawn,
     CardWithdrawnPayload, CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ,
     EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
-    EVENT_SESSION_RENEWED, EventActor, EventPayload, EventRefs, HubNameSet, SessionRenewedPayload,
-    Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
+    EVENT_MODEL_ROLE_CHANGED, EVENT_SESSION_RENEWED, EventActor, EventPayload, EventRefs,
+    HubNameSet, ModelRole, ModelRoleChangedPayload, RoleAssignment, RoleOverrideCleared,
+    RoleOverrideSet, SessionRenewedPayload, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{
     Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
@@ -30,10 +31,11 @@ use tessik_core::{
     CardValidationError, CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord,
     RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError, SessionRecord,
     SessionRowStatus, emit_card as core_emit_card, new_card_message_id, new_card_resolution_id,
-    new_wake_id, parse_session_kind, plan_card_answer, plan_card_author_reply, plan_card_withdraw,
-    revise_card as core_revise_card, validate_artifact, validate_artifact_link,
-    validate_card_message_body, validate_open_session_record, validate_renew_session_record,
-    validate_resolution_result, validate_session_dir, validate_session_id, validate_session_record,
+    new_wake_id, parse_model_role_overrides, parse_session_kind, plan_card_answer,
+    plan_card_author_reply, plan_card_withdraw, revise_card as core_revise_card, validate_artifact,
+    validate_artifact_link, validate_card_message_body, validate_open_session_record,
+    validate_renew_session_record, validate_resolution_result, validate_session_dir,
+    validate_session_id, validate_session_record,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -259,6 +261,25 @@ pub struct MarkCardReadInput {
     pub created_at_ms: i64,
 }
 
+/// Validated input for committing one `set_role_override` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetRoleOverrideInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub role: ModelRole,
+    pub assignment: RoleAssignment,
+    pub created_at_ms: i64,
+}
+
+/// Validated input for committing one `clear_role_override` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearRoleOverrideInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub role: ModelRole,
+    pub created_at_ms: i64,
+}
+
 /// Validated input for one agent-authored Card thread reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorReplyCardInput {
@@ -431,6 +452,14 @@ enum WriterCommand {
         payload_hash: String,
         hub_name: String,
         created_at_ms: i64,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    SetRoleOverride {
+        input: SetRoleOverrideInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    ClearRoleOverride {
+        input: ClearRoleOverrideInput,
         reply: Sender<Result<CommandOutcome, StoreError>>,
     },
     EmitCard {
@@ -739,6 +768,24 @@ impl Store {
             created_at_ms,
             reply,
         })
+    }
+
+    /// Executes a validated `set_role_override` command through the writer thread.
+    pub fn set_role_override(
+        &self,
+        input: SetRoleOverrideInput,
+    ) -> Result<CommandOutcome, StoreError> {
+        validate_role_override_input(&input.command_id, &input.payload_hash, input.created_at_ms)?;
+        self.roundtrip_writer(|reply| WriterCommand::SetRoleOverride { input, reply })
+    }
+
+    /// Executes a validated `clear_role_override` command through the writer thread.
+    pub fn clear_role_override(
+        &self,
+        input: ClearRoleOverrideInput,
+    ) -> Result<CommandOutcome, StoreError> {
+        validate_role_override_input(&input.command_id, &input.payload_hash, input.created_at_ms)?;
+        self.roundtrip_writer(|reply| WriterCommand::ClearRoleOverride { input, reply })
     }
 
     /// Validates and emits a Card with its immutable first revision and
@@ -2218,6 +2265,12 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
                     created_at_ms,
                 ));
             }
+            Ok(WriterCommand::SetRoleOverride { input, reply }) => {
+                let _ = reply.send(set_role_override_command(&mut conn, input));
+            }
+            Ok(WriterCommand::ClearRoleOverride { input, reply }) => {
+                let _ = reply.send(clear_role_override_command(&mut conn, input));
+            }
             Ok(WriterCommand::EmitCard { emitted, reply }) => {
                 let _ = reply.send(emit_card_command(&mut conn, *emitted));
             }
@@ -3388,6 +3441,207 @@ fn set_hub_name_command(
             payload,
         }],
     })
+}
+
+fn validate_role_override_input(
+    command_id: &str,
+    payload_hash: &str,
+    created_at_ms: i64,
+) -> Result<(), StoreError> {
+    if command_id.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "command id must not be empty".to_string(),
+        ));
+    }
+    if payload_hash.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "payload hash must not be empty".to_string(),
+        ));
+    }
+    if created_at_ms < 0 {
+        return Err(StoreError::InvalidInput(
+            "command timestamp must not be negative".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn load_sparse_model_roles(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<serde_json::Map<String, serde_json::Value>, StoreError> {
+    let value_json: Option<String> = tx
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'model_roles'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(value_json) = value_json else {
+        return Ok(serde_json::Map::new());
+    };
+    let value: serde_json::Value = serde_json::from_str(&value_json)
+        .map_err(|_| StoreError::InvalidInput("stored model roles are malformed".to_string()))?;
+    let object = value.as_object().ok_or_else(|| {
+        StoreError::InvalidInput(
+            tessik_core::ModelRoleValidationError::MalformedOverrides
+                .message()
+                .to_string(),
+        )
+    })?;
+    parse_model_role_overrides(Some(&value))
+        .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
+    Ok(object.clone())
+}
+
+fn upsert_sparse_model_roles(
+    tx: &rusqlite::Transaction<'_>,
+    map: &serde_json::Map<String, serde_json::Value>,
+    updated_at_ms: i64,
+) -> Result<(), StoreError> {
+    let value_json = serde_json::to_string(&serde_json::Value::Object(map.clone()))
+        .map_err(|_| StoreError::InvalidInput("model roles are not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, \
+         updated_at = excluded.updated_at",
+        params!["model_roles", value_json, updated_at_ms],
+    )?;
+    Ok(())
+}
+
+fn replay_role_override_command(
+    tx: &rusqlite::Transaction<'_>,
+    command_id: &str,
+    payload_hash: &str,
+) -> Result<Option<CommandOutcome>, StoreError> {
+    Ok(
+        lookup_command_receipt(tx, command_id, payload_hash)?.map(|result| CommandOutcome {
+            result,
+            committed_events: Vec::new(),
+        }),
+    )
+}
+
+fn commit_role_override_command(
+    tx: rusqlite::Transaction<'_>,
+    command_id: &str,
+    payload_hash: &str,
+    created_at_ms: i64,
+    result: CommandResult,
+    event_payload: Option<EventPayload>,
+) -> Result<CommandOutcome, StoreError> {
+    let result_json = serde_json::to_string(&result)
+        .map_err(|_| StoreError::InvalidInput("command result is not serializable".to_string()))?;
+    let committed_events = if let Some(event_payload) = event_payload {
+        let actor = EventActor {
+            kind: ActorKind::Host,
+        };
+        let refs = EventRefs::default();
+        let seq = insert_event_in_tx(
+            &tx,
+            EVENT_MODEL_ROLE_CHANGED,
+            &actor,
+            &refs,
+            &event_payload,
+            created_at_ms,
+        )?;
+        vec![StoredEvent {
+            seq,
+            event_type: EVENT_MODEL_ROLE_CHANGED.to_string(),
+            actor,
+            created_at_ms,
+            refs,
+            payload: event_payload,
+        }]
+    } else {
+        Vec::new()
+    };
+
+    tx.execute(
+        "INSERT INTO command_receipts (command_id, payload_hash, result_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![command_id, payload_hash, result_json, created_at_ms],
+    )?;
+    tx.commit()?;
+
+    Ok(CommandOutcome {
+        result,
+        committed_events,
+    })
+}
+
+fn set_role_override_command(
+    conn: &mut Connection,
+    input: SetRoleOverrideInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) =
+        replay_role_override_command(&tx, &input.command_id, &input.payload_hash)?
+    {
+        return Ok(outcome);
+    }
+
+    let mut map = load_sparse_model_roles(&tx)?;
+    let assignment_value = serde_json::to_value(&input.assignment)
+        .map_err(|_| StoreError::InvalidInput("role assignment is not serializable".to_string()))?;
+    map.insert(input.role.as_str().to_string(), assignment_value);
+    upsert_sparse_model_roles(&tx, &map, input.created_at_ms)?;
+
+    let result = CommandResult::RoleOverrideSet(RoleOverrideSet {
+        role: input.role,
+        assignment: input.assignment.clone(),
+    });
+    let payload = ModelRoleChangedPayload {
+        role: input.role,
+        provider: Some(input.assignment.provider),
+        model_id: Some(input.assignment.model_id.clone()),
+        thinking_level: input.assignment.thinking_level,
+    };
+    let event_payload = EventPayload::from_model_role_changed(&payload);
+    commit_role_override_command(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.created_at_ms,
+        result,
+        Some(event_payload),
+    )
+}
+
+fn clear_role_override_command(
+    conn: &mut Connection,
+    input: ClearRoleOverrideInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) =
+        replay_role_override_command(&tx, &input.command_id, &input.payload_hash)?
+    {
+        return Ok(outcome);
+    }
+
+    let mut map = load_sparse_model_roles(&tx)?;
+    let event_payload = if map.remove(input.role.as_str()).is_some() {
+        upsert_sparse_model_roles(&tx, &map, input.created_at_ms)?;
+        let payload = ModelRoleChangedPayload {
+            role: input.role,
+            provider: None,
+            model_id: None,
+            thinking_level: None,
+        };
+        Some(EventPayload::from_model_role_changed(&payload))
+    } else {
+        None
+    };
+
+    let result = CommandResult::RoleOverrideCleared(RoleOverrideCleared { role: input.role });
+    commit_role_override_command(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.created_at_ms,
+        result,
+        event_payload,
+    )
 }
 
 struct RawSessionRow {

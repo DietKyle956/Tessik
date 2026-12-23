@@ -1613,6 +1613,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tessik-contract",
+ "uuid",
 ]
 
 [[package]]

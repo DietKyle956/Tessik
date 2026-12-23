@@ -13,6 +13,7 @@ import {
   decodeEventFrame,
   decodeHelloFrame,
   decodeHubNameSetEvent,
+  decodeModelRoleChangedEvent,
   decodeResyncRequiredFrame,
   decodeSessionRenewedEvent,
   decodeStreamFrame,
@@ -122,6 +123,23 @@ describe("server frame dispatch", () => {
     expect(eventOutcome.event.actor.kind).toBe("host");
     expect(eventOutcome.event.createdAt).toBe("2026-12-16T16:50:20.617Z");
     expect(eventOutcome.event.payload.hubName).toBe("Studio");
+  });
+
+  test("event frame wrapping model_role_changed fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("model_role_changed_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("model_role_changed");
+    expect(eventOutcome.event).toEqual(decodeModelRoleChangedEvent(event));
+    expect(eventOutcome.event.seq).toBe(1);
+    expect(eventOutcome.event.payload.role).toBe("special_circumstances");
+    expect(eventOutcome.event.payload.provider).toBe("zai");
+    expect(eventOutcome.event.payload.modelId).toBe("glm-5.3-flashx");
+    expect(eventOutcome.event.payload.thinkingLevel).toBe("high");
   });
 
   test("event frame wrapping session_renewed fixture dispatches to typed event", async () => {
@@ -378,6 +396,32 @@ describe("event dispatch", () => {
     expect(outcome.event.payload.hubName).toBe("Studio");
   });
 
+  test("model_role_changed_event fixture dispatches as typed model_role_changed event", async () => {
+    const raw = await readFixture("model_role_changed_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("model_role_changed");
+    expect(outcome.event).toEqual(decodeModelRoleChangedEvent(raw));
+    expect(outcome.event.seq).toBe(1);
+    expect(outcome.event.type).toBe("model_role_changed");
+    expect(outcome.event.actor.kind).toBe("host");
+    expect(outcome.event.createdAt).toBe("2026-12-16T16:50:20.617Z");
+    expect(outcome.event.payload).toEqual({
+      role: "special_circumstances",
+      provider: "zai",
+      modelId: "glm-5.3-flashx",
+      thinkingLevel: "high",
+    });
+  });
+
+  test("model_role_changed_cleared_event fixture dispatches as typed cleared event", async () => {
+    const raw = await readFixture("model_role_changed_cleared_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("model_role_changed");
+    expect(outcome.event).toEqual(decodeModelRoleChangedEvent(raw));
+    expect(outcome.event.seq).toBe(2);
+    expect(outcome.event.payload).toEqual({ role: "mind" });
+  });
+
   test("session_renewed_event fixture dispatches as typed session_renewed event", async () => {
     const raw = await readFixture("session_renewed_event.json");
     const outcome = expectKind(dispatchEvent(raw), "event");
@@ -611,6 +655,20 @@ describe("event dispatch", () => {
     expect(outcome.reason).toBe("unknown_event_type:example_event");
   });
 
+  test("model_role_changed event with unknown role requests snapshot resync", async () => {
+    const event = await readFixtureObject("model_role_changed_event.json");
+    objectAt(event, "payload").role = "future_role";
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("model_role_changed cleared event missing payload role requests snapshot resync", async () => {
+    const event = await readFixtureObject("model_role_changed_cleared_event.json");
+    delete objectAt(event, "payload").role;
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
   test("unknown event type requests snapshot resync", () => {
     const outcome = expectKind(
       dispatchEvent({ type: "future_event", seq: 1 }),
@@ -797,6 +855,66 @@ describe("command and result dispatch", () => {
       throw new Error("expected hub_name_set result");
     }
     expect(outcome.result.content.hubName).toBe("Studio");
+  });
+
+  test("set_role_override command fixture dispatches as typed set_role_override command", async () => {
+    const request = await readFixtureObject("set_role_override_command.json");
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("set_role_override");
+    if (outcome.command.type !== "set_role_override") {
+      throw new Error("expected set_role_override command");
+    }
+    expect(outcome.command.content).toEqual({
+      role: "special_circumstances",
+      provider: "zai",
+      modelId: "glm-5.3-flashx",
+      thinkingLevel: "high",
+    });
+  });
+
+  test("clear_role_override command fixture dispatches as typed clear_role_override command", async () => {
+    const request = await readFixtureObject("clear_role_override_command.json");
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("clear_role_override");
+    if (outcome.command.type !== "clear_role_override") {
+      throw new Error("expected clear_role_override command");
+    }
+    expect(outcome.command.content).toEqual({ role: "mind" });
+  });
+
+  test("role_override_set_response fixture result dispatches as typed role_override_set result", async () => {
+    const response = await readFixtureObject("role_override_set_response.json");
+    const result = objectAt(response, "result");
+    const outcome = expectKind(dispatchCommandResult(result), "result");
+    expect(outcome.result).toEqual(decodeCommandResult(result));
+    expect(outcome.result.type).toBe("role_override_set");
+    if (outcome.result.type !== "role_override_set") {
+      throw new Error("expected role_override_set result");
+    }
+    expect(outcome.result.content).toEqual({
+      role: "special_circumstances",
+      assignment: {
+        provider: "zai",
+        modelId: "glm-5.3-flashx",
+        thinkingLevel: "high",
+      },
+    });
+  });
+
+  test("role_override_cleared_response fixture result dispatches as typed role_override_cleared result", async () => {
+    const response = await readFixtureObject("role_override_cleared_response.json");
+    const result = objectAt(response, "result");
+    const outcome = expectKind(dispatchCommandResult(result), "result");
+    expect(outcome.result).toEqual(decodeCommandResult(result));
+    expect(outcome.result.type).toBe("role_override_cleared");
+    if (outcome.result.type !== "role_override_cleared") {
+      throw new Error("expected role_override_cleared result");
+    }
+    expect(outcome.result.content).toEqual({ role: "mind" });
   });
 
   test("answer_card command fixture dispatches as typed answer_card command", async () => {
@@ -997,6 +1115,24 @@ describe("command and result dispatch", () => {
       reason: "command_decode_failed",
     },
     {
+      label: "set_role_override command missing content",
+      input: { type: "set_role_override" },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "set_role_override command with wrong role type",
+      input: {
+        type: "set_role_override",
+        content: { role: 42, provider: "zai" },
+      },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "clear_role_override command missing role",
+      input: { type: "clear_role_override", content: {} },
+      reason: "command_decode_failed",
+    },
+    {
       label: "malformed command JSON",
       input: "{nope",
       reason: "invalid_json",
@@ -1071,6 +1207,33 @@ describe("command and result dispatch", () => {
     {
       label: "card_read result missing cardId",
       input: { type: "card_read", content: {} },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "role_override_set result missing assignment",
+      input: {
+        type: "role_override_set",
+        content: { role: "special_circumstances" },
+      },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "role_override_set result with unknown provider",
+      input: {
+        type: "role_override_set",
+        content: {
+          role: "special_circumstances",
+          assignment: { provider: "future_provider", modelId: "m" },
+        },
+      },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "role_override_cleared result with unknown role",
+      input: {
+        type: "role_override_cleared",
+        content: { role: "future_role" },
+      },
       reason: "commandResult_decode_failed",
     },
     {

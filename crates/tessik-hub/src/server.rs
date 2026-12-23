@@ -27,21 +27,23 @@ use subtle::ConstantTimeEq;
 use tessik_contract::{
     AnswerCard, CARD_EFFECT_ERROR_MAX_BYTES, Card, CardAnswer, CardEffect, CardEffectFailure,
     CardEffectSucceeded, CardMessage, CardMessagesResponse, CardResolutionResult, CardRevision,
-    CardSnapshot, Command, CommandRequest, CommandResponse, ErrorBody, ErrorCode, ErrorEnvelope,
-    Event, EventsResponse, HubNameSet, MarkCardRead, MetaResponse, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_HEADER, Provider, ProviderStatus, ProviderVerification, ReplyToCard, Sequence,
-    Settings, Snapshot, WithdrawCard, protocol_major_matches,
+    CardSnapshot, ClearRoleOverride, Command, CommandRequest, CommandResponse, ErrorBody,
+    ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet, MarkCardRead, MetaResponse,
+    ModelRole, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider, ProviderStatus,
+    ProviderVerification, ReplyToCard, RoleAssignment, Sequence, SetRoleOverride, Settings,
+    Snapshot, WithdrawCard, protocol_major_matches,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
     Artifact, CardActionSource, DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT,
     MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, parse_model_role_overrides,
-    resolve_model_roles, validate_command_id, validate_hub_name,
+    resolve_model_roles, validate_command_id, validate_hub_name, validate_role_override,
+    validate_role_override_role,
 };
 use tessik_store::{
-    AnswerCardInput, AnswerCardPreparation, CardMessagesQuery, EventsQuery, MarkCardReadInput,
-    ReplyCardInput, Store, StoreError, StoredCard, StoredCardMessage, StoredCardRevision,
-    StoredEvent, WithdrawCardInput,
+    AnswerCardInput, AnswerCardPreparation, CardMessagesQuery, ClearRoleOverrideInput, EventsQuery,
+    MarkCardReadInput, ReplyCardInput, SetRoleOverrideInput, Store, StoreError, StoredCard,
+    StoredCardMessage, StoredCardRevision, StoredEvent, WithdrawCardInput,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -694,10 +696,34 @@ async fn execute_command(
     validate_command_id(&command_id)
         .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
 
+    let mut validated_role_override: Option<(ModelRole, RoleAssignment)> = None;
+    let mut validated_clear_role: Option<ModelRole> = None;
     match &request.command {
         Command::SetHubName(HubNameSet { hub_name }) => {
             validate_hub_name(hub_name)
                 .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
+        }
+        Command::SetRoleOverride(SetRoleOverride {
+            role,
+            provider,
+            model_id,
+            thinking_level,
+        }) => {
+            validated_role_override = Some(
+                validate_role_override(
+                    role,
+                    provider,
+                    model_id.as_deref(),
+                    thinking_level.as_deref(),
+                )
+                .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?,
+            );
+        }
+        Command::ClearRoleOverride(ClearRoleOverride { role }) => {
+            validated_clear_role = Some(
+                validate_role_override_role(role)
+                    .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?,
+            );
         }
         Command::AnswerCard(AnswerCard { .. }) => {}
         Command::WithdrawCard(WithdrawCard { .. }) => {}
@@ -717,6 +743,24 @@ async fn execute_command(
     match request.command {
         Command::SetHubName(HubNameSet { hub_name }) => {
             execute_set_hub_name(state, command_id, payload_hash, hub_name, created_at_ms).await
+        }
+        Command::SetRoleOverride(_) => {
+            let (role, assignment) = validated_role_override
+                .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+            execute_set_role_override(
+                state,
+                command_id,
+                payload_hash,
+                role,
+                assignment,
+                created_at_ms,
+            )
+            .await
+        }
+        Command::ClearRoleOverride(_) => {
+            let role =
+                validated_clear_role.ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+            execute_clear_role_override(state, command_id, payload_hash, role, created_at_ms).await
         }
         Command::AnswerCard(AnswerCard {
             card_id,
@@ -767,6 +811,75 @@ async fn execute_set_hub_name(
         store.set_hub_name(&store_command_id, &payload_hash, &hub_name, created_at_ms)
     })
     .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(StoreError::Conflict)) => {
+            return Err((
+                ErrorCode::Conflict,
+                "commandId already used with a different payload".to_string(),
+            ));
+        }
+        _ => return Err((ErrorCode::Internal, "internal error".to_string())),
+    };
+
+    publish_committed_events(state, outcome.committed_events)?;
+
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+async fn execute_set_role_override(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    role: ModelRole,
+    assignment: RoleAssignment,
+    created_at_ms: i64,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    let input = SetRoleOverrideInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        role,
+        assignment,
+        created_at_ms,
+    };
+    let store = state.store.clone();
+    let outcome = match tokio::task::spawn_blocking(move || store.set_role_override(input)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(StoreError::Conflict)) => {
+            return Err((
+                ErrorCode::Conflict,
+                "commandId already used with a different payload".to_string(),
+            ));
+        }
+        _ => return Err((ErrorCode::Internal, "internal error".to_string())),
+    };
+
+    publish_committed_events(state, outcome.committed_events)?;
+
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+async fn execute_clear_role_override(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    role: ModelRole,
+    created_at_ms: i64,
+) -> Result<CommandResponse, (ErrorCode, String)> {
+    let input = ClearRoleOverrideInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        role,
+        created_at_ms,
+    };
+    let store = state.store.clone();
+    let outcome = match tokio::task::spawn_blocking(move || store.clear_role_override(input)).await
     {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(StoreError::Conflict)) => {

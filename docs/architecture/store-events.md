@@ -102,10 +102,28 @@ looks up the `command_id`:
 - Same `command_id` with a different payload hash returns `Conflict`.
 - A new `command_id` executes and inserts its receipt in the same transaction.
 
-Receipts are written for the Hub commands `set_hub_name`, `answer_card`,
-`withdraw_card`, `reply_to_card`, and `mark_card_read`. Shared authoring
-methods (`emit_card`, `revise_card`, authoring `withdraw_card`, and
-`author_reply_card`) do not record command receipts.
+Receipts are written for the Hub commands `set_hub_name`, `set_role_override`,
+`clear_role_override`, `answer_card`, `withdraw_card`, `reply_to_card`, and
+`mark_card_read`. Shared authoring methods (`emit_card`, `revise_card`,
+authoring `withdraw_card`, and `author_reply_card`) do not record command
+receipts.
+
+`set_role_override` and `clear_role_override` run one writer transaction that
+writes the sparse `model_roles` setting row (for a clear, removing only the
+target role key), inserts the durable `model_role_changed` event for a state
+change, and inserts the command receipt together. The stored setting is a
+JSON object keyed by snake_case role names (`mind`, `drone`,
+`special_circumstances`) with camelCase
+`{provider, modelId, thinkingLevel?}` assignment values, matching
+`tessik-core::parse_model_role_overrides`. A set inserts or replaces only the
+target role key; a clear removes only that key and stores `{}` when the map
+becomes empty. Clearing an unset role succeeds as a no-op: the command
+receipt is still stored so replays return the stored `role_override_cleared`
+result, but settings are not written and no event is inserted. If existing
+persisted `model_roles` JSON is malformed (invalid shape, unknown role,
+invalid assignment, or a `sub_mind` override), the store refuses the command
+with `InvalidInput` and writes nothing. Empty command ids, empty payload
+hashes, and negative timestamps are refused before reaching the writer thread.
 
 `Store::snapshot` performs one read transaction and returns the `record_id`,
 the current maximum event `seq` (zero when no events exist), all `settings`
@@ -132,7 +150,11 @@ prompts, transcripts, artifact bytes, and secrets never enter the events
 table. The wire `Event` envelope in `tessik-contract` carries `seq`, `type`,
 `actor`, `createdAt`, `refs`, and a flat payload object. The contract
 declares the Activity-visible subset once; it contains `card_created`,
-`card_answered`, and `card_withdrawn`.
+`card_answered`, and `card_withdrawn`. The durable `model_role_changed` event
+is quiet: it is written to `events` but is not Activity-visible. Its flat
+payload carries `role`, plus `provider`, `modelId`, and `thinkingLevel` for a
+set override; a clear override carries only `role`. The event actor is Host
+with empty entity refs.
 
 `Store::events` reads events in ascending `seq` order with optional
 `after_seq`, `before_seq`, and reference filters and a limit. The Hub's

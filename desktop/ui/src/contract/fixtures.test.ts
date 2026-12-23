@@ -55,6 +55,7 @@ import {
   decodeMetaResponse,
   decodeModelRole,
   decodeModelRoleAssignments,
+  decodeModelRoleChangedEvent,
   decodeModelRoleOverrides,
   decodeNoticeLevel,
   decodeProvider,
@@ -114,6 +115,7 @@ import {
   encodeMetaResponse,
   encodeModelRole,
   encodeModelRoleAssignments,
+  encodeModelRoleChangedEvent,
   encodeModelRoleOverrides,
   encodeNoticeLevel,
   encodeProvider,
@@ -790,6 +792,80 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "set_role_override_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "clear_role_override_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "role_override_set_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      const content = objectAt(result, "content");
+      addUnknownField(content);
+      addUnknownField(objectAt(content, "assignment"));
+    },
+  ),
+  defineFixture(
+    "role_override_cleared_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "model_role_changed_event.json",
+    "event",
+    decodeModelRoleChangedEvent,
+    encodeModelRoleChangedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "model_role_changed_cleared_event.json",
+    "event",
+    decodeModelRoleChangedEvent,
+    encodeModelRoleChangedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
     "provider_status.json",
     "provider-status",
     decodeProviderStatus,
@@ -1273,7 +1349,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 96 fixture files and every contract category", () => {
+  test("cover all 102 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -1322,6 +1398,7 @@ describe("canonical fixtures", () => {
       "card_withdrawn_response.json",
       "check_fact_github.json",
       "check_fact_local.json",
+      "clear_role_override_command.json",
       "command.json",
       "command_response.json",
       "error.json",
@@ -1331,11 +1408,15 @@ describe("canonical fixtures", () => {
       "mark_card_read_command.json",
       "meta.json",
       "model_role_assignments.json",
+      "model_role_changed_cleared_event.json",
+      "model_role_changed_event.json",
       "model_role_overrides.json",
       "provider_status.json",
       "reply_to_card_command.json",
       "role_assignment.json",
       "role_assignment_sub_mind.json",
+      "role_override_cleared_response.json",
+      "role_override_set_response.json",
       "session_assistant_delta.json",
       "session_assistant_message.json",
       "session_assistant_message_usage_without_cost.json",
@@ -1360,6 +1441,7 @@ describe("canonical fixtures", () => {
       "session_turn_failed.json",
       "session_turn_failed_minimal.json",
       "session_user_message.json",
+      "set_role_override_command.json",
       "snapshot.json",
       "wake_card_answered.json",
       "wake_card_replied.json",
@@ -1416,6 +1498,10 @@ describe("canonical fixtures", () => {
       "command",
       "command",
       "command",
+      "command",
+      "command",
+      "command-result",
+      "command-result",
       "command-result",
       "command-result",
       "command-result",
@@ -1423,6 +1509,8 @@ describe("canonical fixtures", () => {
       "command-result",
       "error",
       "error",
+      "event",
+      "event",
       "event",
       "event",
       "event",
@@ -1506,6 +1594,80 @@ describe("canonical fixtures", () => {
       expect(fixture.roundTrip(mutatedJson)).toBe(raw);
     });
   }
+
+  test("role override fixtures decode typed commands, results, and events", async () => {
+    const setCommand = decodeCommandRequest(
+      await readFixture("set_role_override_command.json"),
+    );
+    expect(setCommand.command).toEqual({
+      type: "set_role_override",
+      content: {
+        role: "special_circumstances",
+        provider: "zai",
+        modelId: "glm-5.3-flashx",
+        thinkingLevel: "high",
+      },
+    });
+
+    const clearCommand = decodeCommandRequest(
+      await readFixture("clear_role_override_command.json"),
+    );
+    expect(clearCommand.command).toEqual({
+      type: "clear_role_override",
+      content: { role: "mind" },
+    });
+
+    const setResponse = decodeCommandResponse(
+      await readFixture("role_override_set_response.json"),
+    );
+    expect(setResponse.result).toEqual({
+      type: "role_override_set",
+      content: {
+        role: "special_circumstances",
+        assignment: {
+          provider: "zai",
+          modelId: "glm-5.3-flashx",
+          thinkingLevel: "high",
+        },
+      },
+    });
+
+    const clearedResponse = decodeCommandResponse(
+      await readFixture("role_override_cleared_response.json"),
+    );
+    expect(clearedResponse.result).toEqual({
+      type: "role_override_cleared",
+      content: { role: "mind" },
+    });
+
+    const changed = decodeModelRoleChangedEvent(
+      await readFixture("model_role_changed_event.json"),
+    );
+    expect(changed).toEqual({
+      seq: 1,
+      type: "model_role_changed",
+      actor: { kind: "host" },
+      createdAt: "2026-12-16T16:50:20.617Z",
+      refs: {
+        projectId: null,
+        taskId: null,
+        droneId: null,
+        cardId: null,
+        sessionId: null,
+      },
+      payload: {
+        role: "special_circumstances",
+        provider: "zai",
+        modelId: "glm-5.3-flashx",
+        thinkingLevel: "high",
+      },
+    });
+
+    const cleared = decodeModelRoleChangedEvent(
+      await readFixture("model_role_changed_cleared_event.json"),
+    );
+    expect(cleared.payload).toEqual({ role: "mind" });
+  });
 
   test("snapshot settings carry resolved defaults and unconfigured providers", async () => {
     const snapshot = decodeSnapshot(await readFixture("snapshot.json"));
