@@ -2042,6 +2042,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tessik-contract",
+ "tessik-core",
+ "tessik-store",
  "uuid",
  "zeroize",
 ]

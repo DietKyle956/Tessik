@@ -172,6 +172,9 @@ pub enum SessionRenewedReason {
     FileMissing,
     /// The persisted Session file was corrupt.
     FileCorrupt,
+    /// The Citizen started a new conversation after a residual context
+    /// overflow (ADR 0005).
+    ContextOverflow,
 }
 
 impl SessionRenewedReason {
@@ -183,6 +186,7 @@ impl SessionRenewedReason {
             Self::WorktreeChanged => "worktree_changed",
             Self::FileMissing => "file_missing",
             Self::FileCorrupt => "file_corrupt",
+            Self::ContextOverflow => "context_overflow",
         }
     }
 }
@@ -279,7 +283,7 @@ impl SessionRenewedResumeFailure {
 /// Compact durable facts for a renewed Session.
 ///
 /// Prompts, paths, and transcripts never travel in the event payload. `reason`
-/// stays within the closed five-value [`SessionRenewedReason`] set;
+/// stays within the closed [`SessionRenewedReason`] set;
 /// `resumeFailure` records why a failed resume attempt was retried as a fresh
 /// Session and is omitted when renewal was not caused by a failed resume.
 #[typeshare]

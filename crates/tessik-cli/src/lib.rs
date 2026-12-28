@@ -4,6 +4,7 @@
 //! authenticates with the bootstrap bearer token over loopback, and speaks
 //! only the `tessik-contract` wire protocol (ADR 0001, 0003, 0009).
 
+mod card;
 mod discovery;
 mod error;
 mod http;
@@ -47,6 +48,7 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
         ["provider", "key", "save", provider] => provider::run_save(provider),
         ["provider", "key", "remove", provider] => provider::run_remove(provider),
         ["provider", "key", "verify", provider] => provider::run_verify(provider),
+        ["card", "answer", card_id, action_id] => card::run_answer(card_id, action_id),
         _ => Err(CliError::InvalidUsage),
     }
 }

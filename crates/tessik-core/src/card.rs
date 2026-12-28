@@ -1194,6 +1194,19 @@ pub fn frame_action_ids(actions: &[CardAction]) -> Vec<String> {
         .collect()
 }
 
+/// Return whether any action carries a typed effect referencing `cutoff_id`.
+///
+/// Used for Card-driven dismissal of superseded cut-off Cards; dispatch
+/// checks the typed effect payloads, never action ids.
+pub fn card_actions_reference_cutoff(actions: &[CardAction], cutoff_id: &str) -> bool {
+    actions.iter().any(|action| match &action.effect {
+        Some(CardEffect::RetryTurn(payload)) => payload.cutoff_id == cutoff_id,
+        Some(CardEffect::UseOtherProvider(payload)) => payload.cutoff_id == cutoff_id,
+        Some(CardEffect::StartNewSession(payload)) => payload.cutoff_id == cutoff_id,
+        Some(CardEffect::OpenProviderSettings(_)) | None => false,
+    })
+}
+
 /// Origin of a Card answer request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardActionSource {
