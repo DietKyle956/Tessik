@@ -1,7 +1,8 @@
 use tessik_contract::{
     CardAction, CardActionAuthoring, CardAuthor, CardEffect, CardEffectRetryTurn,
-    CardRevisedPayload, CardStatus, CardWithdrawnPayload, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN,
-    EventPayload,
+    CardEffectStartNewSession, CardEffectUseOtherProvider, CardRevisedPayload, CardStatus,
+    CardWithdrawnPayload, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EventPayload, ModelRole,
+    Provider,
 };
 use tessik_core::{
     CardAuthorScope, CardRevisionChange, CardRevisionView, CardValidationError, CardWithdrawView,
@@ -289,6 +290,61 @@ fn revision_applies_action_bounds_and_effect_author_gates() {
         revise_card(host_view, &CardAuthorScope::Host, &empty_title),
         Err(CardValidationError::EmptyTitle)
     );
+}
+
+#[test]
+fn revision_refuses_invalid_effect_cutoff_ids() {
+    let current_actions = [current_action("reply")];
+    let view = open_card_view(CardAuthor::Host, "Title", &current_actions, "body");
+
+    let cutoff_effects = |cutoff_id: &str| {
+        [
+            CardEffect::RetryTurn(CardEffectRetryTurn {
+                cutoff_id: cutoff_id.to_string(),
+            }),
+            CardEffect::StartNewSession(CardEffectStartNewSession {
+                cutoff_id: cutoff_id.to_string(),
+            }),
+            CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                target_role: ModelRole::Drone,
+                provider: Provider::Zai,
+                cutoff_id: cutoff_id.to_string(),
+            }),
+        ]
+    };
+
+    for cutoff_id in ["", "   ", "not-a-uuid"] {
+        for effect in cutoff_effects(cutoff_id) {
+            let change = CardRevisionChange {
+                title: None,
+                body: None,
+                actions: Some(vec![CardActionAuthoring {
+                    effect: Some(effect),
+                    ..action("retry", "Retry", Some(true))
+                }]),
+                evidence: None,
+            };
+            assert_eq!(
+                revise_card(view, &CardAuthorScope::Host, &change),
+                Err(CardValidationError::InvalidEffectCutoffId),
+                "cutoff id {cutoff_id:?} must be refused"
+            );
+        }
+    }
+
+    for effect in cutoff_effects(CUTOFF_ID) {
+        let change = CardRevisionChange {
+            title: None,
+            body: None,
+            actions: Some(vec![CardActionAuthoring {
+                effect: Some(effect),
+                ..action("retry", "Retry", Some(true))
+            }]),
+            evidence: None,
+        };
+        revise_card(view, &CardAuthorScope::Host, &change)
+            .expect("valid UUID cutoff id must revise");
+    }
 }
 
 #[test]

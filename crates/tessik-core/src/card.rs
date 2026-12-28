@@ -276,6 +276,8 @@ pub enum CardValidationError {
     InvalidArtifactId,
     /// A check log artifact id was not a structurally valid entity id.
     InvalidLogArtifactId,
+    /// A Card action effect cutoff id was not a structurally valid entity id.
+    InvalidEffectCutoffId,
     /// A non-host author supplied evidence check rows.
     ChecksNotAllowedForAuthor,
     /// A check status string was not one of the defined statuses.
@@ -357,6 +359,9 @@ impl CardValidationError {
             CardValidationError::InvalidArtifactId => "card evidence artifact id is invalid",
             CardValidationError::InvalidLogArtifactId => {
                 "card evidence check log artifact id is invalid"
+            }
+            CardValidationError::InvalidEffectCutoffId => {
+                "card action effect cutoff id must be a valid UUID"
             }
             CardValidationError::ChecksNotAllowedForAuthor => {
                 "only host-authored cards may declare evidence checks"
@@ -581,7 +586,7 @@ fn validate_provider_field(
 
 fn validate_cutoff_id_field(content: &Map<String, Value>) -> Result<(), CardValidationError> {
     let cutoff_id = required_string_field(content, "cutoffId")?;
-    if cutoff_id.trim().is_empty() {
+    if !is_valid_entity_id(cutoff_id) {
         return Err(CardValidationError::MalformedAuthoring);
     }
     Ok(())
@@ -978,8 +983,24 @@ fn validate_action(
     if action.default == Some(true) {
         *default_count += 1;
     }
-    if action.effect.is_some() && author != CardAuthor::Host {
-        return Err(CardValidationError::EffectNotAllowedForAuthor);
+    if let Some(effect) = &action.effect {
+        if author != CardAuthor::Host {
+            return Err(CardValidationError::EffectNotAllowedForAuthor);
+        }
+        validate_card_effect(effect)?;
+    }
+    Ok(())
+}
+
+fn validate_card_effect(effect: &CardEffect) -> Result<(), CardValidationError> {
+    let cutoff_id = match effect {
+        CardEffect::OpenProviderSettings(_) => return Ok(()),
+        CardEffect::RetryTurn(payload) => &payload.cutoff_id,
+        CardEffect::UseOtherProvider(payload) => &payload.cutoff_id,
+        CardEffect::StartNewSession(payload) => &payload.cutoff_id,
+    };
+    if !is_valid_entity_id(cutoff_id) {
+        return Err(CardValidationError::InvalidEffectCutoffId);
     }
     Ok(())
 }

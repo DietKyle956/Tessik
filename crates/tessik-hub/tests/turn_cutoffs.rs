@@ -368,7 +368,6 @@ fn failed_input(session_id: &str) -> FailedTurnCutoffInput {
         project_id: Some(entity(101)),
         task_id: Some(entity(102)),
         drone_id: Some(entity(103)),
-        card_id: None,
         stop_reason: "error".to_string(),
         error_status: Some(429),
         error_id: Some(tessik_core::OMP_ERROR_USAGE_LIMIT),
@@ -386,7 +385,6 @@ fn pre_request_input(session_id: &str, provider: Provider) -> PreRequestCutoffIn
         project_id: Some(entity(201)),
         task_id: None,
         drone_id: None,
-        card_id: None,
         failed_message_id: Some("msg-pre-request".to_string()),
         provider,
         created_at_ms: 1_700_000_000_000,
@@ -1534,7 +1532,6 @@ fn transient_input(session_id: &str) -> FailedTurnCutoffInput {
 fn context_overflow_input(session_id: &str) -> FailedTurnCutoffInput {
     let mut input = failed_input(session_id);
     input.stop_reason = "error".to_string();
-    input.card_id = None;
     input.error_status = None;
     input.error_id = Some(OMP_ERROR_CONTEXT_OVERFLOW);
     input.retryable = None;
@@ -2578,8 +2575,7 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
     let second_event = subscriber.try_recv().expect("second opened");
     assert_eq!(second_event.event_type, EVENT_TURN_CUTOFF_OPENED);
     assert_eq!(control.calls().len(), 4);
-    let mut rate_failure = failed_input(&retry_fails_rate);
-    rate_failure.card_id = None;
+    let rate_failure = failed_input(&retry_fails_rate);
     let retried_rate = service
         .record_failed_turn(rate_failure)
         .await
@@ -2973,7 +2969,6 @@ async fn retry_failure_selects_recovery_path_from_final_typed_kind() {
         failed.error_status = error_status;
         failed.error_id = error_id;
         failed.retryable = retryable;
-        failed.card_id = None;
         let stopped = service
             .record_failed_turn(failed)
             .await
@@ -3109,7 +3104,6 @@ async fn overflow_retry_failure_emits_final_kind_card_against_existing_cutoff() 
         failed.error_status = error_status;
         failed.error_id = error_id;
         failed.retryable = retryable;
-        failed.card_id = None;
         let stopped = service
             .record_failed_turn(failed)
             .await

@@ -241,6 +241,11 @@ fn rate_limited_card_offers_other_provider_only_when_configured() {
         ModelRole::SubMind,
         true,
     ));
+    assert_eq!(local.title, "local JEV is limiting requests");
+    assert_eq!(
+        local.body,
+        "The provider paused new work for now. You can try the turn again."
+    );
     assert_eq!(
         local.actions,
         vec![expected_action(

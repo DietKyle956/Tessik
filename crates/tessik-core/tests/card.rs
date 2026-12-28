@@ -714,6 +714,95 @@ fn strict_parse_requires_exact_effect_wire_shape_and_payload_fields() {
 }
 
 #[test]
+fn effect_cutoff_ids_require_valid_uuids() {
+    let cutoff_effects = |cutoff_id: &str| {
+        [
+            CardEffect::RetryTurn(CardEffectRetryTurn {
+                cutoff_id: cutoff_id.to_string(),
+            }),
+            CardEffect::StartNewSession(CardEffectStartNewSession {
+                cutoff_id: cutoff_id.to_string(),
+            }),
+            CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                target_role: ModelRole::Mind,
+                provider: Provider::Deepseek,
+                cutoff_id: cutoff_id.to_string(),
+            }),
+        ]
+    };
+
+    let action_for = |effect: CardEffect| CardActionAuthoring {
+        id: "action".to_string(),
+        label: "Action".to_string(),
+        default: Some(true),
+        danger: None,
+        declines: None,
+        effect: Some(effect),
+    };
+
+    for cutoff_id in [
+        "",
+        "   ",
+        "not-a-uuid",
+        "0190d8f0-0000-7000-8000-00000000090Z",
+    ] {
+        for effect in cutoff_effects(cutoff_id) {
+            let authoring = CardAuthoring {
+                actions: vec![action_for(effect)],
+                ..minimal_authoring("Title", "Body")
+            };
+            assert_eq!(
+                emit_card(&CardAuthorScope::Host, &authoring, ids(), CREATED_AT_MS),
+                Err(CardValidationError::InvalidEffectCutoffId),
+                "cutoff id {cutoff_id:?} must be refused"
+            );
+        }
+    }
+
+    for effect in cutoff_effects(CUTOFF_ID) {
+        let authoring = CardAuthoring {
+            actions: vec![action_for(effect)],
+            ..minimal_authoring("Title", "Body")
+        };
+        emit_card(&CardAuthorScope::Host, &authoring, ids(), CREATED_AT_MS)
+            .expect("valid UUID cutoff id must emit");
+    }
+
+    for cutoff_id in ["", "   ", "id", "not-a-uuid"] {
+        let json_effects = [
+            format!(r#"{{"type":"retry_turn","content":{{"cutoffId":"{cutoff_id}"}}}}"#),
+            format!(r#"{{"type":"start_new_session","content":{{"cutoffId":"{cutoff_id}"}}}}"#),
+            format!(
+                r#"{{"type":"use_other_provider","content":{{"targetRole":"mind","provider":"deepseek","cutoffId":"{cutoff_id}"}}}}"#
+            ),
+        ];
+        for effect in json_effects {
+            let json = format!(
+                r#"{{"title":"T","body":"B","actions":[{{"id":"a","label":"A","default":true,"effect":{effect}}}]}}"#
+            );
+            assert_eq!(
+                parse_card_authoring_json(&json),
+                Err(CardValidationError::MalformedAuthoring),
+                "cutoff id {cutoff_id:?} must be refused: {json}"
+            );
+        }
+    }
+
+    for effect in [
+        format!(r#"{{"type":"retry_turn","content":{{"cutoffId":"{CUTOFF_ID}"}}}}"#),
+        format!(r#"{{"type":"start_new_session","content":{{"cutoffId":"{CUTOFF_ID}"}}}}"#),
+        format!(
+            r#"{{"type":"use_other_provider","content":{{"targetRole":"mind","provider":"deepseek","cutoffId":"{CUTOFF_ID}"}}}}"#
+        ),
+    ] {
+        let json = format!(
+            r#"{{"title":"T","body":"B","actions":[{{"id":"a","label":"A","default":true,"effect":{effect}}}]}}"#
+        );
+        parse_card_authoring_json(&json).expect("valid UUID cutoff id must parse");
+    }
+}
+
+#[test]
 fn title_body_label_and_action_bounds_are_enforced() {
     let host = CardAuthorScope::Host;
 

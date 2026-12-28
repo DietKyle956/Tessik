@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tessik_contract::{CutoffKind, ModelRole, Provider};
+use tessik_contract::{CardAuthoring, CutoffKind, ModelRole, Provider};
 use tessik_core::keychain::Keychain;
 use tessik_core::{
     CardAuthorScope, CardIds, CutoffFields, ProviderKeyState, RecoveryCardInput, RecoveryPath,
@@ -136,7 +136,7 @@ pub struct TurnCutoffRecovery {
 /// `provider` are the typed model role and selected provider of the failed
 /// call; `ModelRole::SubMind` never opens a cut-off, pauses a Session, or
 /// retries. The service emits its own recovery Card and records that
-/// generated id on the cut-off row, so `card_id` is not used as an input.
+/// generated id on the cut-off row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedTurnCutoffInput {
     pub role: ModelRole,
@@ -145,7 +145,6 @@ pub struct FailedTurnCutoffInput {
     pub project_id: Option<String>,
     pub task_id: Option<String>,
     pub drone_id: Option<String>,
-    pub card_id: Option<String>,
     pub stop_reason: String,
     pub error_status: Option<u16>,
     pub error_id: Option<u64>,
@@ -165,8 +164,7 @@ pub struct FailedTurnCutoffInput {
 /// `stopReason` exists; the stored `stop_reason` uses the intentional
 /// [`PRE_REQUEST_STOP_REASON`] empty-string sentinel because the contract and
 /// schema require a non-null string. The service emits its own recovery Card
-/// and records that generated id on the cut-off row, so `card_id` is not used
-/// as an input.
+/// and records that generated id on the cut-off row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreRequestCutoffInput {
     pub role: ModelRole,
@@ -174,7 +172,6 @@ pub struct PreRequestCutoffInput {
     pub project_id: Option<String>,
     pub task_id: Option<String>,
     pub drone_id: Option<String>,
-    pub card_id: Option<String>,
     pub failed_message_id: Option<String>,
     pub provider: Provider,
     pub created_at_ms: i64,
@@ -518,6 +515,14 @@ struct RecoveryCardEmitter {
     command_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// Session and target facts used to author one recovery Card.
+struct RecoveryCardScope<'a> {
+    session_id: &'a str,
+    project_id: Option<&'a str>,
+    task_id: Option<&'a str>,
+    drone_id: Option<&'a str>,
+}
+
 impl RecoveryCardEmitter {
     fn from_service(service: &TurnCutoffService) -> Self {
         Self {
@@ -540,37 +545,62 @@ impl RecoveryCardEmitter {
             .configured(other)
     }
 
-    async fn open_cutoff_with_card(
+    async fn recovery_card_emission(
         &self,
-        cutoff_id: String,
-        open_input: OpenTurnCutoffInput,
-        kind: CutoffKind,
-        provider: Provider,
-        role: ModelRole,
-    ) -> Result<TurnCutoffOutcome, TurnCutoffError> {
-        let other_provider_configured = self.other_provider_configured(provider).await;
+        context: &RecoveryCardContext,
+        scope: RecoveryCardScope<'_>,
+    ) -> (CardIds, CardAuthoring) {
+        let other_provider_configured = self.other_provider_configured(context.provider).await;
         let ids = new_card_ids();
         let authoring = recovery_card_authoring(&RecoveryCardInput {
-            kind,
-            cutoff_id: &cutoff_id,
+            kind: context.kind,
+            cutoff_id: &context.cutoff_id,
+            session_id: scope.session_id,
+            project_id: scope.project_id,
+            task_id: scope.task_id,
+            drone_id: scope.drone_id,
+            provider: context.provider,
+            target_role: context.role,
+            other_provider_configured,
+        });
+        (ids, authoring)
+    }
+
+    async fn commit_recovery_card(
+        &self,
+        ids: CardIds,
+        authoring: CardAuthoring,
+        operation: impl FnOnce(Store, CardIds, CardAuthoring) -> Result<TurnCutoffOutcome, StoreError>
+        + Send
+        + 'static,
+    ) -> Result<TurnCutoffOutcome, TurnCutoffError> {
+        let store = self.store.clone();
+        let publisher = self.publisher.clone();
+        let command_lock = Arc::clone(&self.command_lock);
+        commit_and_publish(&publisher, &command_lock, move || {
+            operation(store, ids, authoring)
+        })
+        .await
+    }
+
+    async fn open_cutoff_with_card(
+        &self,
+        context: &RecoveryCardContext,
+        mut open_input: OpenTurnCutoffInput,
+    ) -> Result<TurnCutoffOutcome, TurnCutoffError> {
+        let scope = RecoveryCardScope {
             session_id: &open_input.session_id,
             project_id: open_input.project_id.as_deref(),
             task_id: open_input.task_id.as_deref(),
             drone_id: open_input.drone_id.as_deref(),
-            provider,
-            target_role: role,
-            other_provider_configured,
-        });
-        let mut input = open_input;
-        input.card_id = Some(ids.card_id.clone());
-        let store = self.store.clone();
-        let publisher = self.publisher.clone();
-        let command_lock = Arc::clone(&self.command_lock);
-        let cutoff_for_commit = cutoff_id;
-        commit_and_publish(&publisher, &command_lock, move || {
+        };
+        let (ids, authoring) = self.recovery_card_emission(context, scope).await;
+        let cutoff_id = context.cutoff_id.clone();
+        open_input.card_id = Some(ids.card_id.clone());
+        self.commit_recovery_card(ids, authoring, move |store, ids, authoring| {
             store.open_turn_cutoff_with_card(
-                &cutoff_for_commit,
-                input,
+                &cutoff_id,
+                open_input,
                 &CardAuthorScope::Host,
                 &authoring,
                 ids,
@@ -581,13 +611,10 @@ impl RecoveryCardEmitter {
 
     async fn attach_to_open_cutoff(
         &self,
-        cutoff_id: String,
-        kind: CutoffKind,
-        provider: Provider,
-        role: ModelRole,
-        created_at_ms: i64,
+        context: &RecoveryCardContext,
     ) -> Result<Option<TurnCutoffOutcome>, TurnCutoffError> {
         let store = self.store.clone();
+        let cutoff_id = context.cutoff_id.clone();
         let cutoff_for_read = cutoff_id.clone();
         let existing = tokio::task::spawn_blocking(move || store.get_turn_cutoff(&cutoff_for_read))
             .await
@@ -596,33 +623,25 @@ impl RecoveryCardEmitter {
         let Some(cutoff) = existing else {
             return Ok(None);
         };
-        let other_provider_configured = self.other_provider_configured(provider).await;
-        let ids: CardIds = new_card_ids();
-        let authoring = recovery_card_authoring(&RecoveryCardInput {
-            kind,
-            cutoff_id: &cutoff_id,
+        let scope = RecoveryCardScope {
             session_id: &cutoff.session_id,
             project_id: cutoff.project_id.as_deref(),
             task_id: cutoff.task_id.as_deref(),
             drone_id: cutoff.drone_id.as_deref(),
-            provider,
-            target_role: role,
-            other_provider_configured,
-        });
-        let store = self.store.clone();
-        let publisher = self.publisher.clone();
-        let command_lock = Arc::clone(&self.command_lock);
-        let cutoff_for_commit = cutoff_id;
-        let outcome = commit_and_publish(&publisher, &command_lock, move || {
-            store.attach_card_to_turn_cutoff(
-                &cutoff_for_commit,
-                &CardAuthorScope::Host,
-                &authoring,
-                ids,
-                created_at_ms,
-            )
-        })
-        .await?;
+        };
+        let (ids, authoring) = self.recovery_card_emission(context, scope).await;
+        let created_at_ms = context.created_at_ms;
+        let outcome = self
+            .commit_recovery_card(ids, authoring, move |store, ids, authoring| {
+                store.attach_card_to_turn_cutoff(
+                    &cutoff_id,
+                    &CardAuthorScope::Host,
+                    &authoring,
+                    ids,
+                    created_at_ms,
+                )
+            })
+            .await?;
         Ok(Some(outcome))
     }
 }
@@ -714,7 +733,6 @@ impl TurnCutoffService {
             project_id,
             task_id,
             drone_id,
-            card_id: _,
             stop_reason,
             error_status,
             error_id,
@@ -742,9 +760,14 @@ impl TurnCutoffService {
             remove_attempt_for_cutoff(&self.retry.sessions, &cutoff_id);
             store_recovery(&self.retry.recoveries, &cutoff_id, kind);
             let emitter = RecoveryCardEmitter::from_service(self);
-            return emitter
-                .attach_to_open_cutoff(cutoff_id, kind, provider, role, created_at_ms)
-                .await;
+            let recovery = RecoveryCardContext {
+                cutoff_id,
+                kind,
+                provider,
+                role,
+                created_at_ms,
+            };
+            return emitter.attach_to_open_cutoff(&recovery).await;
         }
         let open_input = CutoffScope {
             session_id,
@@ -757,10 +780,14 @@ impl TurnCutoffService {
         .into_open_input(kind, stop_reason, error_status, error_id, retryable);
         let mut opened = if matches!(action, RetryAction::StopForRecovery { .. }) {
             let emitter = RecoveryCardEmitter::from_service(self);
-            let cutoff_id = new_turn_cutoff_id();
-            emitter
-                .open_cutoff_with_card(cutoff_id, open_input, kind, provider, role)
-                .await?
+            let recovery = RecoveryCardContext {
+                cutoff_id: new_turn_cutoff_id(),
+                kind,
+                provider,
+                role,
+                created_at_ms,
+            };
+            emitter.open_cutoff_with_card(&recovery, open_input).await?
         } else {
             let store = self.store.clone();
             let publisher = self.publisher.clone();
@@ -770,15 +797,15 @@ impl TurnCutoffService {
             })
             .await?
         };
+        let recovery = RecoveryCardContext {
+            cutoff_id: opened.cutoff.id.clone(),
+            kind: opened.cutoff.kind,
+            provider,
+            role,
+            created_at_ms,
+        };
         if let Some(attached) = self
-            .apply_retry_action(
-                &opened,
-                action,
-                existing_state,
-                provider,
-                role,
-                created_at_ms,
-            )
+            .apply_retry_action(&opened, action, existing_state, recovery)
             .await?
         {
             opened.cutoff = attached.cutoff;
@@ -861,7 +888,6 @@ impl TurnCutoffService {
             project_id,
             task_id,
             drone_id,
-            card_id: _,
             failed_message_id,
             provider,
             created_at_ms,
@@ -880,10 +906,14 @@ impl TurnCutoffService {
         }
         .into_open_input(kind, PRE_REQUEST_STOP_REASON.to_string(), None, None, None);
         let emitter = RecoveryCardEmitter::from_service(self);
-        let cutoff_id = new_turn_cutoff_id();
-        let outcome = emitter
-            .open_cutoff_with_card(cutoff_id, open_input, kind, provider, role)
-            .await?;
+        let recovery = RecoveryCardContext {
+            cutoff_id: new_turn_cutoff_id(),
+            kind,
+            provider,
+            role,
+            created_at_ms,
+        };
+        let outcome = emitter.open_cutoff_with_card(&recovery, open_input).await?;
         Ok(Some(outcome))
     }
 
@@ -928,13 +958,10 @@ impl TurnCutoffService {
         opened: &TurnCutoffOutcome,
         action: RetryAction,
         existing_state: RetryState,
-        provider: Provider,
-        role: ModelRole,
-        created_at_ms: i64,
+        recovery: RecoveryCardContext,
     ) -> Result<Option<TurnCutoffOutcome>, TurnCutoffError> {
         let cutoff = &opened.cutoff;
         let session_id = cutoff.session_id.clone();
-        let cutoff_id = cutoff.id.clone();
         match action {
             RetryAction::ScheduleTransientRetry { retry_at_ms } => {
                 let next_state = RetryState {
@@ -944,17 +971,10 @@ impl TurnCutoffService {
                 store_attempt(
                     &self.retry.sessions,
                     &session_id,
-                    &cutoff_id,
+                    &recovery.cutoff_id,
                     next_state,
                     RetryPhase::ScheduledTransient,
                 )?;
-                let recovery = RecoveryCardContext {
-                    cutoff_id,
-                    kind: cutoff.kind,
-                    provider,
-                    role,
-                    created_at_ms,
-                };
                 self.schedule_transient_retry(session_id, retry_at_ms, recovery);
                 Ok(None)
             }
@@ -966,22 +986,15 @@ impl TurnCutoffService {
                 store_attempt(
                     &self.retry.sessions,
                     &session_id,
-                    &cutoff_id,
+                    &recovery.cutoff_id,
                     next_state,
                     RetryPhase::Compacting,
                 )?;
-                let recovery = RecoveryCardContext {
-                    cutoff_id,
-                    kind: cutoff.kind,
-                    provider,
-                    role,
-                    created_at_ms,
-                };
                 self.run_context_overflow_recovery(&session_id, recovery)
                     .await
             }
             RetryAction::StopForRecovery { kind } => {
-                store_recovery(&self.retry.recoveries, &cutoff_id, kind);
+                store_recovery(&self.retry.recoveries, &recovery.cutoff_id, kind);
                 Ok(None)
             }
         }
@@ -1001,24 +1014,15 @@ impl TurnCutoffService {
         let emitter = RecoveryCardEmitter::from_service(self);
         let task_cutoff_id = recovery.cutoff_id.clone();
         let task = tokio::spawn(async move {
-            let RecoveryCardContext {
-                cutoff_id,
-                kind,
-                provider,
-                role,
-                created_at_ms,
-            } = recovery;
             wait.await;
-            if !begin_scheduled_retry(&sessions, &session_id, &cutoff_id) {
+            if !begin_scheduled_retry(&sessions, &session_id, &recovery.cutoff_id) {
                 return;
             }
             if control.retry_last_turn(&session_id).is_err()
-                && stop_attempt_for_command_error(&sessions, &cutoff_id)
+                && stop_attempt_for_command_error(&sessions, &recovery.cutoff_id)
             {
-                store_recovery(&recoveries, &cutoff_id, kind);
-                let _ = emitter
-                    .attach_to_open_cutoff(cutoff_id, kind, provider, role, created_at_ms)
-                    .await;
+                store_recovery(&recoveries, &recovery.cutoff_id, recovery.kind);
+                let _ = emitter.attach_to_open_cutoff(&recovery).await;
             }
         });
         if let Ok(mut tasks) = self.retry.tasks.lock() {
@@ -1031,29 +1035,22 @@ impl TurnCutoffService {
         session_id: &str,
         recovery: RecoveryCardContext,
     ) -> Result<Option<TurnCutoffOutcome>, TurnCutoffError> {
-        let RecoveryCardContext {
-            cutoff_id,
-            kind,
-            provider,
-            role,
-            created_at_ms,
-        } = recovery;
         let emitter = RecoveryCardEmitter::from_service(self);
         if self.retry_control.compact(session_id).is_err() {
-            remove_attempt_for_cutoff(&self.retry.sessions, &cutoff_id);
-            store_recovery(&self.retry.recoveries, &cutoff_id, kind);
-            return emitter
-                .attach_to_open_cutoff(cutoff_id.clone(), kind, provider, role, created_at_ms)
-                .await;
+            remove_attempt_for_cutoff(&self.retry.sessions, &recovery.cutoff_id);
+            store_recovery(&self.retry.recoveries, &recovery.cutoff_id, recovery.kind);
+            return emitter.attach_to_open_cutoff(&recovery).await;
         }
         if self.retry_control.retry_last_turn(session_id).is_err() {
-            remove_attempt_for_cutoff(&self.retry.sessions, &cutoff_id);
-            store_recovery(&self.retry.recoveries, &cutoff_id, kind);
-            return emitter
-                .attach_to_open_cutoff(cutoff_id.clone(), kind, provider, role, created_at_ms)
-                .await;
+            remove_attempt_for_cutoff(&self.retry.sessions, &recovery.cutoff_id);
+            store_recovery(&self.retry.recoveries, &recovery.cutoff_id, recovery.kind);
+            return emitter.attach_to_open_cutoff(&recovery).await;
         }
-        set_attempt_phase(&self.retry.sessions, &cutoff_id, RetryPhase::RetryInFlight);
+        set_attempt_phase(
+            &self.retry.sessions,
+            &recovery.cutoff_id,
+            RetryPhase::RetryInFlight,
+        );
         Ok(None)
     }
 }

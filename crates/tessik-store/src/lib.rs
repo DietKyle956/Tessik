@@ -1620,16 +1620,11 @@ impl Store {
         created_at_ms: i64,
     ) -> Result<TurnCutoffOutcome, StoreError> {
         validate_turn_cutoff_reference("cutoff id", cutoff_id)?;
-        if created_at_ms < 0 {
-            return Err(StoreError::InvalidInput(
-                "turn cutoff card timestamp must not be negative".to_string(),
-            ));
-        }
+        let emitted = core_emit_card(author, authoring, ids, created_at_ms)
+            .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
         format_timestamp_ms(created_at_ms).map_err(|_| {
             StoreError::InvalidInput("turn cutoff card timestamp is out of range".to_string())
         })?;
-        let emitted = core_emit_card(author, authoring, ids, created_at_ms)
-            .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
         self.roundtrip_writer(|reply| WriterCommand::AttachTurnCutoffCard {
             cutoff_id: cutoff_id.to_string(),
             emitted: Box::new(emitted),
@@ -4677,13 +4672,6 @@ fn open_turn_cutoff_with_card_command(
     mut input: OpenTurnCutoffInput,
     emitted: EmittedCard,
 ) -> Result<TurnCutoffOutcome, StoreError> {
-    if let Some(input_card_id) = &input.card_id
-        && input_card_id != &emitted.card.id
-    {
-        return Err(StoreError::InvalidInput(
-            "turn cutoff card id must match the emitted Card".to_string(),
-        ));
-    }
     let card_id = emitted.card.id.clone();
     input.card_id = Some(card_id);
     let tx = conn.transaction()?;

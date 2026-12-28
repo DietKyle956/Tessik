@@ -52,14 +52,7 @@ pub fn recovery_card_authoring(input: &RecoveryCardInput<'_>) -> CardAuthoring {
                 "Tessik can't use {provider} because no API key is saved. Add one in Settings; \
                  the unfinished turn will run again once the key is verified."
             ),
-            vec![action(
-                "action_open_settings",
-                "Open Settings",
-                true,
-                CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings {
-                    provider: input.provider,
-                }),
-            )],
+            vec![open_settings_action(input.provider, "Open Settings")],
         ),
         CutoffKind::AuthRejected => (
             format!("Your {provider} key was rejected"),
@@ -67,50 +60,36 @@ pub fn recovery_card_authoring(input: &RecoveryCardInput<'_>) -> CardAuthoring {
                 "{provider} did not accept the saved API key. Replace it in Settings; \
                  the unfinished turn will run again once the key is verified."
             ),
-            vec![action(
-                "action_open_settings",
-                "Replace key",
-                true,
-                CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings {
-                    provider: input.provider,
-                }),
-            )],
+            vec![open_settings_action(input.provider, "Replace key")],
         ),
         CutoffKind::RateLimited => {
             let other = other_chat_provider(input.provider);
-            let other_display = other
-                .map(provider_display_name)
-                .unwrap_or("another provider");
-            let mut actions = vec![action(
-                "action_retry",
-                "Try again",
-                true,
-                CardEffect::RetryTurn(CardEffectRetryTurn {
-                    cutoff_id: input.cutoff_id.to_string(),
-                }),
-            )];
-            if input.other_provider_configured
-                && let Some(other) = other
-            {
-                actions.push(action(
-                    "action_use_other_provider",
-                    &format!("Use {}", provider_display_name(other)),
-                    false,
-                    CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
-                        target_role: input.target_role,
-                        provider: other,
-                        cutoff_id: input.cutoff_id.to_string(),
-                    }),
-                ));
-            }
-            (
-                format!("{provider} is limiting requests"),
-                format!(
-                    "The provider paused new work for now. You can try the turn again, or use \
-                     {other_display} for this role."
-                ),
-                actions,
-            )
+            let mut actions = vec![retry_action(input.cutoff_id)];
+            let body = match other {
+                Some(other) => {
+                    if input.other_provider_configured {
+                        actions.push(action(
+                            "action_use_other_provider",
+                            &format!("Use {}", provider_display_name(other)),
+                            false,
+                            CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                                target_role: input.target_role,
+                                provider: other,
+                                cutoff_id: input.cutoff_id.to_string(),
+                            }),
+                        ));
+                    }
+                    format!(
+                        "The provider paused new work for now. You can try the turn again, or use \
+                         {} for this role.",
+                        provider_display_name(other)
+                    )
+                }
+                None => {
+                    "The provider paused new work for now. You can try the turn again.".to_string()
+                }
+            };
+            (format!("{provider} is limiting requests"), body, actions)
         }
         CutoffKind::ContextOverflow => (
             "This conversation is too long to continue".to_string(),
@@ -131,28 +110,14 @@ pub fn recovery_card_authoring(input: &RecoveryCardInput<'_>) -> CardAuthoring {
             format!(
                 "The connection to {provider} failed twice. Try the turn again when you're ready."
             ),
-            vec![action(
-                "action_retry",
-                "Try again",
-                true,
-                CardEffect::RetryTurn(CardEffectRetryTurn {
-                    cutoff_id: input.cutoff_id.to_string(),
-                }),
-            )],
+            vec![retry_action(input.cutoff_id)],
         ),
         CutoffKind::Unknown => (
             format!("{provider} could not finish this turn"),
             "The provider returned an error Tessik does not recognize. Try the turn again, \
              or check Activity for details."
                 .to_string(),
-            vec![action(
-                "action_retry",
-                "Try again",
-                true,
-                CardEffect::RetryTurn(CardEffectRetryTurn {
-                    cutoff_id: input.cutoff_id.to_string(),
-                }),
-            )],
+            vec![retry_action(input.cutoff_id)],
         ),
     };
 
@@ -166,6 +131,26 @@ pub fn recovery_card_authoring(input: &RecoveryCardInput<'_>) -> CardAuthoring {
         actions,
         evidence: None,
     }
+}
+
+fn retry_action(cutoff_id: &str) -> CardActionAuthoring {
+    action(
+        "action_retry",
+        "Try again",
+        true,
+        CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: cutoff_id.to_string(),
+        }),
+    )
+}
+
+fn open_settings_action(provider: Provider, label: &str) -> CardActionAuthoring {
+    action(
+        "action_open_settings",
+        label,
+        true,
+        CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings { provider }),
+    )
 }
 
 fn action(id: &str, label: &str, default: bool, effect: CardEffect) -> CardActionAuthoring {
