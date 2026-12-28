@@ -8,7 +8,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -676,6 +678,7 @@ fn parse_hub_json(bytes: &[u8]) -> Option<(u16, String)> {
     Some((port, token))
 }
 
+#[cfg(target_os = "linux")]
 fn read_pipe_into<R: Read>(pipe: Option<R>, mut out: Vec<u8>) -> Vec<u8> {
     if let Some(mut pipe) = pipe {
         let _ = pipe.read_to_end(&mut out);
