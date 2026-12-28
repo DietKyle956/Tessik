@@ -441,6 +441,43 @@ stream. Transcript persistence accepts only persisted variants, serializes
 everything before any filesystem mutation, and appends with `O_NOFOLLOW` after
 ensuring the Session root is `0700` and the transcript is `0600`.
 
+## Turn cut-offs and pause
+
+`SessionEvent::TurnFailed` carries the raw typed adapter fields
+(`stopReason`, `errorStatus`, `errorId`, `retryable`), the redacted optional
+`errorMessage`, and the adapter-attributed `messageId` referencing the last
+persisted `user_message` transcript entry. The failed message, its transcript,
+and the normalized transcript entry stay retained; cut-off handling never
+rewrites or resends them.
+
+The Hub's public `TurnCutoffService` (`crates/tessik-hub/src/cutoffs.rs`)
+classifies a failed turn only from the typed fields plus host provider key
+state; `errorMessage` prose is not accepted in the service input and never
+affects classification. `stopReason: aborted` and `stopReason: length` open no
+cut-off and publish no event. Any classified cut-off commits one durable
+`turn_cutoffs` row with `failedMessageId` set to the adapter-attributed
+message id and one Activity-visible `turn_cutoff_opened` event atomically
+through the store, then publishes the committed wire event after commit.
+Duplicate opens for the same Session are refused without a second row, event,
+or publish. Before a provider request, `check_pre_request` uses the injected
+keychain presence and stored sanitized `provider_status` verification to open
+an `auth_missing` cut-off when the key is missing or the keychain is
+unavailable, an `auth_rejected` cut-off when stored verification is rejected,
+and no cut-off for a usable key. A pre-request cut-off never reached a
+provider adapter, so it stores the intentional empty-string sentinel
+`PRE_REQUEST_STOP_REASON` in the non-null `stopReason` field. Key values never
+enter cut-off rows, events, errors, or snapshots.
+
+Pause is derived only from the open `turn_cutoffs` row; a Session's stored
+status remains `open | closed`, other Sessions keep running, and the snapshot
+projects `SessionSnapshot {id, kind, paused, openCutoff}` for Mind and Drone
+consumers. `resolve_cutoff` and `dismiss_cutoff` atomically transition only an
+open row and publish the matching `turn_cutoff_resolved` or
+`turn_cutoff_dismissed` Activity-visible event after commit, clearing pause;
+repeated transitions are refused without an event. No production Session
+runtime calls the Hub cut-off service yet; it is the public seam for the
+future Session runtime.
+
 ## Resume, stamp, and renewal
 
 One Tessik Session row equals one OMP conversation. The resume stamp is SHA-256

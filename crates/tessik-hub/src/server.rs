@@ -30,18 +30,18 @@ use tessik_contract::{
     CardEffectSucceeded, CardMessage, CardMessagesResponse, CardResolutionResult, CardRevision,
     CardSnapshot, ClearRoleOverride, Command, CommandRequest, CommandResponse, CommandResult,
     ErrorBody, ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet, MarkCardRead,
-    MetaResponse, ModelRole, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider, ProviderStatus,
-    ProviderVerification, RemoveProviderKey, ReplyToCard, RoleAssignment, Sequence,
-    SetRoleOverride, Settings, Snapshot, VerifyProviderKey, WithdrawCard, protocol_major_matches,
+    MetaResponse, ModelRole, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider,
+    RemoveProviderKey, ReplyToCard, RoleAssignment, Sequence, SetRoleOverride, Settings, Snapshot,
+    VerifyProviderKey, WithdrawCard, protocol_major_matches,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
     Artifact, CardActionSource, DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT,
-    MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, PROVIDER_KEY_ACCOUNTS, Secret,
-    SessionTarget, VerificationRequest, VerificationTransportFailure, default_role_assignment,
-    parse_model_role_overrides, provider_key_account, provider_status_for, resolve_model_roles,
-    validate_command_id, validate_hub_name, validate_provider_key, validate_role_override,
-    validate_role_override_role, verification_for_result,
+    MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, Secret, SessionTarget,
+    VerificationRequest, VerificationTransportFailure, default_role_assignment,
+    parse_model_role_overrides, provider_key_account, resolve_model_roles, validate_command_id,
+    validate_hub_name, validate_provider_key, validate_role_override, validate_role_override_role,
+    verification_for_result,
 };
 use tessik_store::{
     AnswerCardInput, AnswerCardPreparation, CardMessagesQuery, ClearRoleOverrideInput, EventsQuery,
@@ -56,6 +56,7 @@ use crate::artifacts::ArtifactStore;
 use crate::effects::{HostEffectContext, HostEffectError, HostEffectHandler};
 use crate::error::HubError;
 use crate::logging::{HubLogger, RequestId};
+use crate::provider_status::{KeychainPresence, keychain_presence, project_provider_status};
 use crate::publisher::EventPublisher;
 use crate::runtime::RuntimeState;
 use crate::session_roles::{RoleChangeOutcome, SessionRoleRegistry};
@@ -63,9 +64,6 @@ use crate::session_roles::{RoleChangeOutcome, SessionRoleRegistry};
 /// Exact production Tauri origins accepted in addition to a configured dev
 /// origin.
 const PRODUCTION_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
-/// Chat providers in projection order together with their keychain accounts.
-const CHAT_PROVIDERS: [(Provider, &str); PROVIDER_KEY_ACCOUNTS.len()] = PROVIDER_KEY_ACCOUNTS;
-const CHAT_PROVIDER_COUNT: usize = CHAT_PROVIDERS.len();
 /// Broadcast channel capacity for committed event fan-out.
 const EVENT_PUBLISHER_CAPACITY: usize = 1024;
 /// Fixed UTC millisecond format for contract timestamps.
@@ -274,7 +272,7 @@ async fn snapshot(
         projects: Vec::new(),
         tasks: Vec::new(),
         drones: Vec::new(),
-        sessions: Vec::new(),
+        sessions: data.sessions,
         cards,
         settings,
         devices: Vec::new(),
@@ -1532,99 +1530,12 @@ fn current_epoch_ms() -> Option<i64> {
     i64::try_from(millis).ok()
 }
 
-/// Provider key presence derived from the injected keychain seam.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct KeychainPresence {
-    present: [bool; CHAT_PROVIDER_COUNT],
-    unavailable: bool,
-}
-
-impl Default for KeychainPresence {
-    fn default() -> Self {
-        Self {
-            present: [false; CHAT_PROVIDER_COUNT],
-            unavailable: false,
-        }
-    }
-}
-
-impl KeychainPresence {
-    fn unavailable() -> Self {
-        Self {
-            present: [false; CHAT_PROVIDER_COUNT],
-            unavailable: true,
-        }
-    }
-
-    fn configured(self, provider: Provider) -> bool {
-        if self.unavailable {
-            return false;
-        }
-        CHAT_PROVIDERS
-            .iter()
-            .position(|&(candidate, _)| candidate == provider)
-            .is_some_and(|index| self.present[index])
-    }
-}
-
-/// Probe keychain presence for the chat providers without blocking the async
-/// runtime or touching secret values beyond `load`. Loaded keys are registered
-/// with the Hub logger so they are redacted from any log line.
-fn probe_keychain(keychain: &(dyn Keychain + Send + Sync), logger: &HubLogger) -> KeychainPresence {
-    fn probe(
-        keychain: &(dyn Keychain + Send + Sync),
-        logger: &HubLogger,
-        account: &str,
-    ) -> (bool, bool) {
-        match keychain.load(account) {
-            Ok(secret) => {
-                logger.register_secret(secret);
-                (true, false)
-            }
-            Err(KeychainError::Unavailable) => (false, true),
-            Err(_) => (false, false),
-        }
-    }
-
-    let mut present = [false; CHAT_PROVIDER_COUNT];
-    let mut unavailable = false;
-    for (index, &(_, account)) in CHAT_PROVIDERS.iter().enumerate() {
-        let (found, probe_unavailable) = probe(keychain, logger, account);
-        present[index] = found;
-        unavailable |= probe_unavailable;
-    }
-    if unavailable {
-        KeychainPresence::unavailable()
-    } else {
-        KeychainPresence {
-            present,
-            unavailable: false,
-        }
-    }
-}
-
-/// Probe provider key presence off the async worker threads.
-///
-/// On Linux the OS keychain backend uses a blocking client that drives its own
-/// Tokio runtime; calling it from an async worker panics with a nested-runtime
-/// error, and a caught panic would silently project `configured = false`.
-async fn keychain_presence(
-    keychain: Arc<dyn Keychain + Send + Sync>,
-    logger: Arc<HubLogger>,
-) -> KeychainPresence {
-    match tokio::task::spawn_blocking(move || probe_keychain(keychain.as_ref(), logger.as_ref()))
-        .await
-    {
-        Ok(presence) => presence,
-        Err(_) => KeychainPresence::unavailable(),
-    }
-}
-
 async fn settings_for_state(
     state: &AppState,
     raw: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Settings, ()> {
-    let presence = keychain_presence(Arc::clone(&state.keychain), Arc::clone(&state.logger)).await;
+    let presence =
+        keychain_presence(Arc::clone(&state.keychain), Some(Arc::clone(&state.logger))).await;
     settings_from_raw(raw, presence)
 }
 
@@ -1651,42 +1562,6 @@ fn settings_from_raw(
         model_role_overrides,
         provider_status,
     })
-}
-
-fn project_provider_status(
-    raw: Option<&serde_json::Value>,
-    presence: KeychainPresence,
-) -> Result<Vec<ProviderStatus>, ()> {
-    let entries = match raw {
-        None => None,
-        Some(serde_json::Value::Object(entries)) => Some(entries),
-        Some(_) => return Err(()),
-    };
-    let mut statuses = Vec::with_capacity(CHAT_PROVIDER_COUNT);
-    for &(provider, account) in &CHAT_PROVIDERS {
-        let stored = match entries.and_then(|entries| entries.get(account)) {
-            None => ProviderVerification::Unverified,
-            Some(entry) => parse_provider_verification(entry)?,
-        };
-        statuses.push(provider_status_for(
-            provider,
-            presence.configured(provider),
-            presence.unavailable,
-            stored,
-        ));
-    }
-    Ok(statuses)
-}
-
-fn parse_provider_verification(entry: &serde_json::Value) -> Result<ProviderVerification, ()> {
-    let object = entry.as_object().ok_or(())?;
-    match object.get("verification") {
-        None | Some(serde_json::Value::Null) => Ok(ProviderVerification::Unverified),
-        Some(serde_json::Value::String(verification)) => {
-            ProviderVerification::parse(verification).ok_or(())
-        }
-        Some(_) => Err(()),
-    }
 }
 
 fn parse_events_query(raw_query: Option<&str>) -> Result<EventsQuery, &'static str> {
@@ -2174,7 +2049,8 @@ mod tests {
         ActorKind, CardActionAuthoring, CardAnswered, CardAnsweredPayload, CardAuthor,
         CardAuthoring, CardRead, CardReplied, CardRepliedWakePayload, CardStatus, CommandResult,
         EVENT_CARD_ANSWERED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_HUB_NAME_SET, EventActor,
-        EventPayload, SaveProviderKey, WakeKind, WakePayload, WakeRecipient,
+        EventPayload, ProviderStatus, ProviderVerification, SaveProviderKey, WakeKind, WakePayload,
+        WakeRecipient,
     };
     use tessik_core::{CardAuthorScope, CardIds};
 
@@ -3795,7 +3671,7 @@ mod tests {
             accounts: vec!["deepseek"],
             unavailable: false,
         });
-        let presence = keychain_presence(keychain, Arc::clone(&logger)).await;
+        let presence = keychain_presence(keychain, Some(Arc::clone(&logger))).await;
         assert_eq!(
             presence,
             KeychainPresence {
@@ -3812,7 +3688,7 @@ mod tests {
             accounts: vec!["deepseek", "zai"],
             unavailable: true,
         });
-        let presence = keychain_presence(unavailable_keychain, logger).await;
+        let presence = keychain_presence(unavailable_keychain, Some(logger)).await;
         assert_eq!(presence, KeychainPresence::unavailable());
         let settings = settings_from_raw(&raw, presence).expect("project unavailable");
         assert_eq!(
@@ -4832,7 +4708,7 @@ mod tests {
         let keychain: Arc<dyn Keychain + Send + Sync> = Arc::new(StaticKeychain {
             secret: sentinel.to_string(),
         });
-        let presence = keychain_presence(keychain, Arc::clone(&logger)).await;
+        let presence = keychain_presence(keychain, Some(Arc::clone(&logger))).await;
         assert!(presence.configured(Provider::Deepseek));
         logger
             .log_http_request(

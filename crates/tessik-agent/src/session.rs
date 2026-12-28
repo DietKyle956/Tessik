@@ -422,6 +422,13 @@ pub struct Session<'a> {
     /// snapshots.
     last_steering: Option<SessionSteeringUpdated>,
     prompt_in_flight: bool,
+    /// Id of the last `user_message` event persisted to the transcript for the
+    /// current turn. `turn_failed.message_id` is attributed to this persisted
+    /// id instead of the raw wire `prompt_result` message id. Cleared on a clean
+    /// turn completion and on child exit, disposal, or respawn; retained across
+    /// a failed turn so a retry that does not duplicate its user message keeps
+    /// pointing at the persisted message.
+    last_persisted_user_message_id: Option<String>,
     pending_usage: Vec<UsageFact>,
     recorded_usage_keys: HashSet<(String, String)>,
     usage_recorder: Option<Box<dyn UsageRecorder>>,
@@ -530,6 +537,7 @@ impl<'a> Session<'a> {
             pending_outputs: VecDeque::new(),
             last_steering: None,
             prompt_in_flight: false,
+            last_persisted_user_message_id: None,
             pending_usage: Vec::new(),
             recorded_usage_keys: HashSet::new(),
             usage_recorder: None,
@@ -631,6 +639,7 @@ impl<'a> Session<'a> {
         }
         self.terminal_reported = false;
         self.prompt_in_flight = false;
+        self.last_persisted_user_message_id = None;
         self.last_steering = None;
         self.suppressed_model_echoes.clear();
         self.normalizer.mark_restarted();
@@ -1007,8 +1016,20 @@ impl<'a> Session<'a> {
                             self.prompt_in_flight = false;
                         }
                         let batch = self.normalizer.normalize(&frame);
-                        let mut events = Vec::with_capacity(batch.events.len());
-                        for event in batch.events {
+                        let mut batch_events = batch.events;
+                        // The failed turn's message id must reference a user
+                        // message actually persisted in the normalized
+                        // transcript; the raw wire prompt_result id is never
+                        // persisted. Attribute each failure to the latest
+                        // persisted user message at its position in this
+                        // batch, since the batch is persisted atomically
+                        // before live queueing.
+                        rewrite_turn_failed_message_ids(
+                            &mut batch_events,
+                            self.last_persisted_user_message_id.as_deref(),
+                        );
+                        let mut events = Vec::with_capacity(batch_events.len());
+                        for event in batch_events {
                             if let SessionEvent::ModelChanged(payload) = &event
                                 && !self.suppressed_model_echoes.is_empty()
                             {
@@ -1052,6 +1073,32 @@ impl<'a> Session<'a> {
                         }
                         if !events.is_empty() {
                             append_transcript_events(self.prepared.paths(), &events)?;
+                            let has_turn_failed = events
+                                .iter()
+                                .any(|event| matches!(event, SessionEvent::TurnFailed(_)));
+                            for event in &events {
+                                match event {
+                                    SessionEvent::UserMessage(payload) => {
+                                        // Last persisted wins, including a
+                                        // steering user message delivered
+                                        // mid-turn.
+                                        self.last_persisted_user_message_id =
+                                            Some(payload.message_id.clone());
+                                    }
+                                    SessionEvent::SessionStatus(payload)
+                                        if payload.state == SessionStatusState::Idle
+                                            && !has_turn_failed =>
+                                    {
+                                        // A clean turn end starts a new turn;
+                                        // a failed turn keeps the retained
+                                        // user message id so a retry without a
+                                        // duplicate user message still
+                                        // attributes its failure.
+                                        self.last_persisted_user_message_id = None;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             self.pending_outputs
                                 .extend(events.into_iter().map(PendingOutput::Event));
                         }
@@ -1394,6 +1441,7 @@ impl<'a> Session<'a> {
     /// already-pending outputs.
     fn dispose_child_for_respawn(&mut self) {
         self.prompt_in_flight = false;
+        self.last_persisted_user_message_id = None;
         self.host_tool_bridge
             .cancel_all(HostToolCancelReason::Disposed);
         if let Some(connection) = self.connection.take() {
@@ -1619,6 +1667,7 @@ impl<'a> Session<'a> {
             _ => HostToolCancelReason::ChildExited,
         };
         self.prompt_in_flight = false;
+        self.last_persisted_user_message_id = None;
         self.host_tool_bridge.cancel_all(cancel_reason);
         if self.terminal.is_some() {
             return;
@@ -1643,6 +1692,29 @@ impl<'a> Session<'a> {
             }
         }
         self.terminal_reported = false;
+    }
+}
+
+/// Rewrite `TurnFailed.message_id` values in one normalized batch so each
+/// failure attributes to the latest persisted user message at its position in
+/// the batch. The batch is persisted atomically before live queueing, so a
+/// user message earlier in the same batch is already persisted when the
+/// failure is attributed, while a later one is not yet part of that turn.
+fn rewrite_turn_failed_message_ids(
+    events: &mut [SessionEvent],
+    prior_user_message_id: Option<&str>,
+) {
+    let mut latest_user_message_id = prior_user_message_id.map(str::to_owned);
+    for event in events {
+        match event {
+            SessionEvent::UserMessage(payload) => {
+                latest_user_message_id = Some(payload.message_id.clone());
+            }
+            SessionEvent::TurnFailed(payload) => {
+                payload.message_id = latest_user_message_id.clone();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2269,4 +2341,81 @@ fn verify_host_tool_schemas(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use tessik_contract::SessionEvent;
+
+    use super::rewrite_turn_failed_message_ids;
+
+    fn event(value: Value) -> SessionEvent {
+        serde_json::from_value(value).expect("valid SessionEvent literal")
+    }
+
+    fn user_message(message_id: &str) -> SessionEvent {
+        event(json!({
+            "type": "user_message",
+            "content": {
+                "messageId": message_id,
+                "text": "prompt",
+                "steering": false,
+            },
+        }))
+    }
+
+    fn turn_failed(message_id: Option<&str>) -> SessionEvent {
+        let mut content = json!({
+            "stopReason": "error",
+            "errorStatus": 429,
+        });
+        if let Some(message_id) = message_id {
+            content["messageId"] = json!(message_id);
+        }
+        event(json!({"type": "turn_failed", "content": content}))
+    }
+
+    fn failed_message_id(event: &SessionEvent) -> Option<&str> {
+        match event {
+            SessionEvent::TurnFailed(payload) => payload.message_id.as_deref(),
+            other => panic!("expected turn_failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_batch_user_message_attributes_preceding_turn_failed() {
+        let mut events = vec![
+            user_message("msg-persisted"),
+            turn_failed(Some("msg-wire-failed")),
+        ];
+
+        rewrite_turn_failed_message_ids(&mut events, Some("msg-prior"));
+
+        assert_eq!(failed_message_id(&events[1]), Some("msg-persisted"));
+    }
+
+    #[test]
+    fn same_batch_turn_failed_ignores_later_user_message() {
+        let mut events = vec![
+            turn_failed(Some("msg-wire-failed")),
+            user_message("msg-persisted-later"),
+        ];
+
+        rewrite_turn_failed_message_ids(&mut events, Some("msg-prior"));
+
+        assert_eq!(failed_message_id(&events[0]), Some("msg-prior"));
+    }
+
+    #[test]
+    fn same_batch_user_message_without_prior_attributes_earlier_failure_to_none() {
+        let mut events = vec![
+            turn_failed(Some("msg-wire-failed")),
+            user_message("msg-persisted-later"),
+        ];
+
+        rewrite_turn_failed_message_ids(&mut events, None);
+
+        assert_eq!(failed_message_id(&events[0]), None);
+    }
 }

@@ -1,0 +1,1591 @@
+use rusqlite::{Connection, params};
+use tempfile::tempdir;
+use tessik_contract::{
+    ActorKind, CutoffKind, EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED,
+    EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs, Sequence, SessionKind,
+    SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload, TurnCutoffOpenedPayload,
+    TurnCutoffResolvedPayload, TurnCutoffStatus,
+};
+use tessik_core::{OpenSessionRecord, new_session_id};
+use tessik_store::{EventsQuery, OpenTurnCutoffInput, SUPPORTED_SCHEMA_VERSION, Store, StoreError};
+
+const CREATED_AT_MS: i64 = 1_700_000_000_000;
+const CREATED_AT_RFC3339: &str = "2023-11-14T22:13:20.000Z";
+const RESOLVED_AT_MS: i64 = 1_700_000_000_500;
+const RESOLVED_AT_RFC3339: &str = "2023-11-14T22:13:20.500Z";
+
+fn hash(ch: char) -> String {
+    std::iter::repeat_n(ch, 64).collect()
+}
+
+fn entity(n: u128) -> String {
+    format!("018f0000-0000-7000-8000-{n:012x}")
+}
+
+fn events_query() -> EventsQuery {
+    EventsQuery {
+        limit: 100,
+        ..EventsQuery::default()
+    }
+}
+
+fn open_session(store: &Store, id: &str, session_dir: &str) -> OpenSessionRecord {
+    let record = OpenSessionRecord {
+        id: id.to_string(),
+        kind: SessionKind::Mind,
+        drone_id: None,
+        session_dir: session_dir.to_string(),
+        native_session_file: format!("native-{id}.jsonl"),
+        stamp: hash('a'),
+        prompt_hash: hash('b'),
+        tools_hash: hash('c'),
+        cwd: "/work".to_string(),
+        created_at_ms: CREATED_AT_MS,
+    };
+    store.open_session(record.clone()).expect("open session");
+    record
+}
+
+fn full_input(session_id: &str) -> OpenTurnCutoffInput {
+    OpenTurnCutoffInput {
+        session_id: session_id.to_string(),
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        kind: CutoffKind::RateLimited,
+        stop_reason: "error".to_string(),
+        error_status: Some(429),
+        error_id: Some(524_288),
+        retryable: Some(true),
+        failed_message_id: Some("msg-user-failed".to_string()),
+        card_id: Some(entity(104)),
+        created_at_ms: CREATED_AT_MS,
+    }
+}
+
+const TURN_CUTOFF_COLUMNS: &[&str] = &[
+    "id",
+    "session_id",
+    "project_id",
+    "task_id",
+    "drone_id",
+    "kind",
+    "stop_reason",
+    "error_status",
+    "error_id",
+    "retryable",
+    "failed_message_id",
+    "card_id",
+    "status",
+    "created_at",
+    "resolved_at",
+];
+
+const INSERT_SQL: &str = "INSERT INTO turn_cutoffs (id, session_id, project_id, task_id, \
+     drone_id, kind, stop_reason, error_status, error_id, retryable, failed_message_id, \
+     card_id, status, created_at, resolved_at) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
+
+fn insert_cutoff(
+    conn: &Connection,
+    id: &str,
+    session_id: &str,
+    kind: &str,
+    status: &str,
+    created_at: i64,
+    resolved_at: Option<i64>,
+) -> Result<usize, rusqlite::Error> {
+    conn.execute(
+        INSERT_SQL,
+        params![
+            id,
+            session_id,
+            Option::<String>::None,
+            Option::<String>::None,
+            Option::<String>::None,
+            kind,
+            "error",
+            Option::<i64>::None,
+            Option::<i64>::None,
+            Option::<i64>::None,
+            Option::<String>::None,
+            Option::<String>::None,
+            status,
+            created_at,
+            resolved_at,
+        ],
+    )
+}
+
+#[test]
+fn migration_v8_creates_turn_cutoffs_table_checks_and_indexes() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    store.close_clean().expect("close clean");
+
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 8);
+
+    let conn = Connection::open(&db).expect("direct open");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user version");
+    assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
+
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(turn_cutoffs)")
+        .expect("table info");
+    let columns: Vec<String> = stmt
+        .query_map([], |row| row.get(1))
+        .expect("columns")
+        .collect::<Result<_, _>>()
+        .expect("column names");
+    assert_eq!(columns, TURN_CUTOFF_COLUMNS);
+
+    for index in [
+        "idx_turn_cutoffs_one_open_per_session",
+        "idx_turn_cutoffs_session_created",
+    ] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![index],
+                |row| row.get(0),
+            )
+            .expect("index lookup");
+        assert_eq!(count, 1, "missing index {index}");
+    }
+
+    // The Session uniqueness index is partial and unique over open rows.
+    let index_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' \
+             AND name = 'idx_turn_cutoffs_one_open_per_session'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("partial index sql");
+    assert!(index_sql.contains("UNIQUE"), "index sql: {index_sql}");
+    assert!(
+        index_sql.contains("WHERE status = 'open'"),
+        "index sql: {index_sql}"
+    );
+
+    // turn_cutoffs references other ledgers by plain ids, matching events.
+    let fk_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_list('turn_cutoffs')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("foreign keys");
+    assert_eq!(fk_count, 0);
+
+    // Valid open row inserts.
+    assert!(insert_cutoff(&conn, "c1", "s1", "rate_limited", "open", 100, None).is_ok());
+    // Duplicate open row for the same Session is refused.
+    assert!(
+        insert_cutoff(&conn, "c2", "s1", "rate_limited", "open", 101, None).is_err(),
+        "second open cutoff for the same Session must be refused"
+    );
+    // Another Session can have an open row.
+    assert!(insert_cutoff(&conn, "c3", "s2", "unknown", "open", 102, None).is_ok());
+    // Closed rows can coexist with an open row for the same Session.
+    assert!(
+        insert_cutoff(
+            &conn,
+            "c4",
+            "s1",
+            "rate_limited",
+            "resolved",
+            100,
+            Some(110)
+        )
+        .is_ok()
+    );
+    assert!(
+        insert_cutoff(
+            &conn,
+            "c5",
+            "s1",
+            "rate_limited",
+            "dismissed",
+            100,
+            Some(100)
+        )
+        .is_ok()
+    );
+
+    // Invalid kind, status, retryable representation, ranges, and empty ids.
+    assert!(insert_cutoff(&conn, "bad-kind", "s3", "bogus", "open", 100, None).is_err());
+    assert!(insert_cutoff(&conn, "bad-status", "s3", "unknown", "paused", 100, None).is_err());
+    assert!(insert_cutoff(&conn, "empty-session", "", "unknown", "open", 100, None).is_err());
+    assert!(insert_cutoff(&conn, "empty-id", "", "unknown", "open", 100, None).is_err());
+
+    let bad_optional = [
+        (
+            "bad-error-status-negative",
+            Some(-1i64),
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            "bad-error-status-high",
+            Some(65_536),
+            None,
+            None,
+            None,
+            None,
+        ),
+        ("bad-error-id-negative", None, Some(-1i64), None, None, None),
+        (
+            "bad-error-id-high",
+            None,
+            Some(9_007_199_254_740_992i64),
+            None,
+            None,
+            None,
+        ),
+        ("bad-retryable", None, None, Some(2i64), None, None),
+        ("empty-project", None, None, None, Some(""), None),
+        ("empty-task", None, None, None, None, Some("")),
+    ];
+    for (id, error_status, error_id, retryable, project_id, task_id) in bad_optional {
+        let result = conn.execute(
+            INSERT_SQL,
+            params![
+                id,
+                "s3",
+                project_id,
+                task_id,
+                Option::<String>::None,
+                "unknown",
+                "error",
+                error_status,
+                error_id,
+                retryable,
+                Option::<String>::None,
+                Option::<String>::None,
+                "open",
+                100i64,
+                Option::<i64>::None,
+            ],
+        );
+        assert!(result.is_err(), "bad field case {id} must be refused");
+    }
+    let result = conn.execute(
+        INSERT_SQL,
+        params![
+            "empty-failed-message",
+            "s3",
+            Option::<String>::None,
+            Option::<String>::None,
+            Option::<String>::None,
+            "unknown",
+            "error",
+            Option::<i64>::None,
+            Option::<i64>::None,
+            Option::<i64>::None,
+            "",
+            Option::<String>::None,
+            "open",
+            100i64,
+            Option::<i64>::None,
+        ],
+    );
+    assert!(result.is_err());
+    let result = conn.execute(
+        INSERT_SQL,
+        params![
+            "empty-card",
+            "s3",
+            Option::<String>::None,
+            Option::<String>::None,
+            Option::<String>::None,
+            "unknown",
+            "error",
+            Option::<i64>::None,
+            Option::<i64>::None,
+            Option::<i64>::None,
+            Option::<String>::None,
+            "",
+            "open",
+            100i64,
+            Option::<i64>::None,
+        ],
+    );
+    assert!(result.is_err());
+
+    // Lifecycle timestamp consistency.
+    assert!(
+        insert_cutoff(
+            &conn,
+            "resolved-null",
+            "s4",
+            "unknown",
+            "resolved",
+            100,
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        insert_cutoff(
+            &conn,
+            "dismissed-null",
+            "s4",
+            "unknown",
+            "dismissed",
+            100,
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        insert_cutoff(
+            &conn,
+            "open-with-resolved",
+            "s4",
+            "unknown",
+            "open",
+            100,
+            Some(100)
+        )
+        .is_err()
+    );
+    assert!(
+        insert_cutoff(
+            &conn,
+            "resolved-early",
+            "s4",
+            "unknown",
+            "resolved",
+            100,
+            Some(99)
+        )
+        .is_err()
+    );
+    assert!(insert_cutoff(&conn, "negative-created", "s4", "unknown", "open", -1, None).is_err());
+
+    // Valid closed transitions pass.
+    assert!(
+        insert_cutoff(
+            &conn,
+            "resolved-ok",
+            "s5",
+            "unknown",
+            "resolved",
+            100,
+            Some(100)
+        )
+        .is_ok()
+    );
+    assert!(
+        insert_cutoff(
+            &conn,
+            "dismissed-ok",
+            "s6",
+            "unknown",
+            "dismissed",
+            100,
+            Some(200)
+        )
+        .is_ok()
+    );
+}
+
+fn insert_existing_session(conn: &Connection, id: &str, session_dir: &str) {
+    conn.execute(
+        "INSERT INTO sessions (id, kind, drone_id, session_dir, native_session_file, stamp, \
+         prompt_hash, tools_hash, cwd, status, created_at, updated_at, closed_at) \
+         VALUES (?1, 'drone', NULL, ?2, 'native.jsonl', ?3, ?3, ?3, '/work', 'open', ?4, ?4, NULL)",
+        params![id, session_dir, hash('a'), CREATED_AT_MS],
+    )
+    .expect("insert session");
+}
+
+#[test]
+fn upgrades_version_7_database_to_version_8_preserving_sessions() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        for migration in [
+            include_str!("../migrations/0001_baseline.sql"),
+            include_str!("../migrations/0002_cards.sql"),
+            include_str!("../migrations/0003_cards_resolution.sql"),
+            include_str!("../migrations/0004_card_freeze.sql"),
+            include_str!("../migrations/0005_card_evidence.sql"),
+            include_str!("../migrations/0006_card_threads_read_state.sql"),
+            include_str!("../migrations/0007_sessions.sql"),
+        ] {
+            conn.execute_batch(migration).expect("apply migration");
+        }
+        conn.execute_batch("PRAGMA user_version = 7;")
+            .expect("set version");
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('record_id', 'test-record')",
+            [],
+        )
+        .expect("meta");
+        insert_existing_session(&conn, "s-existing", "existing-dir");
+    }
+
+    let store = Store::open(&db).expect("open upgrades database");
+    let session = store
+        .get_session("s-existing")
+        .expect("get session")
+        .expect("existing session preserved");
+    assert_eq!(session.session_dir, "existing-dir");
+    assert_eq!(session.created_at_ms, CREATED_AT_MS);
+    let snapshot = store.snapshot().expect("snapshot after upgrade");
+    assert_eq!(
+        snapshot.sessions,
+        vec![SessionSnapshot {
+            id: "s-existing".to_string(),
+            kind: SessionKind::Drone,
+            paused: false,
+            open_cutoff: None,
+        }]
+    );
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct reopen");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("version");
+    assert_eq!(version, 8);
+    assert!(
+        insert_cutoff(
+            &conn,
+            "after-upgrade",
+            "s-existing",
+            "unknown",
+            "open",
+            100,
+            None
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn open_turn_cutoff_commits_row_and_activity_visible_event_atomically() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "cutoff-session");
+
+    let input = full_input(&session_id);
+    let outcome = store.open_turn_cutoff(input.clone()).expect("open cutoff");
+
+    let expected_error_id = Sequence::try_from(524_288u64).expect("error id fits U53");
+    let expected_cutoff = TurnCutoff {
+        id: outcome.cutoff.id.clone(),
+        session_id: session_id.clone(),
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        kind: CutoffKind::RateLimited,
+        stop_reason: "error".to_string(),
+        error_status: Some(429),
+        error_id: Some(expected_error_id),
+        retryable: Some(true),
+        failed_message_id: Some("msg-user-failed".to_string()),
+        card_id: Some(entity(104)),
+        status: TurnCutoffStatus::Open,
+        created_at: CREATED_AT_RFC3339.to_string(),
+        resolved_at: None,
+    };
+    assert_eq!(outcome.cutoff, expected_cutoff);
+    let parsed = uuid::Uuid::parse_str(&outcome.cutoff.id).expect("cutoff id is a UUID");
+    assert_eq!(parsed.get_version_num(), 7);
+    assert_eq!(outcome.cutoff.id, outcome.cutoff.id.to_ascii_lowercase());
+
+    let expected_refs = EventRefs {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        card_id: Some(entity(104)),
+        session_id: Some(session_id.clone()),
+    };
+    let expected_payload = EventPayload::from_turn_cutoff_opened(&TurnCutoffOpenedPayload {
+        cutoff_id: outcome.cutoff.id.clone(),
+        session_id: session_id.clone(),
+        kind: CutoffKind::RateLimited,
+        status: TurnCutoffStatus::Open,
+        stop_reason: "error".to_string(),
+        error_status: Some(429),
+        error_id: Some(expected_error_id),
+        retryable: Some(true),
+        failed_message_id: Some("msg-user-failed".to_string()),
+        card_id: Some(entity(104)),
+    });
+    assert_eq!(outcome.committed_events.len(), 1);
+    let event = &outcome.committed_events[0];
+    assert_eq!(event.seq, 1);
+    assert_eq!(event.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at_ms, CREATED_AT_MS);
+    assert_eq!(event.refs, expected_refs);
+    assert_eq!(event.payload, expected_payload);
+    assert!(tessik_core::is_activity_visible_event(&event.event_type));
+    assert_eq!(
+        store.events(&events_query()).expect("events"),
+        outcome.committed_events
+    );
+    assert_eq!(store.snapshot().expect("snapshot").seq, 1);
+
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(&db).expect("direct open");
+    type CutoffRow = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        Option<i64>,
+    );
+    let row: CutoffRow = conn
+        .query_row(
+            "SELECT id, session_id, kind, project_id, task_id, drone_id, stop_reason, \
+             error_status, error_id, retryable, failed_message_id, card_id, status, created_at, \
+             resolved_at FROM turn_cutoffs WHERE id = ?1",
+            params![outcome.cutoff.id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
+                    row.get(14)?,
+                ))
+            },
+        )
+        .expect("cutoff row");
+    assert_eq!(row.0, outcome.cutoff.id);
+    assert_eq!(row.1, session_id);
+    assert_eq!(row.2, "rate_limited");
+    assert_eq!(row.3, Some(entity(101)));
+    assert_eq!(row.4, Some(entity(102)));
+    assert_eq!(row.5, Some(entity(103)));
+    assert_eq!(row.6, "error");
+    assert_eq!(row.7, Some(429));
+    assert_eq!(row.8, Some(524_288));
+    assert_eq!(row.9, Some(1));
+    assert_eq!(row.10, Some("msg-user-failed".to_string()));
+    assert_eq!(row.11, Some(entity(104)));
+    assert_eq!(row.12, "open");
+    assert_eq!(row.13, CREATED_AT_MS);
+    assert_eq!(row.14, None);
+}
+
+#[test]
+fn duplicate_open_cutoff_for_same_session_is_refused_without_side_effects() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_a = new_session_id();
+    let session_b = new_session_id();
+    open_session(&store, &session_a, "session-a");
+    open_session(&store, &session_b, "session-b");
+
+    store
+        .open_turn_cutoff(full_input(&session_a))
+        .expect("first cutoff for session a");
+
+    let mut duplicate = full_input(&session_a);
+    duplicate.kind = CutoffKind::Unknown;
+    let error = store
+        .open_turn_cutoff(duplicate)
+        .expect_err("duplicate open cutoff");
+    assert!(
+        matches!(error, StoreError::Conflict),
+        "unexpected error: {error:?}"
+    );
+
+    let events = store.events(&events_query()).expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(
+        events[0].refs.session_id.as_deref(),
+        Some(session_a.as_str())
+    );
+
+    // Another Session can open a cutoff independently.
+    let second = store
+        .open_turn_cutoff(full_input(&session_b))
+        .expect("cutoff for session b");
+    assert_eq!(second.cutoff.session_id, session_b);
+    assert_eq!(second.cutoff.status, TurnCutoffStatus::Open);
+    assert_eq!(second.committed_events.len(), 1);
+    assert_eq!(second.committed_events[0].seq, 2);
+
+    let events = store.events(&events_query()).expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[1].refs.session_id.as_deref(),
+        Some(session_b.as_str())
+    );
+    assert_eq!(store.snapshot().expect("snapshot").seq, 2);
+
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(&db).expect("direct open");
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM turn_cutoffs", [], |row| row.get(0))
+        .expect("row count");
+    assert_eq!(rows, 2);
+    let open_rows: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT session_id FROM turn_cutoffs WHERE status = 'open' ORDER BY session_id",
+            )
+            .expect("prepare");
+        let rows = stmt.query_map([], |row| row.get(0)).expect("query");
+        rows.collect::<Result<_, _>>().expect("collect")
+    };
+    let mut expected = vec![session_a, session_b];
+    expected.sort();
+    assert_eq!(open_rows, expected);
+}
+
+fn open_drone_session(store: &Store, id: &str, session_dir: &str) -> OpenSessionRecord {
+    let record = OpenSessionRecord {
+        id: id.to_string(),
+        kind: SessionKind::Drone,
+        drone_id: Some(entity(900)),
+        session_dir: session_dir.to_string(),
+        native_session_file: format!("native-{id}.jsonl"),
+        stamp: hash('d'),
+        prompt_hash: hash('e'),
+        tools_hash: hash('f'),
+        cwd: "/work/drone".to_string(),
+        created_at_ms: CREATED_AT_MS,
+    };
+    store
+        .open_session(record.clone())
+        .expect("open drone session");
+    record
+}
+
+#[test]
+fn open_cutoff_pauses_only_affected_session_and_snapshot_projects_it() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_a = new_session_id();
+    let session_b = new_session_id();
+    open_session(&store, &session_a, "session-a");
+    open_drone_session(&store, &session_b, "session-b");
+    let original_a = store
+        .get_session(&session_a)
+        .expect("get session a")
+        .expect("session a row");
+    let original_b = store
+        .get_session(&session_b)
+        .expect("get session b")
+        .expect("session b row");
+
+    assert_eq!(
+        store.get_open_turn_cutoff(&session_a).expect("open lookup"),
+        None
+    );
+    assert!(!store.session_is_paused(&session_a).expect("paused a"));
+    assert!(!store.session_is_paused(&session_b).expect("paused b"));
+    let initial = store.snapshot().expect("snapshot");
+    assert_eq!(initial.sessions.len(), 2);
+    assert!(initial.sessions.iter().all(|session| !session.paused));
+    assert!(
+        initial
+            .sessions
+            .iter()
+            .all(|session| session.open_cutoff.is_none())
+    );
+
+    let outcome = store
+        .open_turn_cutoff(full_input(&session_a))
+        .expect("open cutoff");
+
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&session_a)
+            .expect("open lookup a"),
+        Some(outcome.cutoff.clone())
+    );
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&session_b)
+            .expect("open lookup b"),
+        None
+    );
+    assert_eq!(
+        store
+            .get_turn_cutoff(&outcome.cutoff.id)
+            .expect("get cutoff"),
+        Some(outcome.cutoff.clone())
+    );
+    assert_eq!(
+        store.get_turn_cutoff(&entity(404)).expect("missing cutoff"),
+        None
+    );
+    assert!(store.session_is_paused(&session_a).expect("paused a"));
+    assert!(!store.session_is_paused(&session_b).expect("paused b"));
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.sessions.len(), 2);
+    let snapshot_a = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.id == session_a)
+        .expect("snapshot session a");
+    assert_eq!(
+        snapshot_a,
+        &SessionSnapshot {
+            id: session_a.clone(),
+            kind: SessionKind::Mind,
+            paused: true,
+            open_cutoff: Some(outcome.cutoff.clone()),
+        }
+    );
+    let snapshot_b = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.id == session_b)
+        .expect("snapshot session b");
+    assert_eq!(
+        snapshot_b,
+        &SessionSnapshot {
+            id: session_b.clone(),
+            kind: SessionKind::Drone,
+            paused: false,
+            open_cutoff: None,
+        }
+    );
+
+    // Session ledger rows are untouched by cutoff state.
+    assert_eq!(
+        store
+            .get_session(&session_a)
+            .expect("get a")
+            .expect("row a"),
+        original_a
+    );
+    assert_eq!(
+        store
+            .get_session(&session_b)
+            .expect("get b")
+            .expect("row b"),
+        original_b
+    );
+    assert_eq!(original_a.updated_at_ms, CREATED_AT_MS);
+    assert_eq!(original_b.updated_at_ms, CREATED_AT_MS);
+
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(&db).expect("direct open");
+    let statuses: Vec<(String, String, Option<i64>)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, status, closed_at FROM sessions ORDER BY id")
+            .expect("prepare");
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("query");
+        rows.collect::<Result<_, _>>().expect("collect")
+    };
+    assert_eq!(statuses.len(), 2);
+    assert!(
+        statuses
+            .iter()
+            .all(|(_, status, closed_at)| status == "open" && closed_at.is_none())
+    );
+}
+
+#[test]
+fn get_open_turn_cutoff_and_corrupt_rows_validation_edges() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+    for invalid in ["", "bad\nid"] {
+        assert!(matches!(
+            store.get_open_turn_cutoff(invalid),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.get_turn_cutoff(invalid),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.session_is_paused(invalid),
+            Err(StoreError::InvalidInput(_))
+        ));
+    }
+    assert!(store.snapshot().expect("snapshot").sessions.is_empty());
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn resolve_turn_cutoff_transitions_open_row_and_emits_resolved_event() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_a = new_session_id();
+    let session_b = new_session_id();
+    open_session(&store, &session_a, "resolve-a");
+    open_session(&store, &session_b, "resolve-b");
+    let opened = store
+        .open_turn_cutoff(full_input(&session_a))
+        .expect("open cutoff a");
+    let opened_b = store
+        .open_turn_cutoff(full_input(&session_b))
+        .expect("open cutoff b");
+
+    let cutoff_id = opened.cutoff.id.clone();
+    // Invalid timestamp and missing id are refused without writing an event.
+    assert!(matches!(
+        store.resolve_turn_cutoff(&cutoff_id, CREATED_AT_MS - 1),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.resolve_turn_cutoff(&cutoff_id, -1),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.resolve_turn_cutoff(&entity(404), RESOLVED_AT_MS),
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store.resolve_turn_cutoff("", RESOLVED_AT_MS),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert_eq!(store.events(&events_query()).expect("events").len(), 2);
+    assert_eq!(
+        store
+            .get_turn_cutoff(&cutoff_id)
+            .expect("still open")
+            .expect("row"),
+        opened.cutoff
+    );
+
+    let resolved = store
+        .resolve_turn_cutoff(&cutoff_id, RESOLVED_AT_MS)
+        .expect("resolve cutoff");
+    let expected_cutoff = TurnCutoff {
+        status: TurnCutoffStatus::Resolved,
+        resolved_at: Some(RESOLVED_AT_RFC3339.to_string()),
+        ..opened.cutoff.clone()
+    };
+    assert_eq!(resolved.cutoff, expected_cutoff);
+    let expected_refs = EventRefs {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        card_id: Some(entity(104)),
+        session_id: Some(session_a.clone()),
+    };
+    let expected_payload = EventPayload::from_turn_cutoff_resolved(&TurnCutoffResolvedPayload {
+        cutoff_id: cutoff_id.clone(),
+        session_id: session_a.clone(),
+        kind: CutoffKind::RateLimited,
+        status: TurnCutoffStatus::Resolved,
+    });
+    assert_eq!(resolved.committed_events.len(), 1);
+    let event = &resolved.committed_events[0];
+    assert_eq!(event.seq, 3);
+    assert_eq!(event.event_type, EVENT_TURN_CUTOFF_RESOLVED);
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at_ms, RESOLVED_AT_MS);
+    assert_eq!(event.refs, expected_refs);
+    assert_eq!(event.payload, expected_payload);
+    assert!(tessik_core::is_activity_visible_event(&event.event_type));
+    assert_eq!(
+        store.events(&events_query()).expect("events"),
+        [
+            opened.committed_events[0].clone(),
+            opened_b.committed_events[0].clone(),
+            event.clone()
+        ]
+    );
+
+    assert_eq!(
+        store.get_turn_cutoff(&cutoff_id).expect("get resolved"),
+        Some(expected_cutoff.clone())
+    );
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&session_a)
+            .expect("open lookup a"),
+        None
+    );
+    assert!(!store.session_is_paused(&session_a).expect("paused a"));
+    assert!(store.session_is_paused(&session_b).expect("paused b"));
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&session_b)
+            .expect("open lookup b"),
+        Some(opened_b.cutoff.clone())
+    );
+
+    let snapshot = store.snapshot().expect("snapshot");
+    let snapshot_a = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.id == session_a)
+        .expect("snapshot a");
+    assert!(!snapshot_a.paused);
+    assert!(snapshot_a.open_cutoff.is_none());
+    let snapshot_b = snapshot
+        .sessions
+        .iter()
+        .find(|session| session.id == session_b)
+        .expect("snapshot b");
+    assert!(snapshot_b.paused);
+    assert_eq!(snapshot_b.open_cutoff, Some(opened_b.cutoff.clone()));
+
+    // Repeated resolve and a dismiss attempt on a resolved row are refused.
+    let repeated = store
+        .resolve_turn_cutoff(&cutoff_id, RESOLVED_AT_MS + 1)
+        .expect_err("repeat resolve");
+    assert!(matches!(repeated, StoreError::Conflict));
+    let dismissed_after = store
+        .dismiss_turn_cutoff(&cutoff_id, RESOLVED_AT_MS + 1)
+        .expect_err("dismiss resolved");
+    assert!(matches!(dismissed_after, StoreError::Conflict));
+    assert_eq!(store.events(&events_query()).expect("events").len(), 3);
+    assert_eq!(
+        store
+            .get_turn_cutoff(&cutoff_id)
+            .expect("state unchanged")
+            .expect("row"),
+        expected_cutoff
+    );
+
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(&db).expect("direct open");
+    let (status, resolved_at): (String, Option<i64>) = conn
+        .query_row(
+            "SELECT status, resolved_at FROM turn_cutoffs WHERE id = ?1",
+            params![cutoff_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("row state");
+    assert_eq!(status, "resolved");
+    assert_eq!(resolved_at, Some(RESOLVED_AT_MS));
+}
+
+#[test]
+fn dismiss_turn_cutoff_transitions_open_row_and_emits_dismissed_event() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_a = new_session_id();
+    let session_b = new_session_id();
+    open_session(&store, &session_a, "dismiss-a");
+    open_session(&store, &session_b, "dismiss-b");
+    let opened = store
+        .open_turn_cutoff(full_input(&session_a))
+        .expect("open cutoff a");
+    let opened_b = store
+        .open_turn_cutoff(full_input(&session_b))
+        .expect("open cutoff b");
+
+    let dismissed = store
+        .dismiss_turn_cutoff(&opened.cutoff.id, RESOLVED_AT_MS)
+        .expect("dismiss cutoff");
+    let expected_cutoff = TurnCutoff {
+        status: TurnCutoffStatus::Dismissed,
+        resolved_at: Some(RESOLVED_AT_RFC3339.to_string()),
+        ..opened.cutoff.clone()
+    };
+    assert_eq!(dismissed.cutoff, expected_cutoff);
+    let expected_refs = EventRefs {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        card_id: Some(entity(104)),
+        session_id: Some(session_a.clone()),
+    };
+    let expected_payload = EventPayload::from_turn_cutoff_dismissed(&TurnCutoffDismissedPayload {
+        cutoff_id: opened.cutoff.id.clone(),
+        session_id: session_a.clone(),
+        kind: CutoffKind::RateLimited,
+        status: TurnCutoffStatus::Dismissed,
+    });
+    assert_eq!(dismissed.committed_events.len(), 1);
+    let event = &dismissed.committed_events[0];
+    assert_eq!(event.seq, 3);
+    assert_eq!(event.event_type, EVENT_TURN_CUTOFF_DISMISSED);
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at_ms, RESOLVED_AT_MS);
+    assert_eq!(event.refs, expected_refs);
+    assert_eq!(event.payload, expected_payload);
+    assert!(tessik_core::is_activity_visible_event(&event.event_type));
+    assert_eq!(
+        store
+            .get_turn_cutoff(&opened.cutoff.id)
+            .expect("get dismissed"),
+        Some(expected_cutoff)
+    );
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&session_a)
+            .expect("open lookup a"),
+        None
+    );
+    assert!(!store.session_is_paused(&session_a).expect("paused a"));
+    assert!(store.session_is_paused(&session_b).expect("paused b"));
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&session_b)
+            .expect("open lookup b"),
+        Some(opened_b.cutoff.clone())
+    );
+
+    let repeated = store
+        .dismiss_turn_cutoff(&opened.cutoff.id, RESOLVED_AT_MS + 1)
+        .expect_err("repeat dismiss");
+    assert!(matches!(repeated, StoreError::Conflict));
+    let resolve_after = store
+        .resolve_turn_cutoff(&opened.cutoff.id, RESOLVED_AT_MS + 1)
+        .expect_err("resolve dismissed");
+    assert!(matches!(resolve_after, StoreError::Conflict));
+    assert_eq!(store.events(&events_query()).expect("events").len(), 3);
+
+    // Equal resolved and created timestamps are allowed by the schema.
+    let equal = store
+        .dismiss_turn_cutoff(&opened_b.cutoff.id, CREATED_AT_MS)
+        .expect("dismiss at created time");
+    assert_eq!(
+        equal.cutoff.resolved_at.as_deref(),
+        Some(CREATED_AT_RFC3339)
+    );
+    assert_eq!(equal.cutoff.status, TurnCutoffStatus::Dismissed);
+}
+
+#[test]
+fn forced_event_failure_rolls_back_cutoff_open_and_transitions() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "rollback-session");
+
+    let admin = Connection::open(&db).expect("admin connection");
+    admin
+        .execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             CREATE TRIGGER fail_cutoff_opened_event
+             BEFORE INSERT ON events
+             WHEN NEW.type = 'turn_cutoff_opened'
+             BEGIN
+                 SELECT RAISE(ABORT, 'forced cutoff opened failure');
+             END;",
+        )
+        .expect("install open failure trigger");
+
+    let failed_open = store
+        .open_turn_cutoff(full_input(&session_id))
+        .expect_err("forced open failure");
+    assert!(matches!(
+        failed_open,
+        StoreError::Conflict | StoreError::Sqlite(_)
+    ));
+    assert_eq!(store.events(&events_query()).expect("events").len(), 0);
+    let cutoff_rows: i64 = admin
+        .query_row("SELECT COUNT(*) FROM turn_cutoffs", [], |row| row.get(0))
+        .expect("cutoff count");
+    assert_eq!(cutoff_rows, 0);
+    assert!(!store.session_is_paused(&session_id).expect("not paused"));
+
+    admin
+        .execute_batch("DROP TRIGGER fail_cutoff_opened_event;")
+        .expect("drop open trigger");
+    let opened = store
+        .open_turn_cutoff(full_input(&session_id))
+        .expect("open after rollback");
+    assert_eq!(opened.committed_events[0].seq, 1);
+    assert!(store.session_is_paused(&session_id).expect("paused"));
+
+    admin
+        .execute_batch(
+            "CREATE TRIGGER fail_cutoff_transition_event
+             BEFORE INSERT ON events
+             WHEN NEW.type IN ('turn_cutoff_resolved', 'turn_cutoff_dismissed')
+             BEGIN
+                 SELECT RAISE(ABORT, 'forced cutoff transition failure');
+             END;",
+        )
+        .expect("install transition failure trigger");
+
+    let failed_resolve = store
+        .resolve_turn_cutoff(&opened.cutoff.id, RESOLVED_AT_MS)
+        .expect_err("forced resolve failure");
+    assert!(matches!(
+        failed_resolve,
+        StoreError::Conflict | StoreError::Sqlite(_)
+    ));
+    assert_eq!(
+        store
+            .get_turn_cutoff(&opened.cutoff.id)
+            .expect("get after resolve failure"),
+        Some(opened.cutoff.clone())
+    );
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&session_id)
+            .expect("open after resolve failure"),
+        Some(opened.cutoff.clone())
+    );
+    assert!(store.session_is_paused(&session_id).expect("paused"));
+    assert_eq!(store.events(&events_query()).expect("events").len(), 1);
+    assert_eq!(store.snapshot().expect("snapshot").seq, 1);
+
+    let failed_dismiss = store
+        .dismiss_turn_cutoff(&opened.cutoff.id, RESOLVED_AT_MS)
+        .expect_err("forced dismiss failure");
+    assert!(matches!(
+        failed_dismiss,
+        StoreError::Conflict | StoreError::Sqlite(_)
+    ));
+    assert_eq!(
+        store
+            .get_turn_cutoff(&opened.cutoff.id)
+            .expect("get after dismiss failure"),
+        Some(opened.cutoff.clone())
+    );
+    assert!(store.session_is_paused(&session_id).expect("paused"));
+    assert_eq!(store.events(&events_query()).expect("events").len(), 1);
+
+    admin
+        .execute_batch("DROP TRIGGER fail_cutoff_transition_event;")
+        .expect("drop transition trigger");
+    let resolved = store
+        .resolve_turn_cutoff(&opened.cutoff.id, RESOLVED_AT_MS)
+        .expect("resolve after rollback");
+    assert_eq!(resolved.cutoff.status, TurnCutoffStatus::Resolved);
+    assert_eq!(store.events(&events_query()).expect("events").len(), 2);
+    assert!(!store.session_is_paused(&session_id).expect("not paused"));
+}
+
+#[test]
+fn open_turn_cutoff_validates_inputs_before_writing() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+
+    let mut invalid_inputs = Vec::new();
+    let mut input = full_input(&session_id);
+    input.session_id.clear();
+    invalid_inputs.push(("empty session", input));
+    let mut input = full_input(&session_id);
+    input.session_id = "bad\nsession".to_string();
+    invalid_inputs.push(("control session", input));
+    let mut input = full_input(&session_id);
+    input.project_id = Some(String::new());
+    invalid_inputs.push(("empty project", input));
+    let mut input = full_input(&session_id);
+    input.task_id = Some("bad\ttask".to_string());
+    invalid_inputs.push(("control task", input));
+    let mut input = full_input(&session_id);
+    input.drone_id = Some(String::new());
+    invalid_inputs.push(("empty drone", input));
+    let mut input = full_input(&session_id);
+    input.failed_message_id = Some(String::new());
+    invalid_inputs.push(("empty failed message", input));
+    let mut input = full_input(&session_id);
+    input.failed_message_id = Some("bad\nmessage".to_string());
+    invalid_inputs.push(("control failed message", input));
+    let mut input = full_input(&session_id);
+    input.card_id = Some(String::new());
+    invalid_inputs.push(("empty card", input));
+    let mut input = full_input(&session_id);
+    input.created_at_ms = -1;
+    invalid_inputs.push(("negative timestamp", input));
+    let mut input = full_input(&session_id);
+    input.error_id = Some(9_007_199_254_740_992);
+    invalid_inputs.push(("error id above U53", input));
+
+    for (label, input) in invalid_inputs {
+        let error = store
+            .open_turn_cutoff(input)
+            .expect_err("invalid cutoff input");
+        assert!(
+            matches!(error, StoreError::InvalidInput(_)),
+            "{label}: unexpected error {error:?}"
+        );
+    }
+    assert_eq!(store.events(&events_query()).expect("events").len(), 0);
+    assert_eq!(store.snapshot().expect("snapshot").seq, 0);
+    let admin = Connection::open(&db).expect("admin connection");
+    let rows: i64 = admin
+        .query_row("SELECT COUNT(*) FROM turn_cutoffs", [], |row| row.get(0))
+        .expect("cutoff count");
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn open_turn_cutoff_persists_boundary_values_and_minimal_optional_fields() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_full = new_session_id();
+    let session_minimal = new_session_id();
+    open_session(&store, &session_full, "full-fields");
+    open_session(&store, &session_minimal, "minimal-fields");
+
+    let max_u53 = 9_007_199_254_740_991u64;
+    let mut full = full_input(&session_full);
+    full.error_status = Some(65_535);
+    full.error_id = Some(max_u53);
+    full.retryable = Some(false);
+    let full_outcome = store.open_turn_cutoff(full).expect("full cutoff");
+    assert_eq!(full_outcome.cutoff.error_status, Some(65_535));
+    assert_eq!(
+        full_outcome.cutoff.error_id,
+        Some(Sequence::try_from(max_u53).expect("max U53"))
+    );
+    assert_eq!(full_outcome.cutoff.retryable, Some(false));
+
+    let minimal = OpenTurnCutoffInput {
+        session_id: session_minimal.clone(),
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        kind: CutoffKind::Unknown,
+        stop_reason: "error".to_string(),
+        error_status: None,
+        error_id: None,
+        retryable: None,
+        failed_message_id: None,
+        card_id: None,
+        created_at_ms: CREATED_AT_MS,
+    };
+    let minimal_outcome = store.open_turn_cutoff(minimal).expect("minimal cutoff");
+    let expected_minimal = TurnCutoff {
+        id: minimal_outcome.cutoff.id.clone(),
+        session_id: session_minimal.clone(),
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        kind: CutoffKind::Unknown,
+        stop_reason: "error".to_string(),
+        error_status: None,
+        error_id: None,
+        retryable: None,
+        failed_message_id: None,
+        card_id: None,
+        status: TurnCutoffStatus::Open,
+        created_at: CREATED_AT_RFC3339.to_string(),
+        resolved_at: None,
+    };
+    assert_eq!(minimal_outcome.cutoff, expected_minimal);
+    let expected_refs = EventRefs {
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        card_id: None,
+        session_id: Some(session_minimal.clone()),
+    };
+    assert_eq!(minimal_outcome.committed_events[0].refs, expected_refs);
+    let expected_payload = EventPayload::from_turn_cutoff_opened(&TurnCutoffOpenedPayload {
+        cutoff_id: minimal_outcome.cutoff.id.clone(),
+        session_id: session_minimal.clone(),
+        kind: CutoffKind::Unknown,
+        status: TurnCutoffStatus::Open,
+        stop_reason: "error".to_string(),
+        error_status: None,
+        error_id: None,
+        retryable: None,
+        failed_message_id: None,
+        card_id: None,
+    });
+    assert_eq!(
+        minimal_outcome.committed_events[0].payload,
+        expected_payload
+    );
+    let keys: Vec<&str> = minimal_outcome.committed_events[0]
+        .payload
+        .fields
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["cutoffId", "kind", "sessionId", "status", "stopReason"]
+    );
+
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(&db).expect("direct open");
+    let row: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT error_status, error_id, retryable, resolved_at \
+             FROM turn_cutoffs WHERE id = ?1",
+            params![full_outcome.cutoff.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .expect("full row");
+    assert_eq!(
+        row,
+        (Some(65_535), Some(9_007_199_254_740_991), Some(0), None)
+    );
+    let minimal_blob: Option<String> = conn
+        .query_row(
+            "SELECT CASE WHEN project_id IS NULL AND task_id IS NULL AND drone_id IS NULL \
+             AND error_status IS NULL AND error_id IS NULL AND retryable IS NULL \
+             AND failed_message_id IS NULL AND card_id IS NULL THEN 'ok' END \
+             FROM turn_cutoffs WHERE id = ?1",
+            params![minimal_outcome.cutoff.id],
+            |row| row.get(0),
+        )
+        .expect("minimal row nulls");
+    assert_eq!(minimal_blob.as_deref(), Some("ok"));
+}
+
+#[test]
+fn corrupt_turn_cutoff_rows_map_to_corrupt_error() {
+    let cases = [
+        (
+            "kind",
+            "UPDATE turn_cutoffs SET kind = 'bogus' WHERE id = ?1",
+        ),
+        (
+            "error_status",
+            "UPDATE turn_cutoffs SET error_status = 70000 WHERE id = ?1",
+        ),
+        (
+            "error_id",
+            "UPDATE turn_cutoffs SET error_id = 9007199254740992 WHERE id = ?1",
+        ),
+        (
+            "retryable",
+            "UPDATE turn_cutoffs SET retryable = 2 WHERE id = ?1",
+        ),
+        (
+            "open_with_resolved_at",
+            "UPDATE turn_cutoffs SET resolved_at = created_at WHERE id = ?1",
+        ),
+    ];
+    for (label, update_sql) in cases {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("hub.db");
+        let store = Store::open(&db).expect("open store");
+        let session_id = new_session_id();
+        open_session(&store, &session_id, &format!("corrupt-{label}"));
+        let opened = store
+            .open_turn_cutoff(full_input(&session_id))
+            .expect("open cutoff");
+        store.close_clean().expect("close clean");
+        {
+            let conn = Connection::open(&db).expect("direct open");
+            conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+                .expect("ignore checks");
+            conn.execute(update_sql, params![opened.cutoff.id])
+                .expect("corrupt row");
+        }
+        let reopened = Store::open(&db).expect("reopen corrupt store");
+        let by_id = reopened.get_turn_cutoff(&opened.cutoff.id);
+        assert!(
+            matches!(by_id, Err(StoreError::Corrupt)),
+            "{label}: expected Corrupt from get_turn_cutoff, got {by_id:?}"
+        );
+        let open_lookup = reopened.get_open_turn_cutoff(&session_id);
+        assert!(
+            matches!(open_lookup, Err(StoreError::Corrupt)),
+            "{label}: expected Corrupt from get_open_turn_cutoff, got {open_lookup:?}"
+        );
+        let paused = reopened.session_is_paused(&session_id);
+        assert!(
+            matches!(paused, Err(StoreError::Corrupt)),
+            "{label}: expected Corrupt from session_is_paused, got {paused:?}"
+        );
+        let snapshot = reopened.snapshot();
+        assert!(
+            matches!(snapshot, Err(StoreError::Corrupt)),
+            "{label}: expected Corrupt from snapshot, got {snapshot:?}"
+        );
+        reopened.close_clean().expect("close clean");
+    }
+
+    // A corrupt non-open status is invisible to open-row projections but a
+    // point read still reports Corrupt.
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "corrupt-status");
+    let opened = store
+        .open_turn_cutoff(full_input(&session_id))
+        .expect("open cutoff");
+    store.close_clean().expect("close clean");
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .expect("ignore checks");
+        conn.execute(
+            "UPDATE turn_cutoffs SET status = 'bogus' WHERE id = ?1",
+            params![opened.cutoff.id],
+        )
+        .expect("corrupt status");
+    }
+    let reopened = Store::open(&db).expect("reopen");
+    assert!(matches!(
+        reopened.get_turn_cutoff(&opened.cutoff.id),
+        Err(StoreError::Corrupt)
+    ));
+    assert_eq!(
+        reopened
+            .get_open_turn_cutoff(&session_id)
+            .expect("open lookup"),
+        None
+    );
+    assert!(!reopened.session_is_paused(&session_id).expect("paused"));
+    let snapshot = reopened.snapshot().expect("snapshot");
+    assert!(!snapshot.sessions[0].paused);
+    assert!(snapshot.sessions[0].open_cutoff.is_none());
+    reopened.close_clean().expect("close clean");
+}
+
+#[test]
+fn cutoff_lifecycle_never_mutates_session_or_transcript_files() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "transcript-session");
+    let session_before = store
+        .get_session(&session_id)
+        .expect("get session")
+        .expect("session row");
+
+    let transcript_dir = dir.path().join("sessions").join(&session_id);
+    std::fs::create_dir_all(&transcript_dir).expect("create transcript dir");
+    let transcript_path = transcript_dir.join("transcript.jsonl");
+    let transcript_body = "{\"role\":\"user\",\"body\":\"PRIVATE_FAILED_TURN_BODY\"}\n\
+                           {\"role\":\"assistant\",\"body\":\"partial\"}\n";
+    std::fs::write(&transcript_path, transcript_body).expect("write transcript");
+    let bytes_before = std::fs::read(&transcript_path).expect("read transcript before");
+
+    let opened = store
+        .open_turn_cutoff(full_input(&session_id))
+        .expect("open cutoff");
+    assert_eq!(
+        opened.cutoff.failed_message_id.as_deref(),
+        Some("msg-user-failed")
+    );
+    let payloads: Vec<EventPayload> = store
+        .events(&events_query())
+        .expect("events")
+        .into_iter()
+        .map(|event| event.payload)
+        .collect();
+    let serialized = format!(
+        "{}{}",
+        serde_json::to_string(&opened.cutoff).expect("serialize cutoff"),
+        serde_json::to_string(&payloads).expect("serialize payloads")
+    );
+    assert!(!serialized.contains("PRIVATE_FAILED_TURN_BODY"));
+    assert_eq!(
+        std::fs::read(&transcript_path).expect("read transcript after open"),
+        bytes_before
+    );
+
+    store
+        .resolve_turn_cutoff(&opened.cutoff.id, RESOLVED_AT_MS)
+        .expect("resolve cutoff");
+    let second = store
+        .open_turn_cutoff(full_input(&session_id))
+        .expect("reopen cutoff after resolve");
+    store
+        .dismiss_turn_cutoff(&second.cutoff.id, RESOLVED_AT_MS + 10)
+        .expect("dismiss cutoff");
+
+    assert_eq!(
+        std::fs::read(&transcript_path).expect("read transcript after lifecycle"),
+        bytes_before
+    );
+    assert!(transcript_path.exists());
+    assert_eq!(
+        store
+            .get_session(&session_id)
+            .expect("get session after")
+            .expect("session row after"),
+        session_before
+    );
+    let snapshot = store.snapshot().expect("snapshot");
+    assert!(!snapshot.sessions[0].paused);
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct open");
+    let transcript_tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+             AND lower(name) LIKE '%transcript%'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("transcript table scan");
+    assert_eq!(transcript_tables, 0);
+    let stored_values: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id || '|' || session_id || '|' || stop_reason || '|' || \
+                 COALESCE(failed_message_id, '') FROM turn_cutoffs ORDER BY created_at, id",
+            )
+            .expect("prepare cutoff scan");
+        let rows = stmt.query_map([], |row| row.get(0)).expect("query");
+        rows.collect::<Result<_, _>>().expect("collect")
+    };
+    assert!(
+        stored_values
+            .iter()
+            .all(|value| !value.contains("PRIVATE_FAILED_TURN_BODY"))
+    );
+    let payloads: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM events WHERE type LIKE 'turn_cutoff_%' ORDER BY seq")
+            .expect("prepare payload scan");
+        let rows = stmt.query_map([], |row| row.get(0)).expect("query");
+        rows.collect::<Result<_, _>>().expect("collect")
+    };
+    assert_eq!(payloads.len(), 4);
+    assert!(
+        payloads
+            .iter()
+            .all(|payload| !payload.contains("PRIVATE_FAILED_TURN_BODY"))
+    );
+}

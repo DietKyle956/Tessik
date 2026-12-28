@@ -93,13 +93,19 @@ route.
 
 `GET /api/snapshot` returns `Snapshot`: `protocolVersion`, the stable random
 `recordId` of the Record, the current `seq` at the read point, the effective
-`hubName`, the stored `settings`, and the current Cards as `CardSnapshot`
-values with their revision references and evidence snapshots. Projects,
-Tasks, Drones, Sessions, Devices, and Standing Directions are empty
-collections in the current snapshot shape. The snapshot excludes Card bodies,
-Card threads, Event history, Artifacts, and session transcripts, which are
-separate resources. Store failures and malformed stored settings return `500`
-with code `internal` and message `internal error`.
+`hubName`, the stored `settings`, the current Cards as `CardSnapshot` values
+with their revision references and evidence snapshots, and the current
+Sessions as `SessionSnapshot` values. Projects, Tasks, Drones, Devices, and
+Standing Directions remain empty collections in the current snapshot shape.
+Each `SessionSnapshot` is `{id, kind, paused, openCutoff}` projected from the
+store's Session rows left-joined with each Session's open `turn_cutoffs` row:
+`paused` is true exactly when `openCutoff` is non-null, and `openCutoff` is
+the typed `TurnCutoff` row or `null`. Pause is derived state and never changes
+a Session's stored `open | closed` status; one paused Session does not affect
+other Sessions. No Session rows yields an empty `sessions` list. The snapshot
+excludes Card bodies, Card threads, Event history, Artifacts, and session
+transcripts, which are separate resources. Store failures and malformed stored
+settings return `500` with code `internal` and message `internal error`.
 
 The contract `Settings` shape is `{hubName?, modelRoles, modelRoleOverrides,
 providerStatus}`:
@@ -146,6 +152,53 @@ in `EventsResponse {events}`. Each Event carries its `seq`, snake_case `type`,
 `actor`, RFC3339 UTC `createdAt` with millisecond precision, entity `refs`,
 and compact typed `payload`. Store failures return the uniform `500`
 `internal` error.
+
+### Turn cut-offs
+
+The Hub library module `crates/tessik-hub/src/cutoffs.rs` exposes
+`TurnCutoffService`, the public seam the future Session runtime uses to record
+durable turn cut-offs. `TurnCutoffService::new(store, publisher, keychain)`
+takes a real `Store`, the Hub `EventPublisher`, and an optional injected
+keychain seam used only for pre-request key checks. The
+`with_command_lock(Arc<tokio::sync::Mutex<()>>)` builder shares the Hub command
+commit and publish lock so cut-off events remain gap-free and ordered with
+other committed command events. The loopback API adds no command routes for
+cut-offs in this spec.
+
+- `record_failed_turn(FailedTurnCutoffInput)` classifies one failed turn with
+  the pure `tessik-core` classifier using only the raw typed fields
+  (`stopReason`, `errorStatus`, `errorId`, `retryable`), host
+  `ProviderKeyState`, and the adapter-attributed `failedMessageId` (the last
+  persisted user message id). Provider `errorMessage` prose is not accepted by
+  this type and never participates in classification. `aborted` and `length`
+  stop reasons return `Ok(None)` and write or publish nothing. A classified
+  cut-off commits the durable `turn_cutoffs` row and its Activity-visible
+  `turn_cutoff_opened` event atomically through the store, then publishes the
+  committed wire event only after commit. A duplicate open on the same Session
+  returns `TurnCutoffError::Conflict` and publishes nothing.
+- `check_pre_request(PreRequestCutoffInput)` probes the selected chat
+  provider's keychain presence and stored sanitized `provider_status`
+  verification through the shared provider status projection before any
+  provider request. A missing key or unavailable keychain opens an
+  `auth_missing` cut-off; a stored verification rejection opens an
+  `auth_rejected` cut-off; a usable key returns `Ok(None)` with no write. The
+  pre-request cut-off never reached a provider adapter, so it carries no
+  adapter failure fields; because the contract and schema require a non-null
+  `stopReason`, it records the intentional empty-string sentinel
+  `PRE_REQUEST_STOP_REASON`. `provider_key_state(provider)` exposes the same
+  sanitized key state for callers that need it, and `local_jev` is refused as
+  `TurnCutoffError::UnsupportedProvider`.
+- `resolve_cutoff(cutoffId, resolvedAtMs)` and
+  `dismiss_cutoff(cutoffId, resolvedAtMs)` atomically transition only an open
+  cut-off through the store, publish the committed `turn_cutoff_resolved` or
+  `turn_cutoff_dismissed` Activity-visible event after commit, and clear the
+  Session pause. Repeated transitions return `TurnCutoffError::Conflict` with
+  no write or publish.
+
+The failed turn, its transcript, and any stored key value are untouched by
+cut-off handling. Snapshots expose the derived pause and open cut-off details
+per Session as described in the Snapshot section so Mind and Drone consumers
+can observe pause state without adding a Session status or Drone/Task schema.
 
 ### Cards
 
@@ -231,21 +284,23 @@ its durable event), the Hub notifies the in-process `SessionRoleRegistry`
 clears that neither store settings nor emit an event are effect-free and do
 not notify Sessions. The registry is the required Hub seam for future
 TES-28/TES-31 Session lifecycle registration; no production Session runtime
-registers yet and `snapshot.sessions` stays empty. Each registered chat Session
-is notified only for its own role. Idle Sessions apply the resolved target
-immediately through `SessionRoleControl`, while non-idle Sessions defer until
-the next idle boundary. Provider changes are planned as a dispose/respawn,
-same-provider changes use the Session's live model/thinking update path, and
-concurrent role changes - including a change back to the old current target or
-one arriving while an idle check or in-flight apply is racing - are preserved
-as the latest pending target rather than lost or clearing newer pending state.
-A missing provider key returns `AuthMissing { provider }` without changing the
-current target and retains the pending target so a later idle boundary can
-retry after the key is added. The command still succeeds and persists the
-override on `AuthMissing`, `Deferred`, and `Failed`. Per-Session outcomes are
-surfaced as sanitized Hub log facts (session key, role, outcome variant, and
-provider for a missing key); no extra durable event is emitted in TES-79, and
-TES-80 owns durable cut-off classification and Card behavior.
+registers yet. `snapshot.sessions` is independent of this runtime registry and
+is projected from durable Session rows and their open turn cut-offs. Each
+registered chat Session is notified only for its own role. Idle Sessions apply
+the resolved target immediately through `SessionRoleControl`, while non-idle
+Sessions defer until the next idle boundary. Provider changes are planned as a
+dispose/respawn, same-provider changes use the Session's live model/thinking
+update path, and concurrent role changes - including a change back to the old
+current target or one arriving while an idle check or in-flight apply is
+racing - are preserved as the latest pending target rather than lost or
+clearing newer pending state. A missing provider key returns
+`AuthMissing { provider }` without changing the current target and retains the
+pending target so a later idle boundary can retry after the key is added. The
+command still succeeds and persists the override on `AuthMissing`, `Deferred`,
+and `Failed`. Per-Session outcomes are surfaced as sanitized Hub log facts
+(session key, role, outcome variant, and provider for a missing key); role
+override commands emit no extra durable event. The Hub cut-off service above
+owns durable failed-turn and pre-request cut-off classification.
 
 Provider key commands validate before any keychain or network work and never
 echo key material. `provider` must be `deepseek` or `zai`; `local_jev` or any

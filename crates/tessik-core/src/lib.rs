@@ -11,6 +11,7 @@ mod artifact;
 mod bridge_generated;
 mod card;
 pub mod card_body;
+pub mod cutoff;
 pub mod egress;
 mod frame;
 mod host_tool;
@@ -51,6 +52,11 @@ pub use card::{
     validate_card_message_body, validate_check_fact, validate_resolution_result,
 };
 pub use card_body::{CardBodyAnalysis, card_body_script_hashes, validate_card_body};
+pub use cutoff::{
+    CutoffFields, OMP_ERROR_AUTH_FAILED, OMP_ERROR_CLASS, OMP_ERROR_CONTEXT_OVERFLOW,
+    OMP_ERROR_OAUTH_EXPIRY, OMP_ERROR_TIMEOUT, OMP_ERROR_TRANSIENT, OMP_ERROR_USAGE_LIMIT,
+    ProviderKeyState, classify_pre_request_key_state, classify_turn_cutoff, new_turn_cutoff_id,
+};
 pub use frame::{
     AssembledDocument, FRAME_FONT_CONTENT_TYPE, FRAME_FONT_NAME_MAX_BYTES,
     FRAME_HEADER_CORS_ALLOW_ORIGIN, FRAME_HEADER_NOSNIFF, FRAME_HOST_STYLESHEET,

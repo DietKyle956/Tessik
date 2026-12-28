@@ -1447,6 +1447,249 @@ public struct Wake: Codable {
 
 }
 
+/// Closed set of provider cut-off kinds (ADR 0005).
+public enum CutoffKind: String, Codable {
+	/// The selected provider key is absent or the OS keychain is unavailable.
+	case authMissing = "auth_missing"
+	/// The provider rejected the saved key.
+	case authRejected = "auth_rejected"
+	/// The provider is rate limiting requests.
+	case rateLimited = "rate_limited"
+	/// The failed turn exceeded the model context window.
+	case contextOverflow = "context_overflow"
+	/// A transient network or timeout failure.
+	case networkTransient = "network_transient"
+	/// Any other failed turn.
+	case unknown
+}
+
+/// Lifecycle status of one durable `turn_cutoffs` row (ADR 0005).
+public enum TurnCutoffStatus: String, Codable {
+	/// The cut-off pauses the affected Session.
+	case open
+	/// The cut-off was resolved and the Session resumes.
+	case resolved
+	/// The cut-off was dismissed without resuming a retry.
+	case dismissed
+}
+
+/// One durable turn cut-off row (ADR 0005).
+/// 
+/// Nullable scope references, raw typed adapter fields, lifecycle timestamps,
+/// and `cardId`/`failedMessageId` encode as explicit `null`, matching
+/// [`crate::Card`] and [`crate::Wake`]. Prompts, transcripts, and provider
+/// error prose never appear here; `failedMessageId` references the normalized
+/// transcript user message instead.
+public struct TurnCutoff: Codable {
+	public let id: EntityId
+	public let sessionId: EntityId
+	public let projectId: EntityId?
+	public let taskId: EntityId?
+	public let droneId: EntityId?
+	public let kind: CutoffKind
+	public let stopReason: String
+	public let errorStatus: UInt16?
+	public let errorId: UInt64?
+	public let retryable: Bool?
+	public let failedMessageId: EntityId?
+	public let cardId: EntityId?
+	public let status: TurnCutoffStatus
+	public let createdAt: Timestamp
+	public let resolvedAt: Timestamp?
+
+	public init(id: EntityId, sessionId: EntityId, projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, kind: CutoffKind, stopReason: String, errorStatus: UInt16?, errorId: UInt64?, retryable: Bool?, failedMessageId: EntityId?, cardId: EntityId?, status: TurnCutoffStatus, createdAt: Timestamp, resolvedAt: Timestamp?) {
+		self.id = id
+		self.sessionId = sessionId
+		self.projectId = projectId
+		self.taskId = taskId
+		self.droneId = droneId
+		self.kind = kind
+		self.stopReason = stopReason
+		self.errorStatus = errorStatus
+		self.errorId = errorId
+		self.retryable = retryable
+		self.failedMessageId = failedMessageId
+		self.cardId = cardId
+		self.status = status
+		self.createdAt = createdAt
+		self.resolvedAt = resolvedAt
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.id, forKey: ContractWireCodingKey("id"))
+		try container.encode(self.sessionId, forKey: ContractWireCodingKey("sessionId"))
+		if let value = self.projectId {
+			try container.encode(value, forKey: ContractWireCodingKey("projectId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("projectId"))
+		}
+		if let value = self.taskId {
+			try container.encode(value, forKey: ContractWireCodingKey("taskId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("taskId"))
+		}
+		if let value = self.droneId {
+			try container.encode(value, forKey: ContractWireCodingKey("droneId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("droneId"))
+		}
+		try container.encode(self.kind, forKey: ContractWireCodingKey("kind"))
+		try container.encode(self.stopReason, forKey: ContractWireCodingKey("stopReason"))
+		if let value = self.errorStatus {
+			try container.encode(value, forKey: ContractWireCodingKey("errorStatus"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("errorStatus"))
+		}
+		if let value = self.errorId {
+			try container.encode(value, forKey: ContractWireCodingKey("errorId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("errorId"))
+		}
+		if let value = self.retryable {
+			try container.encode(value, forKey: ContractWireCodingKey("retryable"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("retryable"))
+		}
+		if let value = self.failedMessageId {
+			try container.encode(value, forKey: ContractWireCodingKey("failedMessageId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("failedMessageId"))
+		}
+		if let value = self.cardId {
+			try container.encode(value, forKey: ContractWireCodingKey("cardId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("cardId"))
+		}
+		try container.encode(self.status, forKey: ContractWireCodingKey("status"))
+		try container.encode(self.createdAt, forKey: ContractWireCodingKey("createdAt"))
+		if let value = self.resolvedAt {
+			try container.encode(value, forKey: ContractWireCodingKey("resolvedAt"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("resolvedAt"))
+		}
+	}
+
+}
+
+/// Compact payload carried by the durable `turn_cutoff_opened` event.
+/// 
+/// Self-contained typed facts only: ids, kind, status, and the raw typed
+/// adapter failure fields. Absent optional fields are omitted; `errorMessage`
+/// prose, prompts, and transcript bodies never travel in event payloads.
+public struct TurnCutoffOpenedPayload: Codable {
+	public let cutoffId: EntityId
+	public let sessionId: EntityId
+	public let kind: CutoffKind
+	public let status: TurnCutoffStatus
+	public let stopReason: String
+	public let errorStatus: UInt16?
+	public let errorId: UInt64?
+	public let retryable: Bool?
+	public let failedMessageId: EntityId?
+	public let cardId: EntityId?
+
+	public init(cutoffId: EntityId, sessionId: EntityId, kind: CutoffKind, status: TurnCutoffStatus, stopReason: String, errorStatus: UInt16?, errorId: UInt64?, retryable: Bool?, failedMessageId: EntityId?, cardId: EntityId?) {
+		self.cutoffId = cutoffId
+		self.sessionId = sessionId
+		self.kind = kind
+		self.status = status
+		self.stopReason = stopReason
+		self.errorStatus = errorStatus
+		self.errorId = errorId
+		self.retryable = retryable
+		self.failedMessageId = failedMessageId
+		self.cardId = cardId
+	}
+}
+
+/// Wire shape of the durable `turn_cutoff_opened` event.
+public struct TurnCutoffOpenedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: TurnCutoffOpenedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: TurnCutoffOpenedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Compact payload carried by the durable `turn_cutoff_resolved` event.
+public struct TurnCutoffResolvedPayload: Codable {
+	public let cutoffId: EntityId
+	public let sessionId: EntityId
+	public let kind: CutoffKind
+	public let status: TurnCutoffStatus
+
+	public init(cutoffId: EntityId, sessionId: EntityId, kind: CutoffKind, status: TurnCutoffStatus) {
+		self.cutoffId = cutoffId
+		self.sessionId = sessionId
+		self.kind = kind
+		self.status = status
+	}
+}
+
+/// Wire shape of the durable `turn_cutoff_resolved` event.
+public struct TurnCutoffResolvedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: TurnCutoffResolvedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: TurnCutoffResolvedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Compact payload carried by the durable `turn_cutoff_dismissed` event.
+public struct TurnCutoffDismissedPayload: Codable {
+	public let cutoffId: EntityId
+	public let sessionId: EntityId
+	public let kind: CutoffKind
+	public let status: TurnCutoffStatus
+
+	public init(cutoffId: EntityId, sessionId: EntityId, kind: CutoffKind, status: TurnCutoffStatus) {
+		self.cutoffId = cutoffId
+		self.sessionId = sessionId
+		self.kind = kind
+		self.status = status
+	}
+}
+
+/// Wire shape of the durable `turn_cutoff_dismissed` event.
+public struct TurnCutoffDismissedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: TurnCutoffDismissedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: TurnCutoffDismissedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
 /// Unauthenticated protocol metadata returned by `GET /api/meta`.
 public struct MetaResponse: Codable {
 	public let hubName: String
@@ -1651,12 +1894,44 @@ public struct DroneSnapshot: Codable {
 	public init() {}
 }
 
-/// Placeholder snapshot entity for a session.
+/// Kind of Session profile: orchestrator Mind or Task Drone.
+public enum SessionKind: String, Codable {
+	/// Orchestrator Mind Session.
+	case mind
+	/// Task Drone Session.
+	case drone
+}
+
+/// Snapshot projection of a Session including derived pause state (ADR 0005).
 /// 
-/// Populated by the session subsystem specification without changing the
-/// snapshot envelope.
+/// `paused` is always equivalent to `openCutoff.isSome()`; pause derives from
+/// an open `turn_cutoffs` row, never from a separate Session status. Nullable
+/// `openCutoff` encodes as an explicit `null`, matching [`Card`].
 public struct SessionSnapshot: Codable {
-	public init() {}
+	public let id: EntityId
+	public let kind: SessionKind
+	public let paused: Bool
+	public let openCutoff: TurnCutoff?
+
+	public init(id: EntityId, kind: SessionKind, paused: Bool, openCutoff: TurnCutoff?) {
+		self.id = id
+		self.kind = kind
+		self.paused = paused
+		self.openCutoff = openCutoff
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.id, forKey: ContractWireCodingKey("id"))
+		try container.encode(self.kind, forKey: ContractWireCodingKey("kind"))
+		try container.encode(self.paused, forKey: ContractWireCodingKey("paused"))
+		if let value = self.openCutoff {
+			try container.encode(value, forKey: ContractWireCodingKey("openCutoff"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("openCutoff"))
+		}
+	}
+
 }
 
 /// Placeholder snapshot entity for a device.
@@ -3108,14 +3383,6 @@ public enum BridgeEnvelope: Codable {
 	}
 }
 
-/// Kind of Session profile: orchestrator Mind or Task Drone.
-public enum SessionKind: String, Codable {
-	/// Orchestrator Mind Session.
-	case mind
-	/// Task Drone Session.
-	case drone
-}
-
 /// Normalized Session event union used for both live streams and persisted
 /// transcript entries (ADR 0004).
 /// 
@@ -3491,6 +3758,22 @@ public func encodeClientFrameKindJSON(_ value: ClientFrameKind) throws -> String
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeCutoffKind(_ data: Data) throws -> CutoffKind {
+	try ContractWire.decode(CutoffKind.self, from: data)
+}
+
+public func decodeCutoffKind(_ json: String) throws -> CutoffKind {
+	try ContractWire.decode(CutoffKind.self, from: json)
+}
+
+public func encodeCutoffKind(_ value: CutoffKind) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCutoffKindJSON(_ value: CutoffKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeErrorCode(_ data: Data) throws -> ErrorCode {
 	try ContractWire.decode(ErrorCode.self, from: data)
 }
@@ -3712,6 +3995,22 @@ public func encodeToolOrigin(_ value: ToolOrigin) throws -> Data {
 }
 
 public func encodeToolOriginJSON(_ value: ToolOrigin) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeTurnCutoffStatus(_ data: Data) throws -> TurnCutoffStatus {
+	try ContractWire.decode(TurnCutoffStatus.self, from: data)
+}
+
+public func decodeTurnCutoffStatus(_ json: String) throws -> TurnCutoffStatus {
+	try ContractWire.decode(TurnCutoffStatus.self, from: json)
+}
+
+public func encodeTurnCutoffStatus(_ value: TurnCutoffStatus) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeTurnCutoffStatusJSON(_ value: TurnCutoffStatus) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -5651,6 +5950,118 @@ public func encodeTaskSnapshotJSON(_ value: TaskSnapshot) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeTurnCutoff(_ data: Data) throws -> TurnCutoff {
+	try ContractWire.decode(TurnCutoff.self, from: data)
+}
+
+public func decodeTurnCutoff(_ json: String) throws -> TurnCutoff {
+	try ContractWire.decode(TurnCutoff.self, from: json)
+}
+
+public func encodeTurnCutoff(_ value: TurnCutoff) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeTurnCutoffJSON(_ value: TurnCutoff) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeTurnCutoffDismissedEvent(_ data: Data) throws -> TurnCutoffDismissedEvent {
+	try ContractWire.decode(TurnCutoffDismissedEvent.self, from: data)
+}
+
+public func decodeTurnCutoffDismissedEvent(_ json: String) throws -> TurnCutoffDismissedEvent {
+	try ContractWire.decode(TurnCutoffDismissedEvent.self, from: json)
+}
+
+public func encodeTurnCutoffDismissedEvent(_ value: TurnCutoffDismissedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeTurnCutoffDismissedEventJSON(_ value: TurnCutoffDismissedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeTurnCutoffDismissedPayload(_ data: Data) throws -> TurnCutoffDismissedPayload {
+	try ContractWire.decode(TurnCutoffDismissedPayload.self, from: data)
+}
+
+public func decodeTurnCutoffDismissedPayload(_ json: String) throws -> TurnCutoffDismissedPayload {
+	try ContractWire.decode(TurnCutoffDismissedPayload.self, from: json)
+}
+
+public func encodeTurnCutoffDismissedPayload(_ value: TurnCutoffDismissedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeTurnCutoffDismissedPayloadJSON(_ value: TurnCutoffDismissedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeTurnCutoffOpenedEvent(_ data: Data) throws -> TurnCutoffOpenedEvent {
+	try ContractWire.decode(TurnCutoffOpenedEvent.self, from: data)
+}
+
+public func decodeTurnCutoffOpenedEvent(_ json: String) throws -> TurnCutoffOpenedEvent {
+	try ContractWire.decode(TurnCutoffOpenedEvent.self, from: json)
+}
+
+public func encodeTurnCutoffOpenedEvent(_ value: TurnCutoffOpenedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeTurnCutoffOpenedEventJSON(_ value: TurnCutoffOpenedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeTurnCutoffOpenedPayload(_ data: Data) throws -> TurnCutoffOpenedPayload {
+	try ContractWire.decode(TurnCutoffOpenedPayload.self, from: data)
+}
+
+public func decodeTurnCutoffOpenedPayload(_ json: String) throws -> TurnCutoffOpenedPayload {
+	try ContractWire.decode(TurnCutoffOpenedPayload.self, from: json)
+}
+
+public func encodeTurnCutoffOpenedPayload(_ value: TurnCutoffOpenedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeTurnCutoffOpenedPayloadJSON(_ value: TurnCutoffOpenedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeTurnCutoffResolvedEvent(_ data: Data) throws -> TurnCutoffResolvedEvent {
+	try ContractWire.decode(TurnCutoffResolvedEvent.self, from: data)
+}
+
+public func decodeTurnCutoffResolvedEvent(_ json: String) throws -> TurnCutoffResolvedEvent {
+	try ContractWire.decode(TurnCutoffResolvedEvent.self, from: json)
+}
+
+public func encodeTurnCutoffResolvedEvent(_ value: TurnCutoffResolvedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeTurnCutoffResolvedEventJSON(_ value: TurnCutoffResolvedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeTurnCutoffResolvedPayload(_ data: Data) throws -> TurnCutoffResolvedPayload {
+	try ContractWire.decode(TurnCutoffResolvedPayload.self, from: data)
+}
+
+public func decodeTurnCutoffResolvedPayload(_ json: String) throws -> TurnCutoffResolvedPayload {
+	try ContractWire.decode(TurnCutoffResolvedPayload.self, from: json)
+}
+
+public func encodeTurnCutoffResolvedPayload(_ value: TurnCutoffResolvedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeTurnCutoffResolvedPayloadJSON(_ value: TurnCutoffResolvedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeUnsubscribeStreamFrame(_ data: Data) throws -> UnsubscribeStreamFrame {
 	try ContractWire.decode(UnsubscribeStreamFrame.self, from: data)
 }
@@ -5922,6 +6333,9 @@ public enum ContractEventOutcome {
 	case modelRoleChanged(ModelRoleChangedEvent)
 	case providerStatusChanged(ProviderStatusChangedEvent)
 	case sessionRenewed(SessionRenewedEvent)
+	case turnCutoffDismissed(TurnCutoffDismissedEvent)
+	case turnCutoffOpened(TurnCutoffOpenedEvent)
+	case turnCutoffResolved(TurnCutoffResolvedEvent)
 	case snapshotResync(reason: String)
 
 	public var eventType: String? {
@@ -5946,6 +6360,12 @@ public enum ContractEventOutcome {
 			return "provider_status_changed"
 		case .sessionRenewed:
 			return "session_renewed"
+		case .turnCutoffDismissed:
+			return "turn_cutoff_dismissed"
+		case .turnCutoffOpened:
+			return "turn_cutoff_opened"
+		case .turnCutoffResolved:
+			return "turn_cutoff_resolved"
 		case .snapshotResync:
 			return nil
 		}
@@ -6038,6 +6458,27 @@ public func dispatchEventObject(_ object: [String: Any]) -> ContractEventOutcome
 			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
 		}
 		return .sessionRenewed(event)
+	case "turn_cutoff_dismissed":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(TurnCutoffDismissedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .turnCutoffDismissed(event)
+	case "turn_cutoff_opened":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(TurnCutoffOpenedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .turnCutoffOpened(event)
+	case "turn_cutoff_resolved":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(TurnCutoffResolvedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .turnCutoffResolved(event)
 	default:
 		return .snapshotResync(reason: "unknown_event_type:\(eventType)")
 	}
