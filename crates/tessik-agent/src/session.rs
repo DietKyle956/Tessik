@@ -422,6 +422,13 @@ pub struct Session<'a> {
     /// snapshots.
     last_steering: Option<SessionSteeringUpdated>,
     prompt_in_flight: bool,
+    /// Id of the last `user_message` event persisted to the transcript for the
+    /// current turn. `turn_failed.message_id` is attributed to this persisted
+    /// id instead of the raw wire `prompt_result` message id. Cleared on a clean
+    /// turn completion and on child exit, disposal, or respawn; retained across
+    /// a failed turn so a retry that does not duplicate its user message keeps
+    /// pointing at the persisted message.
+    last_persisted_user_message_id: Option<String>,
     pending_usage: Vec<UsageFact>,
     recorded_usage_keys: HashSet<(String, String)>,
     usage_recorder: Option<Box<dyn UsageRecorder>>,
@@ -530,6 +537,7 @@ impl<'a> Session<'a> {
             pending_outputs: VecDeque::new(),
             last_steering: None,
             prompt_in_flight: false,
+            last_persisted_user_message_id: None,
             pending_usage: Vec::new(),
             recorded_usage_keys: HashSet::new(),
             usage_recorder: None,
@@ -631,6 +639,7 @@ impl<'a> Session<'a> {
         }
         self.terminal_reported = false;
         self.prompt_in_flight = false;
+        self.last_persisted_user_message_id = None;
         self.last_steering = None;
         self.suppressed_model_echoes.clear();
         self.normalizer.mark_restarted();
@@ -1008,7 +1017,14 @@ impl<'a> Session<'a> {
                         }
                         let batch = self.normalizer.normalize(&frame);
                         let mut events = Vec::with_capacity(batch.events.len());
-                        for event in batch.events {
+                        for mut event in batch.events {
+                            if let SessionEvent::TurnFailed(payload) = &mut event {
+                                // The failed turn's message id must reference a
+                                // user message actually persisted in the
+                                // normalized transcript; the raw wire
+                                // prompt_result id is never persisted.
+                                payload.message_id = self.last_persisted_user_message_id.clone();
+                            }
                             if let SessionEvent::ModelChanged(payload) = &event
                                 && !self.suppressed_model_echoes.is_empty()
                             {
@@ -1052,6 +1068,32 @@ impl<'a> Session<'a> {
                         }
                         if !events.is_empty() {
                             append_transcript_events(self.prepared.paths(), &events)?;
+                            let has_turn_failed = events
+                                .iter()
+                                .any(|event| matches!(event, SessionEvent::TurnFailed(_)));
+                            for event in &events {
+                                match event {
+                                    SessionEvent::UserMessage(payload) => {
+                                        // Last persisted wins, including a
+                                        // steering user message delivered
+                                        // mid-turn.
+                                        self.last_persisted_user_message_id =
+                                            Some(payload.message_id.clone());
+                                    }
+                                    SessionEvent::SessionStatus(payload)
+                                        if payload.state == SessionStatusState::Idle
+                                            && !has_turn_failed =>
+                                    {
+                                        // A clean turn end starts a new turn;
+                                        // a failed turn keeps the retained
+                                        // user message id so a retry without a
+                                        // duplicate user message still
+                                        // attributes its failure.
+                                        self.last_persisted_user_message_id = None;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             self.pending_outputs
                                 .extend(events.into_iter().map(PendingOutput::Event));
                         }
@@ -1394,6 +1436,7 @@ impl<'a> Session<'a> {
     /// already-pending outputs.
     fn dispose_child_for_respawn(&mut self) {
         self.prompt_in_flight = false;
+        self.last_persisted_user_message_id = None;
         self.host_tool_bridge
             .cancel_all(HostToolCancelReason::Disposed);
         if let Some(connection) = self.connection.take() {
@@ -1619,6 +1662,7 @@ impl<'a> Session<'a> {
             _ => HostToolCancelReason::ChildExited,
         };
         self.prompt_in_flight = false;
+        self.last_persisted_user_message_id = None;
         self.host_tool_bridge.cancel_all(cancel_reason);
         if self.terminal.is_some() {
             return;
