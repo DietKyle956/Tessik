@@ -19,7 +19,7 @@ use tessik_contract::{
 };
 use tessik_core::{MemoryKeychain, SessionTarget};
 use tessik_hub::artifacts::ArtifactStore;
-use tessik_hub::effects::UnavailableHostEffectHandler;
+use tessik_hub::effects::{UnavailableHostEffectExecutor, UnavailableHostEffectHandler};
 use tessik_hub::logging::HubLogger;
 use tessik_hub::runtime::{RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 use tessik_hub::server::{self, ServeParams};
@@ -854,6 +854,7 @@ async fn start_hub(directory: &TempDir, registry: Arc<SessionRoleRegistry>) -> (
         artifacts,
         logger,
         effect_handler: Arc::new(UnavailableHostEffectHandler),
+        effect_executor: Arc::new(UnavailableHostEffectExecutor),
         runtime: RuntimeState::Unavailable(RuntimeUnavailable {
             reason: RuntimeUnavailableReason::HubExecutableUnavailable,
         }),

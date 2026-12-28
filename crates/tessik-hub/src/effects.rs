@@ -6,16 +6,22 @@
 
 use tessik_contract::{
     CardAnswer, CardEffectOpenProviderSettings, CardEffectRetryTurn, CardEffectStartNewSession,
-    CardEffectUseOtherProvider,
+    CardEffectUseOtherProvider, TurnCutoff,
 };
+use tessik_core::{CardEffectExecutionPlan, PreparedNewSession, SessionRecord};
 
 /// Validated context for one effect-bearing Card resolution.
+///
+/// The loaded cut-off and Session facts are present only when the typed effect
+/// references a cut-off id and the Record lookup found them; preparation runs
+/// before the commit transaction re-validates the same facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostEffectContext {
     pub card_id: String,
     pub revision_id: String,
-    pub action_id: String,
     pub answers: Vec<CardAnswer>,
+    pub cutoff: Option<TurnCutoff>,
+    pub session: Option<SessionRecord>,
 }
 
 /// Typed failure returned by a host effect handler.
@@ -38,7 +44,13 @@ impl HostEffectError {
     }
 }
 
-/// Typed dispatch target for the four ADR 0005 cut-off recovery effects.
+/// Pre-commit gate and preparation seam for the four ADR 0005 cut-off
+/// recovery effects.
+///
+/// Implementations validate host readiness or prepare a fresh Session resource
+/// for `start_new_session` before the store commits. They do not perform
+/// post-commit external RPC work such as retrying a turn or respawning a child;
+/// that belongs to [`HostEffectExecutor`].
 pub trait HostEffectHandler: Send + Sync {
     fn open_provider_settings(
         &self,
@@ -59,7 +71,18 @@ pub trait HostEffectHandler: Send + Sync {
         &self,
         effect: &CardEffectStartNewSession,
         context: &HostEffectContext,
-    ) -> Result<(), HostEffectError>;
+    ) -> Result<PreparedNewSession, HostEffectError>;
+
+    /// Discard a prepared new-session resource when the commit fails or the
+    /// effect does not succeed. Implementations without temporary resources
+    /// keep this default no-op.
+    fn discard_prepared(&self, _prepared: &PreparedNewSession) {}
+}
+
+/// Post-commit execution seam for external host RPC work after a successful
+/// effect commit and event publication.
+pub trait HostEffectExecutor: Send + Sync {
+    fn execute(&self, plan: &CardEffectExecutionPlan) -> Result<(), HostEffectError>;
 }
 
 /// Default handler used until a concrete host effect implementation is wired.
@@ -95,7 +118,17 @@ impl HostEffectHandler for UnavailableHostEffectHandler {
         &self,
         _effect: &CardEffectStartNewSession,
         _context: &HostEffectContext,
-    ) -> Result<(), HostEffectError> {
+    ) -> Result<PreparedNewSession, HostEffectError> {
+        Err(HostEffectError::new("host effect handler unavailable"))
+    }
+}
+
+/// Default executor used until a concrete host RPC implementation is wired.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnavailableHostEffectExecutor;
+
+impl HostEffectExecutor for UnavailableHostEffectExecutor {
+    fn execute(&self, _plan: &CardEffectExecutionPlan) -> Result<(), HostEffectError> {
         Err(HostEffectError::new("host effect handler unavailable"))
     }
 }

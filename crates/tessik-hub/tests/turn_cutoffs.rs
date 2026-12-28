@@ -32,7 +32,7 @@ use tessik_hub::cutoffs::{
     FailedTurnCutoffInput, PRE_REQUEST_STOP_REASON, PreRequestCutoffInput, TurnCutoffError,
     TurnCutoffRecovery, TurnCutoffService, TurnRetryClock, TurnRetryControl, TurnRetryControlError,
 };
-use tessik_hub::effects::UnavailableHostEffectHandler;
+use tessik_hub::effects::{UnavailableHostEffectExecutor, UnavailableHostEffectHandler};
 use tessik_hub::logging::HubLogger;
 use tessik_hub::publisher::EventPublisher;
 use tessik_hub::runtime::{RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
@@ -103,6 +103,7 @@ async fn start_hub(home: &Path, store: Store) -> TestServer {
         artifacts,
         logger,
         effect_handler: Arc::new(UnavailableHostEffectHandler),
+        effect_executor: Arc::new(UnavailableHostEffectExecutor),
         runtime: RuntimeState::Unavailable(RuntimeUnavailable {
             reason: RuntimeUnavailableReason::HubExecutableUnavailable,
         }),

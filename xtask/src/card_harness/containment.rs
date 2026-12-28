@@ -328,10 +328,25 @@ fn spawn_canary_reader(
 }
 
 fn read_canary_connection(mut stream: std::net::TcpStream, state: &CanaryState) {
+    // On macOS and the BSDs, a socket returned by accept() inherits the
+    // listener's non-blocking flag, and the read timeout has no effect while
+    // non-blocking mode is set. Clear it explicitly so a request written
+    // before or during accept is observed instead of racing a WouldBlock.
+    if let Err(error) = stream.set_nonblocking(false) {
+        state.record_accounting_failure(format!(
+            "configure canary connection blocking mode: {error}"
+        ));
+        return;
+    }
     // Explicit protocol wait: wait up to the bounded request-read window for
     // a request line to arrive. A bare connection that closes immediately
     // returns with zero bytes and is not counted as a request.
-    let _ = stream.set_read_timeout(Some(CANARY_READ_TIMEOUT));
+    if let Err(error) = stream.set_read_timeout(Some(CANARY_READ_TIMEOUT)) {
+        state.record_accounting_failure(format!(
+            "configure canary connection read timeout: {error}"
+        ));
+        return;
+    }
     let mut buffer = [0u8; 1];
     loop {
         match stream.read(&mut buffer) {

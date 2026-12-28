@@ -4,13 +4,17 @@ use tessik_contract::{
     ActorKind, CardActionAuthoring, CardAnswer, CardAnswered, CardAnsweredPayload,
     CardAnsweredWakePayload, CardAuthor, CardAuthoring, CardEffect, CardEffectFailure,
     CardEffectRetryTurn, CardEffectSucceeded, CardResolution, CardResolutionResult, CardStatus,
-    CommandResult, EVENT_CARD_ANSWERED, EventActor, EventPayload, EventRefs, Wake, WakeKind,
+    CommandResult, CutoffKind, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_TURN_CUTOFF_OPENED,
+    EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs, SessionKind, Wake, WakeKind,
     WakePayload, WakeRecipient, WakeStatus,
 };
-use tessik_core::{CardActionSource, CardAuthorScope, CardIds, CardResolutionError};
+use tessik_core::{
+    CardActionSource, CardAuthorScope, CardEffectHostFacts, CardIds, CardResolutionError,
+    OpenSessionRecord,
+};
 use tessik_store::{
-    AnswerCardInput, AnswerCardPreparation, EventsQuery, SUPPORTED_SCHEMA_VERSION, Store,
-    StoreError,
+    AnswerCardInput, AnswerCardPreparation, EventsQuery, OpenTurnCutoffInput,
+    SUPPORTED_SCHEMA_VERSION, Store, StoreError,
 };
 
 fn entity(n: u128) -> String {
@@ -126,7 +130,6 @@ fn answer_input(
     card_id: &str,
     action_id: &str,
     answers: Vec<CardAnswer>,
-    result: CardResolutionResult,
     created_at_ms: i64,
 ) -> AnswerCardInput {
     AnswerCardInput {
@@ -136,7 +139,7 @@ fn answer_input(
         action_id: action_id.to_string(),
         answers,
         source: CardActionSource::HostChrome,
-        result,
+        host_facts: CardEffectHostFacts::default(),
         created_at_ms,
     }
 }
@@ -166,14 +169,44 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
     let store = Store::open(&db).expect("open store");
 
     let card_ids = ids(1, 2);
-    let emitted = store
-        .emit_card(
+    store
+        .open_session(OpenSessionRecord {
+            id: entity(103),
+            kind: SessionKind::Mind,
+            drone_id: None,
+            session_dir: "resolution-session".to_string(),
+            native_session_file: "native-resolution.jsonl".to_string(),
+            stamp: "a".repeat(64),
+            prompt_hash: "b".repeat(64),
+            tools_hash: "c".repeat(64),
+            cwd: "/work".to_string(),
+            created_at_ms: 500,
+        })
+        .expect("open session");
+    let mut cutoff_input = OpenTurnCutoffInput {
+        session_id: entity(103),
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: None,
+        kind: CutoffKind::RateLimited,
+        stop_reason: "error".to_string(),
+        error_status: Some(429),
+        error_id: None,
+        retryable: Some(true),
+        failed_message_id: None,
+        card_id: Some(card_ids.card_id.clone()),
+        created_at_ms: 1_000,
+    };
+    cutoff_input.card_id = Some(card_ids.card_id.clone());
+    let opened = store
+        .open_turn_cutoff_with_card(
+            &entity(900),
+            cutoff_input,
             &CardAuthorScope::Host,
             &host_effect_authoring("Retry provider"),
             card_ids.clone(),
-            1_000,
         )
-        .expect("emit host card");
+        .expect("emit host card with cutoff");
     let answered_at = 2_000i64;
     let command_id = entity(10);
     let payload_hash = "hash-1";
@@ -207,12 +240,16 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
             &card_ids.card_id,
             "retry",
             Vec::new(),
-            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: retry_turn_effect(),
-            }),
             answered_at,
         ))
         .expect("answer card");
+    assert!(outcome.committed);
+    assert_eq!(
+        outcome.effect_plan,
+        Some(tessik_core::CardEffectExecutionPlan::RetryTurn {
+            session_id: entity(103),
+        })
+    );
 
     let resolution_id = match &outcome.result {
         CommandResult::CardAnswered(CardAnswered {
@@ -240,10 +277,15 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
         resolution_id: resolution_id.clone(),
         status: CardStatus::Answered,
     });
-    assert_eq!(outcome.committed_events.len(), 1);
+    assert_eq!(outcome.committed_events.len(), 2);
     let event = &outcome.committed_events[0];
-    assert_eq!(event.seq, 2);
+    assert_eq!(event.seq, 3);
     assert_eq!(event.event_type, EVENT_CARD_ANSWERED);
+    assert_eq!(outcome.committed_events[1].seq, 4);
+    assert_eq!(
+        outcome.committed_events[1].event_type,
+        EVENT_TURN_CUTOFF_RESOLVED
+    );
     assert_eq!(
         event.actor,
         EventActor {
@@ -302,7 +344,17 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
     );
     assert_eq!(
         events_for_card(&store, &card_ids.card_id),
-        vec![emitted.committed_events[0].clone(), event.clone()]
+        vec![
+            opened.committed_events[0].clone(),
+            opened.committed_events[1].clone(),
+            event.clone(),
+            outcome.committed_events[1].clone(),
+        ]
+    );
+    assert_eq!(opened.committed_events[0].event_type, EVENT_CARD_CREATED);
+    assert_eq!(
+        opened.committed_events[1].event_type,
+        EVENT_TURN_CUTOFF_OPENED
     );
 
     // Replay with the same command id and payload hash returns the stored
@@ -314,15 +366,14 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
             &card_ids.card_id,
             "retry",
             Vec::new(),
-            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: retry_turn_effect(),
-            }),
             5_000,
         ))
         .expect("replay");
     assert_eq!(replay.result, outcome.result);
     assert!(replay.committed_events.is_empty());
-    assert_eq!(store.snapshot().expect("snapshot").seq, 2);
+    assert_eq!(replay.effect_plan, None);
+    assert!(!replay.committed);
+    assert_eq!(store.snapshot().expect("snapshot").seq, 4);
     assert_eq!(
         store.snapshot().expect("snapshot").cards,
         vec![card.clone()]
@@ -334,7 +385,7 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
         Some(expected_resolution)
     );
     assert_eq!(table_count(&db, "command_receipts"), 1);
-    assert_eq!(table_count(&db, "events"), 2);
+    assert_eq!(table_count(&db, "events"), 4);
 
     match store
         .prepare_answer_card(
@@ -359,7 +410,6 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
             &card_ids.card_id,
             "decline",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             5_001,
         )),
         Err(StoreError::Conflict)
@@ -385,7 +435,6 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
             &card_ids.card_id,
             "decline",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             5_002,
         )),
         Err(StoreError::CardNotOpen)
@@ -401,7 +450,7 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
         ),
         Err(StoreError::CardNotOpen)
     ));
-    assert_eq!(store.snapshot().expect("snapshot").seq, 2);
+    assert_eq!(store.snapshot().expect("snapshot").seq, 4);
     assert_eq!(table_count(&db, "command_receipts"), 1);
     store.close_clean().expect("close clean");
 }
@@ -439,7 +488,6 @@ fn answer_mind_card_creates_pending_mind_wake_with_payload_and_refs() {
             &card_ids.card_id,
             "approve",
             answers.clone(),
-            CardResolutionResult::ReplyChoice,
             2_500,
         ))
         .expect("answer mind card");
@@ -511,7 +559,6 @@ fn answer_mind_card_creates_pending_mind_wake_with_payload_and_refs() {
             &card_ids.card_id,
             "approve",
             answers,
-            CardResolutionResult::ReplyChoice,
             9_000,
         ))
         .expect("replay");
@@ -561,7 +608,6 @@ fn answer_drone_card_wakes_drone_and_missing_drone_ref_rolls_back_corrupt() {
             &card_ids.card_id,
             "decline",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             2_000,
         ))
         .expect("answer drone card");
@@ -635,7 +681,6 @@ fn answer_drone_card_wakes_drone_and_missing_drone_ref_rolls_back_corrupt() {
             &entity(40),
             "approve",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             3_000,
         ))
         .expect_err("corrupt drone card refused");
@@ -804,7 +849,6 @@ fn answer_refusals_write_nothing() {
             &note_ids.card_id,
             "approve",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             2_000,
         ),
         CardResolutionError::NoteNotAnswerable,
@@ -833,7 +877,6 @@ fn answer_refusals_write_nothing() {
             &agent_ids.card_id,
             "missing",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             2_001,
         ),
         CardResolutionError::ActionNotFound,
@@ -849,7 +892,6 @@ fn answer_refusals_write_nothing() {
             &agent_ids.card_id,
             "",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             2_002,
         ),
         CardResolutionError::EmptyActionId,
@@ -863,9 +905,6 @@ fn answer_refusals_write_nothing() {
         &host_ids.card_id,
         "retry",
         Vec::new(),
-        CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-            effect: retry_turn_effect(),
-        }),
         2_003,
     );
     frame_input.source = CardActionSource::Frame;
@@ -888,59 +927,9 @@ fn answer_refusals_write_nothing() {
                 name: String::new(),
                 value: "v".to_string(),
             }],
-            CardResolutionResult::ReplyChoice,
             2_004,
         ),
         CardResolutionError::AnswerNameEmpty,
-    );
-    assert_unchanged(&store);
-
-    // Resolution result must match the planned action effect.
-    assert_invalid(
-        &store,
-        answer_input(
-            "cmd-mismatch-reply",
-            "hash",
-            &agent_ids.card_id,
-            "approve",
-            Vec::new(),
-            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: retry_turn_effect(),
-            }),
-            2_005,
-        ),
-        CardResolutionError::EffectResultMismatch,
-    );
-    assert_unchanged(&store);
-    assert_invalid(
-        &store,
-        answer_input(
-            "cmd-mismatch-effect",
-            "hash",
-            &host_ids.card_id,
-            "retry",
-            Vec::new(),
-            CardResolutionResult::ReplyChoice,
-            2_006,
-        ),
-        CardResolutionError::EffectResultMismatch,
-    );
-    assert_unchanged(&store);
-    assert_invalid(
-        &store,
-        answer_input(
-            "cmd-empty-failure",
-            "hash",
-            &host_ids.card_id,
-            "retry",
-            Vec::new(),
-            CardResolutionResult::EffectFailed(CardEffectFailure {
-                effect: retry_turn_effect(),
-                message: String::new(),
-            }),
-            2_007,
-        ),
-        CardResolutionError::InvalidEffectFailureMessage,
     );
     assert_unchanged(&store);
 
@@ -954,9 +943,6 @@ fn answer_refusals_write_nothing() {
             &agent_effect_card,
             "retry",
             Vec::new(),
-            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: retry_turn_effect(),
-            }),
             2_008,
         ),
         CardResolutionError::EffectNotAllowedForAuthor,
@@ -983,7 +969,6 @@ fn answer_refusals_write_nothing() {
             &withdrawn_ids.card_id,
             "approve",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             2_009,
         )),
         Err(StoreError::CardNotOpen)
@@ -1010,7 +995,6 @@ fn answer_refusals_write_nothing() {
             &entity(999),
             "approve",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             2_010,
         )),
         Err(StoreError::NotFound)
@@ -1025,7 +1009,6 @@ fn answer_refusals_write_nothing() {
             &host_ids.card_id,
             "decline",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             2_011,
         )),
         Err(StoreError::InvalidInput(_))
@@ -1037,7 +1020,6 @@ fn answer_refusals_write_nothing() {
             &host_ids.card_id,
             "decline",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             2_011,
         )),
         Err(StoreError::InvalidInput(_))
@@ -1049,7 +1031,6 @@ fn answer_refusals_write_nothing() {
             &host_ids.card_id,
             "decline",
             Vec::new(),
-            CardResolutionResult::ReplyChoice,
             -1,
         )),
         Err(StoreError::InvalidInput(_))
@@ -1087,7 +1068,7 @@ fn failed_effect_result_is_stored_once_immutable_and_replay_returns_no_new_resul
 
     let failure = CardResolutionResult::EffectFailed(CardEffectFailure {
         effect: retry_turn_effect(),
-        message: "provider is not configured".to_string(),
+        message: "cutoff not found".to_string(),
     });
     let outcome = store
         .answer_card(answer_input(
@@ -1096,10 +1077,11 @@ fn failed_effect_result_is_stored_once_immutable_and_replay_returns_no_new_resul
             &card_ids.card_id,
             "retry",
             Vec::new(),
-            failure.clone(),
             2_000,
         ))
         .expect("answer with failed effect");
+    assert!(outcome.committed);
+    assert_eq!(outcome.effect_plan, None);
     let resolution_id = match &outcome.result {
         CommandResult::CardAnswered(CardAnswered { resolution_id, .. }) => resolution_id.clone(),
         other => panic!("unexpected result: {other:?}"),
@@ -1125,9 +1107,6 @@ fn failed_effect_result_is_stored_once_immutable_and_replay_returns_no_new_resul
             &card_ids.card_id,
             "retry",
             Vec::new(),
-            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: retry_turn_effect(),
-            }),
             9_999,
         ))
         .expect("replay returns stored result");
@@ -1139,6 +1118,8 @@ fn failed_effect_result_is_stored_once_immutable_and_replay_returns_no_new_resul
         })
     );
     assert!(replay.committed_events.is_empty());
+    assert_eq!(replay.effect_plan, None);
+    assert!(!replay.committed);
     assert_eq!(store.snapshot().expect("snapshot").seq, before_seq);
     assert_eq!(table_count(&db, "events"), 2);
     assert_eq!(
@@ -1212,7 +1193,6 @@ fn forced_mid_transaction_failure_rolls_back_every_answer_write() {
         &card_ids.card_id,
         "approve",
         Vec::new(),
-        CardResolutionResult::ReplyChoice,
         2_000,
     );
     let error = store

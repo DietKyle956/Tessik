@@ -27,6 +27,8 @@ The CLI implements these commands:
   argument; `save` reads it from stdin.
 - `provider key remove <provider>` - four arguments.
 - `provider key verify <provider>` - four arguments.
+- `card answer <card_id> <action_id>` - four arguments. Both ids are opaque
+  positional values; answers are never accepted on argv.
 
 For the provider key commands, `<provider>` must be exactly `deepseek` or
 `zai`. `local_jev` has no provider key account or command in V1, so it and any
@@ -36,9 +38,9 @@ or any Hub request is made.
 Argument handling is strict: the argument list after the program name must
 match one of those shapes exactly, and every argument must be valid UTF-8.
 Missing arguments, extra arguments, an unknown command or subcommand, and
-flag-style or flag-like invocations are all rejected with `InvalidUsage`.
-There is no help command, version flag, general command parser, or
-configuration file editing command.
+flag-style or flag-like invocations are all rejected with `InvalidUsage`
+before any Hub request. There is no help command, version flag, general
+command parser, or configuration file editing command.
 
 On success, the CLI writes the command output to stdout and exits with code
 `0`; stderr is empty. Writing stdout failure exits with code `1` without a
@@ -63,7 +65,7 @@ filesystem paths.
 | `hub_error` | `hub returned an error` | The Hub returns any other non-2xx status. |
 | `invalid_response` | `hub returned an invalid response` | The HTTP status line, headers, body framing, size bounds, or JSON payload is invalid, or a command response does not correlate with the request. |
 | `invalid_provider_key` | `provider key must be a non-empty single line` | A `provider key save` key read from stdin is empty or whitespace-only, or stdin could not be read as one UTF-8 line. |
-| `invalid_usage` | `usage: tessik-cli status \| settings roles get \| settings roles set <role> <provider> [<model_id> [<thinking_level>]] \| settings roles clear <role> \| provider status \| provider key save <provider> \| provider key remove <provider> \| provider key verify <provider>` | The argument list does not match one of the supported command shapes, or a provider label is not `deepseek` or `zai`. |
+| `invalid_usage` | `usage: tessik-cli status \| settings roles get \| settings roles set <role> <provider> [<model_id> [<thinking_level>]] \| settings roles clear <role> \| provider status \| provider key save <provider> \| provider key remove <provider> \| provider key verify <provider> \| card answer <card_id> <action_id>` | The argument list does not match one of the supported command shapes, or a provider label is not `deepseek` or `zai`. |
 
 ## Home discovery and `hub.json`
 
@@ -290,6 +292,45 @@ result using the same formatter as `provider status`:
 The key appears only in the `save_provider_key` request body; it is never
 printed to stdout or stderr or included in an error message.
 
+## `card answer` flow
+
+`card answer` is a write command that uses the same pre-auth protocol gate and
+authenticated `POST /api/commands` sequence:
+
+1. Resolve the home, read and validate `hub.json`, and hold the port and
+   token.
+2. Send an unauthenticated `GET /api/meta`, require a 2xx response, decode the
+   contract `MetaResponse`, and enforce the protocol major version check. A
+   mismatch returns `protocol_incompatible` before the bearer token is sent.
+3. Generate a fresh command id for this invocation as a client-generated
+   UUIDv7 string. Each invocation uses a new command id, so the CLI performs no
+   automatic retry replay.
+4. Serialize a contract `CommandRequest` whose command is
+   `{"type":"answer_card","content":{"cardId":...,"actionId":...}}`; the
+   optional `answers` field is omitted.
+5. Send authenticated `POST /api/commands` with the JSON body and bearer
+   token, require a 2xx response, and decode the contract `CommandResponse`.
+6. Verify `commandId` equals the generated command id and that `result` is the
+   `card_answered` variant carrying `{cardId, resolutionId}`. Any mismatch,
+   other result variant, or malformed payload returns `invalid_response`.
+7. Print the exact typed result on stdout:
+
+```text
+<card_id>: answered <resolution_id>
+```
+
+The output ends with a newline and contains only the Card id and resolution id
+from the typed `card_answered` result.
+
+The Hub validates the Card, action, current revision, author scope, and any
+effect precondition before committing. Refusals arrive as HTTP `400` with the
+`invalid_command` code and surface as `invalid_command: command was refused`;
+a reused command id with a different payload or a different answer against an
+already answered or withdrawn Card arrives as HTTP `409` with the `conflict`
+code and surfaces as `conflict: command conflicted`. Repeating the same command
+id replays the stored result; the CLI itself generates a fresh id per
+invocation. The Hub's error body and envelope message are never echoed.
+
 ## Sanitization guarantees
 
 The CLI never writes the bootstrap token, request headers, request bodies,
@@ -300,11 +341,14 @@ to stdout, stderr, or error text. The token appears only in the
 output is always one static `<code>: <message>` line. Role command output
 contains only the fixed labels and typed contract values described above;
 provider status output contains only the provider label, `configured`, and
-`verification`. A provider key read for `provider key save` appears only in the
-`save_provider_key` request body; it is never taken from argv and never written
-to stdout, stderr, or error text.
+`verification`. `card answer` output contains only the Card id and resolution
+id from the typed `card_answered` result; it never prints the action id,
+answers, Card body, or envelope messages. A provider key read for
+`provider key save` appears only in the `save_provider_key` request body; it
+is never taken from argv and never written to stdout, stderr, or error text.
 
 The CLI has no WebSocket client, token refresh, interactive output, or
 alternate transport. Its behavior is limited to the `status` read flow, the
-`settings roles get|set|clear` flows, and the `provider status` and
-`provider key save|remove|verify` flows described above.
+`settings roles get|set|clear` flows, the `provider status` and
+`provider key save|remove|verify` flows, and the `card answer` flow described
+above.

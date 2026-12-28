@@ -403,6 +403,13 @@ fn renew_closes_previous_opens_new_and_writes_one_renewed_event() {
 
     let events = store.events(&query()).expect("events");
     assert_eq!(events.len(), 1);
+    assert_eq!(outcome.committed_events.len(), 1);
+    assert_eq!(outcome.committed_events[0].seq, events[0].seq);
+    assert_eq!(
+        outcome.committed_events[0].event_type,
+        EVENT_SESSION_RENEWED
+    );
+    assert_eq!(outcome.committed_events[0].payload, events[0].payload);
     let event = &events[0];
     assert_eq!(event.seq, 1);
     assert_eq!(event.event_type, EVENT_SESSION_RENEWED);
@@ -450,6 +457,7 @@ fn renew_records_each_reason_wire_value_and_increments_seq() {
         SessionRenewedReason::WorktreeChanged,
         SessionRenewedReason::FileMissing,
         SessionRenewedReason::FileCorrupt,
+        SessionRenewedReason::ContextOverflow,
     ];
     for (index, reason) in reasons.iter().enumerate() {
         let previous = index as u128 + 1;
@@ -466,6 +474,7 @@ fn renew_records_each_reason_wire_value_and_increments_seq() {
         "worktree_changed",
         "file_missing",
         "file_corrupt",
+        "context_overflow",
     ];
     for (index, event) in events.iter().enumerate() {
         assert_eq!(event.seq, index as u64 + 1);
@@ -486,7 +495,7 @@ fn renew_records_each_reason_wire_value_and_increments_seq() {
         );
         assert_eq!(event.refs.session_id, Some(entity(index as u128 + 2)));
     }
-    assert_eq!(session_row_count(&db), 6);
+    assert_eq!(session_row_count(&db), 7);
 }
 
 #[test]

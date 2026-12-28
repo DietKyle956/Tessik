@@ -66,7 +66,7 @@ impl CliError {
             Self::InvalidResponse => "hub returned an invalid response",
             Self::InvalidProviderKey => "provider key must be a non-empty single line",
             Self::InvalidUsage => {
-                "usage: tessik-cli status | settings roles get | settings roles set <role> <provider> [<model_id> [<thinking_level>]] | settings roles clear <role> | provider status | provider key save <provider> | provider key remove <provider> | provider key verify <provider>"
+                "usage: tessik-cli status | settings roles get | settings roles set <role> <provider> [<model_id> [<thinking_level>]] | settings roles clear <role> | provider status | provider key save <provider> | provider key remove <provider> | provider key verify <provider> | card answer <card_id> <action_id>"
             }
         }
     }

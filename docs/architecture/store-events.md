@@ -110,6 +110,28 @@ Receipts are written for the Hub commands `set_hub_name`, `set_role_override`,
 authoring `withdraw_card`, and `author_reply_card`) do not record command
 receipts.
 
+`Store::answer_card` runs one writer transaction that covers the wider atomic
+answer: it rechecks the receipt, re-validates that the Card is open and the
+action belongs to the current revision with the expected author scope,
+re-evaluates the typed effect gate against current Record facts and supplied
+host facts, inserts the immutable resolution result (`reply_choice`,
+`effect_succeeded`, or `effect_failed`), marks the Card answered, appends the
+compact `card_answered` event plus any effect state events, inserts a pending
+Wake for an agent author, and stores the receipt. Effect state events and
+transitions are `turn_cutoff_resolved` for `retry_turn`; the sparse
+`model_roles` setting, `model_role_changed`, and `turn_cutoff_resolved` for
+`use_other_provider`; and the closed old Session row, new open Session row,
+`session_renewed` with reason `context_overflow`, and `turn_cutoff_dismissed`
+for `start_new_session`. On success, `open_provider_settings` records
+`effect_succeeded`, leaves the linked cut-off open and adds no cut-off event,
+and performs no post-commit external host work. A failed precondition or host
+failure commits the Card answer with a stored `effect_failed` result and
+leaves cut-off, role, and Session rows unchanged. Receipt replay returns the
+stored result with no events, writes, or post-commit effect plan; a different
+payload conflicts.
+Post-commit external effect work is not stored in the Record and is never
+replayed on receipt replay, conflict, reopen, or restart.
+
 `set_role_override` and `clear_role_override` run one writer transaction that
 writes the sparse `model_roles` setting row (for a clear, removing only the
 target role key), inserts the durable `model_role_changed` event for a state
@@ -226,8 +248,16 @@ Answered and withdrawn Cards freeze all fields except read state, and triggers
 reject new revisions or resolutions on terminal Cards.
 
 Card commands, wakes, and events commit atomically. Answering inserts the
-resolution, transitions the Card, inserts the compact `card_answered` event,
-inserts a pending Wake for a Mind or Drone author, and records the receipt.
+immutable resolution result, transitions the Card, inserts the compact
+`card_answered` event, inserts a pending Wake for a Mind or Drone author, and
+records the receipt in one transaction together with any typed effect state
+changes (see [Transactions and command receipts](#transactions-and-command-receipts)).
+Withdrawing a Card through either the shared authoring path or the Host View
+command dismisses any open cut-off linked to that Card by `card_id` and
+appends `turn_cutoff_dismissed` in the same transaction. Revising an open Card
+dismisses a linked open cut-off when the new actions no longer carry a typed
+effect payload referencing its id (`card_actions_reference_cutoff`); a
+revision that still references the cut-off keeps it open.
 A thread reply inserts the message, `card_replied` event, pending Wake for an
 agent author, and receipt. Wakes are stored in `wakes` with recipient
 (`mind` or `drone`), kind, JSON payload, entity references, status (`pending`,
@@ -290,7 +320,13 @@ requires it to be open, requires the same session directory, checks timestamp
 order and id novelty, closes the previous row with `closed_at`, inserts the
 new open row, and appends a durable `session_renewed` event carrying the
 previous and new session ids, the renewal reason, and an optional typed resume
-failure. Session rows store compact metadata and hashes only; system prompts,
+failure. The renewal reason set includes `context_overflow` for a Citizen
+`start_new_session` Card effect. Renewing a Session also dismisses any open
+turn cut-off for the previous Session with `turn_cutoff_dismissed` in the
+same transaction, after the `session_renewed` event.
+Session rows close only through renewal (`renew_session`, including the
+`start_new_session` Card effect); no standalone Session close API exists.
+Session rows store compact metadata and hashes only; system prompts,
 transcripts, token deltas, and native OMP files stay outside `hub.db`.
 
 ## Turn cut-offs
@@ -323,6 +359,15 @@ an event. `Store::get_turn_cutoff`, `get_open_turn_cutoff`, and
 `session_is_paused` read through the pool, and malformed stored values map to
 `Corrupt`. The failed turn and its transcript remain untouched for a later
 single retry or dismissal.
+
+Open cut-offs are transitioned atomically with every owning command or
+lifecycle write. `retry_turn` and `use_other_provider` Card answers resolve the
+linked cut-off with `turn_cutoff_resolved`; `open_provider_settings` leaves it
+open. Dismissal with `turn_cutoff_dismissed` commits in the same transaction
+when the linked Card is withdrawn, when a revision supersedes the Card so no
+action still references the cut-off, when the owning Session is renewed
+(closing the previous Session row without retry), and as part of a
+`start_new_session` Card answer.
 
 ## Retention and cleanup
 

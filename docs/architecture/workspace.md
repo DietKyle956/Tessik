@@ -17,14 +17,14 @@ workspace lint `unsafe_code = "deny"`.
 | Crate | Path | Ownership boundary | Workspace dependencies |
 | --- | --- | --- | --- |
 | `tessik-contract` | `crates/tessik-contract` | The single home of wire types, protocol version, error codes, event payloads, Card and frame types, Session event types, model role, thinking level, role assignment, and provider status types, shared numeric bounds, bridge envelope types, and canonical fixtures. Split into `lib.rs`, `bridge.rs`, `card.rs`, `frame.rs`, `roles.rs`, and `session.rs`. | None |
-| `tessik-core` | `crates/tessik-core` | Pure domain and security logic: domain types, validation, transition gates, derived-state queries, Card and frame assembly, host-tool authorization, Session ledger validation, prompt and tool policy, model role defaults, resolution, and validation in the `model_roles.rs` module, pure Session model-target resolution and change planning in the `session_roles.rs` module, secret wrapper, keychain seam, egress allowlist, and redaction. Performs no filesystem, network, process, or keychain I/O. Identifier helpers in `card.rs`, `session.rs`, and `artifact.rs` call `Uuid::now_v7()`, which reads ambient time; this conflicts with [ADR 0001](../adr/0001-workspace-and-process-architecture.md)'s rule that `tessik-core` stays pure and clock-injected with no ambient time or ID I/O. These helpers do not comply with that rule. | `tessik-contract` |
+| `tessik-core` | `crates/tessik-core` | Pure domain and security logic: domain types, validation, transition gates, derived-state queries, Card and frame assembly, Card effect gate and execution planning in the `card_effect.rs` module, host-tool authorization, Session ledger validation, prompt and tool policy, model role defaults, resolution, and validation in the `model_roles.rs` module, pure Session model-target resolution and change planning in the `session_roles.rs` module, secret wrapper, keychain seam, egress allowlist, and redaction. Performs no filesystem, network, process, or keychain I/O. Identifier helpers in `card.rs`, `session.rs`, and `artifact.rs` call `Uuid::now_v7()`, which reads ambient time; this conflicts with [ADR 0001](../adr/0001-workspace-and-process-architecture.md)'s rule that `tessik-core` stays pure and clock-injected with no ambient time or ID I/O. These helpers do not comply with that rule. | `tessik-contract` |
 | `tessik-store` | `crates/tessik-store` | Sole owner of SQLite and hand-written SQL: one writer thread, a read-only pool, commit-then-emit transactions, and embedded forward-only migrations under `<TESSIK_HOME>/hub.db`. | `tessik-core`, `tessik-contract` |
 | `tessik-connect` | `crates/tessik-connect` | Doc-comment-only placeholder for shared connectivity primitives. | None |
 | `tessik-agent` | `crates/tessik-agent` | The OMP runtime adapter: pinned OMP manifest parsing and binary verification, RPC v2 framing and codec, child-pipe connection and queues, Session lifecycle and live role-target switching, launch isolation, normalization, transcript handling, and the scripted stand-in binary used by tests. Raw OMP events are normalized into contract `SessionEvent` values. | `tessik-contract`, `tessik-core` |
 | `tessik-hub` | `crates/tessik-hub` | The foreground Hub process: home and lock handling, configuration, bootstrap token, loopback HTTP and WebSocket server, the `CardFrameRegistry` per-Card frame listener seam, artifact handling, publisher, runtime lifecycle, keychain backend, structured logging, and effect handling. Modules: `artifacts`, `card_frame`, `config`, `effects`, `error`, `home`, `keychain`, `logging`, `publisher`, `runtime`, `server`, `session_roles`, `token`, `ws`. | `tessik-agent`, `tessik-contract`, `tessik-core`, `tessik-store` |
 | `tessik-relay` | `crates/tessik-relay` | Doc-comment-only placeholder for the minimal-dependency opaque relay tunnel. | None |
 | `tessik-push` | `crates/tessik-push` | Doc-comment-only placeholder for the push gateway. | None |
-| `tessik-cli` | `crates/tessik-cli` | Same-user non-browser CLI. Implements only `tessik-cli status`: read `hub.json`, authenticate with the bootstrap bearer token over loopback, and query `/api/meta` and `/api/snapshot` through the contract protocol. | `tessik-contract` |
+| `tessik-cli` | `crates/tessik-cli` | Same-user non-browser CLI. Reads `hub.json`, authenticates with the bootstrap bearer token over loopback, and speaks only the contract protocol. Implements `status`, `settings roles get`, `set`, and `clear`, `provider status`, `provider key save`, `remove`, and `verify`, and `card answer <card_id> <action_id>`. Production dependency: `tessik-contract`. Dev-dependencies `tessik-core` and `tessik-store` support the real-Hub card answer smoke test in `crates/tessik-cli/tests/card_smoke.rs`. | `tessik-contract`; dev-dependencies `tessik-core`, `tessik-store` |
 | `xtask` | `xtask` | Dev and CI tooling: `gen`, `check-gen`, `check-docs`, `card-harness --check`, `omp-manifest` check and update, and `omp-probe`. Invoked through the Cargo alias `cargo xtask` in `.cargo/config.toml`. Dev-only; no runtime crate depends on it. | `tessik-agent`, `tessik-contract`, `tessik-core`, `tessik-store`, `tessik-hub` |
 
 Crate boundaries and process ownership follow
@@ -264,9 +264,16 @@ isolated temporary `TESSIK_HOME` directories:
   leaking markers or creating state files.
 - `crates/tessik-cli/tests/status_smoke.rs` covers `status` discovery and
   authenticated snapshot reads against a real Hub.
+- `crates/tessik-cli/tests/card_smoke.rs` covers `card answer` against fake and
+  real Hubs: the exact `answer_card` request with omitted `answers`, fresh
+  UUIDv7 command ids, protocol-gate and error-code mapping, command-id and
+  result-variant correlation, exact stdout, and real-Hub resolution and
+  repeat-answer conflict behavior.
 
 Card frame and host containment, effect handling, artifact serving, and clean
 shutdown are additionally exercised by `cargo xtask card-harness --check`,
-while OMP manifest, launch, RPC, transcript, and teardown behavior is covered
-by the scripted stand-in suites under `crates/tessik-agent/tests/` and
-`xtask/tests/`.
+while atomic Card answer/effect transactions, dismissal triggers, and Session
+fresh-generation preparation are covered by `crates/tessik-store/tests/card_effects.rs`
+and `crates/tessik-agent/tests/session_new_session.rs`, and OMP manifest,
+launch, RPC, transcript, and teardown behavior is covered by the scripted
+stand-in suites under `crates/tessik-agent/tests/` and `xtask/tests/`.

@@ -19,13 +19,14 @@ use tessik_contract::{
     EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
     EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, ErrorCode,
     ErrorEnvelope, Event, EventsResponse, FRAME_SANDBOX, MetaResponse, PROTOCOL_VERSION, Snapshot,
+    TurnCutoffStatus,
 };
 use tessik_core::{
     CardAuthorScope, CardRevisionChange, FRAME_BRIDGE_SCRIPT, FRAME_BRIDGE_SHA256,
     csp_sha256_source, is_activity_visible_event, parent_app_csp,
 };
 use tessik_hub::config::DEFAULT_HUB_NAME;
-use tessik_store::{Store, StoreError};
+use tessik_store::{EventsQuery, Store, StoreError};
 
 use super::containment::{CONTAINMENT_CHECK_NAMES, ContainmentCheckOutcome, containment_checks};
 use super::http::{self, Header, HttpResponse};
@@ -35,7 +36,7 @@ use super::hub::{
     HOST_WITHDRAW_ACTION, HOST_WITHDRAW_TITLE, HUB_NAME, HarnessFixtures, HubInfo, HubProcess,
     MIND_ANSWER_NAME, MIND_ANSWER_VALUE, MIND_CHOICE_ACTION, MIND_DECLINE_ACTION, MIND_R1_ACTION,
     MIND_R1_BODY, MIND_R1_TITLE, MIND_R2_BODY, MIND_R2_TITLE, MIND_THREAD_TITLE, Sandbox, entity,
-    find_hub_binary, host_effect_cutoff_id, seed_fixtures, spawn_hub,
+    find_hub_binary, host_effect_cutoff_id, host_effect_session_id, seed_fixtures, spawn_hub,
 };
 use super::loopback::{LoopbackCheckOutcome, loopback_containment_checks};
 use super::reference_host::ReferenceHost;
@@ -2041,6 +2042,16 @@ fn expected_payload_keys(event_type: &str) -> Option<&'static [&'static str]> {
         EVENT_CARD_REPLIED => Some(&["cardId", "messageId", "status"]),
         EVENT_CARD_READ => Some(&["cardId", "status"]),
         EVENT_HUB_NAME_SET => Some(&["hubName"]),
+        EVENT_TURN_CUTOFF_OPENED => Some(&[
+            "cardId",
+            "cutoffId",
+            "errorStatus",
+            "kind",
+            "retryable",
+            "sessionId",
+            "status",
+            "stopReason",
+        ]),
         _ => None,
     }
 }
@@ -2188,6 +2199,29 @@ fn check_events_compact_and_filters(harness: &mut Harness) -> Result<(), String>
                 )?;
             }
             EVENT_HUB_NAME_SET => {}
+            EVENT_TURN_CUTOFF_OPENED => {
+                ensure(
+                    payload_str(event, "cutoffId", &context)? == host_effect_cutoff_id()
+                        && payload_str(event, "sessionId", &context)? == host_effect_session_id()
+                        && payload_str(event, "cardId", &context)? == fixtures.host_effect_card_id
+                        && payload_str(event, "kind", &context)? == "rate_limited"
+                        && payload_str(event, "status", &context)? == "open"
+                        && payload_str(event, "stopReason", &context)? == "error"
+                        && event
+                            .payload
+                            .fields
+                            .get("errorStatus")
+                            .and_then(Value::as_u64)
+                            == Some(429)
+                        && event
+                            .payload
+                            .fields
+                            .get("retryable")
+                            .and_then(Value::as_bool)
+                            == Some(true),
+                    format!("{context}: turn_cutoff_opened payload mismatch"),
+                )?;
+            }
             other => return Err(format!("unexpected event type {other:?}")),
         }
     }
@@ -2200,6 +2234,7 @@ fn check_events_compact_and_filters(harness: &mut Harness) -> Result<(), String>
         (EVENT_CARD_REPLIED.to_string(), 2),
         (EVENT_CARD_READ.to_string(), 1),
         (EVENT_HUB_NAME_SET.to_string(), 1),
+        (EVENT_TURN_CUTOFF_OPENED.to_string(), 1),
     ]);
     ensure(
         counts == expected_counts,
@@ -2306,7 +2341,10 @@ fn check_activity_visibility(harness: &mut Harness) -> Result<(), String> {
     let mut visible_types: BTreeSet<String> = BTreeSet::new();
     for event in &events {
         let expected_visible = match event.event_type.as_str() {
-            EVENT_CARD_CREATED | EVENT_CARD_ANSWERED | EVENT_CARD_WITHDRAWN => true,
+            EVENT_CARD_CREATED
+            | EVENT_CARD_ANSWERED
+            | EVENT_CARD_WITHDRAWN
+            | EVENT_TURN_CUTOFF_OPENED => true,
             EVENT_CARD_REVISED | EVENT_CARD_REPLIED | EVENT_CARD_READ | EVENT_HUB_NAME_SET => false,
             other => {
                 return Err(format!(
@@ -2330,6 +2368,7 @@ fn check_activity_visibility(harness: &mut Harness) -> Result<(), String> {
         EVENT_CARD_CREATED.to_string(),
         EVENT_CARD_ANSWERED.to_string(),
         EVENT_CARD_WITHDRAWN.to_string(),
+        EVENT_TURN_CUTOFF_OPENED.to_string(),
     ]);
     ensure(
         visible_types == expected_visible_types,
@@ -2337,15 +2376,14 @@ fn check_activity_visibility(harness: &mut Harness) -> Result<(), String> {
             "Activity-visible event types {visible_types:?} do not match {expected_visible_types:?}"
         ),
     )?;
-    let expected_declared_types: BTreeSet<String> = expected_visible_types
-        .iter()
-        .cloned()
-        .chain([
-            EVENT_TURN_CUTOFF_OPENED.to_string(),
-            EVENT_TURN_CUTOFF_RESOLVED.to_string(),
-            EVENT_TURN_CUTOFF_DISMISSED.to_string(),
-        ])
-        .collect();
+    let expected_declared_types: BTreeSet<String> = BTreeSet::from([
+        EVENT_CARD_CREATED.to_string(),
+        EVENT_CARD_ANSWERED.to_string(),
+        EVENT_CARD_WITHDRAWN.to_string(),
+        EVENT_TURN_CUTOFF_OPENED.to_string(),
+        EVENT_TURN_CUTOFF_RESOLVED.to_string(),
+        EVENT_TURN_CUTOFF_DISMISSED.to_string(),
+    ]);
     let declared: BTreeSet<String> = ACTIVITY_VISIBLE_EVENT_TYPES
         .iter()
         .map(|event_type| (*event_type).to_string())
@@ -2361,8 +2399,8 @@ fn check_activity_visibility(harness: &mut Harness) -> Result<(), String> {
         .filter(|event| is_activity_visible_event(&event.event_type))
         .count();
     ensure(
-        visible_events == 7,
-        format!("expected exactly 7 Activity-visible events, got {visible_events}"),
+        visible_events == 8,
+        format!("expected exactly 8 Activity-visible events, got {visible_events}"),
     )?;
     Ok(())
 }
@@ -2518,6 +2556,8 @@ fn check_post_shutdown_effect_resolution(harness: &mut Harness) -> Result<(), St
 }
 
 fn verify_post_shutdown_store(store: &Store, fixtures: &HarnessFixtures) -> Result<(), String> {
+    let cutoff_id = host_effect_cutoff_id();
+    let session_id = host_effect_session_id();
     let effect_resolution = store
         .card_resolution(&fixtures.host_effect_card_id)
         .map_err(|error| format!("reading effect card resolution: {error}"))?
@@ -2538,7 +2578,7 @@ fn verify_post_shutdown_store(store: &Store, fixtures: &HarnessFixtures) -> Resu
         effect_resolution.result
             == CardResolutionResult::EffectFailed(CardEffectFailure {
                 effect: CardEffect::RetryTurn(CardEffectRetryTurn {
-                    cutoff_id: host_effect_cutoff_id(),
+                    cutoff_id: cutoff_id.clone(),
                 }),
                 message: "host effect handler unavailable".to_string(),
             }),
@@ -2553,6 +2593,41 @@ fn verify_post_shutdown_store(store: &Store, fixtures: &HarnessFixtures) -> Resu
             .map_err(|error| format!("reading host card wakes: {error}"))?
             .is_empty(),
         "host effect card resolution must not queue a wake",
+    )?;
+
+    let cutoff = store
+        .get_turn_cutoff(&cutoff_id)
+        .map_err(|error| format!("reading open host effect cutoff: {error}"))?
+        .ok_or_else(|| "host effect cutoff row missing after answer".to_string())?;
+    ensure(
+        cutoff.status == TurnCutoffStatus::Open && cutoff.resolved_at.is_none(),
+        format!(
+            "host effect cutoff must remain open without resolved_at, got status={:?} resolved_at={:?}",
+            cutoff.status, cutoff.resolved_at
+        ),
+    )?;
+    ensure(
+        cutoff.card_id.as_deref() == Some(fixtures.host_effect_card_id.as_str())
+            && cutoff.session_id == session_id,
+        "host effect cutoff card/session scope mismatch",
+    )?;
+    let effect_events = store
+        .events(&EventsQuery {
+            card_id: Some(fixtures.host_effect_card_id.clone()),
+            limit: 100,
+            ..Default::default()
+        })
+        .map_err(|error| format!("reading host effect card events: {error}"))?;
+    let resolved_events: Vec<_> = effect_events
+        .iter()
+        .filter(|event| event.event_type == EVENT_TURN_CUTOFF_RESOLVED)
+        .collect();
+    ensure(
+        resolved_events.is_empty(),
+        format!(
+            "failed effect must not emit turn_cutoff_resolved, got {}",
+            resolved_events.len()
+        ),
     )?;
 
     let mind_resolution = store

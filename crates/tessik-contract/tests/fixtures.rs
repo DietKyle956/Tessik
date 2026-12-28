@@ -1224,6 +1224,32 @@ fn session_renewed_event_fixture_round_trips_and_matches_literals() {
 }
 
 #[test]
+fn session_renewed_context_overflow_event_fixture_round_trips_and_matches_literals() {
+    let event: SessionRenewedEvent =
+        assert_canonical_round_trip("session_renewed_context_overflow_event.json");
+    assert_eq!(event.seq, sequence(8));
+    assert_eq!(event.event_type, EVENT_SESSION_RENEWED);
+    assert_eq!(event.created_at, "2026-12-16T16:56:00.000Z");
+    assert_eq!(
+        event.payload,
+        SessionRenewedPayload {
+            previous_session_id: "0190d8f0-0000-7000-8000-000000000801".to_string(),
+            session_id: "0190d8f0-0000-7000-8000-000000000802".to_string(),
+            reason: SessionRenewedReason::ContextOverflow,
+            resume_failure: None,
+        }
+    );
+    assert_eq!(
+        fixture_value("session_renewed_context_overflow_event.json")["payload"],
+        serde_json::json!({
+            "previousSessionId": "0190d8f0-0000-7000-8000-000000000801",
+            "reason": "context_overflow",
+            "sessionId": "0190d8f0-0000-7000-8000-000000000802",
+        })
+    );
+}
+
+#[test]
 fn session_renewed_wire_values_match_documented_values() {
     let kind_cases: [(SessionKind, &str); 2] =
         [(SessionKind::Mind, "mind"), (SessionKind::Drone, "drone")];
@@ -1239,12 +1265,13 @@ fn session_renewed_wire_values_match_documented_values() {
         );
     }
 
-    let reason_cases: [(SessionRenewedReason, &str); 5] = [
+    let reason_cases: [(SessionRenewedReason, &str); 6] = [
         (SessionRenewedReason::PromptChanged, "prompt_changed"),
         (SessionRenewedReason::ToolsChanged, "tools_changed"),
         (SessionRenewedReason::WorktreeChanged, "worktree_changed"),
         (SessionRenewedReason::FileMissing, "file_missing"),
         (SessionRenewedReason::FileCorrupt, "file_corrupt"),
+        (SessionRenewedReason::ContextOverflow, "context_overflow"),
     ];
     for (reason, wire) in reason_cases {
         assert_eq!(reason.as_str(), wire);
@@ -1262,6 +1289,26 @@ fn session_renewed_wire_values_match_documented_values() {
         serde_json::from_str::<SessionRenewedReason>("\"future_reason\"").is_err(),
         "unknown renewal reasons must be rejected"
     );
+
+    let overflow_payload = SessionRenewedPayload {
+        previous_session_id: "0190d8f0-0000-7000-8000-000000000801".to_string(),
+        session_id: "0190d8f0-0000-7000-8000-000000000802".to_string(),
+        reason: SessionRenewedReason::ContextOverflow,
+        resume_failure: None,
+    };
+    let overflow_value =
+        serde_json::to_value(&overflow_payload).expect("context overflow payload encodes");
+    assert_eq!(
+        overflow_value,
+        serde_json::json!({
+            "previousSessionId": "0190d8f0-0000-7000-8000-000000000801",
+            "sessionId": "0190d8f0-0000-7000-8000-000000000802",
+            "reason": "context_overflow",
+        })
+    );
+    let overflow_decoded: SessionRenewedPayload =
+        serde_json::from_value(overflow_value).expect("context overflow payload decodes");
+    assert_eq!(overflow_decoded, overflow_payload);
 
     let failure_cases: [(SessionRenewedResumeFailure, &str); 22] = [
         (
@@ -5939,6 +5986,7 @@ fn activity_visible_event_types_match_visible_card_event_fixtures() {
         "provider_status_changed_removed_event.json",
         "session_renewed_event.json",
         "session_renewed_resume_failure_event.json",
+        "session_renewed_context_overflow_event.json",
     ] {
         let event_type = decode_fixture::<Event>(name).event_type;
         assert!(

@@ -1425,6 +1425,11 @@ export enum SessionRenewedReason {
 	FileMissing = "file_missing",
 	/** The persisted Session file was corrupt. */
 	FileCorrupt = "file_corrupt",
+	/**
+	 * The Citizen started a new conversation after a residual context
+	 * overflow (ADR 0005).
+	 */
+	ContextOverflow = "context_overflow",
 }
 
 /**
@@ -1493,7 +1498,7 @@ export enum SessionRenewedResumeFailure {
  * Compact durable facts for a renewed Session.
  * 
  * Prompts, paths, and transcripts never travel in the event payload. `reason`
- * stays within the closed five-value [`SessionRenewedReason`] set;
+ * stays within the closed [`SessionRenewedReason`] set;
  * `resumeFailure` records why a failed resume attempt was retried as a fresh
  * Session and is omitted when renewal was not caused by a failed resume.
  */
@@ -2298,7 +2303,7 @@ export function encodeSessionKind(value: SessionKind): string {
 	return canonicalJson(decodeSessionKindValue(value, "SessionKind")) + "\n";
 }
 
-const SESSION_RENEWED_REASON_WIRE_VALUES: ReadonlySet<string> = new Set(["prompt_changed", "tools_changed", "worktree_changed", "file_missing", "file_corrupt"]);
+const SESSION_RENEWED_REASON_WIRE_VALUES: ReadonlySet<string> = new Set(["prompt_changed", "tools_changed", "worktree_changed", "file_missing", "file_corrupt", "context_overflow"]);
 
 function decodeSessionRenewedReasonValue(input: unknown, path: string): SessionRenewedReason {
 	const value = expectString(input, path);

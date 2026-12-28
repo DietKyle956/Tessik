@@ -248,10 +248,11 @@ after the direct child exits.
 Opening a `Session` validates the complete core-supplied host tool definition
 set, computes the resume stamp, resolves any persisted Session ledger row
 without writing or spawning, prepares the Session files, and creates the host
-tool bridge and normalizer. A child spawns lazily only on the first prompt or
-dispatch. The lazy-spawn gate handles a missing row by opening a fresh initial
-row, an open row by resuming or renewing, and a closed row by following its
-stable Session directory to the current open row.
+tool bridge and normalizer. A child normally spawns lazily on the first prompt
+or dispatch, except that `start_new_session` activation launches and
+handshakes its fresh child post-commit. The lazy-spawn gate handles a missing
+row by opening a fresh initial row, an open row by resuming or renewing, and a
+closed row by following its stable Session directory to the current open row.
 
 Every spawn runs the mandatory RPC v2 open handshake and disposes the child on
 any failure before any prompt is sent:
@@ -478,10 +479,61 @@ subsystem with the exact ADR 0005 wording, action labels, defaults, and typed
 recovery effects, scoped to the Session plus available Project, Task, and
 Drone references, and links its id in `turn_cutoffs.card_id`. Automatic retry
 and compact+retry run without a Card; `network_transient` and
-`context_overflow` Cards appear only after the residual failure. Answering an
-`open_provider_settings` recovery action leaves the cut-off open; atomic Card
-answer/effect execution, verification-triggered retry, role-override execution,
-and Card-driven dismissal remain future TES-83/TES-84 work.
+`context_overflow` Cards appear only after the residual failure. Answering a
+recovery Card executes its typed effect through the atomic Card answer
+transaction (see
+[Store and events](store-events.md#transactions-and-command-receipts)); the
+host dispatches on the typed `CardEffect` variant and payload, never on the
+action id.
+
+- `retry_turn` resolves the linked open cut-off with `turn_cutoff_resolved`
+  and runs the retry prompt once after commit through the post-commit
+  executor, resending the retained failed turn without appending a duplicate
+  `user_message`.
+- `use_other_provider` requires the other provider key to be configured,
+  re-pins the target role to that provider's default model and thinking
+  level, writes the sparse role override and `model_role_changed`, resolves
+  the linked cut-off, and applies the role switch through the post-commit
+  executor (dispose/respawn or live update) once.
+- `start_new_session` reserves a fresh Session generation before the ledger
+  commit through `Session::prepare_new_session`. Preparation requires the
+  current Session row open, reserves deterministic new Session and
+  native-file facts under the same stable `session_dir` for a new Session id,
+  and returns `PreparedNewSession` facts without mutating the ledger; it
+  performs no OMP child spawn, RPC handshake, or launch.
+  `PreparedNewSessionGeneration` exposes `facts()`, has `discard()`, and
+  removes the uncommitted native file on `Drop`. The ledger transaction
+  closes the old Session, opens the new generation with `session_renewed`
+  reason `context_overflow`, and dismisses the linked cut-off. After commit
+  the `HostEffectExecutor` calls `Session::activate_new_session`, which
+  verifies the generation belongs to the previous Session (ids, session
+  directory, kind, cwd, profile, model, and stamp/hashes), discards a
+  mismatched generation and fails closed, launches and handshakes the fresh
+  OMP child with no `--resume`, requires the newly materialized native session
+  file to be distinct from the previous generation, disposes the old child,
+  installs the fresh child, prepared files, new Session id, and open row, and
+  retries the retained failed turn once through the existing
+  duplicate-`user_message` suppression. Uncommitted prepared resources are
+  discarded on conflict, failed commit, or rollback.
+- `open_provider_settings` on success records `effect_succeeded` on the Card,
+  leaves the linked cut-off open with no cut-off transition event, and
+  performs no post-commit external work; the View or host chrome opens
+  provider settings from the Card action.
+
+Post-commit external work (retry prompt, role respawn/apply, and new-session
+activation including OMP child launch/handshake and retained-turn retry)
+executes its committed plan exactly once after commit; a publication failure
+is still returned to the caller but does not suppress execution of the
+committed plan. `open_provider_settings` performs no post-commit external work
+and the View or host chrome opens provider settings from the Card action.
+Receipt replay returns the stored result and never re-executes the plan,
+including on conflict, reopen, or restart; an executor failure is logged
+sanitized without altering the stored result. Card-driven
+dismissal commits `turn_cutoff_dismissed` atomically when the linked Card is
+withdrawn or superseded by a revision whose actions no longer reference the
+cut-off, when the owning Session is renewed (closing the previous Session row
+without retry), and as part of `start_new_session`. Verification-triggered
+retry remains future TES-84 work.
 
 Before a provider request, `check_pre_request` uses the injected
 keychain presence and stored sanitized `provider_status` verification to open

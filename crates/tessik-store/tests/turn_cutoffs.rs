@@ -3,10 +3,10 @@ use serde_json::json;
 use tempfile::tempdir;
 use tessik_contract::{
     ActorKind, CardActionAuthoring, CardAuthor, CardAuthoring, CardEffect, CardEffectRetryTurn,
-    CutoffKind, EVENT_CARD_CREATED, EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED,
-    EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs, Sequence, SessionKind,
-    SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload, TurnCutoffOpenedPayload,
-    TurnCutoffResolvedPayload, TurnCutoffStatus,
+    CutoffKind, EVENT_CARD_CREATED, EVENT_CARD_WITHDRAWN, EVENT_TURN_CUTOFF_DISMISSED,
+    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs,
+    Sequence, SessionKind, SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload,
+    TurnCutoffOpenedPayload, TurnCutoffResolvedPayload, TurnCutoffStatus,
 };
 use tessik_core::{
     CardAuthorScope, CardIds, OpenSessionRecord, new_session_id, new_turn_cutoff_id,
@@ -1863,4 +1863,67 @@ fn attach_card_to_open_turn_cutoff_links_card_emits_event_and_refuses_duplicates
         store.card_by_id(&missing_ids.card_id).expect("card lookup"),
         None
     );
+}
+
+#[test]
+fn attached_recovery_card_stays_open_until_withdrawal_dismisses_cutoff() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "attached-withdraw-session");
+
+    let mut input = full_input(&session_id);
+    input.card_id = None;
+    let opened = store.open_turn_cutoff(input).expect("open cutoff");
+
+    let ids = CardIds {
+        card_id: entity(931),
+        revision_id: entity(932),
+    };
+    let authoring = recovery_authoring(&session_id, &opened.cutoff.id);
+    let attached_at_ms = CREATED_AT_MS + 100;
+    store
+        .attach_card_to_turn_cutoff(
+            &opened.cutoff.id,
+            &CardAuthorScope::Host,
+            &authoring,
+            ids.clone(),
+            attached_at_ms,
+        )
+        .expect("attach recovery card");
+    assert!(
+        store.session_is_paused(&session_id).expect("paused"),
+        "attaching a recovery Card keeps the cutoff open"
+    );
+
+    let withdrawn_at_ms = CREATED_AT_MS + 400;
+    let outcome = store
+        .withdraw_card(&CardAuthorScope::Host, &ids.card_id, withdrawn_at_ms)
+        .expect("withdraw attached card");
+    assert_eq!(outcome.committed_events.len(), 2);
+    assert_eq!(outcome.committed_events[0].event_type, EVENT_CARD_WITHDRAWN);
+    assert_eq!(
+        outcome.committed_events[1].event_type,
+        EVENT_TURN_CUTOFF_DISMISSED
+    );
+    assert_eq!(outcome.committed_events[1].created_at_ms, withdrawn_at_ms);
+    let cutoff = store
+        .get_turn_cutoff(&opened.cutoff.id)
+        .expect("cutoff")
+        .expect("present");
+    assert_eq!(cutoff.status, TurnCutoffStatus::Dismissed);
+    assert!(!store.session_is_paused(&session_id).expect("paused"));
+    let expected_payload = EventPayload::from_turn_cutoff_dismissed(&TurnCutoffDismissedPayload {
+        cutoff_id: opened.cutoff.id.clone(),
+        session_id: session_id.clone(),
+        kind: opened.cutoff.kind,
+        status: TurnCutoffStatus::Dismissed,
+    });
+    assert_eq!(outcome.committed_events[1].payload, expected_payload);
+    assert_eq!(
+        outcome.committed_events[1].refs.card_id.as_deref(),
+        Some(ids.card_id.as_str())
+    );
+    store.close_clean().expect("close clean");
 }

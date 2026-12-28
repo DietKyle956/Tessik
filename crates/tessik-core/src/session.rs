@@ -5,7 +5,10 @@
 //! previous row and inserts a new open row under the same Session directory,
 //! recording the durable `session_renewed` fact in the store's transaction.
 
-use tessik_contract::{EntityId, SessionKind, SessionRenewedReason, SessionRenewedResumeFailure};
+use tessik_contract::{
+    EntityId, EventActor, EventPayload, EventRefs, SessionKind, SessionRenewedReason,
+    SessionRenewedResumeFailure,
+};
 use uuid::Uuid;
 
 /// Persisted lifecycle state of a Session row.
@@ -97,11 +100,30 @@ pub struct RenewSessionRecord {
     pub created_at_ms: i64,
 }
 
+/// Durable event committed by an atomic Session renewal.
+///
+/// Mirrors the store's committed event record without coupling the pure
+/// domain layer to persistence types.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenewSessionCommittedEvent {
+    pub seq: u64,
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at_ms: i64,
+    pub refs: EventRefs,
+    pub payload: EventPayload,
+}
+
 /// Result of an atomic Session renewal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `committed_events` carries every event committed in the renewal
+/// transaction (`session_renewed` and any dismissed open turn cut-off) in
+/// commit order, for post-commit publication by the caller.
+#[derive(Debug, Clone, PartialEq)]
 pub struct RenewSessionOutcome {
     pub previous: SessionRecord,
     pub current: SessionRecord,
+    pub committed_events: Vec<RenewSessionCommittedEvent>,
 }
 
 /// Sanitized Session ledger failure.
