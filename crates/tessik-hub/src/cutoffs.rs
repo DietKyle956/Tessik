@@ -22,15 +22,21 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tessik_contract::{CardAuthoring, CutoffKind, ModelRole, Provider};
+use tessik_contract::{
+    CardAuthoring, CardStatus, CutoffKind, ModelRole, Provider, ProviderVerification,
+};
 use tessik_core::keychain::Keychain;
 use tessik_core::{
-    CardAuthorScope, CardIds, CutoffFields, ProviderKeyState, RecoveryCardInput, RecoveryPath,
-    RetryPlan, RetryState, classify_pre_request_key_state, classify_turn_cutoff, new_card_ids,
-    new_turn_cutoff_id, other_chat_provider, plan_retry, provider_key_account,
-    recovery_card_authoring, recovery_path,
+    CardAuthorScope, CardIds, CardRevisionChange, CutoffFields, ProviderKeyState,
+    RecoveryCardInput, RecoveryPath, RetryPlan, RetryState, classify_pre_request_key_state,
+    classify_turn_cutoff, new_card_ids, new_card_revision_id, new_turn_cutoff_id,
+    other_chat_provider, parse_model_role_overrides, plan_retry, provider_key_account,
+    recovery_card_authoring, recovery_path, resolve_session_target,
 };
-use tessik_store::{OpenTurnCutoffInput, Store, StoreError, StoredEvent, TurnCutoffOutcome};
+use tessik_store::{
+    AuthRejectionCardChange, AuthRejectionInput, AuthRejectionOutcome, OpenTurnCutoff,
+    OpenTurnCutoffInput, Store, StoreError, StoredEvent, TurnCutoffOutcome,
+};
 
 use crate::provider_status::{KeychainPresence, keychain_presence, project_provider_status};
 use crate::publisher::EventPublisher;
@@ -92,6 +98,24 @@ pub enum TurnRetryControlError {
     /// The Session runtime could not accept the retry or compact command.
     CommandFailed,
 }
+
+impl TurnRetryControlError {
+    /// Human-readable, payload-free message for this control failure.
+    pub const fn message(&self) -> &'static str {
+        match self {
+            Self::Unavailable => "turn retry control is unavailable",
+            Self::CommandFailed => "turn retry command failed",
+        }
+    }
+}
+
+impl fmt::Display for TurnRetryControlError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for TurnRetryControlError {}
 
 /// Post-commit RPC control seam for retrying a retained turn or running one
 /// OMP compact on a paused Session.
@@ -232,6 +256,8 @@ pub enum TurnCutoffError {
     EventConversion,
     /// A blocking store or keychain worker failed.
     TaskFailed,
+    /// A post-commit retry command was refused or unavailable.
+    RetryControl(TurnRetryControlError),
     /// The store refused the operation.
     Store(StoreError),
 }
@@ -245,6 +271,7 @@ impl TurnCutoffError {
             Self::MalformedStoredSettings => "stored provider status is malformed",
             Self::EventConversion => "committed event conversion failed",
             Self::TaskFailed => "turn cutoff task failed",
+            Self::RetryControl(_) => "turn retry control failed",
             Self::Store(_) => "store operation failed",
         }
     }
@@ -260,6 +287,7 @@ impl std::error::Error for TurnCutoffError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Store(error) => Some(error),
+            Self::RetryControl(error) => Some(error),
             Self::Conflict
             | Self::UnsupportedProvider
             | Self::MalformedStoredSettings
@@ -466,17 +494,33 @@ impl RetryAction {
     }
 }
 
-async fn commit_and_publish(
+trait CommittedEventOutcome {
+    fn committed_events(&self) -> &[StoredEvent];
+}
+
+impl CommittedEventOutcome for TurnCutoffOutcome {
+    fn committed_events(&self) -> &[StoredEvent] {
+        &self.committed_events
+    }
+}
+
+impl CommittedEventOutcome for AuthRejectionOutcome {
+    fn committed_events(&self) -> &[StoredEvent] {
+        &self.committed_events
+    }
+}
+
+async fn commit_and_publish<T: CommittedEventOutcome + Send + 'static>(
     publisher: &EventPublisher,
     command_lock: &tokio::sync::Mutex<()>,
-    operation: impl FnOnce() -> Result<TurnCutoffOutcome, StoreError> + Send + 'static,
-) -> Result<TurnCutoffOutcome, TurnCutoffError> {
+    operation: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, TurnCutoffError> {
     let _guard = command_lock.lock().await;
     let outcome = tokio::task::spawn_blocking(operation)
         .await
         .map_err(|_| TurnCutoffError::TaskFailed)?
         .map_err(map_store_error)?;
-    publish_committed_events(publisher, &outcome.committed_events)?;
+    publish_committed_events(publisher, outcome.committed_events())?;
     Ok(outcome)
 }
 
@@ -549,14 +593,13 @@ impl RecoveryCardEmitter {
             .configured(other)
     }
 
-    async fn recovery_card_emission(
+    async fn build_recovery_card(
         &self,
         context: &RecoveryCardContext,
         scope: RecoveryCardScope<'_>,
-    ) -> (CardIds, CardAuthoring) {
+    ) -> CardAuthoring {
         let other_provider_configured = self.other_provider_configured(context.provider).await;
-        let ids = new_card_ids();
-        let authoring = recovery_card_authoring(&RecoveryCardInput {
+        recovery_card_authoring(&RecoveryCardInput {
             kind: context.kind,
             cutoff_id: &context.cutoff_id,
             session_id: scope.session_id,
@@ -566,7 +609,16 @@ impl RecoveryCardEmitter {
             provider: context.provider,
             target_role: context.role,
             other_provider_configured,
-        });
+        })
+    }
+
+    async fn recovery_card_emission(
+        &self,
+        context: &RecoveryCardContext,
+        scope: RecoveryCardScope<'_>,
+    ) -> (CardIds, CardAuthoring) {
+        let ids = new_card_ids();
+        let authoring = self.build_recovery_card(context, scope).await;
         (ids, authoring)
     }
 
@@ -923,6 +975,191 @@ impl TurnCutoffService {
         };
         let outcome = emitter.open_cutoff_with_card(&recovery, open_input).await?;
         Ok(Some(outcome))
+    }
+
+    /// Recover matching open auth cut-offs after a provider key verification
+    /// result (ADR 0005, TES-84).
+    ///
+    /// Matching requires an open `auth_missing` or `auth_rejected` cut-off
+    /// whose stored role and provider context are both present, whose stored
+    /// provider equals `provider`, and whose role resolves to `provider` under
+    /// the current `model_roles` overrides and built-in defaults. Cut-offs
+    /// without context, for another provider, or for a role now assigned to a
+    /// different provider are skipped untouched. Model role settings are never
+    /// modified and no provider switch is performed.
+    ///
+    /// `Verified` resolves each matching cut-off (committing and publishing
+    /// `turn_cutoff_resolved`) before asking
+    /// [`TurnRetryControl::retry_last_turn`] for that Session once. If a retry
+    /// command is refused, the remaining matching cut-offs are still resolved
+    /// and retried; the first refusal is returned as
+    /// [`TurnCutoffError::RetryControl`] after all matching work completes. Any
+    /// earlier store or publish failure likewise does not stop the remaining
+    /// cut-offs and returns the first error after the loop. The cut-off
+    /// resolution is already committed when a retry error is returned; server
+    /// wiring should still return its committed provider status and must not
+    /// repeat the recovery call.
+    ///
+    /// `Rejected` never retries. Each matching cut-off is updated through
+    /// [`Store::record_auth_rejection`] to kind `auth_rejected` with the
+    /// matching AuthRejected Card wording, revising the linked open Card in
+    /// place (`card_revised`) or authoring a replacement host Card
+    /// (`card_created`) once the linked Card is terminal. Committed events are
+    /// published in order after commit under the shared command lock.
+    ///
+    /// `Unverified` writes nothing, performs no retry, and returns `Ok(())`.
+    pub async fn recover_after_provider_key_verification(
+        &self,
+        provider: Provider,
+        verification: ProviderVerification,
+        now_ms: i64,
+    ) -> Result<(), TurnCutoffError> {
+        if matches!(verification, ProviderVerification::Unverified) {
+            return Ok(());
+        }
+        let cutoffs = self.matching_open_auth_cutoffs(provider).await?;
+        let mut first_error = None;
+        for open in cutoffs {
+            let result = match verification {
+                ProviderVerification::Verified => {
+                    match self.resolve_cutoff(&open.cutoff.id, now_ms).await {
+                        Ok(_) => self
+                            .retry_control
+                            .retry_last_turn(&open.cutoff.session_id)
+                            .map_err(TurnCutoffError::RetryControl),
+                        Err(error) => Err(error),
+                    }
+                }
+                ProviderVerification::Rejected => {
+                    self.record_rejected_cutoff(&open, provider, now_ms).await
+                }
+                ProviderVerification::Unverified => Ok(()),
+            };
+            if let Err(error) = result
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn matching_open_auth_cutoffs(
+        &self,
+        provider: Provider,
+    ) -> Result<Vec<OpenTurnCutoff>, TurnCutoffError> {
+        let store = self.store.clone();
+        let open = tokio::task::spawn_blocking(move || store.list_open_turn_cutoffs())
+            .await
+            .map_err(|_| TurnCutoffError::TaskFailed)?
+            .map_err(map_store_error)?;
+        let candidates: Vec<OpenTurnCutoff> = open
+            .into_iter()
+            .filter(|open| {
+                matches!(
+                    open.cutoff.kind,
+                    CutoffKind::AuthMissing | CutoffKind::AuthRejected
+                ) && open.role.is_some()
+                    && open.provider == Some(provider)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(candidates);
+        }
+        let store = self.store.clone();
+        let raw_model_roles = tokio::task::spawn_blocking(move || {
+            store
+                .snapshot()
+                .map(|snapshot| snapshot.settings.get("model_roles").cloned())
+        })
+        .await
+        .map_err(|_| TurnCutoffError::TaskFailed)?
+        .map_err(map_store_error)?;
+        let overrides = parse_model_role_overrides(raw_model_roles.as_ref())
+            .map_err(|_| TurnCutoffError::MalformedStoredSettings)?;
+        Ok(candidates
+            .into_iter()
+            .filter(|open| {
+                open.role.is_some_and(|role| {
+                    resolve_session_target(role, &overrides)
+                        .is_ok_and(|target| target.provider == provider)
+                })
+            })
+            .collect())
+    }
+
+    async fn record_rejected_cutoff(
+        &self,
+        open: &OpenTurnCutoff,
+        provider: Provider,
+        now_ms: i64,
+    ) -> Result<(), TurnCutoffError> {
+        let role = open.role.ok_or(TurnCutoffError::Conflict)?;
+        let card_id = open
+            .cutoff
+            .card_id
+            .clone()
+            .ok_or(TurnCutoffError::Conflict)?;
+        let emitter = RecoveryCardEmitter::from_service(self);
+        let context = RecoveryCardContext {
+            cutoff_id: open.cutoff.id.clone(),
+            kind: CutoffKind::AuthRejected,
+            provider,
+            role,
+            created_at_ms: now_ms,
+        };
+        let scope = RecoveryCardScope {
+            session_id: &open.cutoff.session_id,
+            project_id: open.cutoff.project_id.as_deref(),
+            task_id: open.cutoff.task_id.as_deref(),
+            drone_id: open.cutoff.drone_id.as_deref(),
+        };
+        let authoring = emitter.build_recovery_card(&context, scope).await;
+        let store = self.store.clone();
+        let card_id_for_read = card_id.clone();
+        let card = tokio::task::spawn_blocking(move || store.card_by_id(&card_id_for_read))
+            .await
+            .map_err(|_| TurnCutoffError::TaskFailed)?
+            .map_err(map_store_error)?
+            .ok_or(TurnCutoffError::Store(StoreError::NotFound))?;
+        let change = if card.status == CardStatus::Open {
+            let CardAuthoring {
+                title,
+                body,
+                actions,
+                ..
+            } = authoring;
+            AuthRejectionCardChange::ReviseOpenCard {
+                revision_id: new_card_revision_id(),
+                change: CardRevisionChange {
+                    title: Some(title),
+                    body: Some(body),
+                    actions: Some(actions),
+                    evidence: None,
+                },
+            }
+        } else {
+            AuthRejectionCardChange::AuthorReplacementCard {
+                authoring,
+                ids: new_card_ids(),
+            }
+        };
+        let cutoff_id = open.cutoff.id.clone();
+        let store = self.store.clone();
+        let publisher = self.publisher.clone();
+        let command_lock = Arc::clone(&self.command_lock);
+        commit_and_publish(&publisher, &command_lock, move || {
+            store.record_auth_rejection(AuthRejectionInput {
+                cutoff_id,
+                created_at_ms: now_ms,
+                card: change,
+            })
+        })
+        .await?;
+        Ok(())
     }
 
     /// Resolve one open cut-off, clearing Session pause and publishing the

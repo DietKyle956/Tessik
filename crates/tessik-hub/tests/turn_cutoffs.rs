@@ -17,15 +17,17 @@ use tempfile::TempDir;
 use tessik_contract::{
     ACTIVITY_VISIBLE_EVENT_TYPES, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring,
     CardEffect, CardEffectOpenProviderSettings, CardEffectRetryTurn, CardEffectStartNewSession,
-    CardEffectUseOtherProvider, CutoffKind, EVENT_CARD_CREATED, EVENT_TURN_CUTOFF_DISMISSED,
-    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, ModelRole, Provider,
-    ProviderVerification, SessionKind, TurnCutoffStatus,
+    CardEffectUseOtherProvider, CardStatus, CutoffKind, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED,
+    EVENT_CARD_REVISED, EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED,
+    EVENT_TURN_CUTOFF_RESOLVED, ModelRole, Provider, ProviderVerification, SessionKind,
+    TurnCutoffStatus,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
-    CardAuthorScope, MemoryKeychain, NETWORK_TRANSIENT_RETRY_DELAY_MS, OMP_ERROR_CONTEXT_OVERFLOW,
-    OMP_ERROR_TRANSIENT, OpenSessionRecord, ProviderKeyState, RecoveryPath, Secret,
-    SessionRowStatus, new_card_ids, new_turn_cutoff_id,
+    CardActionSource, CardAuthorScope, CardEffectHostFacts, MemoryKeychain,
+    NETWORK_TRANSIENT_RETRY_DELAY_MS, OMP_ERROR_CONTEXT_OVERFLOW, OMP_ERROR_TRANSIENT,
+    OpenSessionRecord, ProviderKeyState, RecoveryPath, Secret, SessionRowStatus, new_card_ids,
+    new_turn_cutoff_id,
 };
 use tessik_hub::artifacts::ArtifactStore;
 use tessik_hub::cutoffs::{
@@ -38,7 +40,10 @@ use tessik_hub::publisher::EventPublisher;
 use tessik_hub::runtime::{RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 use tessik_hub::server::{self, ServeParams};
 use tessik_hub::session_roles::SessionRoleRegistry;
-use tessik_store::{EventsQuery, OpenTurnCutoffInput, Store, StoreError};
+use tessik_store::{
+    AnswerCardInput, EventsQuery, OpenTurnCutoffInput, ProviderKeyStatusInput,
+    ProviderKeyStatusOutcome, Store, StoreError,
+};
 use tokio::sync::watch;
 
 const TOKEN: &str = "turn-cutoff-loopback-token";
@@ -392,6 +397,52 @@ fn pre_request_input(session_id: &str, provider: Provider) -> PreRequestCutoffIn
         provider,
         created_at_ms: 1_700_000_000_000,
     }
+}
+
+fn auth_missing_input(
+    session_id: &str,
+    role: ModelRole,
+    provider: Provider,
+) -> FailedTurnCutoffInput {
+    let mut input = failed_input(session_id);
+    input.role = role;
+    input.provider = provider;
+    input.key_state = ProviderKeyState {
+        configured: false,
+        keychain_unavailable: false,
+        verification: ProviderVerification::Unverified,
+    };
+    input
+}
+
+fn auth_rejected_input(
+    session_id: &str,
+    role: ModelRole,
+    provider: Provider,
+) -> FailedTurnCutoffInput {
+    let mut input = failed_input(session_id);
+    input.role = role;
+    input.provider = provider;
+    input.error_status = Some(401);
+    input.error_id = None;
+    input.retryable = Some(false);
+    input
+}
+
+fn model_roles_setting(store: &Store) -> Option<Value> {
+    store
+        .snapshot()
+        .expect("snapshot")
+        .settings
+        .get("model_roles")
+        .cloned()
+}
+
+fn drain_open_pair(receiver: &mut tokio::sync::broadcast::Receiver<tessik_contract::Event>) {
+    let card = receiver.try_recv().expect("card event");
+    assert_eq!(card.event_type, EVENT_CARD_CREATED);
+    let opened = receiver.try_recv().expect("opened event");
+    assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
 }
 
 fn event_types(store: &Store) -> Vec<String> {
@@ -3239,4 +3290,805 @@ async fn pre_request_usable_key_opens_nothing() {
     );
     assert!(event_types(&store).is_empty());
     assert_no_publish(&mut subscriber);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_recovery_resolves_matching_auth_cutoffs_before_one_retry_each() {
+    let (_directory, _home, store) = test_home();
+    let session_missing = entity(300);
+    let session_rejected = entity(301);
+    let session_zai = entity(302);
+    let session_contextless = entity(303);
+    for (session, dir, created_at_ms) in [
+        (&session_missing, "session-a", 1_700_000_000_000),
+        (&session_rejected, "session-b", 1_700_000_000_100),
+        (&session_zai, "session-c", 1_700_000_000_200),
+        (&session_contextless, "session-d", 1_700_000_000_300),
+    ] {
+        open_session(&store, session, dir, SessionKind::Mind, created_at_ms);
+    }
+
+    let publisher = EventPublisher::new(16);
+    let mut subscriber = publisher.subscribe();
+    let control = FakeControl::new(store.clone());
+    let service =
+        TurnCutoffService::new(store.clone(), publisher, None).with_retry_control(control.clone());
+
+    let mut missing_input =
+        auth_missing_input(&session_missing, ModelRole::Mind, Provider::Deepseek);
+    missing_input.created_at_ms = 1_700_000_000_000;
+    let missing = service
+        .record_failed_turn(missing_input)
+        .await
+        .expect("record missing")
+        .expect("auth_missing cutoff");
+    assert_eq!(missing.cutoff.kind, CutoffKind::AuthMissing);
+    drain_open_pair(&mut subscriber);
+
+    let mut rejected_input =
+        auth_rejected_input(&session_rejected, ModelRole::Mind, Provider::Deepseek);
+    rejected_input.created_at_ms = 1_700_000_000_100;
+    let rejected = service
+        .record_failed_turn(rejected_input)
+        .await
+        .expect("record rejected")
+        .expect("auth_rejected cutoff");
+    assert_eq!(rejected.cutoff.kind, CutoffKind::AuthRejected);
+    drain_open_pair(&mut subscriber);
+
+    let mut zai_input =
+        auth_missing_input(&session_zai, ModelRole::SpecialCircumstances, Provider::Zai);
+    zai_input.created_at_ms = 1_700_000_000_200;
+    let zai = service
+        .record_failed_turn(zai_input)
+        .await
+        .expect("record zai")
+        .expect("zai cutoff");
+    assert_eq!(zai.cutoff.kind, CutoffKind::AuthMissing);
+    drain_open_pair(&mut subscriber);
+
+    let contextless = store
+        .open_turn_cutoff(OpenTurnCutoffInput {
+            session_id: session_contextless.clone(),
+            project_id: None,
+            task_id: None,
+            drone_id: None,
+            kind: CutoffKind::AuthMissing,
+            stop_reason: "error".to_string(),
+            error_status: None,
+            error_id: None,
+            retryable: None,
+            failed_message_id: None,
+            card_id: None,
+            role: None,
+            provider: None,
+            created_at_ms: 1_700_000_000_300,
+        })
+        .expect("open contextless cutoff");
+    assert_no_publish(&mut subscriber);
+
+    service
+        .recover_after_provider_key_verification(
+            Provider::Deepseek,
+            ProviderVerification::Verified,
+            1_700_000_010_000,
+        )
+        .await
+        .expect("verified recovery");
+
+    assert_eq!(
+        control.calls(),
+        vec![
+            format!("retry:{session_missing}"),
+            format!("retry:{session_rejected}"),
+        ]
+    );
+    let observations = control.observations();
+    assert_eq!(observations.len(), 2);
+    for (index, (observation, expected_session)) in observations
+        .iter()
+        .zip([&session_missing, &session_rejected])
+        .enumerate()
+    {
+        assert_eq!(observation.call, format!("retry:{expected_session}"));
+        assert!(
+            !observation.open_cutoff_present,
+            "cutoff resolved before retry"
+        );
+        let resolved_count = observation
+            .event_types
+            .iter()
+            .filter(|event| *event == EVENT_TURN_CUTOFF_RESOLVED)
+            .count();
+        assert_eq!(resolved_count, index + 1);
+    }
+
+    for (cutoff_id, expected_session) in [
+        (&missing.cutoff.id, &session_missing),
+        (&rejected.cutoff.id, &session_rejected),
+    ] {
+        let cutoff = store
+            .get_turn_cutoff(cutoff_id)
+            .expect("lookup")
+            .expect("cutoff row");
+        assert_eq!(cutoff.session_id, *expected_session);
+        assert_eq!(cutoff.status, TurnCutoffStatus::Resolved);
+        assert_eq!(
+            cutoff.resolved_at.as_deref(),
+            Some("2023-11-14T22:13:30.000Z")
+        );
+    }
+    let zai_open = store
+        .get_open_turn_cutoff(&session_zai)
+        .expect("zai lookup")
+        .expect("zai untouched");
+    assert_eq!(zai_open.id, zai.cutoff.id);
+    assert_eq!(zai_open.kind, CutoffKind::AuthMissing);
+    let contextless_open = store
+        .get_open_turn_cutoff(&session_contextless)
+        .expect("contextless lookup")
+        .expect("contextless untouched");
+    assert_eq!(contextless_open.id, contextless.cutoff.id);
+    assert_eq!(contextless_open.kind, CutoffKind::AuthMissing);
+
+    let first = subscriber.try_recv().expect("published missing resolved");
+    assert_eq!(first.event_type, EVENT_TURN_CUTOFF_RESOLVED);
+    assert_eq!(
+        first.payload.fields.get("cutoffId"),
+        Some(&json!(missing.cutoff.id))
+    );
+    let second = subscriber.try_recv().expect("published rejected resolved");
+    assert_eq!(second.event_type, EVENT_TURN_CUTOFF_RESOLVED);
+    assert_eq!(
+        second.payload.fields.get("cutoffId"),
+        Some(&json!(rejected.cutoff.id))
+    );
+    assert_no_publish(&mut subscriber);
+
+    let events = event_types(&store);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == EVENT_TURN_CUTOFF_RESOLVED)
+            .count(),
+        2
+    );
+    assert_eq!(
+        events[events.len() - 2..],
+        [
+            EVENT_TURN_CUTOFF_RESOLVED.to_string(),
+            EVENT_TURN_CUTOFF_RESOLVED.to_string()
+        ]
+    );
+    assert_eq!(model_roles_setting(&store), None);
+
+    let seq_before_repeat = store.snapshot().expect("snapshot").seq;
+    service
+        .recover_after_provider_key_verification(
+            Provider::Deepseek,
+            ProviderVerification::Verified,
+            1_700_000_020_000,
+        )
+        .await
+        .expect("no matching open cutoff is a no-op");
+    assert_eq!(control.calls().len(), 2);
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before_repeat);
+    assert_no_publish(&mut subscriber);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_recovery_respects_current_model_role_provider_resolution() {
+    let (_directory, _home, store) = test_home();
+    let session_default = entity(310);
+    let session_repinned = entity(311);
+    open_session(
+        &store,
+        &session_default,
+        "session-a",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    open_session(
+        &store,
+        &session_repinned,
+        "session-b",
+        SessionKind::Mind,
+        1_700_000_000_100,
+    );
+    let publisher = EventPublisher::new(16);
+    let mut subscriber = publisher.subscribe();
+    let control = FakeControl::new(store.clone());
+    let service =
+        TurnCutoffService::new(store.clone(), publisher, None).with_retry_control(control.clone());
+
+    let mut default_input =
+        auth_missing_input(&session_default, ModelRole::Mind, Provider::Deepseek);
+    default_input.created_at_ms = 1_700_000_000_000;
+    let default_cutoff = service
+        .record_failed_turn(default_input)
+        .await
+        .expect("record default")
+        .expect("default cutoff");
+    drain_open_pair(&mut subscriber);
+
+    let override_json =
+        r#"{"mind":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#;
+    store
+        .set_setting("model_roles", override_json, 1_700_000_000_050)
+        .expect("set model roles");
+    let expected_override: Value = serde_json::from_str(override_json).expect("override json");
+
+    let mut repinned_input = auth_missing_input(&session_repinned, ModelRole::Mind, Provider::Zai);
+    repinned_input.created_at_ms = 1_700_000_000_100;
+    let repinned_cutoff = service
+        .record_failed_turn(repinned_input)
+        .await
+        .expect("record repinned")
+        .expect("repinned cutoff");
+    drain_open_pair(&mut subscriber);
+
+    service
+        .recover_after_provider_key_verification(
+            Provider::Deepseek,
+            ProviderVerification::Verified,
+            1_700_000_010_000,
+        )
+        .await
+        .expect("deepseek recovery");
+    assert!(
+        control.calls().is_empty(),
+        "deepseek must not match when mind resolves to zai"
+    );
+    for cutoff_id in [&default_cutoff.cutoff.id, &repinned_cutoff.cutoff.id] {
+        let cutoff = store
+            .get_turn_cutoff(cutoff_id)
+            .expect("lookup")
+            .expect("cutoff row");
+        assert_eq!(cutoff.status, TurnCutoffStatus::Open);
+    }
+    assert_no_publish(&mut subscriber);
+
+    service
+        .recover_after_provider_key_verification(
+            Provider::Zai,
+            ProviderVerification::Verified,
+            1_700_000_010_500,
+        )
+        .await
+        .expect("zai recovery");
+    assert_eq!(control.calls(), vec![format!("retry:{session_repinned}")]);
+    let repinned_after = store
+        .get_turn_cutoff(&repinned_cutoff.cutoff.id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(repinned_after.status, TurnCutoffStatus::Resolved);
+    let default_after = store
+        .get_turn_cutoff(&default_cutoff.cutoff.id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(default_after.status, TurnCutoffStatus::Open);
+    assert_eq!(
+        model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+    let published = subscriber.try_recv().expect("published repinned resolved");
+    assert_eq!(published.event_type, EVENT_TURN_CUTOFF_RESOLVED);
+    assert_no_publish(&mut subscriber);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_recovery_surfaces_retry_error_after_resolving_all_matching_cutoffs() {
+    let (_directory, _home, store) = test_home();
+    let session_a = entity(320);
+    let session_b = entity(321);
+    open_session(
+        &store,
+        &session_a,
+        "session-a",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    open_session(
+        &store,
+        &session_b,
+        "session-b",
+        SessionKind::Mind,
+        1_700_000_000_100,
+    );
+    let publisher = EventPublisher::new(16);
+    let mut subscriber = publisher.subscribe();
+    let control = FakeControl::new(store.clone());
+    control.script_retry(Err(TurnRetryControlError::CommandFailed));
+    let service =
+        TurnCutoffService::new(store.clone(), publisher, None).with_retry_control(control.clone());
+
+    let mut a_input = auth_missing_input(&session_a, ModelRole::Mind, Provider::Deepseek);
+    a_input.created_at_ms = 1_700_000_000_000;
+    let a = service
+        .record_failed_turn(a_input)
+        .await
+        .expect("record a")
+        .expect("a cutoff");
+    drain_open_pair(&mut subscriber);
+    let mut b_input = auth_rejected_input(&session_b, ModelRole::Mind, Provider::Deepseek);
+    b_input.created_at_ms = 1_700_000_000_100;
+    let b = service
+        .record_failed_turn(b_input)
+        .await
+        .expect("record b")
+        .expect("b cutoff");
+    drain_open_pair(&mut subscriber);
+
+    let error = service
+        .recover_after_provider_key_verification(
+            Provider::Deepseek,
+            ProviderVerification::Verified,
+            1_700_000_010_000,
+        )
+        .await
+        .expect_err("retry error surfaced");
+    assert!(
+        matches!(
+            error,
+            TurnCutoffError::RetryControl(TurnRetryControlError::CommandFailed)
+        ),
+        "unexpected: {error:?}"
+    );
+    assert_eq!(
+        control.calls(),
+        vec![format!("retry:{session_a}"), format!("retry:{session_b}")]
+    );
+    for cutoff_id in [&a.cutoff.id, &b.cutoff.id] {
+        let cutoff = store
+            .get_turn_cutoff(cutoff_id)
+            .expect("lookup")
+            .expect("cutoff row");
+        assert_eq!(cutoff.status, TurnCutoffStatus::Resolved);
+    }
+    let observations = control.observations();
+    assert_eq!(observations.len(), 2);
+    assert!(
+        observations
+            .iter()
+            .all(|observation| !observation.open_cutoff_present)
+    );
+    let first = subscriber.try_recv().expect("published a resolved");
+    assert_eq!(first.event_type, EVENT_TURN_CUTOFF_RESOLVED);
+    let second = subscriber.try_recv().expect("published b resolved");
+    assert_eq!(second.event_type, EVENT_TURN_CUTOFF_RESOLVED);
+    assert_no_publish(&mut subscriber);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_recovery_revises_open_card_without_retry_and_without_changing_model_roles() {
+    let (_directory, _home, store) = test_home();
+    let session = entity(330);
+    open_session(
+        &store,
+        &session,
+        "session-a",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let publisher = EventPublisher::new(16);
+    let mut subscriber = publisher.subscribe();
+    let control = FakeControl::new(store.clone());
+    let service =
+        TurnCutoffService::new(store.clone(), publisher, None).with_retry_control(control.clone());
+
+    let mut missing_input = auth_missing_input(&session, ModelRole::Mind, Provider::Deepseek);
+    missing_input.created_at_ms = 1_700_000_000_000;
+    let opened = service
+        .record_failed_turn(missing_input)
+        .await
+        .expect("record")
+        .expect("auth_missing cutoff");
+    assert_eq!(opened.cutoff.kind, CutoffKind::AuthMissing);
+    drain_open_pair(&mut subscriber);
+    let card_id = opened.cutoff.card_id.clone().expect("linked card");
+    let original_card = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    let original_revision_id = original_card.current_revision_id.clone();
+
+    let override_json =
+        r#"{"drone":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#;
+    store
+        .set_setting("model_roles", override_json, 1_700_000_000_050)
+        .expect("set model roles");
+    let expected_override: Value = serde_json::from_str(override_json).expect("override json");
+
+    let rejected_at_ms = 1_700_000_010_000;
+    service
+        .recover_after_provider_key_verification(
+            Provider::Deepseek,
+            ProviderVerification::Rejected,
+            rejected_at_ms,
+        )
+        .await
+        .expect("rejected recovery");
+
+    assert!(
+        control.calls().is_empty(),
+        "rejected verification never retries"
+    );
+    let updated = store
+        .get_turn_cutoff(&opened.cutoff.id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(updated.kind, CutoffKind::AuthRejected);
+    assert_eq!(updated.status, TurnCutoffStatus::Open);
+    assert_eq!(updated.card_id.as_deref(), Some(card_id.as_str()));
+
+    let card = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    assert_eq!(card.status, CardStatus::Open);
+    assert_eq!(card.created_at_ms, 1_700_000_000_000);
+    assert_eq!(card.updated_at_ms, rejected_at_ms);
+    assert_ne!(card.current_revision_id, original_revision_id);
+    let revision = store
+        .card_revision(&card_id, &card.current_revision_id)
+        .expect("lookup")
+        .expect("revision row");
+    let (title, body, actions) = expected_recovery_card(
+        CutoffKind::AuthRejected,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        &opened.cutoff.id,
+    );
+    assert_eq!(card.title, title);
+    assert_eq!(revision.body, body);
+    assert_eq!(card.actions, actions);
+    let original_revision = store
+        .card_revision(&card_id, &original_revision_id)
+        .expect("lookup")
+        .expect("old revision");
+    let (_, original_body, _) = expected_recovery_card(
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        &opened.cutoff.id,
+    );
+    assert_eq!(original_revision.body, original_body);
+
+    let published = subscriber.try_recv().expect("published card revised");
+    assert_eq!(published.event_type, EVENT_CARD_REVISED);
+    assert_no_publish(&mut subscriber);
+    assert_eq!(
+        event_types(&store),
+        vec![
+            EVENT_CARD_CREATED.to_string(),
+            EVENT_TURN_CUTOFF_OPENED.to_string(),
+            EVENT_CARD_REVISED.to_string(),
+        ]
+    );
+    assert_eq!(
+        model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+
+    let second_at_ms = 1_700_000_020_000;
+    service
+        .recover_after_provider_key_verification(
+            Provider::Deepseek,
+            ProviderVerification::Rejected,
+            second_at_ms,
+        )
+        .await
+        .expect("repeated rejected recovery");
+    assert!(control.calls().is_empty());
+    let twice = store
+        .get_turn_cutoff(&opened.cutoff.id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(twice.kind, CutoffKind::AuthRejected);
+    assert_eq!(twice.card_id.as_deref(), Some(card_id.as_str()));
+    let card_twice = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    assert_ne!(card_twice.current_revision_id, card.current_revision_id);
+    assert_eq!(card_twice.title, title);
+    assert_eq!(card_twice.actions, actions);
+    let revision_twice = store
+        .card_revision(&card_id, &card_twice.current_revision_id)
+        .expect("lookup")
+        .expect("revision row");
+    assert_eq!(revision_twice.body, body);
+    let published_twice = subscriber
+        .try_recv()
+        .expect("published second card revised");
+    assert_eq!(published_twice.event_type, EVENT_CARD_REVISED);
+    assert_no_publish(&mut subscriber);
+    assert_eq!(store.snapshot().expect("snapshot").cards.len(), 1);
+    assert_eq!(
+        event_types(&store),
+        vec![
+            EVENT_CARD_CREATED.to_string(),
+            EVENT_TURN_CUTOFF_OPENED.to_string(),
+            EVENT_CARD_REVISED.to_string(),
+            EVENT_CARD_REVISED.to_string(),
+        ]
+    );
+    assert_eq!(
+        model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_recovery_replaces_terminal_linked_card_and_keeps_old_card_frozen() {
+    let (_directory, _home, store) = test_home();
+    let session = entity(340);
+    open_session(
+        &store,
+        &session,
+        "session-a",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let publisher = EventPublisher::new(16);
+    let mut subscriber = publisher.subscribe();
+    let control = FakeControl::new(store.clone());
+    let service =
+        TurnCutoffService::new(store.clone(), publisher, None).with_retry_control(control.clone());
+
+    let mut missing_input = auth_missing_input(&session, ModelRole::Mind, Provider::Deepseek);
+    missing_input.created_at_ms = 1_700_000_000_000;
+    let opened = service
+        .record_failed_turn(missing_input)
+        .await
+        .expect("record")
+        .expect("auth_missing cutoff");
+    drain_open_pair(&mut subscriber);
+    let old_card_id = opened.cutoff.card_id.clone().expect("linked card");
+
+    store
+        .answer_card(AnswerCardInput {
+            command_id: entity(400),
+            payload_hash: hash('f'),
+            card_id: old_card_id.clone(),
+            action_id: "action_open_settings".to_string(),
+            answers: Vec::new(),
+            source: CardActionSource::HostChrome,
+            host_facts: CardEffectHostFacts::default(),
+            created_at_ms: 1_700_000_005_000,
+        })
+        .expect("answer recovery card");
+    let old_card = store
+        .card_by_id(&old_card_id)
+        .expect("lookup")
+        .expect("old card");
+    assert_eq!(old_card.status, CardStatus::Answered);
+    let old_revision_id = old_card.current_revision_id.clone();
+    let old_title = old_card.title.clone();
+    let old_actions = old_card.actions.clone();
+    let old_updated_at_ms = old_card.updated_at_ms;
+    let old_revision = store
+        .card_revision(&old_card_id, &old_revision_id)
+        .expect("lookup")
+        .expect("old revision");
+    let still_open = store
+        .get_turn_cutoff(&opened.cutoff.id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(still_open.status, TurnCutoffStatus::Open);
+    assert_eq!(still_open.card_id.as_deref(), Some(old_card_id.as_str()));
+
+    let rejected_at_ms = 1_700_000_010_000;
+    service
+        .recover_after_provider_key_verification(
+            Provider::Deepseek,
+            ProviderVerification::Rejected,
+            rejected_at_ms,
+        )
+        .await
+        .expect("rejected recovery");
+    assert!(control.calls().is_empty());
+
+    let updated = store
+        .get_turn_cutoff(&opened.cutoff.id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(updated.kind, CutoffKind::AuthRejected);
+    assert_eq!(updated.status, TurnCutoffStatus::Open);
+    let new_card_id = updated.card_id.clone().expect("relinked card");
+    assert_ne!(new_card_id, old_card_id);
+    let new_card = store
+        .card_by_id(&new_card_id)
+        .expect("lookup")
+        .expect("new card");
+    assert_eq!(new_card.status, CardStatus::Open);
+    assert_eq!(new_card.author, CardAuthor::Host);
+    assert_eq!(new_card.created_at_ms, rejected_at_ms);
+    assert_eq!(new_card.updated_at_ms, rejected_at_ms);
+    let (title, body, actions) = expected_recovery_card(
+        CutoffKind::AuthRejected,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        &opened.cutoff.id,
+    );
+    assert_eq!(new_card.title, title);
+    let new_revision = store
+        .card_revision(&new_card_id, &new_card.current_revision_id)
+        .expect("lookup")
+        .expect("new revision");
+    assert_eq!(new_revision.body, body);
+    assert_eq!(new_card.actions, actions);
+
+    let frozen = store
+        .card_by_id(&old_card_id)
+        .expect("lookup")
+        .expect("old card");
+    assert_eq!(frozen.status, CardStatus::Answered);
+    assert_eq!(frozen.title, old_title);
+    assert_eq!(frozen.actions, old_actions);
+    assert_eq!(frozen.current_revision_id, old_revision_id);
+    assert_eq!(frozen.updated_at_ms, old_updated_at_ms);
+    assert_eq!(frozen.answered_at_ms, Some(1_700_000_005_000));
+    let frozen_revision = store
+        .card_revision(&old_card_id, &old_revision_id)
+        .expect("lookup")
+        .expect("old revision");
+    assert_eq!(frozen_revision.body, old_revision.body);
+
+    let published = subscriber.try_recv().expect("published replacement card");
+    assert_eq!(published.event_type, EVENT_CARD_CREATED);
+    assert_eq!(
+        published.refs.card_id.as_deref(),
+        Some(new_card_id.as_str())
+    );
+    assert_no_publish(&mut subscriber);
+    assert_eq!(
+        event_types(&store),
+        vec![
+            EVENT_CARD_CREATED.to_string(),
+            EVENT_TURN_CUTOFF_OPENED.to_string(),
+            EVENT_CARD_ANSWERED.to_string(),
+            EVENT_CARD_CREATED.to_string(),
+        ]
+    );
+    assert_eq!(store.snapshot().expect("snapshot").cards.len(), 2);
+    assert_eq!(model_roles_setting(&store), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unverified_recovery_changes_nothing_and_does_not_retry() {
+    let (_directory, _home, store) = test_home();
+    let session = entity(350);
+    open_session(
+        &store,
+        &session,
+        "session-a",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let publisher = EventPublisher::new(16);
+    let mut subscriber = publisher.subscribe();
+    let control = FakeControl::new(store.clone());
+    let service =
+        TurnCutoffService::new(store.clone(), publisher, None).with_retry_control(control.clone());
+
+    let mut missing_input = auth_missing_input(&session, ModelRole::Mind, Provider::Deepseek);
+    missing_input.created_at_ms = 1_700_000_000_000;
+    let opened = service
+        .record_failed_turn(missing_input)
+        .await
+        .expect("record")
+        .expect("auth_missing cutoff");
+    drain_open_pair(&mut subscriber);
+    let card_id = opened.cutoff.card_id.clone().expect("linked card");
+    let card_before = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    let events_before = event_types(&store);
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let roles_before = model_roles_setting(&store);
+
+    service
+        .recover_after_provider_key_verification(
+            Provider::Deepseek,
+            ProviderVerification::Unverified,
+            1_700_000_010_000,
+        )
+        .await
+        .expect("unverified recovery");
+
+    assert!(control.calls().is_empty());
+    let cutoff_after = store
+        .get_turn_cutoff(&opened.cutoff.id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(cutoff_after, opened.cutoff);
+    let card_after = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    assert_eq!(card_after, card_before);
+    assert_eq!(event_types(&store), events_before);
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+    assert_eq!(model_roles_setting(&store), roles_before);
+    assert_no_publish(&mut subscriber);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_provider_status_opens_auth_rejected_with_matching_card() {
+    let (_directory, _home, store) = test_home();
+    let session = entity(360);
+    open_session(
+        &store,
+        &session,
+        "session-a",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let keychain = Arc::new(MemoryKeychain::new());
+    let secret = Secret::new("sk-rejected-status-secret");
+    keychain.store("deepseek", &secret).expect("store key");
+    store
+        .provider_key_status(ProviderKeyStatusInput {
+            command_id: entity(500),
+            payload_hash: hash('e'),
+            provider: Provider::Deepseek,
+            outcome: ProviderKeyStatusOutcome::Verified {
+                verification: ProviderVerification::Rejected,
+            },
+            completed_at_ms: 1_700_000_000_400,
+        })
+        .expect("commit rejected provider status");
+
+    let publisher = EventPublisher::new(16);
+    let mut subscriber = publisher.subscribe();
+    let service = TurnCutoffService::new(
+        store.clone(),
+        publisher,
+        Some(Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>),
+    );
+    let state = service
+        .provider_key_state(Provider::Deepseek)
+        .await
+        .expect("key state");
+    assert!(state.configured);
+    assert!(!state.keychain_unavailable);
+    assert_eq!(state.verification, ProviderVerification::Rejected);
+
+    let mut input = pre_request_input(&session, Provider::Deepseek);
+    input.created_at_ms = 1_700_000_001_000;
+    let outcome = service
+        .check_pre_request(input)
+        .await
+        .expect("pre-request check")
+        .expect("auth_rejected cutoff");
+    assert_eq!(outcome.cutoff.kind, CutoffKind::AuthRejected);
+    assert_ne!(outcome.cutoff.kind, CutoffKind::AuthMissing);
+    assert_recovery_card(
+        &store,
+        &outcome.cutoff,
+        CutoffKind::AuthRejected,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_001_000,
+    );
+    let card_event = subscriber.try_recv().expect("published card");
+    assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
+    let opened = subscriber.try_recv().expect("published opened");
+    assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(
+        opened.payload.fields.get("kind"),
+        Some(&json!("auth_rejected"))
+    );
+    assert_no_publish(&mut subscriber);
+    assert_eq!(model_roles_setting(&store), None);
+    let snapshot = store.snapshot().expect("snapshot");
+    let serialized =
+        serde_json::to_string(&(snapshot.settings, snapshot.sessions)).expect("serialize");
+    assert!(!serialized.contains(secret.expose_secret()));
 }
