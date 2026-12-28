@@ -103,7 +103,9 @@ atomically, `--verify-output` validates an existing report, and
 test suite never spawns a real OMP binary; it uses the scripted RPC v2
 stand-in binary, `tessik-omp-standin`, over real pipes. The stand-in reads a
 scenario file, emits ready, responses, frames, chunks, stderr, and optional
-descendant processes, and records observations for tests.
+descendant processes, and records observations for tests. `onCommand` replays
+its steps on every matching command, while additive `onCommandSequence` scripts
+one step batch per invocation and falls back to `onCommand` once exhausted.
 
 `cargo xtask omp-manifest --check` verifies the pinned manifest and the SHA-256
 of any staged target binaries under `resources/omp/<target>/` without network
@@ -280,6 +282,14 @@ and accept a `get_state` response without `sessionFile`.
 - `prompt` rejects empty or whitespace-only messages, starts the Session
   lazily if needed, and enqueues a fire-and-forget `prompt`; prompt completion
   and output arrive through the event stream.
+- `retry_last_turn` requires a failed user turn retained from a prior
+  `turn_failed`; otherwise it returns `NoFailedTurnToRetry` without spawning a
+  child or sending wire traffic. On success it starts the Session lazily if
+  needed and resends the exact retained user text through the normal `prompt`
+  command, suppressing OMP's duplicate retry `user_message` one-shot so the
+  append-only transcript keeps the original entry and failure attribution. A
+  clean retry clears retention, a failed retry leaves it available for another
+  explicit call, and child exit, disposal, or respawn clears it.
 - `steer` rejects empty messages and requires a started Session. It sends
   `steer` only when the verified binary's `native_mid_turn_steering` capability
   is true; otherwise it sends `follow_up` and returns a queued follow-up outcome
@@ -448,7 +458,8 @@ ensuring the Session root is `0700` and the transcript is `0600`.
 `errorMessage`, and the adapter-attributed `messageId` referencing the last
 persisted `user_message` transcript entry. The failed message, its transcript,
 and the normalized transcript entry stay retained; cut-off handling never
-rewrites or resends them.
+rewrites them. Explicit `Session::retry_last_turn` may resend the retained user
+text through `prompt` without appending a duplicate `user_message` entry.
 
 The Hub's public `TurnCutoffService` (`crates/tessik-hub/src/cutoffs.rs`)
 classifies a failed turn only from the typed fields plus host provider key

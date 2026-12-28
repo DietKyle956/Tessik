@@ -328,6 +328,9 @@ pub enum SessionCommandError {
     /// by a first prompt or dispatch. No child was spawned and no wire command
     /// was sent.
     NotStarted,
+    /// `retry_last_turn` requires a retained failed user turn from a prior
+    /// turn. No child was spawned and no wire command was sent.
+    NoFailedTurnToRetry,
     /// The selected provider key is missing or the keychain is unavailable.
     /// No provider request, spawn, or provider switch was performed.
     AuthMissing {
@@ -355,6 +358,7 @@ impl fmt::Display for SessionCommandError {
             Self::NotIdle { .. } => formatter.write_str("session must be idle for this command"),
             Self::PromptInFlight => formatter.write_str("session has a prompt in flight"),
             Self::NotStarted => formatter.write_str("session is not started"),
+            Self::NoFailedTurnToRetry => formatter.write_str("no failed turn to retry"),
             Self::AuthMissing { .. } => formatter.write_str("provider key is missing"),
             Self::CommandRefused { command } => {
                 write!(formatter, "session command {command} was refused")
@@ -386,6 +390,13 @@ impl From<RpcFailure> for SessionCommandError {
     fn from(failure: RpcFailure) -> Self {
         Self::Rpc(failure)
     }
+}
+
+/// Retained user text for the most recent failed turn, used by explicit retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetainedFailedTurn {
+    message_id: Option<String>,
+    text: String,
 }
 
 /// An open OMP Session whose child spawns lazily on the first prompt or
@@ -429,6 +440,17 @@ pub struct Session<'a> {
     /// a failed turn so a retry that does not duplicate its user message keeps
     /// pointing at the persisted message.
     last_persisted_user_message_id: Option<String>,
+    /// Prompt text sent for the current turn, retained as a fallback when OMP
+    /// does not persist a user message before a failure.
+    current_turn_prompt_text: Option<String>,
+    /// Text of the latest persisted user message in the current turn.
+    current_turn_user_text: Option<String>,
+    /// Failed turn available to explicit retry; cleared at a clean turn
+    /// boundary or when the child exits, is disposed, or respawns.
+    retained_failed_turn: Option<RetainedFailedTurn>,
+    /// One-shot suppression for the duplicate `user_message` OMP emits when
+    /// the retained failed turn is explicitly re-prompted.
+    suppress_next_retry_user_message: bool,
     pending_usage: Vec<UsageFact>,
     recorded_usage_keys: HashSet<(String, String)>,
     usage_recorder: Option<Box<dyn UsageRecorder>>,
@@ -538,6 +560,10 @@ impl<'a> Session<'a> {
             last_steering: None,
             prompt_in_flight: false,
             last_persisted_user_message_id: None,
+            current_turn_prompt_text: None,
+            current_turn_user_text: None,
+            retained_failed_turn: None,
+            suppress_next_retry_user_message: false,
             pending_usage: Vec::new(),
             recorded_usage_keys: HashSet::new(),
             usage_recorder: None,
@@ -639,7 +665,7 @@ impl<'a> Session<'a> {
         }
         self.terminal_reported = false;
         self.prompt_in_flight = false;
-        self.last_persisted_user_message_id = None;
+        self.clear_retained_turn_state();
         self.last_steering = None;
         self.suppressed_model_echoes.clear();
         self.normalizer.mark_restarted();
@@ -1015,8 +1041,28 @@ impl<'a> Session<'a> {
                         ) {
                             self.prompt_in_flight = false;
                         }
+                        if matches!(
+                            frame_type,
+                            Some(PROMPT_RESULT_FRAME_TYPE)
+                                | Some(TURN_END_FRAME_TYPE)
+                                | Some(AGENT_END_FRAME_TYPE)
+                                | Some(SESSION_SETTLED_FRAME_TYPE)
+                        ) {
+                            // A turn boundary ends any pending retry batch so a
+                            // missing user_message frame cannot swallow a later
+                            // unrelated turn's user message.
+                            self.suppress_next_retry_user_message = false;
+                        }
                         let batch = self.normalizer.normalize(&frame);
                         let mut batch_events = batch.events;
+                        if self.suppress_next_retry_user_message
+                            && let Some(index) = batch_events
+                                .iter()
+                                .position(|event| matches!(event, SessionEvent::UserMessage(_)))
+                        {
+                            batch_events.remove(index);
+                            self.suppress_next_retry_user_message = false;
+                        }
                         // The failed turn's message id must reference a user
                         // message actually persisted in the normalized
                         // transcript; the raw wire prompt_result id is never
@@ -1084,6 +1130,28 @@ impl<'a> Session<'a> {
                                         // mid-turn.
                                         self.last_persisted_user_message_id =
                                             Some(payload.message_id.clone());
+                                        self.current_turn_user_text = Some(payload.text.clone());
+                                    }
+                                    SessionEvent::TurnFailed(_) => {
+                                        let text = self
+                                            .current_turn_user_text
+                                            .clone()
+                                            .filter(|text| !text.is_empty())
+                                            .or_else(|| self.current_turn_prompt_text.clone())
+                                            .or_else(|| {
+                                                self.retained_failed_turn
+                                                    .as_ref()
+                                                    .map(|turn| turn.text.clone())
+                                            });
+                                        if let Some(text) = text {
+                                            self.retained_failed_turn = Some(RetainedFailedTurn {
+                                                message_id: self
+                                                    .last_persisted_user_message_id
+                                                    .clone(),
+                                                text,
+                                            });
+                                        }
+                                        self.suppress_next_retry_user_message = false;
                                     }
                                     SessionEvent::SessionStatus(payload)
                                         if payload.state == SessionStatusState::Idle
@@ -1094,7 +1162,12 @@ impl<'a> Session<'a> {
                                         // user message id so a retry without a
                                         // duplicate user message still
                                         // attributes its failure.
-                                        self.last_persisted_user_message_id = None;
+                                        self.clear_retained_turn_state();
+                                    }
+                                    SessionEvent::SessionStatus(payload)
+                                        if payload.state == SessionStatusState::Exited =>
+                                    {
+                                        self.suppress_next_retry_user_message = false;
                                     }
                                     _ => {}
                                 }
@@ -1117,6 +1190,14 @@ impl<'a> Session<'a> {
                 }
             }
         }
+    }
+
+    fn clear_retained_turn_state(&mut self) {
+        self.last_persisted_user_message_id = None;
+        self.current_turn_prompt_text = None;
+        self.current_turn_user_text = None;
+        self.retained_failed_turn = None;
+        self.suppress_next_retry_user_message = false;
     }
 
     fn pop_pending_output(&mut self) -> Option<Result<SessionEvent, SessionEventError>> {
@@ -1196,6 +1277,36 @@ impl<'a> Session<'a> {
             .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
         connection.send_prompt(message)?;
         self.prompt_in_flight = true;
+        self.suppress_next_retry_user_message = false;
+        self.current_turn_prompt_text = Some(message.to_owned());
+        self.current_turn_user_text = None;
+        self.retained_failed_turn = None;
+        Ok(())
+    }
+
+    /// Explicitly retry the retained failed user turn.
+    ///
+    /// Requires a failed turn retained from a prior `turn_failed`; otherwise
+    /// returns [`SessionCommandError::NoFailedTurnToRetry`] without spawning a
+    /// child or sending a wire command. On success the exact retained user
+    /// text is resent through the normal wire `prompt` command and the
+    /// duplicate `user_message` OMP emits for the retry is suppressed one-shot
+    /// so the append-only transcript keeps the original entry.
+    pub fn retry_last_turn(&mut self) -> Result<(), SessionCommandError> {
+        let retained = self
+            .retained_failed_turn
+            .clone()
+            .ok_or(SessionCommandError::NoFailedTurnToRetry)?;
+        self.ensure_started()?;
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
+        connection.send_prompt(&retained.text)?;
+        self.prompt_in_flight = true;
+        self.suppress_next_retry_user_message = true;
+        self.current_turn_prompt_text = Some(retained.text);
+        self.current_turn_user_text = None;
         Ok(())
     }
 
@@ -1441,7 +1552,7 @@ impl<'a> Session<'a> {
     /// already-pending outputs.
     fn dispose_child_for_respawn(&mut self) {
         self.prompt_in_flight = false;
-        self.last_persisted_user_message_id = None;
+        self.clear_retained_turn_state();
         self.host_tool_bridge
             .cancel_all(HostToolCancelReason::Disposed);
         if let Some(connection) = self.connection.take() {
@@ -1667,7 +1778,7 @@ impl<'a> Session<'a> {
             _ => HostToolCancelReason::ChildExited,
         };
         self.prompt_in_flight = false;
-        self.last_persisted_user_message_id = None;
+        self.clear_retained_turn_state();
         self.host_tool_bridge.cancel_all(cancel_reason);
         if self.terminal.is_some() {
             return;

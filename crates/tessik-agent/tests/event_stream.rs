@@ -27,7 +27,7 @@ mod unix {
     use tessik_agent::rpc::error::RpcFailure;
     use tessik_agent::rpc::limits::RpcLimits;
     use tessik_agent::session::UsageRecorder;
-    use tessik_agent::session::{Session, SessionState};
+    use tessik_agent::session::{Session, SessionCommandError, SessionState};
     use tessik_contract::{
         Provider, SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
         SESSION_RESULT_JSON_MAX_BYTES, SessionEvent, SessionStatusState, SessionUsage,
@@ -156,6 +156,12 @@ mod unix {
     fn scenario_with_prompt_steps(steps: Value) -> Value {
         let mut scenario = base_scenario();
         scenario["onCommand"] = json!({"prompt": steps});
+        scenario
+    }
+
+    fn scenario_with_prompt_sequence(batches: Value) -> Value {
+        let mut scenario = base_scenario();
+        scenario["onCommandSequence"] = json!({"prompt": batches});
         scenario
     }
 
@@ -934,6 +940,496 @@ mod unix {
             .filter(|event| matches!(event, SessionEvent::UserMessage(_)))
             .count();
         assert_eq!(user_count, 1);
+    }
+
+    #[test]
+    fn retry_last_turn_without_retained_failed_turn_refuses_without_rpc() {
+        let world = TestWorld::new();
+        let mut session = world.open(SessionProfile::mind());
+        let transcript = session.prepared().paths().transcript_path.clone();
+        let transcript_before = fs::read_to_string(&transcript).expect("read transcript before");
+
+        assert_eq!(
+            session.retry_last_turn(),
+            Err(SessionCommandError::NoFailedTurnToRetry)
+        );
+        assert!(!session.is_spawned());
+        assert_eq!(session.state(), SessionState::Prepared);
+        assert_eq!(
+            fs::read_to_string(&transcript).expect("read transcript after"),
+            transcript_before
+        );
+        assert!(transcript_events(&transcript).is_empty());
+        assert!(
+            !observation_path(&session).exists(),
+            "retry refusal must not spawn the child or send a prompt"
+        );
+    }
+
+    #[test]
+    fn retry_last_turn_resends_retained_text_without_duplicating_user_message() {
+        let world = TestWorld::new();
+        let mut session = world.open(SessionProfile::mind());
+        let transcript = session.prepared().paths().transcript_path.clone();
+        let retained_text = "retry this transient failure";
+        write_scenario(
+            &session,
+            &scenario_with_prompt_sequence(json!([
+                [
+                    emit(json!({"type": "turn_start"})),
+                    emit(json!({
+                        "type": "message_end",
+                        "messageId": "msg-original",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": retained_text}],
+                        },
+                    })),
+                    emit(json!({
+                        "type": "prompt_result",
+                        "messageId": "msg-wire-first",
+                        "status": "error",
+                        "error": {
+                            "stopReason": "error",
+                            "errorStatus": 503,
+                            "errorId": 131072,
+                            "retryable": true,
+                            "errorMessage": "transient failure",
+                        },
+                        "sessionSettled": true,
+                    })),
+                ],
+                [
+                    emit(json!({"type": "turn_start"})),
+                    emit(json!({
+                        "type": "message_end",
+                        "messageId": "msg-wire-duplicate",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": retained_text}],
+                        },
+                    })),
+                    emit(json!({
+                        "type": "message_end",
+                        "messageId": "msg-assistant-recovered",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Recovered."}],
+                            "provider": "deepseek",
+                            "model": "deepseek-v4-flash",
+                            "stopReason": "stop",
+                        },
+                    })),
+                    emit(json!({
+                        "type": "prompt_result",
+                        "messageId": "msg-wire-retry",
+                        "status": "success",
+                        "sessionSettled": true,
+                    })),
+                ],
+            ])),
+        );
+        session
+            .prompt(retained_text)
+            .expect("first prompt accepted");
+
+        let user = expected(json!({
+            "type": "user_message",
+            "content": {
+                "messageId": "msg-original",
+                "text": retained_text,
+                "steering": false,
+            },
+        }));
+        let first_failure = expected(json!({
+            "type": "turn_failed",
+            "content": {
+                "messageId": "msg-original",
+                "stopReason": "error",
+                "errorStatus": 503,
+                "errorId": 131072,
+                "retryable": true,
+                "errorMessage": "transient failure",
+            },
+        }));
+        let busy = expected(json!({
+            "type": "session_status",
+            "content": {"state": "busy"},
+        }));
+        let idle = expected(json!({
+            "type": "session_status",
+            "content": {"state": "idle"},
+        }));
+        let recovered = expected(json!({
+            "type": "assistant_message",
+            "content": {
+                "messageId": "msg-assistant-recovered",
+                "blocks": [{"type": "text", "content": {"text": "Recovered."}}],
+                "stopReason": "stop",
+            },
+        }));
+
+        assert_eq!(next_checked(&mut session), busy);
+        assert_eq!(next_checked(&mut session), user);
+        assert_eq!(next_checked(&mut session), first_failure);
+        assert_eq!(next_checked(&mut session), idle);
+
+        session.retry_last_turn().expect("explicit retry accepted");
+
+        assert_eq!(next_checked(&mut session), busy);
+        assert_eq!(next_checked(&mut session), recovered);
+        assert_eq!(next_checked(&mut session), idle);
+        assert!(matches!(
+            session.next_event(QUIET_TIMEOUT),
+            Err(SessionEventError::Timeout { .. })
+        ));
+
+        assert_eq!(
+            transcript_events(&transcript),
+            vec![user, first_failure, recovered],
+            "explicit retry must not duplicate the persisted user_message"
+        );
+        let observation = read_observation(&observation_path(&session));
+        let prompts: Vec<&Value> = observation["lifecycle"]["controlCommands"]
+            .as_array()
+            .expect("controlCommands array")
+            .iter()
+            .filter(|command| command["type"] == "prompt")
+            .collect();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["message"], retained_text);
+        assert_eq!(prompts[1]["message"], retained_text);
+    }
+
+    #[test]
+    fn retry_failure_keeps_original_message_id_and_waits_for_explicit_retry() {
+        let world = TestWorld::new();
+        let mut session = world.open(SessionProfile::mind());
+        let transcript = session.prepared().paths().transcript_path.clone();
+        let retained_text = "retry this failed turn";
+        write_scenario(
+            &session,
+            &scenario_with_prompt_sequence(json!([
+                [
+                    emit(json!({"type": "turn_start"})),
+                    emit(json!({
+                        "type": "message_end",
+                        "messageId": "msg-original-failure",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": retained_text}],
+                        },
+                    })),
+                    emit(json!({
+                        "type": "prompt_result",
+                        "messageId": "msg-wire-first",
+                        "status": "error",
+                        "error": {
+                            "stopReason": "error",
+                            "errorStatus": 503,
+                            "errorId": 131072,
+                            "retryable": true,
+                            "errorMessage": "transient failure",
+                        },
+                        "sessionSettled": true,
+                    })),
+                ],
+                [
+                    emit(json!({"type": "turn_start"})),
+                    emit(json!({
+                        "type": "message_end",
+                        "messageId": "msg-wire-retry-duplicate",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": retained_text}],
+                        },
+                    })),
+                    emit(json!({
+                        "type": "prompt_result",
+                        "messageId": "msg-wire-retry",
+                        "status": "error",
+                        "error": {
+                            "stopReason": "error",
+                            "errorStatus": 400,
+                            "errorId": 8388608,
+                            "retryable": false,
+                            "errorMessage": "context overflow",
+                        },
+                        "sessionSettled": true,
+                    })),
+                ],
+                [
+                    emit(json!({"type": "turn_start"})),
+                    emit(json!({
+                        "type": "message_end",
+                        "messageId": "msg-assistant-third",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Recovered on third attempt."}],
+                            "provider": "deepseek",
+                            "model": "deepseek-v4-flash",
+                            "stopReason": "stop",
+                        },
+                    })),
+                    emit(json!({
+                        "type": "prompt_result",
+                        "messageId": "msg-wire-third",
+                        "status": "success",
+                        "sessionSettled": true,
+                    })),
+                ],
+            ])),
+        );
+        session
+            .prompt(retained_text)
+            .expect("first prompt accepted");
+
+        let user = expected(json!({
+            "type": "user_message",
+            "content": {
+                "messageId": "msg-original-failure",
+                "text": retained_text,
+                "steering": false,
+            },
+        }));
+        let first_failure = expected(json!({
+            "type": "turn_failed",
+            "content": {
+                "messageId": "msg-original-failure",
+                "stopReason": "error",
+                "errorStatus": 503,
+                "errorId": 131072,
+                "retryable": true,
+                "errorMessage": "transient failure",
+            },
+        }));
+        let retry_failure = expected(json!({
+            "type": "turn_failed",
+            "content": {
+                "messageId": "msg-original-failure",
+                "stopReason": "error",
+                "errorStatus": 400,
+                "errorId": 8388608,
+                "retryable": false,
+                "errorMessage": "context overflow",
+            },
+        }));
+        let busy = expected(json!({
+            "type": "session_status",
+            "content": {"state": "busy"},
+        }));
+        let idle = expected(json!({
+            "type": "session_status",
+            "content": {"state": "idle"},
+        }));
+        let recovered = expected(json!({
+            "type": "assistant_message",
+            "content": {
+                "messageId": "msg-assistant-third",
+                "blocks": [{"type": "text", "content": {"text": "Recovered on third attempt."}}],
+                "stopReason": "stop",
+            },
+        }));
+
+        assert_eq!(next_checked(&mut session), busy);
+        assert_eq!(next_checked(&mut session), user);
+        assert_eq!(next_checked(&mut session), first_failure);
+        assert_eq!(next_checked(&mut session), idle);
+
+        session
+            .retry_last_turn()
+            .expect("first explicit retry accepted");
+
+        assert_eq!(next_checked(&mut session), busy);
+        assert_eq!(next_checked(&mut session), retry_failure);
+        assert_eq!(next_checked(&mut session), idle);
+        assert!(matches!(
+            session.next_event(QUIET_TIMEOUT),
+            Err(SessionEventError::Timeout { .. })
+        ));
+
+        assert_eq!(
+            transcript_events(&transcript),
+            vec![user.clone(), first_failure.clone(), retry_failure.clone()],
+            "retry failure must keep one user_message and attribute both failures to it"
+        );
+        let prompt_messages = |session: &Session<'_>| -> Vec<Value> {
+            let observation = read_observation(&observation_path(session));
+            observation["lifecycle"]["controlCommands"]
+                .as_array()
+                .expect("controlCommands array")
+                .iter()
+                .filter(|command| command["type"] == "prompt")
+                .map(|command| command["message"].clone())
+                .collect()
+        };
+        assert_eq!(
+            prompt_messages(&session),
+            vec![json!(retained_text), json!(retained_text)],
+            "the agent must not automatically send a third attempt"
+        );
+
+        session
+            .retry_last_turn()
+            .expect("retained failed turn remains available for another explicit retry");
+        assert_eq!(next_checked(&mut session), busy);
+        assert_eq!(next_checked(&mut session), recovered);
+        assert_eq!(next_checked(&mut session), idle);
+        assert_eq!(
+            prompt_messages(&session),
+            vec![
+                json!(retained_text),
+                json!(retained_text),
+                json!(retained_text),
+            ]
+        );
+        assert_eq!(
+            transcript_events(&transcript),
+            vec![user, first_failure, retry_failure, recovered],
+            "explicit retries must never duplicate the persisted user_message"
+        );
+    }
+
+    #[test]
+    fn retry_without_user_message_frame_does_not_suppress_a_later_turn() {
+        let world = TestWorld::new();
+        let mut session = world.open(SessionProfile::mind());
+        let transcript = session.prepared().paths().transcript_path.clone();
+        let retained_text = "first retryable request";
+        write_scenario(
+            &session,
+            &scenario_with_prompt_sequence(json!([
+                [
+                    emit(json!({"type": "turn_start"})),
+                    emit(json!({
+                        "type": "message_end",
+                        "messageId": "msg-first",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": retained_text}],
+                        },
+                    })),
+                    emit(json!({
+                        "type": "prompt_result",
+                        "messageId": "msg-wire-first",
+                        "status": "error",
+                        "error": {
+                            "stopReason": "error",
+                            "errorId": 131072,
+                            "retryable": true,
+                            "errorMessage": "transient failure",
+                        },
+                        "sessionSettled": true,
+                    })),
+                ],
+                [
+                    emit(json!({"type": "turn_start"})),
+                    emit(json!({
+                        "type": "message_end",
+                        "messageId": "msg-assistant-retry",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Recovered."}],
+                            "provider": "deepseek",
+                            "model": "deepseek-v4-flash",
+                            "stopReason": "stop",
+                        },
+                    })),
+                    emit(json!({
+                        "type": "prompt_result",
+                        "messageId": "msg-wire-retry",
+                        "status": "success",
+                        "sessionSettled": true,
+                    })),
+                ],
+                [
+                    emit(json!({"type": "turn_start"})),
+                    emit(json!({
+                        "type": "message_end",
+                        "messageId": "msg-next-turn",
+                        "message": {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "next unrelated turn"}],
+                        },
+                    })),
+                    emit(json!({
+                        "type": "prompt_result",
+                        "messageId": "msg-wire-next",
+                        "status": "success",
+                        "sessionSettled": true,
+                    })),
+                ],
+            ])),
+        );
+        session
+            .prompt(retained_text)
+            .expect("first prompt accepted");
+
+        let user = expected(json!({
+            "type": "user_message",
+            "content": {
+                "messageId": "msg-first",
+                "text": retained_text,
+                "steering": false,
+            },
+        }));
+        let first_failure = expected(json!({
+            "type": "turn_failed",
+            "content": {
+                "messageId": "msg-first",
+                "stopReason": "error",
+                "errorId": 131072,
+                "retryable": true,
+                "errorMessage": "transient failure",
+            },
+        }));
+        let busy = expected(json!({
+            "type": "session_status",
+            "content": {"state": "busy"},
+        }));
+        let idle = expected(json!({
+            "type": "session_status",
+            "content": {"state": "idle"},
+        }));
+        let retry_assistant = expected(json!({
+            "type": "assistant_message",
+            "content": {
+                "messageId": "msg-assistant-retry",
+                "blocks": [{"type": "text", "content": {"text": "Recovered."}}],
+                "stopReason": "stop",
+            },
+        }));
+        let next_user = expected(json!({
+            "type": "user_message",
+            "content": {
+                "messageId": "msg-next-turn",
+                "text": "next unrelated turn",
+                "steering": false,
+            },
+        }));
+
+        assert_eq!(next_checked(&mut session), busy);
+        assert_eq!(next_checked(&mut session), user.clone());
+        assert_eq!(next_checked(&mut session), first_failure.clone());
+        assert_eq!(next_checked(&mut session), idle.clone());
+
+        session.retry_last_turn().expect("explicit retry accepted");
+        assert_eq!(next_checked(&mut session), busy.clone());
+        assert_eq!(next_checked(&mut session), retry_assistant.clone());
+        assert_eq!(next_checked(&mut session), idle.clone());
+
+        session
+            .prompt("next unrelated turn")
+            .expect("later unrelated prompt accepted");
+        assert_eq!(next_checked(&mut session), busy);
+        assert_eq!(next_checked(&mut session), next_user.clone());
+        assert_eq!(next_checked(&mut session), idle);
+
+        assert_eq!(
+            transcript_events(&transcript),
+            vec![user, first_failure, retry_assistant, next_user],
+            "a retry response with no user_message frame must not swallow a later turn's user message"
+        );
     }
 
     #[test]

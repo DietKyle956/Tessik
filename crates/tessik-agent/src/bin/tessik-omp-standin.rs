@@ -79,6 +79,7 @@ struct Scenario {
     set_thinking_level: CommandReplyConfig,
     steps: Vec<Step>,
     on_command: HashMap<String, Vec<Step>>,
+    on_command_sequence: HashMap<String, Vec<Vec<Step>>>,
     observation_path: Option<String>,
     observation_history_path: Option<String>,
     observe_paths: Vec<ObservePathConfig>,
@@ -112,6 +113,7 @@ impl Default for Scenario {
             set_thinking_level: CommandReplyConfig::default(),
             steps: Vec::new(),
             on_command: HashMap::new(),
+            on_command_sequence: HashMap::new(),
             observation_path: None,
             observation_history_path: None,
             observe_paths: Vec::new(),
@@ -378,6 +380,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
     }
 
     let stdin = io::stdin();
+    let mut on_command_cursor: HashMap<String, usize> = HashMap::new();
     for line in stdin.lock().lines() {
         let line = line.map_err(|error| format!("failed to read stdin: {error}"))?;
         let command: Value = match serde_json::from_str(&line) {
@@ -399,7 +402,7 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
             write_frame(&mut stdout, &response)?;
         }
         if let Some(frame_type) = frame_type
-            && let Some(steps) = scenario.on_command.get(frame_type)
+            && let Some(steps) = command_steps(&scenario, frame_type, &mut on_command_cursor)
         {
             execute_steps(&mut stdout, &mut stderr, steps, &mut observer)?;
         }
@@ -423,6 +426,21 @@ fn run_scenario(scenario: Scenario, mut observer: Observer) -> Result<(), String
     observer.persist()?;
     observer.append_history()?;
     Ok(())
+}
+
+fn command_steps<'a>(
+    scenario: &'a Scenario,
+    frame_type: &str,
+    cursor: &mut HashMap<String, usize>,
+) -> Option<&'a [Step]> {
+    if let Some(sequence) = scenario.on_command_sequence.get(frame_type) {
+        let next_index = cursor.entry(frame_type.to_owned()).or_insert(0);
+        if let Some(steps) = sequence.get(*next_index) {
+            *next_index += 1;
+            return Some(steps.as_slice());
+        }
+    }
+    scenario.on_command.get(frame_type).map(Vec::as_slice)
 }
 
 fn load_legacy_scenario(raw_args: &[OsString]) -> Result<Scenario, String> {
