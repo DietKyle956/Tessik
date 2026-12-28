@@ -33,6 +33,8 @@ mod bridge;
 pub use bridge::*;
 mod card;
 pub use card::*;
+mod cutoff;
+pub use cutoff::*;
 mod frame;
 pub use frame::*;
 mod roles;
@@ -59,6 +61,9 @@ pub const ACTIVITY_VISIBLE_EVENT_TYPES: &[&str] = &[
     EVENT_CARD_CREATED,
     EVENT_CARD_ANSWERED,
     EVENT_CARD_WITHDRAWN,
+    EVENT_TURN_CUTOFF_OPENED,
+    EVENT_TURN_CUTOFF_RESOLVED,
+    EVENT_TURN_CUTOFF_DISMISSED,
 ];
 
 /// HTTP request header carrying the client's `major.minor.patch` protocol version.
@@ -219,14 +224,20 @@ pub struct TaskSnapshot {}
 #[serde(rename_all = "camelCase")]
 pub struct DroneSnapshot {}
 
-/// Placeholder snapshot entity for a session.
+/// Snapshot projection of a Session including derived pause state (ADR 0005).
 ///
-/// Populated by the session subsystem specification without changing the
-/// snapshot envelope.
+/// `paused` is always equivalent to `openCutoff.isSome()`; pause derives from
+/// an open `turn_cutoffs` row, never from a separate Session status. Nullable
+/// `openCutoff` encodes as an explicit `null`, matching [`Card`].
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionSnapshot {}
+pub struct SessionSnapshot {
+    pub id: EntityId,
+    pub kind: SessionKind,
+    pub paused: bool,
+    pub open_cutoff: Option<TurnCutoff>,
+}
 
 /// Placeholder snapshot entity for a device.
 ///
@@ -341,6 +352,32 @@ fn compact_card_fields(
     fields
 }
 
+fn compact_turn_cutoff_fields(
+    cutoff_id: &str,
+    session_id: &str,
+    kind: CutoffKind,
+    status: TurnCutoffStatus,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut fields = BTreeMap::new();
+    fields.insert(
+        "cutoffId".to_string(),
+        serde_json::Value::String(cutoff_id.to_string()),
+    );
+    fields.insert(
+        "sessionId".to_string(),
+        serde_json::Value::String(session_id.to_string()),
+    );
+    fields.insert(
+        "kind".to_string(),
+        serde_json::Value::String(kind.as_str().to_string()),
+    );
+    fields.insert(
+        "status".to_string(),
+        serde_json::Value::String(status.as_str().to_string()),
+    );
+    fields
+}
+
 impl EventPayload {
     /// Creates an empty event payload.
     pub fn empty() -> Self {
@@ -448,6 +485,76 @@ impl EventPayload {
             );
         }
         Self { fields }
+    }
+
+    /// Creates the payload for a `turn_cutoff_opened` event.
+    ///
+    /// The payload carries compact typed facts only: ids, kind, status, and
+    /// the raw typed adapter failure fields. `errorMessage` prose, prompts,
+    /// and transcript bodies never travel in event payloads.
+    pub fn from_turn_cutoff_opened(payload: &TurnCutoffOpenedPayload) -> Self {
+        let mut fields = compact_turn_cutoff_fields(
+            &payload.cutoff_id,
+            &payload.session_id,
+            payload.kind,
+            payload.status,
+        );
+        fields.insert(
+            "stopReason".to_string(),
+            serde_json::Value::String(payload.stop_reason.clone()),
+        );
+        if let Some(error_status) = payload.error_status {
+            fields.insert(
+                "errorStatus".to_string(),
+                serde_json::Value::from(error_status),
+            );
+        }
+        if let Some(error_id) = payload.error_id {
+            fields.insert(
+                "errorId".to_string(),
+                serde_json::Value::from(u64::from(error_id)),
+            );
+        }
+        if let Some(retryable) = payload.retryable {
+            fields.insert("retryable".to_string(), serde_json::Value::Bool(retryable));
+        }
+        if let Some(failed_message_id) = &payload.failed_message_id {
+            fields.insert(
+                "failedMessageId".to_string(),
+                serde_json::Value::String(failed_message_id.clone()),
+            );
+        }
+        if let Some(card_id) = &payload.card_id {
+            fields.insert(
+                "cardId".to_string(),
+                serde_json::Value::String(card_id.clone()),
+            );
+        }
+        Self { fields }
+    }
+
+    /// Creates the payload for a `turn_cutoff_resolved` event.
+    pub fn from_turn_cutoff_resolved(payload: &TurnCutoffResolvedPayload) -> Self {
+        Self {
+            fields: compact_turn_cutoff_fields(
+                &payload.cutoff_id,
+                &payload.session_id,
+                payload.kind,
+                payload.status,
+            ),
+        }
+    }
+
+    /// Creates the payload for a `turn_cutoff_dismissed` event.
+    pub fn from_turn_cutoff_dismissed(payload: &TurnCutoffDismissedPayload) -> Self {
+        Self {
+            fields: compact_turn_cutoff_fields(
+                &payload.cutoff_id,
+                &payload.session_id,
+                payload.kind,
+                payload.status,
+            ),
+        }
     }
 
     /// Creates the payload for a `card_created` event.

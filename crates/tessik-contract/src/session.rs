@@ -11,7 +11,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use typeshare::{U53, typeshare};
 
-use crate::{EntityId, EventActor, EventRefs, Sequence, Timestamp};
+use crate::{EntityId, EventActor, EventRefs, Sequence, ThinkingLevel, Timestamp};
 
 /// Maximum byte length of `argumentsJson` before it is replaced with a typed
 /// [`SessionTruncationMarker`] (256 KiB, ADR 0004).
@@ -585,6 +585,9 @@ pub struct SessionModelChanged {
     pub provider: Provider,
     /// Provider model id selected after the change.
     pub model_id: String,
+    /// Thinking level selected after the change, omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<ThinkingLevel>,
 }
 
 /// Persisted `notice` payload.

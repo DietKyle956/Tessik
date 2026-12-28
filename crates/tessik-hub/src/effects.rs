@@ -4,7 +4,10 @@
 //! never on an action id (ADR 0006, 0011). This module defines the boundary
 //! between the loopback server and the concrete host effect implementation.
 
-use tessik_contract::CardAnswer;
+use tessik_contract::{
+    CardAnswer, CardEffectOpenProviderSettings, CardEffectRetryTurn, CardEffectStartNewSession,
+    CardEffectUseOtherProvider,
+};
 
 /// Validated context for one effect-bearing Card resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,10 +40,26 @@ impl HostEffectError {
 
 /// Typed dispatch target for the four ADR 0005 cut-off recovery effects.
 pub trait HostEffectHandler: Send + Sync {
-    fn open_provider_settings(&self, context: &HostEffectContext) -> Result<(), HostEffectError>;
-    fn retry_turn(&self, context: &HostEffectContext) -> Result<(), HostEffectError>;
-    fn use_other_provider(&self, context: &HostEffectContext) -> Result<(), HostEffectError>;
-    fn start_new_session(&self, context: &HostEffectContext) -> Result<(), HostEffectError>;
+    fn open_provider_settings(
+        &self,
+        effect: &CardEffectOpenProviderSettings,
+        context: &HostEffectContext,
+    ) -> Result<(), HostEffectError>;
+    fn retry_turn(
+        &self,
+        effect: &CardEffectRetryTurn,
+        context: &HostEffectContext,
+    ) -> Result<(), HostEffectError>;
+    fn use_other_provider(
+        &self,
+        effect: &CardEffectUseOtherProvider,
+        context: &HostEffectContext,
+    ) -> Result<(), HostEffectError>;
+    fn start_new_session(
+        &self,
+        effect: &CardEffectStartNewSession,
+        context: &HostEffectContext,
+    ) -> Result<(), HostEffectError>;
 }
 
 /// Default handler used until a concrete host effect implementation is wired.
@@ -48,19 +67,35 @@ pub trait HostEffectHandler: Send + Sync {
 pub struct UnavailableHostEffectHandler;
 
 impl HostEffectHandler for UnavailableHostEffectHandler {
-    fn open_provider_settings(&self, _context: &HostEffectContext) -> Result<(), HostEffectError> {
+    fn open_provider_settings(
+        &self,
+        _effect: &CardEffectOpenProviderSettings,
+        _context: &HostEffectContext,
+    ) -> Result<(), HostEffectError> {
         Err(HostEffectError::new("host effect handler unavailable"))
     }
 
-    fn retry_turn(&self, _context: &HostEffectContext) -> Result<(), HostEffectError> {
+    fn retry_turn(
+        &self,
+        _effect: &CardEffectRetryTurn,
+        _context: &HostEffectContext,
+    ) -> Result<(), HostEffectError> {
         Err(HostEffectError::new("host effect handler unavailable"))
     }
 
-    fn use_other_provider(&self, _context: &HostEffectContext) -> Result<(), HostEffectError> {
+    fn use_other_provider(
+        &self,
+        _effect: &CardEffectUseOtherProvider,
+        _context: &HostEffectContext,
+    ) -> Result<(), HostEffectError> {
         Err(HostEffectError::new("host effect handler unavailable"))
     }
 
-    fn start_new_session(&self, _context: &HostEffectContext) -> Result<(), HostEffectError> {
+    fn start_new_session(
+        &self,
+        _effect: &CardEffectStartNewSession,
+        _context: &HostEffectContext,
+    ) -> Result<(), HostEffectError> {
         Err(HostEffectError::new("host effect handler unavailable"))
     }
 }

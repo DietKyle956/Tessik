@@ -11,15 +11,19 @@ mod artifact;
 mod bridge_generated;
 mod card;
 pub mod card_body;
+pub mod cutoff;
 pub mod egress;
 mod frame;
 mod host_tool;
 pub mod keychain;
 pub mod model_roles;
 pub mod provider_keys;
+pub mod recovery_card;
 pub mod redaction;
+pub mod retry;
 pub mod secret;
 mod session;
+pub mod session_roles;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use keychain::test_support::MemoryKeychain;
@@ -31,7 +35,14 @@ pub use provider_keys::{
     validate_verification_url, verification_for_result, verification_for_status,
     verification_for_transport_failure,
 };
+pub use recovery_card::{
+    RecoveryCardInput, other_chat_provider, provider_display_name, recovery_card_authoring,
+};
 pub use redaction::{REDACTED, Redactor, redact_and_cap, redact_patterns};
+pub use retry::{
+    NETWORK_TRANSIENT_RETRY_DELAY_MS, RecoveryPath, RetryPlan, RetryState, plan_retry,
+    recovery_path,
+};
 pub use secret::Secret;
 
 pub use artifact::{
@@ -50,6 +61,11 @@ pub use card::{
     validate_card_message_body, validate_check_fact, validate_resolution_result,
 };
 pub use card_body::{CardBodyAnalysis, card_body_script_hashes, validate_card_body};
+pub use cutoff::{
+    CutoffFields, OMP_ERROR_AUTH_FAILED, OMP_ERROR_CLASS, OMP_ERROR_CONTEXT_OVERFLOW,
+    OMP_ERROR_OAUTH_EXPIRY, OMP_ERROR_TIMEOUT, OMP_ERROR_TRANSIENT, OMP_ERROR_USAGE_LIMIT,
+    ProviderKeyState, classify_pre_request_key_state, classify_turn_cutoff, new_turn_cutoff_id,
+};
 pub use frame::{
     AssembledDocument, FRAME_FONT_CONTENT_TYPE, FRAME_FONT_NAME_MAX_BYTES,
     FRAME_HEADER_CORS_ALLOW_ORIGIN, FRAME_HEADER_NOSNIFF, FRAME_HOST_STYLESHEET,
@@ -65,14 +81,17 @@ pub use host_tool::{
 pub use model_roles::{
     MAX_MODEL_ID_BYTES, ModelRoleValidationError, default_chat_assignment, default_role_assignment,
     parse_model_role_overrides, repin_role_assignment, resolve_model_roles,
-    validate_model_role_overrides, validate_role_assignment, validate_role_override,
-    validate_role_override_role,
+    validate_chat_assignment, validate_model_role_overrides, validate_role_assignment,
+    validate_role_override, validate_role_override_role,
 };
 pub use session::{
     OpenSessionRecord, RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError,
     SessionRecord, SessionRowStatus, new_session_id, parse_session_kind,
     validate_open_session_record, validate_renew_session_record, validate_session_dir,
     validate_session_hash, validate_session_id, validate_session_record,
+};
+pub use session_roles::{
+    RoleChangePlan, SessionTarget, SessionTargetError, plan_role_change, resolve_session_target,
 };
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).

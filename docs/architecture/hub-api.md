@@ -93,13 +93,19 @@ route.
 
 `GET /api/snapshot` returns `Snapshot`: `protocolVersion`, the stable random
 `recordId` of the Record, the current `seq` at the read point, the effective
-`hubName`, the stored `settings`, and the current Cards as `CardSnapshot`
-values with their revision references and evidence snapshots. Projects,
-Tasks, Drones, Sessions, Devices, and Standing Directions are empty
-collections in the current snapshot shape. The snapshot excludes Card bodies,
-Card threads, Event history, Artifacts, and session transcripts, which are
-separate resources. Store failures and malformed stored settings return `500`
-with code `internal` and message `internal error`.
+`hubName`, the stored `settings`, the current Cards as `CardSnapshot` values
+with their revision references and evidence snapshots, and the current
+Sessions as `SessionSnapshot` values. Projects, Tasks, Drones, Devices, and
+Standing Directions remain empty collections in the current snapshot shape.
+Each `SessionSnapshot` is `{id, kind, paused, openCutoff}` projected from the
+store's Session rows left-joined with each Session's open `turn_cutoffs` row:
+`paused` is true exactly when `openCutoff` is non-null, and `openCutoff` is
+the typed `TurnCutoff` row or `null`. Pause is derived state and never changes
+a Session's stored `open | closed` status; one paused Session does not affect
+other Sessions. No Session rows yields an empty `sessions` list. The snapshot
+excludes Card bodies, Card threads, Event history, Artifacts, and session
+transcripts, which are separate resources. Store failures and malformed stored
+settings return `500` with code `internal` and message `internal error`.
 
 The contract `Settings` shape is `{hubName?, modelRoles, modelRoleOverrides,
 providerStatus}`:
@@ -146,6 +152,128 @@ in `EventsResponse {events}`. Each Event carries its `seq`, snake_case `type`,
 `actor`, RFC3339 UTC `createdAt` with millisecond precision, entity `refs`,
 and compact typed `payload`. Store failures return the uniform `500`
 `internal` error.
+
+### Turn cut-offs
+
+The Hub library module `crates/tessik-hub/src/cutoffs.rs` exposes
+`TurnCutoffService`, the public seam the future Session runtime uses to record
+durable turn cut-offs. `TurnCutoffService::new(store, publisher, keychain)`
+takes a real `Store`, the Hub `EventPublisher`, and an optional injected
+keychain seam used only for pre-request key checks. The
+`with_command_lock(Arc<tokio::sync::Mutex<()>>)` builder shares the Hub command
+commit and publish lock so cut-off events remain gap-free and ordered with
+other committed command events. The loopback API adds no command routes for
+cut-offs in this spec.
+
+- `record_failed_turn(FailedTurnCutoffInput)` classifies one failed turn with
+  the pure `tessik-core` classifier using only the raw typed fields
+  (`stopReason`, `errorStatus`, `errorId`, `retryable`), the typed `role`
+  (`ModelRole`), host `ProviderKeyState`, and the adapter-attributed
+  `failedMessageId` (the last persisted user message id). Provider
+  `errorMessage` prose is not accepted by this type and never participates in
+  classification. `aborted` and `length` stop reasons return `Ok(None)` and
+  write or publish nothing. A failed `sub_mind` call (`role:
+  ModelRole::SubMind`) likewise returns `Ok(None)` with no cut-off, event,
+  Session pause, retry schedule, or control call. For a chat role, a classified
+  cut-off commits the durable `turn_cutoffs` row and its Activity-visible
+  `turn_cutoff_opened` event atomically through the store, then publishes the
+  committed wire event only after commit. A duplicate open on the same Session
+  returns `TurnCutoffError::Conflict` and publishes nothing, except when the
+  open cut-off has an active automatic retry or compact recovery: a new failed
+  turn for that Session is then treated as the retry failing. The existing
+  cut-off row stays open with no duplicate event, typed classification selects
+  the final kind and recovery path, any pending scheduled task is cancelled,
+  and no further retry or compact is scheduled; the call returns the existing
+  open cut-off.
+  For each of the six cut-off kinds the service emits one host-authored
+  recovery Card through the Card subsystem with the exact
+  [ADR 0005](../adr/0005-model-roles-providers-and-failure-handling.md) title,
+  body, action labels, and defaults. The Card is stamped author `host`, is
+  scoped to the cut-off's Session plus any available Project, Task, and Drone
+  references, and its id is recorded in `turn_cutoffs.card_id`. Recovery prose
+  uses the display names `DeepSeek` and `z.AI`, while effect payloads carry
+  contract wire values (`deepseek`, `zai`; `mind`, `drone`,
+  `special_circumstances`). `rate_limited` offers the secondary
+  `Use {otherProvider}` action only when the other chat provider's key is
+  configured; the primary `Try again` action remains. `network_transient` and
+  `context_overflow` Cards appear only after the single automatic retry or
+  compact+retry residual failure stops the cut-off; no Card is emitted while
+  automatic recovery is in progress or when it succeeds.
+- `record_retry_succeeded(sessionId)` is called by the Session runtime when a
+  retrying or healing turn completes cleanly. When the Session has an open
+  cut-off in scheduled automatic retry, overflow recovery, or retry-command-
+  in-flight state, it resolves that cut-off using the injected clock's current
+  `nowMs`, commits and publishes the `turn_cutoff_resolved` event, and clears
+  the in-memory retry state. When the Session has no such retrying cut-off it
+  is a no-op returning `Ok(None)` with no write or publish.
+- `check_pre_request(PreRequestCutoffInput)` probes the selected chat
+  provider's keychain presence and stored sanitized `provider_status`
+  verification through the shared provider status projection before any
+  provider request. A missing key or unavailable keychain opens an
+  `auth_missing` cut-off; a stored verification rejection opens an
+  `auth_rejected` cut-off; a usable key returns `Ok(None)` with no write. The
+  pre-request cut-off never reached a provider adapter, so it carries no
+  adapter failure fields; because the contract and schema require a non-null
+  `stopReason`, it records the intentional empty-string sentinel
+  `PRE_REQUEST_STOP_REASON`. `provider_key_state(provider)` exposes the same
+  sanitized key state for callers that need it, and `local_jev` is refused as
+  `TurnCutoffError::UnsupportedProvider`.
+- `resolve_cutoff(cutoffId, resolvedAtMs)` and
+  `dismiss_cutoff(cutoffId, resolvedAtMs)` atomically transition only an open
+  cut-off through the store, publish the committed `turn_cutoff_resolved` or
+  `turn_cutoff_dismissed` Activity-visible event after commit, and clear the
+  Session pause. Repeated transitions return `TurnCutoffError::Conflict` with
+  no write or publish.
+
+`with_retry_clock(Arc<dyn TurnRetryClock>)` and
+`with_retry_control(Arc<dyn TurnRetryControl>)` inject the automatic retry
+time and post-commit RPC command seams; the defaults use the system clock and
+an unavailable control. No retry schedule is persisted. `TurnRetryControl`
+methods are command-triggering operations: `retry_last_turn(sessionId)` and
+`compact(sessionId)` return only a typed command acknowledgment or
+`TurnRetryControlError` (`Unavailable` or `CommandFailed`), never a turn
+outcome. Turn outcomes arrive later through `record_retry_succeeded` or a
+subsequent `record_failed_turn`. After a classified failure, `tessik-core`'s
+`plan_retry` runs with the typed `role` and the injected clock's `now_ms`; a
+`SubMindNoRetry` plan returns without any write, while chat roles commit and
+publish `turn_cutoff_opened` and then execute the planned action:
+
+- The first `network_transient` failure for a Session opens the cut-off,
+  schedules one in-memory retry at `now_ms + 2000`, and calls
+  `retry_last_turn(sessionId)` only after the delay, marking the retry command
+  in flight once acknowledged. The acknowledgment does not resolve the
+  cut-off. A clean retry outcome arrives via `record_retry_succeeded`,
+  resolving with the injected clock time and publishing
+  `turn_cutoff_resolved`; a failed retry arrives as a subsequent
+  `record_failed_turn`, which keeps the cut-off open, records the final kind's
+  recovery path, cancels any pending scheduled task, and stops without a
+  second retry. A control command error stops gracefully with the cut-off open
+  and the recovery path from the initial kind. Dropping the service aborts
+  scheduled retry tasks, and a fresh service does not auto-retry an
+  already-open cut-off.
+- Residual `context_overflow` runs one post-commit `compact(sessionId)` then
+  one `retry_last_turn(sessionId)` with no Card while recovery is in progress.
+  The command acknowledgments do not resolve the cut-off. Success arrives via
+  `record_retry_succeeded`; failure arrives via a subsequent
+  `record_failed_turn` (or a compact/retry command error), which stops with the
+  cut-off open, no further compact or retry, and the recovery path from the
+  final kind (`context_overflow` yields `StartNewSession`); a residual
+  `context_overflow` failure emits the `context_overflow` recovery Card.
+- `auth_missing`, `auth_rejected`, `rate_limited`, and `unknown` failures
+  perform zero automatic retries and emit their recovery Card when the cut-off
+  opens.
+- Answering an `open_provider_settings` recovery action leaves the cut-off
+  open. Atomic Card answer/effect execution, verification-triggered retry,
+  role-override execution, and Card-driven dismissal remain future
+  TES-83/TES-84 work.
+- `recovery_for(cutoffId)` exposes the in-memory final typed kind and selected
+  `tessik-core` recovery path for a cut-off that stopped after automatic
+  recovery work; it is ephemeral, lost on restart, and not persisted.
+
+The failed turn, its transcript, and any stored key value are untouched by
+cut-off handling. Snapshots expose the derived pause and open cut-off details
+per Session as described in the Snapshot section so Mind and Drone consumers
+can observe pause state without adding a Session status or Drone/Task schema.
 
 ### Cards
 
@@ -225,6 +353,30 @@ a successful no-op: it stores the command receipt and returns
 the sparse overrides over core defaults, so clearing a role restores that
 role's default assignment.
 
+After a role override or clear command commits new state (writes and publishes
+its durable event), the Hub notifies the in-process `SessionRoleRegistry`
+(`crates/tessik-hub/src/session_roles.rs`). Replayed command receipts and no-op
+clears that neither store settings nor emit an event are effect-free and do
+not notify Sessions. The registry is the required Hub seam for future
+TES-28/TES-31 Session lifecycle registration; no production Session runtime
+registers yet. `snapshot.sessions` is independent of this runtime registry and
+is projected from durable Session rows and their open turn cut-offs. Each
+registered chat Session is notified only for its own role. Idle Sessions apply
+the resolved target immediately through `SessionRoleControl`, while non-idle
+Sessions defer until the next idle boundary. Provider changes are planned as a
+dispose/respawn, same-provider changes use the Session's live model/thinking
+update path, and concurrent role changes - including a change back to the old
+current target or one arriving while an idle check or in-flight apply is
+racing - are preserved as the latest pending target rather than lost or
+clearing newer pending state. A missing provider key returns
+`AuthMissing { provider }` without changing the current target and retains the
+pending target so a later idle boundary can retry after the key is added. The
+command still succeeds and persists the override on `AuthMissing`, `Deferred`,
+and `Failed`. Per-Session outcomes are surfaced as sanitized Hub log facts
+(session key, role, outcome variant, and provider for a missing key); role
+override commands emit no extra durable event. The Hub cut-off service above
+owns durable failed-turn and pre-request cut-off classification.
+
 Provider key commands validate before any keychain or network work and never
 echo key material. `provider` must be `deepseek` or `zai`; `local_jev` or any
 other provider returns `400` `invalid_command` with the static message
@@ -302,16 +454,22 @@ Command semantics follow
   WebSocket handoff.
 
 For an effect-bearing `answer_card`, the Hub dispatches on the typed
-`CardEffect` variant (`open_provider_settings`, `retry_turn`,
-`use_other_provider`, or `start_new_session`) through the `HostEffectHandler`
-seam, never on the action id. The Hub validates and prepares an answer through
-the read pool, dispatches the handler before the resolution commits, and
-stores the typed effect result on the resolution. A failure message is bounded
-to `CARD_EFFECT_ERROR_MAX_BYTES` (1024 bytes) with char-boundary truncation and
-falls back to `effect failed` when empty. A failed effect still commits the
-Card answer, and replay returns the stored failure without invoking the
-handler again. The process wires `UnavailableHostEffectHandler`, so every
-effect resolves as a stored effect failure.
+`CardEffect` kind and payload: `open_provider_settings` with `{provider}`,
+`retry_turn` with `{cutoffId}`, `use_other_provider` with `{targetRole,
+provider, cutoffId}`, or `start_new_session` with `{cutoffId}` through the
+`HostEffectHandler` seam, never on the action id. Effect-bearing actions are
+allowed only on host-authored Cards; agent-authored Cards declaring an effect
+and unknown effect kinds are refused. The Hub validates and prepares an answer
+through the read pool, dispatches the handler before the resolution commits,
+and stores the typed effect result on the resolution. A failure message is
+bounded to `CARD_EFFECT_ERROR_MAX_BYTES` (1024 bytes) with char-boundary
+truncation and falls back to `effect failed` when empty. A failed effect still
+commits the Card answer, and replay returns the stored failure without invoking
+the handler again. The process wires `UnavailableHostEffectHandler`, so every
+effect resolves as a stored effect failure; in particular answering an
+`open_provider_settings` recovery action leaves the cut-off open. Atomic Card
+answer/effect execution, verification-triggered retry, role-override execution,
+and Card-driven dismissal remain future TES-83/TES-84 work.
 
 ### Artifacts over HTTP
 

@@ -21,6 +21,7 @@ use tessik_hub::logging::HubLogger;
 use tessik_hub::provider_keys::ProviderKeyVerificationTransport;
 use tessik_hub::runtime::{RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 use tessik_hub::server::{self, ServeParams};
+use tessik_hub::session_roles::SessionRoleRegistry;
 use tessik_store::{EventsQuery, Store};
 
 const TOKEN: &str = "provider-key-loopback-token";
@@ -137,6 +138,7 @@ async fn start_hub(
         }),
         keychain,
         provider_keys: transport,
+        session_roles: Arc::new(SessionRoleRegistry::new()),
     };
     let handle = tokio::spawn(async move {
         if let Err(error) = server::serve(listener, params, std::future::pending::<()>()).await {

@@ -983,7 +983,10 @@ fn check_declared_surface_excludes_effect_ids(manifest: &CorpusManifest) -> Resu
             }
             action.insert(
                 "effect".to_string(),
-                serde_json::json!({"type": "retry_turn"}),
+                serde_json::json!({
+                    "type": "retry_turn",
+                    "content": {"cutoffId": "0190d8f0-0000-7000-8000-000000000901"},
+                }),
             );
             actions.push(Value::Object(action));
         }

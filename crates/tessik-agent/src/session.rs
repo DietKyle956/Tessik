@@ -15,14 +15,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tessik_contract::{
-    Provider, SessionEvent, SessionProcessExited, SessionRenewedReason,
+    Provider, SessionEvent, SessionModelChanged, SessionProcessExited, SessionRenewedReason,
     SessionRenewedResumeFailure, SessionStatusState, SessionSteeringUpdated, ThinkingLevel,
 };
-use tessik_core::keychain::Keychain;
+use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::redaction::Redactor;
 use tessik_core::{
-    HostToolHandler, OpenSessionRecord, RenewSessionRecord, SessionLedger, SessionLedgerError,
-    SessionRecord, SessionRowStatus, new_session_id, validate_open_session_record,
+    HostToolHandler, OpenSessionRecord, RenewSessionRecord, RoleChangePlan, SessionLedger,
+    SessionLedgerError, SessionRecord, SessionRowStatus, SessionTarget, new_session_id,
+    plan_role_change, provider_key_account, validate_open_session_record,
 };
 
 use crate::host_tool::{HostToolBridge, HostToolCancelReason, HostToolFailure};
@@ -258,6 +259,17 @@ impl From<LaunchError> for SessionEventError {
     }
 }
 
+/// Outcome of applying a resolved model-role target to a Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionTargetOutcome {
+    /// The Session already matched the target; nothing changed.
+    Unchanged,
+    /// The Session's model or thinking level was updated in place.
+    Applied,
+    /// The provider changed and the child was disposed and respawned.
+    Respawned,
+}
+
 /// Outcome of steering an active Session turn.
 ///
 /// Native mid-turn steering is capability-gated by the verified OMP binary.
@@ -316,6 +328,15 @@ pub enum SessionCommandError {
     /// by a first prompt or dispatch. No child was spawned and no wire command
     /// was sent.
     NotStarted,
+    /// `retry_last_turn` requires a retained failed user turn from a prior
+    /// turn. No child was spawned and no wire command was sent.
+    NoFailedTurnToRetry,
+    /// The selected provider key is missing or the keychain is unavailable.
+    /// No provider request, spawn, or provider switch was performed.
+    AuthMissing {
+        /// Provider whose key is absent or unavailable.
+        provider: Provider,
+    },
     /// The child answered the command with `success: false`.
     CommandRefused {
         /// Command the child refused.
@@ -337,6 +358,8 @@ impl fmt::Display for SessionCommandError {
             Self::NotIdle { .. } => formatter.write_str("session must be idle for this command"),
             Self::PromptInFlight => formatter.write_str("session has a prompt in flight"),
             Self::NotStarted => formatter.write_str("session is not started"),
+            Self::NoFailedTurnToRetry => formatter.write_str("no failed turn to retry"),
+            Self::AuthMissing { .. } => formatter.write_str("provider key is missing"),
             Self::CommandRefused { command } => {
                 write!(formatter, "session command {command} was refused")
             }
@@ -356,13 +379,99 @@ impl std::error::Error for SessionCommandError {
 
 impl From<LaunchError> for SessionCommandError {
     fn from(error: LaunchError) -> Self {
-        Self::Launch(error)
+        match error.auth_missing_provider() {
+            Some(provider) => Self::AuthMissing { provider },
+            None => Self::Launch(error),
+        }
     }
 }
 
 impl From<RpcFailure> for SessionCommandError {
     fn from(failure: RpcFailure) -> Self {
         Self::Rpc(failure)
+    }
+}
+
+/// How a prompt send should initialize turn retention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptSendMode {
+    /// A new user prompt starts a fresh turn and clears any failed-turn retry.
+    FreshTurn,
+    /// An explicit retry resends retained failed-turn text and suppresses the
+    /// duplicate `user_message` OMP emits for the retry.
+    RetryFailedTurn,
+}
+
+/// Per-turn user text and explicit-retry state.
+#[derive(Debug, Default)]
+struct TurnRetryState {
+    /// Id of the last `user_message` event persisted to the transcript for the
+    /// current turn. `turn_failed.message_id` is attributed to this persisted
+    /// id instead of the raw wire `prompt_result` message id. Cleared on a clean
+    /// turn completion and on child exit, disposal, or respawn; retained across
+    /// a failed turn so a retry that does not duplicate its user message keeps
+    /// pointing at the persisted message.
+    last_persisted_user_message_id: Option<String>,
+    /// Text attributed to the current turn: the prompt sent for it, updated by
+    /// the latest non-empty persisted user message. Taken into `failed_text`
+    /// when the turn fails so a retry can resend it even without a duplicate
+    /// wire user message.
+    current_text: Option<String>,
+    /// Exact user text of the most recent failed turn, available to explicit
+    /// retry; cleared at a clean turn boundary or when the child exits, is
+    /// disposed, or respawns.
+    failed_text: Option<String>,
+    /// One-shot suppression for the duplicate `user_message` OMP emits when
+    /// the retained failed turn is explicitly re-prompted.
+    suppress_retry_user_message: bool,
+}
+
+impl TurnRetryState {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn start_prompt(&mut self, message: &str) {
+        self.current_text = Some(message.to_owned());
+        self.failed_text = None;
+        self.suppress_retry_user_message = false;
+    }
+
+    fn start_retry(&mut self, text: &str) {
+        self.current_text = Some(text.to_owned());
+        self.suppress_retry_user_message = true;
+    }
+
+    fn record_user_message(&mut self, message_id: &str, text: &str) {
+        self.last_persisted_user_message_id = Some(message_id.to_owned());
+        if !text.is_empty() {
+            self.current_text = Some(text.to_owned());
+        }
+    }
+
+    fn record_turn_failed(&mut self) {
+        if let Some(text) = self.current_text.take() {
+            self.failed_text = Some(text);
+        }
+        self.suppress_retry_user_message = false;
+    }
+
+    fn clear_suppression(&mut self) {
+        self.suppress_retry_user_message = false;
+    }
+
+    fn suppress_duplicate_retry_user_message(&mut self, events: &mut Vec<SessionEvent>) {
+        if !self.suppress_retry_user_message {
+            return;
+        }
+        let Some(index) = events
+            .iter()
+            .position(|event| matches!(event, SessionEvent::UserMessage(_)))
+        else {
+            return;
+        };
+        events.remove(index);
+        self.suppress_retry_user_message = false;
     }
 }
 
@@ -400,6 +509,9 @@ pub struct Session<'a> {
     /// snapshots.
     last_steering: Option<SessionSteeringUpdated>,
     prompt_in_flight: bool,
+    /// User text, persisted message id, and explicit-retry state for the
+    /// current or most recently failed turn.
+    turn_retry: TurnRetryState,
     pending_usage: Vec<UsageFact>,
     recorded_usage_keys: HashSet<(String, String)>,
     usage_recorder: Option<Box<dyn UsageRecorder>>,
@@ -407,6 +519,10 @@ pub struct Session<'a> {
     drone_id: Option<String>,
     terminal: Option<TerminalFailure>,
     terminal_reported: bool,
+    /// Host-applied model switches whose inbound OMP `model_changed` echoes
+    /// must be suppressed once when they match provider, model, and thinking
+    /// level (absent inbound thinking level also matches).
+    suppressed_model_echoes: Vec<SessionModel>,
 }
 
 impl<'a> Session<'a> {
@@ -504,6 +620,7 @@ impl<'a> Session<'a> {
             pending_outputs: VecDeque::new(),
             last_steering: None,
             prompt_in_flight: false,
+            turn_retry: TurnRetryState::default(),
             pending_usage: Vec::new(),
             recorded_usage_keys: HashSet::new(),
             usage_recorder: None,
@@ -511,6 +628,7 @@ impl<'a> Session<'a> {
             drone_id: request.drone_id.map(str::to_owned),
             terminal: None,
             terminal_reported: false,
+            suppressed_model_echoes: Vec::new(),
         })
     }
 
@@ -522,8 +640,9 @@ impl<'a> Session<'a> {
     /// Current validated model selection for the Session.
     ///
     /// Initialized from the prepared request model and updated only after a
-    /// same-provider [`Session::set_model`] or [`Session::set_thinking_level`]
-    /// command succeeds. A provider change requires caller-owned respawn.
+    /// successful [`Session::set_model`], [`Session::set_thinking_level`], or
+    /// [`Session::apply_role_target`]. Provider changes through `set_model`
+    /// require caller-owned respawn; `apply_role_target` respawns directly.
     pub fn model(&self) -> &SessionModel {
         &self.model
     }
@@ -603,7 +722,9 @@ impl<'a> Session<'a> {
         }
         self.terminal_reported = false;
         self.prompt_in_flight = false;
+        self.turn_retry.clear();
         self.last_steering = None;
+        self.suppressed_model_echoes.clear();
         self.normalizer.mark_restarted();
         Ok(())
     }
@@ -977,9 +1098,52 @@ impl<'a> Session<'a> {
                         ) {
                             self.prompt_in_flight = false;
                         }
+                        if matches!(
+                            frame_type,
+                            Some(PROMPT_RESULT_FRAME_TYPE)
+                                | Some(TURN_END_FRAME_TYPE)
+                                | Some(AGENT_END_FRAME_TYPE)
+                                | Some(SESSION_SETTLED_FRAME_TYPE)
+                        ) {
+                            // A turn boundary ends any pending retry batch so a
+                            // missing user_message frame cannot swallow a later
+                            // unrelated turn's user message.
+                            self.turn_retry.clear_suppression();
+                        }
                         let batch = self.normalizer.normalize(&frame);
-                        let mut events = Vec::with_capacity(batch.events.len());
-                        for event in batch.events {
+                        let mut batch_events = batch.events;
+                        self.turn_retry
+                            .suppress_duplicate_retry_user_message(&mut batch_events);
+                        // The failed turn's message id must reference a user
+                        // message actually persisted in the normalized
+                        // transcript; the raw wire prompt_result id is never
+                        // persisted. Attribute each failure to the latest
+                        // persisted user message at its position in this
+                        // batch, since the batch is persisted atomically
+                        // before live queueing.
+                        rewrite_turn_failed_message_ids(
+                            &mut batch_events,
+                            self.turn_retry.last_persisted_user_message_id.as_deref(),
+                        );
+                        let mut events = Vec::with_capacity(batch_events.len());
+                        for event in batch_events {
+                            if let SessionEvent::ModelChanged(payload) = &event
+                                && !self.suppressed_model_echoes.is_empty()
+                            {
+                                let matched =
+                                    self.suppressed_model_echoes.iter().position(|expected| {
+                                        payload.provider == expected.provider
+                                            && payload.model_id == expected.model_id
+                                            && payload.thinking_level.is_none_or(|level| {
+                                                level == expected.thinking_level
+                                            })
+                                    });
+                                if let Some(index) = matched {
+                                    self.suppressed_model_echoes.remove(index);
+                                    continue;
+                                }
+                                self.suppressed_model_echoes.clear();
+                            }
                             match &event {
                                 SessionEvent::SteeringUpdated(snapshot) => {
                                     // Suppress only identical consecutive
@@ -1006,6 +1170,42 @@ impl<'a> Session<'a> {
                         }
                         if !events.is_empty() {
                             append_transcript_events(self.prepared.paths(), &events)?;
+                            let has_turn_failed = events
+                                .iter()
+                                .any(|event| matches!(event, SessionEvent::TurnFailed(_)));
+                            for event in &events {
+                                match event {
+                                    SessionEvent::UserMessage(payload) => {
+                                        // Last persisted wins, including a
+                                        // steering user message delivered
+                                        // mid-turn.
+                                        self.turn_retry.record_user_message(
+                                            &payload.message_id,
+                                            &payload.text,
+                                        );
+                                    }
+                                    SessionEvent::TurnFailed(_) => {
+                                        self.turn_retry.record_turn_failed();
+                                    }
+                                    SessionEvent::SessionStatus(payload)
+                                        if payload.state == SessionStatusState::Idle
+                                            && !has_turn_failed =>
+                                    {
+                                        // A clean turn end starts a new turn;
+                                        // a failed turn keeps the retained
+                                        // user message id so a retry without a
+                                        // duplicate user message still
+                                        // attributes its failure.
+                                        self.turn_retry.clear();
+                                    }
+                                    SessionEvent::SessionStatus(payload)
+                                        if payload.state == SessionStatusState::Exited =>
+                                    {
+                                        self.turn_retry.clear_suppression();
+                                    }
+                                    _ => {}
+                                }
+                            }
                             self.pending_outputs
                                 .extend(events.into_iter().map(PendingOutput::Event));
                         }
@@ -1088,6 +1288,27 @@ impl<'a> Session<'a> {
         self.host_tool_bridge.take_failures()
     }
 
+    /// Send one user prompt over the live connection and initialize turn
+    /// retention for a fresh turn or an explicit retry.
+    fn send_turn_prompt(
+        &mut self,
+        message: &str,
+        mode: PromptSendMode,
+    ) -> Result<(), SessionCommandError> {
+        self.ensure_started()?;
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
+        connection.send_prompt(message)?;
+        self.prompt_in_flight = true;
+        match mode {
+            PromptSendMode::FreshTurn => self.turn_retry.start_prompt(message),
+            PromptSendMode::RetryFailedTurn => self.turn_retry.start_retry(message),
+        }
+        Ok(())
+    }
+
     /// Send a user prompt to the Session.
     ///
     /// Empty or whitespace-only messages are rejected before any spawn or wire
@@ -1096,14 +1317,24 @@ impl<'a> Session<'a> {
     /// [`Session::next_event`] and [`Session::subscribe`].
     pub fn prompt(&mut self, message: &str) -> Result<(), SessionCommandError> {
         validate_message(message)?;
-        self.ensure_started()?;
-        let connection = self
-            .connection
-            .as_ref()
-            .ok_or(SessionCommandError::Rpc(RpcFailure::Disposed))?;
-        connection.send_prompt(message)?;
-        self.prompt_in_flight = true;
-        Ok(())
+        self.send_turn_prompt(message, PromptSendMode::FreshTurn)
+    }
+
+    /// Explicitly retry the retained failed user turn.
+    ///
+    /// Requires a failed turn retained from a prior `turn_failed`; otherwise
+    /// returns [`SessionCommandError::NoFailedTurnToRetry`] without spawning a
+    /// child or sending a wire command. On success the exact retained user
+    /// text is resent through the normal wire `prompt` command and the
+    /// duplicate `user_message` OMP emits for the retry is suppressed one-shot
+    /// so the append-only transcript keeps the original entry.
+    pub fn retry_last_turn(&mut self) -> Result<(), SessionCommandError> {
+        let text = self
+            .turn_retry
+            .failed_text
+            .clone()
+            .ok_or(SessionCommandError::NoFailedTurnToRetry)?;
+        self.send_turn_prompt(&text, PromptSendMode::RetryFailedTurn)
     }
 
     /// Steer the active Session turn.
@@ -1209,10 +1440,7 @@ impl<'a> Session<'a> {
         if self.connection.is_none() {
             return self.apply_model_target(target);
         }
-        self.send_checked_command(CommandKind::SetModel, |connection| {
-            connection.set_model(target.provider_cli_id(), &target.model_id)
-        })?;
-        self.apply_model_target(target)
+        self.apply_live_model_change(target, true, false)
     }
 
     /// Change the thinking level within the Session's current provider and
@@ -1237,10 +1465,201 @@ impl<'a> Session<'a> {
         if self.connection.is_none() {
             return self.apply_model_target(target);
         }
-        self.send_checked_command(CommandKind::SetThinkingLevel, |connection| {
-            connection.set_thinking_level(target.thinking_level.as_str())
+        self.apply_live_model_change(target, false, true)
+    }
+
+    /// Apply a resolved model-role target to this Session (ADR 0005).
+    ///
+    /// The target is validated before any mutation. Identical targets return
+    /// [`SessionTargetOutcome::Unchanged`] without requiring idle, spawning,
+    /// wire traffic, or an event. Before the first spawn a changed target
+    /// updates the prepared model, overlay, and stored model without spawning;
+    /// a provider change applies without preflighting its key because the next
+    /// spawn performs the key load and surfaces
+    /// [`SessionCommandError::AuthMissing`] when absent.
+    /// Once live, same-provider changes require an idle Session with no prompt
+    /// in flight and use `set_model`/`set_thinking_level`, while a provider
+    /// change preflights the new provider key, disposes and respawns the
+    /// child, and resumes the native Session file through the ADR 0004 flow.
+    /// Live success persists and queues one `model_changed` event.
+    pub fn apply_role_target(
+        &mut self,
+        target: &SessionTarget,
+    ) -> Result<SessionTargetOutcome, SessionCommandError> {
+        let target_model = SessionModel {
+            provider: target.provider,
+            model_id: target.model_id.clone(),
+            thinking_level: target.thinking_level,
+        };
+        target_model.validate().map_err(map_model_validation)?;
+        let current = SessionTarget {
+            provider: self.model.provider,
+            model_id: self.model.model_id.clone(),
+            thinking_level: self.model.thinking_level,
+        };
+        match plan_role_change(&current, target) {
+            RoleChangePlan::NoChange => Ok(SessionTargetOutcome::Unchanged),
+            RoleChangePlan::SetModel { .. }
+            | RoleChangePlan::SetThinkingLevel { .. }
+            | RoleChangePlan::SetModelAndThinking { .. } => {
+                self.apply_same_provider_role_target(target_model)
+            }
+            RoleChangePlan::RespawnProvider { .. } => self.apply_provider_role_target(target_model),
+        }
+    }
+
+    fn apply_same_provider_role_target(
+        &mut self,
+        target: SessionModel,
+    ) -> Result<SessionTargetOutcome, SessionCommandError> {
+        if self.connection.is_none() {
+            self.apply_model_target(target)?;
+            return Ok(SessionTargetOutcome::Applied);
+        }
+        self.require_idle()?;
+        let send_model = self.model.model_id != target.model_id;
+        let send_thinking = self.model.thinking_level != target.thinking_level;
+        self.apply_live_model_change(target, send_model, send_thinking)?;
+        Ok(SessionTargetOutcome::Applied)
+    }
+
+    fn apply_provider_role_target(
+        &mut self,
+        target: SessionModel,
+    ) -> Result<SessionTargetOutcome, SessionCommandError> {
+        if self.connection.is_none() {
+            self.apply_model_target(target)?;
+            return Ok(SessionTargetOutcome::Applied);
+        }
+        self.require_idle()?;
+        self.preflight_provider_key(target.provider)?;
+        let previous = self.model.clone();
+        self.apply_model_target(target.clone())?;
+        self.dispose_child_for_respawn();
+        if let Err(error) = self.ensure_started() {
+            let _ = self.apply_model_target(previous);
+            return Err(error.into());
+        }
+        let event = model_changed_event(&target);
+        if let Err(error) =
+            append_transcript_events(self.prepared.paths(), std::slice::from_ref(&event))
+        {
+            let _ = self.apply_model_target(previous);
+            self.dispose_child_for_respawn();
+            return Err(error.into());
+        }
+        self.suppressed_model_echoes.clear();
+        self.suppressed_model_echoes.push(target);
+        self.pending_outputs.push_back(PendingOutput::Event(event));
+        Ok(SessionTargetOutcome::Respawned)
+    }
+
+    fn preflight_provider_key(&mut self, provider: Provider) -> Result<(), SessionCommandError> {
+        let account = provider_key_account(provider).ok_or(SessionCommandError::Launch(
+            LaunchError::UnsupportedProvider(provider),
+        ))?;
+        let secret = self.keychain.load(account).map_err(|error| match error {
+            KeychainError::NotFound | KeychainError::Unavailable => {
+                SessionCommandError::AuthMissing { provider }
+            }
+            other => SessionCommandError::Launch(LaunchError::KeychainFailure {
+                provider,
+                error: other,
+            }),
         })?;
-        self.apply_model_target(target)
+        self.redactor.register_secret(secret.clone());
+        self.normalizer.register_secret(secret.clone());
+        self.host_tool_bridge.register_secret(secret);
+        Ok(())
+    }
+
+    /// Dispose a live child for provider respawn without queueing or
+    /// persisting a user-visible terminated/disposed transition, resetting
+    /// transport-bound state for the replacement child while preserving
+    /// already-pending outputs.
+    fn dispose_child_for_respawn(&mut self) {
+        self.prompt_in_flight = false;
+        self.turn_retry.clear();
+        self.host_tool_bridge
+            .cancel_all(HostToolCancelReason::Disposed);
+        if let Some(connection) = self.connection.take() {
+            connection.dispose();
+        }
+        self.terminal = None;
+        self.terminal_reported = false;
+        self.last_steering = None;
+        self.suppressed_model_echoes.clear();
+        self.normalizer.mark_restarted();
+    }
+
+    fn apply_live_model_change(
+        &mut self,
+        target: SessionModel,
+        send_model: bool,
+        send_thinking: bool,
+    ) -> Result<(), SessionCommandError> {
+        let previous = self.model.clone();
+        let mut model_applied = false;
+        if send_model {
+            self.send_checked_command(CommandKind::SetModel, |connection| {
+                connection.set_model(target.provider_cli_id(), &target.model_id)
+            })?;
+            model_applied = true;
+        }
+        if send_thinking
+            && let Err(error) = self
+                .send_checked_command(CommandKind::SetThinkingLevel, |connection| {
+                    connection.set_thinking_level(target.thinking_level.as_str())
+                })
+        {
+            if model_applied {
+                self.compensate_model_change(&target, &previous, true, false);
+            }
+            return Err(error);
+        }
+        if let Err(error) = self.apply_model_target(target.clone()) {
+            self.compensate_model_change(&target, &previous, model_applied, send_thinking);
+            return Err(error);
+        }
+        let event = model_changed_event(&target);
+        if let Err(error) =
+            append_transcript_events(self.prepared.paths(), std::slice::from_ref(&event))
+        {
+            let _ = self.apply_model_target(previous.clone());
+            self.compensate_model_change(&target, &previous, model_applied, send_thinking);
+            return Err(error.into());
+        }
+        self.suppressed_model_echoes.clear();
+        self.suppressed_model_echoes.push(target);
+        self.pending_outputs.push_back(PendingOutput::Event(event));
+        Ok(())
+    }
+
+    fn compensate_model_change(
+        &mut self,
+        target: &SessionModel,
+        previous: &SessionModel,
+        restore_model: bool,
+        restore_thinking: bool,
+    ) {
+        if restore_model {
+            self.suppressed_model_echoes.clear();
+            self.suppressed_model_echoes.push(target.clone());
+        }
+        if restore_thinking {
+            let _ = self.send_checked_command(CommandKind::SetThinkingLevel, |connection| {
+                connection.set_thinking_level(previous.thinking_level.as_str())
+            });
+        }
+        if restore_model
+            && self
+                .send_checked_command(CommandKind::SetModel, |connection| {
+                    connection.set_model(previous.provider_cli_id(), &previous.model_id)
+                })
+                .is_ok()
+        {
+            self.suppressed_model_echoes.push(previous.clone());
+        }
     }
 
     fn require_idle(&self) -> Result<(), SessionCommandError> {
@@ -1386,6 +1805,7 @@ impl<'a> Session<'a> {
             _ => HostToolCancelReason::ChildExited,
         };
         self.prompt_in_flight = false;
+        self.turn_retry.clear();
         self.host_tool_bridge.cancel_all(cancel_reason);
         if self.terminal.is_some() {
             return;
@@ -1413,6 +1833,29 @@ impl<'a> Session<'a> {
     }
 }
 
+/// Rewrite `TurnFailed.message_id` values in one normalized batch so each
+/// failure attributes to the latest persisted user message at its position in
+/// the batch. The batch is persisted atomically before live queueing, so a
+/// user message earlier in the same batch is already persisted when the
+/// failure is attributed, while a later one is not yet part of that turn.
+fn rewrite_turn_failed_message_ids(
+    events: &mut [SessionEvent],
+    prior_user_message_id: Option<&str>,
+) {
+    let mut latest_user_message_id = prior_user_message_id.map(str::to_owned);
+    for event in events {
+        match event {
+            SessionEvent::UserMessage(payload) => {
+                latest_user_message_id = Some(payload.message_id.clone());
+            }
+            SessionEvent::TurnFailed(payload) => {
+                payload.message_id = latest_user_message_id.clone();
+            }
+            _ => {}
+        }
+    }
+}
+
 fn validate_message(message: &str) -> Result<(), SessionCommandError> {
     if message.trim().is_empty() {
         Err(SessionCommandError::InvalidMessage)
@@ -1423,6 +1866,14 @@ fn validate_message(message: &str) -> Result<(), SessionCommandError> {
 
 fn command_succeeded(result: &Value) -> bool {
     result.get("success").and_then(Value::as_bool) == Some(true)
+}
+
+fn model_changed_event(target: &SessionModel) -> SessionEvent {
+    SessionEvent::ModelChanged(SessionModelChanged {
+        provider: target.provider,
+        model_id: target.model_id.clone(),
+        thinking_level: Some(target.thinking_level),
+    })
 }
 
 fn map_model_validation(error: LaunchError) -> SessionCommandError {
@@ -2028,4 +2479,81 @@ fn verify_host_tool_schemas(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use tessik_contract::SessionEvent;
+
+    use super::rewrite_turn_failed_message_ids;
+
+    fn event(value: Value) -> SessionEvent {
+        serde_json::from_value(value).expect("valid SessionEvent literal")
+    }
+
+    fn user_message(message_id: &str) -> SessionEvent {
+        event(json!({
+            "type": "user_message",
+            "content": {
+                "messageId": message_id,
+                "text": "prompt",
+                "steering": false,
+            },
+        }))
+    }
+
+    fn turn_failed(message_id: Option<&str>) -> SessionEvent {
+        let mut content = json!({
+            "stopReason": "error",
+            "errorStatus": 429,
+        });
+        if let Some(message_id) = message_id {
+            content["messageId"] = json!(message_id);
+        }
+        event(json!({"type": "turn_failed", "content": content}))
+    }
+
+    fn failed_message_id(event: &SessionEvent) -> Option<&str> {
+        match event {
+            SessionEvent::TurnFailed(payload) => payload.message_id.as_deref(),
+            other => panic!("expected turn_failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_batch_user_message_attributes_preceding_turn_failed() {
+        let mut events = vec![
+            user_message("msg-persisted"),
+            turn_failed(Some("msg-wire-failed")),
+        ];
+
+        rewrite_turn_failed_message_ids(&mut events, Some("msg-prior"));
+
+        assert_eq!(failed_message_id(&events[1]), Some("msg-persisted"));
+    }
+
+    #[test]
+    fn same_batch_turn_failed_ignores_later_user_message() {
+        let mut events = vec![
+            turn_failed(Some("msg-wire-failed")),
+            user_message("msg-persisted-later"),
+        ];
+
+        rewrite_turn_failed_message_ids(&mut events, Some("msg-prior"));
+
+        assert_eq!(failed_message_id(&events[0]), Some("msg-prior"));
+    }
+
+    #[test]
+    fn same_batch_user_message_without_prior_attributes_earlier_failure_to_none() {
+        let mut events = vec![
+            turn_failed(Some("msg-wire-failed")),
+            user_message("msg-persisted-later"),
+        ];
+
+        rewrite_turn_failed_message_ids(&mut events, None);
+
+        assert_eq!(failed_message_id(&events[0]), None);
+    }
 }

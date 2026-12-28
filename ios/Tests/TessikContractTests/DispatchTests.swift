@@ -1090,6 +1090,33 @@ final class DispatchTests: XCTestCase {
         }
     }
 
+    func testDispatchTurnCutoffOpenedEventFixture() throws {
+        let fixtureText = try loadFixture("turn_cutoff_opened_event.json")
+        guard case .turnCutoffOpened(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected turnCutoffOpened outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 8)
+        XCTAssertEqual(event.type, "turn_cutoff_opened")
+        XCTAssertEqual(event.payload.kind, .rateLimited)
+        XCTAssertEqual(event.payload.status, .open)
+        XCTAssertEqual(event.payload.stopReason, "error")
+    }
+
+    func testDispatchTurnCutoffUnknownKindRequestsSnapshotResync() throws {
+        let raw = try mutatedFixture("turn_cutoff_opened_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["kind"] = "future_kind"
+            root["payload"] = payload
+        }
+        guard case .snapshotResync(let reason) = dispatchEvent(json: raw) else {
+            XCTFail("expected snapshotResync outcome")
+            return
+        }
+        XCTAssertTrue(reason.contains("event_payload_decode_failed"))
+    }
+
     func testDispatchKnownClientFrameFixtures() throws {
         let helloFixture = try loadFixture("ws_hello.json")
         guard case .hello(let hello) = dispatchClientFrame(json: helloFixture) else {

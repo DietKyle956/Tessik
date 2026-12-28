@@ -30,16 +30,16 @@ use tessik_contract::{
     CardEffectSucceeded, CardMessage, CardMessagesResponse, CardResolutionResult, CardRevision,
     CardSnapshot, ClearRoleOverride, Command, CommandRequest, CommandResponse, CommandResult,
     ErrorBody, ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet, MarkCardRead,
-    MetaResponse, ModelRole, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider, ProviderStatus,
-    ProviderVerification, RemoveProviderKey, ReplyToCard, RoleAssignment, Sequence,
-    SetRoleOverride, Settings, Snapshot, VerifyProviderKey, WithdrawCard, protocol_major_matches,
+    MetaResponse, ModelRole, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider,
+    RemoveProviderKey, ReplyToCard, RoleAssignment, Sequence, SetRoleOverride, Settings, Snapshot,
+    VerifyProviderKey, WithdrawCard, protocol_major_matches,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
     Artifact, CardActionSource, DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT,
-    MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, PROVIDER_KEY_ACCOUNTS, Secret,
-    VerificationRequest, VerificationTransportFailure, parse_model_role_overrides,
-    provider_key_account, provider_status_for, resolve_model_roles, validate_command_id,
+    MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, Secret, SessionTarget,
+    VerificationRequest, VerificationTransportFailure, default_role_assignment,
+    parse_model_role_overrides, provider_key_account, resolve_model_roles, validate_command_id,
     validate_hub_name, validate_provider_key, validate_role_override, validate_role_override_role,
     verification_for_result,
 };
@@ -56,15 +56,14 @@ use crate::artifacts::ArtifactStore;
 use crate::effects::{HostEffectContext, HostEffectError, HostEffectHandler};
 use crate::error::HubError;
 use crate::logging::{HubLogger, RequestId};
+use crate::provider_status::{KeychainPresence, keychain_presence, project_provider_status};
 use crate::publisher::EventPublisher;
 use crate::runtime::RuntimeState;
+use crate::session_roles::{RoleChangeOutcome, SessionRoleRegistry};
 
 /// Exact production Tauri origins accepted in addition to a configured dev
 /// origin.
 const PRODUCTION_ORIGINS: [&str; 2] = ["tauri://localhost", "http://tauri.localhost"];
-/// Chat providers in projection order together with their keychain accounts.
-const CHAT_PROVIDERS: [(Provider, &str); PROVIDER_KEY_ACCOUNTS.len()] = PROVIDER_KEY_ACCOUNTS;
-const CHAT_PROVIDER_COUNT: usize = CHAT_PROVIDERS.len();
 /// Broadcast channel capacity for committed event fan-out.
 const EVENT_PUBLISHER_CAPACITY: usize = 1024;
 /// Fixed UTC millisecond format for contract timestamps.
@@ -90,6 +89,8 @@ pub(crate) struct AppState {
     pub(crate) keychain: Arc<dyn Keychain + Send + Sync>,
     /// Injected provider key verification transport seam.
     pub(crate) provider_keys: Arc<dyn ProviderKeyVerificationTransport>,
+    /// Runtime registry of chat Sessions and their role targets.
+    pub(crate) session_roles: Arc<SessionRoleRegistry>,
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
@@ -121,6 +122,8 @@ pub struct ServeParams {
     pub keychain: Arc<dyn Keychain + Send + Sync>,
     /// Provider key verification transport seam.
     pub provider_keys: Arc<dyn ProviderKeyVerificationTransport>,
+    /// Runtime registry of chat Sessions and their role targets.
+    pub session_roles: Arc<SessionRoleRegistry>,
 }
 
 /// Serve the Hub HTTP API on `listener` until `shutdown` resolves.
@@ -142,6 +145,7 @@ pub async fn serve(
         runtime: params.runtime,
         keychain: params.keychain,
         provider_keys: params.provider_keys,
+        session_roles: params.session_roles,
         command_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     state
@@ -268,7 +272,7 @@ async fn snapshot(
         projects: Vec::new(),
         tasks: Vec::new(),
         drones: Vec::new(),
-        sessions: Vec::new(),
+        sessions: data.sessions,
         cards,
         settings,
         devices: Vec::new(),
@@ -1123,6 +1127,7 @@ async fn execute_set_role_override(
     assignment: RoleAssignment,
     created_at_ms: i64,
 ) -> Result<CommandResponse, (ErrorCode, String)> {
+    let target = session_target_for_assignment(state, role, &assignment);
     let input = SetRoleOverrideInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -1142,7 +1147,18 @@ async fn execute_set_role_override(
         _ => return Err((ErrorCode::Internal, "internal error".to_string())),
     };
 
+    let changed = !outcome.committed_events.is_empty();
     publish_committed_events(state, outcome.committed_events)?;
+
+    if changed && let Some(target) = target {
+        notify_role_changed(
+            Arc::clone(&state.logger),
+            Arc::clone(&state.session_roles),
+            role,
+            target,
+        )
+        .await;
+    }
 
     Ok(CommandResponse {
         command_id,
@@ -1157,6 +1173,8 @@ async fn execute_clear_role_override(
     role: ModelRole,
     created_at_ms: i64,
 ) -> Result<CommandResponse, (ErrorCode, String)> {
+    let default_assignment = default_role_assignment(role);
+    let target = session_target_for_assignment(state, role, &default_assignment);
     let input = ClearRoleOverrideInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -1176,12 +1194,92 @@ async fn execute_clear_role_override(
         _ => return Err((ErrorCode::Internal, "internal error".to_string())),
     };
 
+    let changed = !outcome.committed_events.is_empty();
     publish_committed_events(state, outcome.committed_events)?;
+
+    if changed && let Some(target) = target {
+        notify_role_changed(
+            Arc::clone(&state.logger),
+            Arc::clone(&state.session_roles),
+            role,
+            target,
+        )
+        .await;
+    }
 
     Ok(CommandResponse {
         command_id,
         result: outcome.result,
     })
+}
+
+/// Convert a validated role assignment into a Session target, logging a
+/// sanitized error and skipping notification if conversion ever fails.
+fn session_target_for_assignment(
+    state: &AppState,
+    role: ModelRole,
+    assignment: &RoleAssignment,
+) -> Option<SessionTarget> {
+    match SessionTarget::from_role_assignment(role, assignment) {
+        Ok(target) => Some(target),
+        Err(_) => {
+            let _ = state
+                .logger
+                .log_session_role_notify_error(role.as_str(), "target_conversion_failed");
+            None
+        }
+    }
+}
+
+/// Notify running Sessions of a committed role change without failing the
+/// command on per-session outcomes or join errors. Typed outcomes are logged
+/// as sanitized facts; TES-80 owns durable cut-off classification for them.
+async fn notify_role_changed(
+    logger: Arc<HubLogger>,
+    session_roles: Arc<SessionRoleRegistry>,
+    role: ModelRole,
+    target: SessionTarget,
+) {
+    let results =
+        match tokio::task::spawn_blocking(move || session_roles.on_role_changed(role, &target))
+            .await
+        {
+            Ok(results) => results,
+            Err(error) => {
+                let reason = if error.is_panic() {
+                    "notification_panicked"
+                } else {
+                    "notification_cancelled"
+                };
+                let _ = logger.log_session_role_notify_error(role.as_str(), reason);
+                return;
+            }
+        };
+    for result in results {
+        let (level, variant, provider) = role_change_log_fields(result.outcome);
+        let _ = logger.log_session_role_change(
+            level,
+            result.role.as_str(),
+            &result.session_key,
+            variant,
+            provider,
+        );
+    }
+}
+
+fn role_change_log_fields(
+    outcome: RoleChangeOutcome,
+) -> (&'static str, &'static str, Option<&'static str>) {
+    match outcome {
+        RoleChangeOutcome::Unchanged => ("info", "unchanged", None),
+        RoleChangeOutcome::Applied => ("info", "applied", None),
+        RoleChangeOutcome::Respawned => ("info", "respawned", None),
+        RoleChangeOutcome::Deferred => ("info", "deferred", None),
+        RoleChangeOutcome::AuthMissing { provider } => {
+            ("warn", "auth_missing", Some(provider.as_str()))
+        }
+        RoleChangeOutcome::Failed => ("warn", "failed", None),
+    }
 }
 
 async fn execute_answer_card(
@@ -1221,7 +1319,7 @@ async fn execute_answer_card(
         AnswerCardPreparation::Ready(plan) => plan,
     };
 
-    let result = match plan.effect {
+    let result = match &plan.effect {
         None => CardResolutionResult::ReplyChoice,
         Some(effect) => {
             let context = HostEffectContext {
@@ -1231,9 +1329,11 @@ async fn execute_answer_card(
                 answers: plan.answers.clone(),
             };
             match dispatch_host_effect(state.effect_handler.as_ref(), effect, &context) {
-                Ok(()) => CardResolutionResult::EffectSucceeded(CardEffectSucceeded { effect }),
+                Ok(()) => CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                    effect: effect.clone(),
+                }),
                 Err(error) => CardResolutionResult::EffectFailed(CardEffectFailure {
-                    effect,
+                    effect: effect.clone(),
                     message: normalize_effect_error_message(error.message()),
                 }),
             }
@@ -1368,14 +1468,16 @@ async fn execute_mark_card_read(
 
 fn dispatch_host_effect(
     handler: &dyn HostEffectHandler,
-    effect: CardEffect,
+    effect: &CardEffect,
     context: &HostEffectContext,
 ) -> Result<(), HostEffectError> {
     match effect {
-        CardEffect::OpenProviderSettings => handler.open_provider_settings(context),
-        CardEffect::RetryTurn => handler.retry_turn(context),
-        CardEffect::UseOtherProvider => handler.use_other_provider(context),
-        CardEffect::StartNewSession => handler.start_new_session(context),
+        CardEffect::OpenProviderSettings(payload) => {
+            handler.open_provider_settings(payload, context)
+        }
+        CardEffect::RetryTurn(payload) => handler.retry_turn(payload, context),
+        CardEffect::UseOtherProvider(payload) => handler.use_other_provider(payload, context),
+        CardEffect::StartNewSession(payload) => handler.start_new_session(payload, context),
     }
 }
 
@@ -1432,99 +1534,12 @@ fn current_epoch_ms() -> Option<i64> {
     i64::try_from(millis).ok()
 }
 
-/// Provider key presence derived from the injected keychain seam.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct KeychainPresence {
-    present: [bool; CHAT_PROVIDER_COUNT],
-    unavailable: bool,
-}
-
-impl Default for KeychainPresence {
-    fn default() -> Self {
-        Self {
-            present: [false; CHAT_PROVIDER_COUNT],
-            unavailable: false,
-        }
-    }
-}
-
-impl KeychainPresence {
-    fn unavailable() -> Self {
-        Self {
-            present: [false; CHAT_PROVIDER_COUNT],
-            unavailable: true,
-        }
-    }
-
-    fn configured(self, provider: Provider) -> bool {
-        if self.unavailable {
-            return false;
-        }
-        CHAT_PROVIDERS
-            .iter()
-            .position(|&(candidate, _)| candidate == provider)
-            .is_some_and(|index| self.present[index])
-    }
-}
-
-/// Probe keychain presence for the chat providers without blocking the async
-/// runtime or touching secret values beyond `load`. Loaded keys are registered
-/// with the Hub logger so they are redacted from any log line.
-fn probe_keychain(keychain: &(dyn Keychain + Send + Sync), logger: &HubLogger) -> KeychainPresence {
-    fn probe(
-        keychain: &(dyn Keychain + Send + Sync),
-        logger: &HubLogger,
-        account: &str,
-    ) -> (bool, bool) {
-        match keychain.load(account) {
-            Ok(secret) => {
-                logger.register_secret(secret);
-                (true, false)
-            }
-            Err(KeychainError::Unavailable) => (false, true),
-            Err(_) => (false, false),
-        }
-    }
-
-    let mut present = [false; CHAT_PROVIDER_COUNT];
-    let mut unavailable = false;
-    for (index, &(_, account)) in CHAT_PROVIDERS.iter().enumerate() {
-        let (found, probe_unavailable) = probe(keychain, logger, account);
-        present[index] = found;
-        unavailable |= probe_unavailable;
-    }
-    if unavailable {
-        KeychainPresence::unavailable()
-    } else {
-        KeychainPresence {
-            present,
-            unavailable: false,
-        }
-    }
-}
-
-/// Probe provider key presence off the async worker threads.
-///
-/// On Linux the OS keychain backend uses a blocking client that drives its own
-/// Tokio runtime; calling it from an async worker panics with a nested-runtime
-/// error, and a caught panic would silently project `configured = false`.
-async fn keychain_presence(
-    keychain: Arc<dyn Keychain + Send + Sync>,
-    logger: Arc<HubLogger>,
-) -> KeychainPresence {
-    match tokio::task::spawn_blocking(move || probe_keychain(keychain.as_ref(), logger.as_ref()))
-        .await
-    {
-        Ok(presence) => presence,
-        Err(_) => KeychainPresence::unavailable(),
-    }
-}
-
 async fn settings_for_state(
     state: &AppState,
     raw: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Settings, ()> {
-    let presence = keychain_presence(Arc::clone(&state.keychain), Arc::clone(&state.logger)).await;
+    let presence =
+        keychain_presence(Arc::clone(&state.keychain), Some(Arc::clone(&state.logger))).await;
     settings_from_raw(raw, presence)
 }
 
@@ -1551,42 +1566,6 @@ fn settings_from_raw(
         model_role_overrides,
         provider_status,
     })
-}
-
-fn project_provider_status(
-    raw: Option<&serde_json::Value>,
-    presence: KeychainPresence,
-) -> Result<Vec<ProviderStatus>, ()> {
-    let entries = match raw {
-        None => None,
-        Some(serde_json::Value::Object(entries)) => Some(entries),
-        Some(_) => return Err(()),
-    };
-    let mut statuses = Vec::with_capacity(CHAT_PROVIDER_COUNT);
-    for &(provider, account) in &CHAT_PROVIDERS {
-        let stored = match entries.and_then(|entries| entries.get(account)) {
-            None => ProviderVerification::Unverified,
-            Some(entry) => parse_provider_verification(entry)?,
-        };
-        statuses.push(provider_status_for(
-            provider,
-            presence.configured(provider),
-            presence.unavailable,
-            stored,
-        ));
-    }
-    Ok(statuses)
-}
-
-fn parse_provider_verification(entry: &serde_json::Value) -> Result<ProviderVerification, ()> {
-    let object = entry.as_object().ok_or(())?;
-    match object.get("verification") {
-        None | Some(serde_json::Value::Null) => Ok(ProviderVerification::Unverified),
-        Some(serde_json::Value::String(verification)) => {
-            ProviderVerification::parse(verification).ok_or(())
-        }
-        Some(_) => Err(()),
-    }
 }
 
 fn parse_events_query(raw_query: Option<&str>) -> Result<EventsQuery, &'static str> {
@@ -2072,11 +2051,15 @@ mod tests {
     use tempfile::tempdir;
     use tessik_contract::{
         ActorKind, CardActionAuthoring, CardAnswered, CardAnsweredPayload, CardAuthor,
-        CardAuthoring, CardRead, CardReplied, CardRepliedWakePayload, CardStatus, CommandResult,
-        EVENT_CARD_ANSWERED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_HUB_NAME_SET, EventActor,
-        EventPayload, SaveProviderKey, WakeKind, WakePayload, WakeRecipient,
+        CardAuthoring, CardEffectOpenProviderSettings, CardEffectRetryTurn,
+        CardEffectStartNewSession, CardEffectUseOtherProvider, CardRead, CardReplied,
+        CardRepliedWakePayload, CardStatus, CommandResult, CutoffKind, EVENT_CARD_ANSWERED,
+        EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_HUB_NAME_SET, EVENT_TURN_CUTOFF_DISMISSED,
+        EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, ProviderStatus, ProviderVerification,
+        SaveProviderKey, SessionKind, TurnCutoffStatus, WakeKind, WakePayload, WakeRecipient,
     };
-    use tessik_core::{CardAuthorScope, CardIds};
+    use tessik_core::{CardAuthorScope, CardIds, OpenSessionRecord};
+    use tessik_store::OpenTurnCutoffInput;
 
     use crate::effects::UnavailableHostEffectHandler;
 
@@ -2190,6 +2173,7 @@ mod tests {
             runtime: test_runtime(),
             keychain: Arc::new(crate::keychain::OsKeychain::unavailable()),
             provider_keys: Arc::new(ScriptedTransport::new()),
+            session_roles: Arc::new(SessionRoleRegistry::new()),
             command_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         (state, store)
@@ -2311,7 +2295,7 @@ mod tests {
     }
 
     struct RecordingHandler {
-        calls: Mutex<Vec<(EffectCall, HostEffectContext)>>,
+        calls: Mutex<Vec<(EffectCall, CardEffect, HostEffectContext)>>,
         failure: Option<String>,
     }
 
@@ -2330,19 +2314,20 @@ mod tests {
             }
         }
 
-        fn calls(&self) -> Vec<(EffectCall, HostEffectContext)> {
+        fn calls(&self) -> Vec<(EffectCall, CardEffect, HostEffectContext)> {
             self.calls.lock().expect("lock calls").clone()
         }
 
         fn record(
             &self,
             call: EffectCall,
+            effect: CardEffect,
             context: &HostEffectContext,
         ) -> Result<(), HostEffectError> {
             self.calls
                 .lock()
                 .expect("lock calls")
-                .push((call, context.clone()));
+                .push((call, effect, context.clone()));
             match &self.failure {
                 Some(message) => Err(HostEffectError::new(message.clone())),
                 None => Ok(()),
@@ -2353,21 +2338,50 @@ mod tests {
     impl HostEffectHandler for RecordingHandler {
         fn open_provider_settings(
             &self,
+            effect: &CardEffectOpenProviderSettings,
             context: &HostEffectContext,
         ) -> Result<(), HostEffectError> {
-            self.record(EffectCall::OpenProviderSettings, context)
+            self.record(
+                EffectCall::OpenProviderSettings,
+                CardEffect::OpenProviderSettings(effect.clone()),
+                context,
+            )
         }
 
-        fn retry_turn(&self, context: &HostEffectContext) -> Result<(), HostEffectError> {
-            self.record(EffectCall::RetryTurn, context)
+        fn retry_turn(
+            &self,
+            effect: &CardEffectRetryTurn,
+            context: &HostEffectContext,
+        ) -> Result<(), HostEffectError> {
+            self.record(
+                EffectCall::RetryTurn,
+                CardEffect::RetryTurn(effect.clone()),
+                context,
+            )
         }
 
-        fn use_other_provider(&self, context: &HostEffectContext) -> Result<(), HostEffectError> {
-            self.record(EffectCall::UseOtherProvider, context)
+        fn use_other_provider(
+            &self,
+            effect: &CardEffectUseOtherProvider,
+            context: &HostEffectContext,
+        ) -> Result<(), HostEffectError> {
+            self.record(
+                EffectCall::UseOtherProvider,
+                CardEffect::UseOtherProvider(effect.clone()),
+                context,
+            )
         }
 
-        fn start_new_session(&self, context: &HostEffectContext) -> Result<(), HostEffectError> {
-            self.record(EffectCall::StartNewSession, context)
+        fn start_new_session(
+            &self,
+            effect: &CardEffectStartNewSession,
+            context: &HostEffectContext,
+        ) -> Result<(), HostEffectError> {
+            self.record(
+                EffectCall::StartNewSession,
+                CardEffect::StartNewSession(effect.clone()),
+                context,
+            )
         }
     }
 
@@ -2656,30 +2670,42 @@ mod tests {
         let handler = Arc::new(RecordingHandler::new());
         let (state, store) = test_state_with_handler(&dir, handler.clone());
 
+        // Action ids deliberately name a different effect than the typed
+        // payload they carry, proving dispatch uses the payload variant only.
         let cases = [
             (
-                "action-unknown-name",
-                CardEffect::OpenProviderSettings,
+                "action-retry-turn",
+                CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                }),
                 EffectCall::OpenProviderSettings,
             ),
             (
-                "action-another-name",
-                CardEffect::RetryTurn,
+                "action-open-provider-settings",
+                CardEffect::RetryTurn(CardEffectRetryTurn {
+                    cutoff_id: entity(900),
+                }),
                 EffectCall::RetryTurn,
             ),
             (
-                "action-third-name",
-                CardEffect::UseOtherProvider,
+                "action-start-new-session",
+                CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                    target_role: ModelRole::Drone,
+                    provider: Provider::Zai,
+                    cutoff_id: entity(901),
+                }),
                 EffectCall::UseOtherProvider,
             ),
             (
-                "action-fourth-name",
-                CardEffect::StartNewSession,
+                "action-use-other-provider",
+                CardEffect::StartNewSession(CardEffectStartNewSession {
+                    cutoff_id: entity(902),
+                }),
                 EffectCall::StartNewSession,
             ),
         ];
 
-        for (index, &(action_id, effect, _call)) in cases.iter().enumerate() {
+        for (index, (action_id, effect, _call)) in cases.iter().enumerate() {
             let card_id = entity(200 + index as u128 * 2);
             let revision_id = entity(201 + index as u128 * 2);
             seed_card(
@@ -2687,7 +2713,7 @@ mod tests {
                 CardAuthorScope::Host,
                 &card_id,
                 &revision_id,
-                vec![test_action(action_id, "Choose", true, Some(effect))],
+                vec![test_action(action_id, "Choose", true, Some(effect.clone()))],
                 1_700_000_000_000 + index as i64 * 100,
             );
             let answers = vec![CardAnswer {
@@ -2712,7 +2738,9 @@ mod tests {
                 .expect("resolution recorded");
             assert_eq!(
                 resolution.result,
-                CardResolutionResult::EffectSucceeded(CardEffectSucceeded { effect })
+                CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                    effect: effect.clone(),
+                })
             );
             let card = store
                 .card_by_id(&card_id)
@@ -2724,16 +2752,17 @@ mod tests {
 
         let calls = handler.calls();
         assert_eq!(calls.len(), cases.len());
-        for (index, &(action_id, _effect, expected_call)) in cases.iter().enumerate() {
+        for (index, (action_id, effect, expected_call)) in cases.iter().enumerate() {
             let card_id = entity(200 + index as u128 * 2);
             let revision_id = entity(201 + index as u128 * 2);
-            assert_eq!(calls[index].0, expected_call);
+            assert_eq!(calls[index].0, *expected_call);
+            assert_eq!(calls[index].1, *effect);
             assert_eq!(
-                calls[index].1,
+                calls[index].2,
                 HostEffectContext {
                     card_id,
                     revision_id,
-                    action_id: action_id.to_string(),
+                    action_id: (*action_id).to_string(),
                     answers: vec![CardAnswer {
                         name: "q".to_string(),
                         value: format!("v{index}"),
@@ -2752,17 +2781,15 @@ mod tests {
 
         let card_id = entity(300);
         let revision_id = entity(301);
+        let effect = CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: entity(302),
+        });
         seed_card(
             &store,
             CardAuthorScope::Host,
             &card_id,
             &revision_id,
-            vec![test_action(
-                "retry",
-                "Retry",
-                true,
-                Some(CardEffect::RetryTurn),
-            )],
+            vec![test_action("retry", "Retry", true, Some(effect.clone()))],
             1_700_000_000_000,
         );
 
@@ -2780,11 +2807,12 @@ mod tests {
         assert_eq!(
             resolution.result,
             CardResolutionResult::EffectFailed(CardEffectFailure {
-                effect: CardEffect::RetryTurn,
+                effect: effect.clone(),
                 message: "effect failed".to_string(),
             })
         );
         assert_eq!(handler.calls().len(), 1);
+        assert_eq!(handler.calls()[0].1, effect);
         let event = receiver.try_recv().expect("card_answered published");
         assert_eq!(event.event_type, EVENT_CARD_ANSWERED);
         assert!(matches!(
@@ -2812,9 +2840,135 @@ mod tests {
         assert_eq!(
             resolution.result,
             CardResolutionResult::EffectFailed(CardEffectFailure {
-                effect: CardEffect::RetryTurn,
+                effect,
                 message: "effect failed".to_string(),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn open_provider_settings_leaves_cutoff_open() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::new());
+        let (state, store) = test_state_with_handler(&dir, handler.clone());
+
+        let card_id = entity(320);
+        let revision_id = entity(321);
+        let session_id = entity(322);
+        let provider = CardEffectOpenProviderSettings {
+            provider: Provider::Deepseek,
+        };
+        let effect = CardEffect::OpenProviderSettings(provider.clone());
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &card_id,
+            &revision_id,
+            vec![test_action(
+                "open-settings",
+                "Open Settings",
+                true,
+                Some(effect.clone()),
+            )],
+            1_700_000_000_000,
+        );
+        store
+            .open_session(OpenSessionRecord {
+                id: session_id.clone(),
+                kind: SessionKind::Mind,
+                drone_id: None,
+                session_dir: "session-open-settings".to_string(),
+                native_session_file: "native-open-settings.jsonl".to_string(),
+                stamp: "a".repeat(64),
+                prompt_hash: "b".repeat(64),
+                tools_hash: "c".repeat(64),
+                cwd: "/work".to_string(),
+                created_at_ms: 1_700_000_000_000,
+            })
+            .expect("open session");
+        let cutoff = store
+            .open_turn_cutoff(OpenTurnCutoffInput {
+                session_id: session_id.clone(),
+                project_id: Some(entity(323)),
+                task_id: Some(entity(324)),
+                drone_id: None,
+                kind: CutoffKind::AuthMissing,
+                stop_reason: "error".to_string(),
+                error_status: None,
+                error_id: None,
+                retryable: Some(false),
+                failed_message_id: Some(entity(325)),
+                card_id: Some(card_id.clone()),
+                created_at_ms: 1_700_000_000_001,
+            })
+            .expect("open cutoff");
+
+        let answers = vec![CardAnswer {
+            name: "q".to_string(),
+            value: "v".to_string(),
+        }];
+        let response = execute_command(
+            &state,
+            answer_command(
+                "cmd-open-settings",
+                &card_id,
+                "open-settings",
+                Some(answers.clone()),
+            ),
+        )
+        .await
+        .expect("effect answer commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+
+        let calls = handler.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, EffectCall::OpenProviderSettings);
+        assert_eq!(calls[0].1, effect);
+        assert_eq!(
+            calls[0].2,
+            HostEffectContext {
+                card_id: card_id.clone(),
+                revision_id: revision_id.clone(),
+                action_id: "open-settings".to_string(),
+                answers,
+            }
+        );
+
+        let resolution = store
+            .card_resolution(&card_id)
+            .expect("read resolution")
+            .expect("resolution recorded");
+        assert_eq!(
+            resolution.result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded { effect })
+        );
+        let card = store
+            .card_by_id(&card_id)
+            .expect("read card")
+            .expect("card exists");
+        assert_eq!(card.status, CardStatus::Answered);
+
+        let open_cutoff = store
+            .get_open_turn_cutoff(&session_id)
+            .expect("read open cutoff")
+            .expect("cutoff stays open");
+        assert_eq!(open_cutoff.id, cutoff.cutoff.id);
+        assert_eq!(open_cutoff.status, TurnCutoffStatus::Open);
+        assert_eq!(open_cutoff.resolved_at, None);
+        assert_eq!(open_cutoff.card_id, Some(card_id));
+
+        let events = store
+            .events(&EventsQuery {
+                limit: 100,
+                ..EventsQuery::default()
+            })
+            .expect("read events");
+        assert!(
+            events.iter().all(|event| {
+                event.event_type != EVENT_TURN_CUTOFF_RESOLVED
+                    && event.event_type != EVENT_TURN_CUTOFF_DISMISSED
+            }),
+            "open_provider_settings must not resolve or dismiss a cutoff"
         );
     }
 
@@ -3694,7 +3848,7 @@ mod tests {
             accounts: vec!["deepseek"],
             unavailable: false,
         });
-        let presence = keychain_presence(keychain, Arc::clone(&logger)).await;
+        let presence = keychain_presence(keychain, Some(Arc::clone(&logger))).await;
         assert_eq!(
             presence,
             KeychainPresence {
@@ -3711,7 +3865,7 @@ mod tests {
             accounts: vec!["deepseek", "zai"],
             unavailable: true,
         });
-        let presence = keychain_presence(unavailable_keychain, logger).await;
+        let presence = keychain_presence(unavailable_keychain, Some(logger)).await;
         assert_eq!(presence, KeychainPresence::unavailable());
         let settings = settings_from_raw(&raw, presence).expect("project unavailable");
         assert_eq!(
@@ -4731,7 +4885,7 @@ mod tests {
         let keychain: Arc<dyn Keychain + Send + Sync> = Arc::new(StaticKeychain {
             secret: sentinel.to_string(),
         });
-        let presence = keychain_presence(keychain, Arc::clone(&logger)).await;
+        let presence = keychain_presence(keychain, Some(Arc::clone(&logger))).await;
         assert!(presence.configured(Provider::Deepseek));
         logger
             .log_http_request(

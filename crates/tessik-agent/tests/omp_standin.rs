@@ -1510,6 +1510,95 @@ fn prompt_drives_host_tool_call_and_host_tool_result_follow_up() {
 }
 
 #[test]
+fn on_command_sequence_consumes_one_batch_per_invocation() {
+    let mut standin = Standin::spawn_scenario(&json!({
+        "onCommandSequence": {
+            "prompt": [
+                [{"op": "emit", "frame": {"type": "notice", "message": "first-batch"}}],
+                [{"op": "emit", "frame": {"type": "notice", "message": "second-batch"}}],
+            ],
+        },
+    }));
+
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    standin.send_json(&json!({"type": "prompt", "id": 1, "message": "first"}));
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "notice", "message": "first-batch"})
+    );
+
+    standin.send_json(&json!({"type": "prompt", "id": 2, "message": "second"}));
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "notice", "message": "second-batch"})
+    );
+
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn on_command_still_replays_for_repeated_commands() {
+    let mut standin = Standin::spawn_scenario(&json!({
+        "onCommand": {
+            "prompt": [{"op": "emit", "frame": {"type": "notice", "message": "replayed"}}],
+        },
+    }));
+
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    standin.send_json(&json!({"type": "prompt", "id": 1, "message": "first"}));
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "notice", "message": "replayed"})
+    );
+    standin.send_json(&json!({"type": "prompt", "id": 2, "message": "second"}));
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "notice", "message": "replayed"})
+    );
+
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn on_command_sequence_falls_back_to_on_command_after_exhaustion() {
+    let mut standin = Standin::spawn_scenario(&json!({
+        "onCommandSequence": {
+            "prompt": [
+                [{"op": "emit", "frame": {"type": "notice", "message": "scripted"}}],
+            ],
+        },
+        "onCommand": {
+            "prompt": [{"op": "emit", "frame": {"type": "notice", "message": "fallback"}}],
+        },
+    }));
+
+    assert_eq!(standin.recv_json()["type"], "ready");
+
+    standin.send_json(&json!({"type": "prompt", "id": 1, "message": "first"}));
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "notice", "message": "scripted"})
+    );
+    standin.send_json(&json!({"type": "prompt", "id": 2, "message": "second"}));
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "notice", "message": "fallback"})
+    );
+    standin.send_json(&json!({"type": "prompt", "id": 3, "message": "third"}));
+    assert_eq!(
+        standin.recv_json(),
+        json!({"type": "notice", "message": "fallback"})
+    );
+
+    standin.close_stdin();
+    assert_eq!(standin.wait_exit().code(), Some(0));
+}
+
+#[test]
 fn on_command_runs_after_control_ack_and_for_unknown_commands() {
     let mut standin = Standin::spawn_scenario(&json!({
         "onCommand": {

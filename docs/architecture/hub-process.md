@@ -170,6 +170,10 @@ registered secret values (including the bootstrap token) and bearer,
 API-key, token, and `sk-`-style patterns are replaced with `[redacted]`.
 Call sites never pass headers, query strings, request bodies, raw frames,
 prompts, tool arguments or results, transcripts, or secrets to the logger.
+Session role-change notifications log only sanitized `session_role_change`
+outcome facts (Session key, role, outcome variant, and provider when a key is
+missing) and `session_role_notify_error` reasons; targets and provider key
+values are never logged.
 
 ## Keychain seam
 

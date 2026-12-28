@@ -6,6 +6,7 @@ import {
   CardStatus,
   CheckSource,
   CheckStatus,
+  CutoffKind,
   ErrorCode,
   ModelRole,
   NoticeLevel,
@@ -17,6 +18,7 @@ import {
   SessionStatusState,
   ThinkingLevel,
   ToolOrigin,
+  TurnCutoffStatus,
   decodeBridgeEnvelope,
   decodeBridgeOpenerKind,
   decodeBridgeTheme,
@@ -45,6 +47,7 @@ import {
   decodeCheckStatus,
   decodeCommandRequest,
   decodeCommandResponse,
+  decodeCutoffKind,
   decodeErrorCode,
   decodeErrorEnvelope,
   decodeErrorFrame,
@@ -69,6 +72,7 @@ import {
   decodeSessionRenewedEvent,
   decodeSessionRenewedReason,
   decodeSessionRenewedResumeFailure,
+  decodeSessionSnapshot,
   decodeSessionStatusState,
   decodeSessionTruncationMarker,
   decodeSettings,
@@ -77,6 +81,11 @@ import {
   decodeSubscribeStreamFrame,
   decodeThinkingLevel,
   decodeToolOrigin,
+  decodeTurnCutoff,
+  decodeTurnCutoffDismissedEvent,
+  decodeTurnCutoffOpenedEvent,
+  decodeTurnCutoffResolvedEvent,
+  decodeTurnCutoffStatus,
   decodeUnsubscribeStreamFrame,
   decodeWake,
   decodeWakeKind,
@@ -106,6 +115,7 @@ import {
   encodeCheckStatus,
   encodeCommandRequest,
   encodeCommandResponse,
+  encodeCutoffKind,
   encodeErrorCode,
   encodeErrorEnvelope,
   encodeErrorFrame,
@@ -130,12 +140,18 @@ import {
   encodeSessionRenewedEvent,
   encodeSessionRenewedReason,
   encodeSessionRenewedResumeFailure,
+  encodeSessionSnapshot,
   encodeSessionStatusState,
   encodeSnapshot,
   encodeStreamFrame,
   encodeSubscribeStreamFrame,
   encodeThinkingLevel,
   encodeToolOrigin,
+  encodeTurnCutoff,
+  encodeTurnCutoffDismissedEvent,
+  encodeTurnCutoffOpenedEvent,
+  encodeTurnCutoffResolvedEvent,
+  encodeTurnCutoffStatus,
   encodeUnsubscribeStreamFrame,
   encodeWake,
   encodeWakeKind,
@@ -537,7 +553,11 @@ const FIXTURES: readonly FixtureCase[] = [
       addUnknownField(root);
       const result = objectAt(root, "result");
       addUnknownField(result);
-      addUnknownField(objectAt(result, "content"));
+      const content = objectAt(result, "content");
+      addUnknownField(content);
+      const effect = objectAt(content, "effect");
+      addUnknownField(effect);
+      addUnknownField(objectAt(effect, "content"));
     },
   ),
   defineFixture(
@@ -551,7 +571,9 @@ const FIXTURES: readonly FixtureCase[] = [
       addUnknownField(result);
       const content = objectAt(result, "content");
       addUnknownField(content);
-      addUnknownField(objectAt(content, "effect"));
+      const effect = objectAt(content, "effect");
+      addUnknownField(effect);
+      addUnknownField(objectAt(effect, "content"));
     },
   ),
   defineFixture(
@@ -590,7 +612,9 @@ const FIXTURES: readonly FixtureCase[] = [
     encodeCardAction,
     (root) => {
       addUnknownField(root);
-      addUnknownField(objectAt(root, "effect"));
+      const effect = objectAt(root, "effect");
+      addUnknownField(effect);
+      addUnknownField(objectAt(effect, "content"));
     },
   ),
   defineFixture(
@@ -600,6 +624,7 @@ const FIXTURES: readonly FixtureCase[] = [
     encodeCardEffect,
     (root) => {
       addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
     },
   ),
   defineFixture(
@@ -674,7 +699,11 @@ const FIXTURES: readonly FixtureCase[] = [
     encodeCard,
     (root) => {
       addUnknownField(root);
-      addUnknownField(firstItemAt(root, "actions"));
+      const action = firstItemAt(root, "actions");
+      addUnknownField(action);
+      const effect = objectAt(action, "effect");
+      addUnknownField(effect);
+      addUnknownField(objectAt(effect, "content"));
       const evidence = objectAt(root, "evidence");
       addUnknownField(evidence);
       const pictures = objectAt(evidence, "pictures");
@@ -998,6 +1027,51 @@ const FIXTURES: readonly FixtureCase[] = [
     (root) => {
       addUnknownField(root);
       addUnknownField(objectAt(root, "settings"), "unknownSetting");
+    },
+  ),
+  defineFixture(
+    "turn_cutoff.json",
+    "turn-cutoff",
+    decodeTurnCutoff,
+    encodeTurnCutoff,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "turn_cutoff_opened_event.json",
+    "event",
+    decodeTurnCutoffOpenedEvent,
+    encodeTurnCutoffOpenedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "turn_cutoff_resolved_event.json",
+    "event",
+    decodeTurnCutoffResolvedEvent,
+    encodeTurnCutoffResolvedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "turn_cutoff_dismissed_event.json",
+    "event",
+    decodeTurnCutoffDismissedEvent,
+    encodeTurnCutoffDismissedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
     },
   ),
   defineFixture(
@@ -1348,6 +1422,16 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "session_model_changed_thinking.json",
+    "session",
+    decodeSessionEvent,
+    encodeSessionEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
     "session_notice.json",
     "session",
     decodeSessionEvent,
@@ -1447,7 +1531,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 110 fixture files and every contract category", () => {
+  test("cover all 115 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -1529,6 +1613,7 @@ describe("canonical fixtures", () => {
       "session_context_compacted.json",
       "session_context_compacted_minimal.json",
       "session_model_changed.json",
+      "session_model_changed_thinking.json",
       "session_notice.json",
       "session_process_exited.json",
       "session_process_exited_without_exit_code.json",
@@ -1548,6 +1633,10 @@ describe("canonical fixtures", () => {
       "session_user_message.json",
       "set_role_override_command.json",
       "snapshot.json",
+      "turn_cutoff.json",
+      "turn_cutoff_dismissed_event.json",
+      "turn_cutoff_opened_event.json",
+      "turn_cutoff_resolved_event.json",
       "verify_provider_key_command.json",
       "wake_card_answered.json",
       "wake_card_replied.json",
@@ -1634,6 +1723,9 @@ describe("canonical fixtures", () => {
       "event",
       "event",
       "event",
+      "event",
+      "event",
+      "event",
       "events",
       "meta",
       "model-roles",
@@ -1663,7 +1755,9 @@ describe("canonical fixtures", () => {
       "session",
       "session",
       "session",
+      "session",
       "snapshot",
+      "turn-cutoff",
       "wake",
       "wake",
       "ws-error",
@@ -2137,26 +2231,92 @@ describe("card contract coverage", () => {
     expect(() => decodeCheckSource(null)).toThrow();
   });
 
-  test("CardEffect encodes and decodes all four wire tags", () => {
-    const tags = [
-      "open_provider_settings",
-      "retry_turn",
-      "use_other_provider",
-      "start_new_session",
+  test("CardEffect encodes and decodes all four payload variants", () => {
+    const cutoffId = "0190d8f0-0000-7000-8000-000000000901";
+    const cases = [
+      {
+        input: {
+          type: "open_provider_settings",
+          content: { provider: "deepseek" },
+        },
+        wire:
+          '{"content":{"provider":"deepseek"},"type":"open_provider_settings"}\n',
+      },
+      {
+        input: { type: "retry_turn", content: { cutoffId } },
+        wire: `{"content":{"cutoffId":"${cutoffId}"},"type":"retry_turn"}\n`,
+      },
+      {
+        input: {
+          type: "use_other_provider",
+          content: {
+            targetRole: "drone",
+            provider: "zai",
+            cutoffId,
+          },
+        },
+        wire: `{"content":{"cutoffId":"${cutoffId}","provider":"zai","targetRole":"drone"},"type":"use_other_provider"}\n`,
+      },
+      {
+        input: { type: "start_new_session", content: { cutoffId } },
+        wire: `{"content":{"cutoffId":"${cutoffId}"},"type":"start_new_session"}\n`,
+      },
     ] as const;
-    for (const tag of tags) {
-      const decoded = decodeCardEffect({ type: tag });
-      expect(decoded).toEqual({ type: tag });
-      expect(encodeCardEffect(decoded)).toBe(
-        `${JSON.stringify({ type: tag })}\n`,
-      );
+    for (const testCase of cases) {
+      const decoded = decodeCardEffect(testCase.input);
+      expect(decoded).toEqual(testCase.input);
+      expect(encodeCardEffect(decoded)).toBe(testCase.wire);
+      expect(decodeCardEffect(testCase.wire)).toEqual(testCase.input);
     }
   });
 
-  test("CardEffect rejects unknown tags", () => {
+  test("CardEffect rejects unknown tags and missing payload fields", () => {
     expect(() => decodeCardEffect({ type: "future_effect" })).toThrow();
+    expect(() =>
+      decodeCardEffect({ type: "future_effect", content: {} }),
+    ).toThrow();
     expect(() => decodeCardEffect({})).toThrow();
     expect(() => decodeCardEffect({ type: 1 })).toThrow();
+    expect(() =>
+      decodeCardEffect({ type: "open_provider_settings" }),
+    ).toThrow();
+    expect(() =>
+      decodeCardEffect({ type: "open_provider_settings", content: {} }),
+    ).toThrow();
+    expect(() =>
+      decodeCardEffect({
+        type: "open_provider_settings",
+        content: { provider: "bogus" },
+      }),
+    ).toThrow();
+    expect(() => decodeCardEffect({ type: "retry_turn" })).toThrow();
+    expect(() =>
+      decodeCardEffect({ type: "retry_turn", content: {} }),
+    ).toThrow();
+    expect(() =>
+      decodeCardEffect({
+        type: "use_other_provider",
+        content: { targetRole: "drone", provider: "zai" },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeCardEffect({ type: "start_new_session", content: {} }),
+    ).toThrow();
+  });
+
+  test("CardEffect ignores unknown fields on wire objects and content", () => {
+    const decoded = decodeCardEffect({
+      type: "retry_turn",
+      content: {
+        cutoffId: "0190d8f0-0000-7000-8000-000000000901",
+        futureContentField: { ignored: true },
+      },
+      futureEffectField: { ignored: true },
+    });
+    expect(decoded).toEqual({
+      type: "retry_turn",
+      content: { cutoffId: "0190d8f0-0000-7000-8000-000000000901" },
+    });
   });
 
   test("card fixtures derive decision and note without a kind field", async () => {
@@ -2442,16 +2602,21 @@ describe("card answer, resolution, and wake contract coverage", () => {
       reply,
     );
 
+    const cutoffId = "0190d8f0-0000-7000-8000-000000000901";
     const succeeded = decodeCardResolutionResult({
       type: "effect_succeeded",
-      content: { effect: { type: "retry_turn" } },
+      content: {
+        effect: { type: "retry_turn", content: { cutoffId } },
+      },
     });
     expect(succeeded).toEqual({
       type: "effect_succeeded",
-      content: { effect: { type: "retry_turn" } },
+      content: {
+        effect: { type: "retry_turn", content: { cutoffId } },
+      },
     });
     expect(encodeCardResolutionResult(succeeded)).toBe(
-      '{"content":{"effect":{"type":"retry_turn"}},"type":"effect_succeeded"}\n',
+      `{"content":{"effect":{"content":{"cutoffId":"${cutoffId}"},"type":"retry_turn"}},"type":"effect_succeeded"}\n`,
     );
     expect(decodeCardResolutionResult(encodeCardResolutionResult(succeeded))).toEqual(
       succeeded,
@@ -2460,19 +2625,25 @@ describe("card answer, resolution, and wake contract coverage", () => {
     const failed = decodeCardResolutionResult({
       type: "effect_failed",
       content: {
-        effect: { type: "use_other_provider" },
+        effect: {
+          type: "use_other_provider",
+          content: { targetRole: "drone", provider: "zai", cutoffId },
+        },
         message: "provider is not configured",
       },
     });
     expect(failed).toEqual({
       type: "effect_failed",
       content: {
-        effect: { type: "use_other_provider" },
+        effect: {
+          type: "use_other_provider",
+          content: { targetRole: "drone", provider: "zai", cutoffId },
+        },
         message: "provider is not configured",
       },
     });
     expect(encodeCardResolutionResult(failed)).toBe(
-      '{"content":{"effect":{"type":"use_other_provider"},"message":"provider is not configured"},"type":"effect_failed"}\n',
+      `{"content":{"effect":{"content":{"cutoffId":"${cutoffId}","provider":"zai","targetRole":"drone"},"type":"use_other_provider"},"message":"provider is not configured"},"type":"effect_failed"}\n`,
     );
 
     expect(() =>
@@ -2482,6 +2653,12 @@ describe("card answer, resolution, and wake contract coverage", () => {
     expect(() => decodeCardResolutionResult({})).toThrow();
     expect(() =>
       decodeCardResolutionResult({ type: "effect_succeeded" }),
+    ).toThrow();
+    expect(() =>
+      decodeCardResolutionResult({
+        type: "effect_succeeded",
+        content: { effect: { type: "retry_turn" } },
+      }),
     ).toThrow();
   });
 
@@ -2844,6 +3021,47 @@ describe("session event contract coverage", () => {
     }
   });
 
+  test("model_changed round-trips with and without thinkingLevel", () => {
+    const withoutThinking = decodeSessionEvent({
+      type: "model_changed",
+      content: { provider: "deepseek", modelId: "deepseek-v4-flash" },
+    });
+    expect(withoutThinking).toEqual({
+      type: "model_changed",
+      content: { provider: "deepseek", modelId: "deepseek-v4-flash" },
+    });
+    const withoutThinkingEncoded = encodeSessionEvent(withoutThinking);
+    expect(withoutThinkingEncoded).toBe(
+      '{"content":{"modelId":"deepseek-v4-flash","provider":"deepseek"},"type":"model_changed"}\n',
+    );
+    expect(withoutThinkingEncoded).not.toContain("thinkingLevel");
+    expect(decodeSessionEvent(withoutThinkingEncoded)).toEqual(
+      withoutThinking,
+    );
+
+    const withThinking = decodeSessionEvent({
+      type: "model_changed",
+      content: {
+        provider: "deepseek",
+        modelId: "deepseek-v4-flash",
+        thinkingLevel: "low",
+      },
+    });
+    expect(withThinking).toEqual({
+      type: "model_changed",
+      content: {
+        provider: "deepseek",
+        modelId: "deepseek-v4-flash",
+        thinkingLevel: "low",
+      },
+    });
+    const withThinkingEncoded = encodeSessionEvent(withThinking);
+    expect(withThinkingEncoded).toBe(
+      '{"content":{"modelId":"deepseek-v4-flash","provider":"deepseek","thinkingLevel":"low"},"type":"model_changed"}\n',
+    );
+    expect(decodeSessionEvent(withThinkingEncoded)).toEqual(withThinking);
+  });
+
   test("optional usage and token fields stay absent unless explicitly present", async () => {
     const withoutUsage = decodeSessionEvent(
       await readFixture("session_assistant_message_without_usage.json"),
@@ -3119,5 +3337,137 @@ describe("session event contract coverage", () => {
         },
       }),
     ).toThrow();
+  });
+});
+
+describe("turn cutoff wire contract", () => {
+  test("CutoffKind and TurnCutoffStatus wire values round-trip", () => {
+    const kinds: readonly [CutoffKind, string][] = [
+      [CutoffKind.AuthMissing, "auth_missing"],
+      [CutoffKind.AuthRejected, "auth_rejected"],
+      [CutoffKind.RateLimited, "rate_limited"],
+      [CutoffKind.ContextOverflow, "context_overflow"],
+      [CutoffKind.NetworkTransient, "network_transient"],
+      [CutoffKind.Unknown, "unknown"],
+    ];
+    for (const [value, wire] of kinds) {
+      expect(decodeCutoffKind(JSON.stringify(wire))).toBe(value);
+      expect(encodeCutoffKind(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeCutoffKind(JSON.stringify("future_kind"))).toThrow();
+
+    const statuses: readonly [TurnCutoffStatus, string][] = [
+      [TurnCutoffStatus.Open, "open"],
+      [TurnCutoffStatus.Resolved, "resolved"],
+      [TurnCutoffStatus.Dismissed, "dismissed"],
+    ];
+    for (const [value, wire] of statuses) {
+      expect(decodeTurnCutoffStatus(JSON.stringify(wire))).toBe(value);
+      expect(encodeTurnCutoffStatus(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() =>
+      decodeTurnCutoffStatus(JSON.stringify("future_status")),
+    ).toThrow();
+  });
+
+  test("turn_cutoff fixture decodes the typed row", async () => {
+    const raw = await readFixture("turn_cutoff.json");
+    const cutoff = decodeTurnCutoff(raw);
+    expect(cutoff).toEqual({
+      id: "0190d8f0-0000-7000-8000-000000000901",
+      sessionId: "0190d8f0-0000-7000-8000-000000000902",
+      projectId: "0190d8f0-0000-7000-8000-000000000003",
+      taskId: "0190d8f0-0000-7000-8000-000000000004",
+      droneId: null,
+      kind: CutoffKind.RateLimited,
+      stopReason: "error",
+      errorStatus: 429,
+      errorId: 524288,
+      retryable: true,
+      failedMessageId: "0190d8f0-0000-7000-8000-000000000911",
+      cardId: "0190d8f0-0000-7000-8000-000000000913",
+      status: TurnCutoffStatus.Open,
+      createdAt: "2026-12-16T16:56:00.000Z",
+      resolvedAt: null,
+    });
+    expect(encodeTurnCutoff(cutoff)).toBe(raw);
+  });
+
+  test("turn cutoff event fixtures decode compact typed payloads", async () => {
+    const opened = decodeTurnCutoffOpenedEvent(
+      await readFixture("turn_cutoff_opened_event.json"),
+    );
+    expect(opened.seq).toBe(8);
+    expect(opened.type).toBe("turn_cutoff_opened");
+    expect(opened.payload).toEqual({
+      cutoffId: "0190d8f0-0000-7000-8000-000000000901",
+      sessionId: "0190d8f0-0000-7000-8000-000000000902",
+      kind: CutoffKind.RateLimited,
+      status: TurnCutoffStatus.Open,
+      stopReason: "error",
+      errorStatus: 429,
+      errorId: 524288,
+      retryable: true,
+      failedMessageId: "0190d8f0-0000-7000-8000-000000000911",
+      cardId: "0190d8f0-0000-7000-8000-000000000913",
+    });
+    expect(opened.payload).not.toHaveProperty("errorMessage");
+
+    const resolved = decodeTurnCutoffResolvedEvent(
+      await readFixture("turn_cutoff_resolved_event.json"),
+    );
+    expect(resolved.seq).toBe(9);
+    expect(resolved.type).toBe("turn_cutoff_resolved");
+    expect(resolved.payload).toEqual({
+      cutoffId: "0190d8f0-0000-7000-8000-000000000901",
+      sessionId: "0190d8f0-0000-7000-8000-000000000902",
+      kind: CutoffKind.RateLimited,
+      status: TurnCutoffStatus.Resolved,
+    });
+
+    const dismissed = decodeTurnCutoffDismissedEvent(
+      await readFixture("turn_cutoff_dismissed_event.json"),
+    );
+    expect(dismissed.seq).toBe(10);
+    expect(dismissed.type).toBe("turn_cutoff_dismissed");
+    expect(dismissed.payload).toEqual({
+      cutoffId: "0190d8f0-0000-7000-8000-000000000901",
+      sessionId: "0190d8f0-0000-7000-8000-000000000902",
+      kind: CutoffKind.RateLimited,
+      status: TurnCutoffStatus.Dismissed,
+    });
+  });
+
+  test("SessionSnapshot exposes derived pause state and open cutoff", async () => {
+    const cutoff = decodeTurnCutoff(await readFixture("turn_cutoff.json"));
+    const paused = {
+      id: "0190d8f0-0000-7000-8000-000000000902",
+      kind: SessionKind.Drone,
+      openCutoff: cutoff,
+      paused: true,
+    };
+    const decodedPaused = decodeSessionSnapshot(paused);
+    expect(decodedPaused).toEqual({
+      id: "0190d8f0-0000-7000-8000-000000000902",
+      kind: SessionKind.Drone,
+      paused: true,
+      openCutoff: cutoff,
+    });
+    expect(JSON.parse(encodeSessionSnapshot(decodedPaused))).toEqual(paused);
+
+    const idle = {
+      id: "0190d8f0-0000-7000-8000-000000000903",
+      kind: SessionKind.Mind,
+      openCutoff: null,
+      paused: false,
+    };
+    const decodedIdle = decodeSessionSnapshot(idle);
+    expect(decodedIdle).toEqual({
+      id: "0190d8f0-0000-7000-8000-000000000903",
+      kind: SessionKind.Mind,
+      paused: false,
+      openCutoff: null,
+    });
+    expect(JSON.parse(encodeSessionSnapshot(decodedIdle))).toEqual(idle);
   });
 });

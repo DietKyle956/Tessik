@@ -17,6 +17,7 @@ import {
   decodeResyncRequiredFrame,
   decodeSessionRenewedEvent,
   decodeStreamFrame,
+  decodeTurnCutoffOpenedEvent,
   decodeSubscribeStreamFrame,
   decodeUnsubscribeStreamFrame,
   decodeWelcomeFrame,
@@ -526,6 +527,27 @@ describe("event dispatch", () => {
   test("session_renewed event missing payload field requests snapshot resync", async () => {
     const event = await readFixtureObject("session_renewed_event.json");
     delete objectAt(event, "payload").previousSessionId;
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("turn_cutoff_opened_event fixture dispatches as typed cutoff event", async () => {
+    const raw = await readFixture("turn_cutoff_opened_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("turn_cutoff_opened");
+    expect(outcome.event).toEqual(decodeTurnCutoffOpenedEvent(raw));
+    expect(outcome.event.seq).toBe(8);
+    expect(outcome.event.payload.kind).toBe("rate_limited");
+    expect(outcome.event.payload.status).toBe("open");
+    expect(outcome.event.payload.stopReason).toBe("error");
+    expect(outcome.event.payload.errorStatus).toBe(429);
+    expect(outcome.event.payload.errorId).toBe(524288);
+    expect(outcome.event.payload.retryable).toBe(true);
+  });
+
+  test("turn_cutoff_opened event with unknown kind requests snapshot resync", async () => {
+    const event = await readFixtureObject("turn_cutoff_opened_event.json");
+    objectAt(event, "payload").kind = "future_kind";
     const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
     expect(outcome.reason).toContain("event_payload_decode_failed");
   });

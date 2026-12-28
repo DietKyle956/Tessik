@@ -14,10 +14,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tessik_contract::{
     ACTIVITY_VISIBLE_EVENT_TYPES, Card, CardAnswer, CardAuthor, CardEffect, CardEffectFailure,
-    CardMessagesResponse, CardResolutionResult, CardRevision, CardStatus, CommandResponse,
-    CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED,
-    EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, ErrorCode, ErrorEnvelope, Event,
-    EventsResponse, FRAME_SANDBOX, MetaResponse, PROTOCOL_VERSION, Snapshot,
+    CardEffectRetryTurn, CardMessagesResponse, CardResolutionResult, CardRevision, CardStatus,
+    CommandResponse, CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ,
+    EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
+    EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, ErrorCode,
+    ErrorEnvelope, Event, EventsResponse, FRAME_SANDBOX, MetaResponse, PROTOCOL_VERSION, Snapshot,
 };
 use tessik_core::{
     CardAuthorScope, CardRevisionChange, FRAME_BRIDGE_SCRIPT, FRAME_BRIDGE_SHA256,
@@ -34,7 +35,7 @@ use super::hub::{
     HOST_WITHDRAW_ACTION, HOST_WITHDRAW_TITLE, HUB_NAME, HarnessFixtures, HubInfo, HubProcess,
     MIND_ANSWER_NAME, MIND_ANSWER_VALUE, MIND_CHOICE_ACTION, MIND_DECLINE_ACTION, MIND_R1_ACTION,
     MIND_R1_BODY, MIND_R1_TITLE, MIND_R2_BODY, MIND_R2_TITLE, MIND_THREAD_TITLE, Sandbox, entity,
-    find_hub_binary, seed_fixtures, spawn_hub,
+    find_hub_binary, host_effect_cutoff_id, seed_fixtures, spawn_hub,
 };
 use super::loopback::{LoopbackCheckOutcome, loopback_containment_checks};
 use super::reference_host::ReferenceHost;
@@ -1341,7 +1342,10 @@ fn check_card_detail_revisions(harness: &mut Harness) -> Result<(), String> {
     ensure(
         host_card.actions.len() == 1
             && host_card.actions[0].id == HOST_EFFECT_ACTION
-            && host_card.actions[0].effect == Some(CardEffect::RetryTurn),
+            && host_card.actions[0].effect
+                == Some(CardEffect::RetryTurn(CardEffectRetryTurn {
+                    cutoff_id: host_effect_cutoff_id(),
+                })),
         "host effect card action must carry the typed retry_turn effect",
     )?;
     Ok(())
@@ -2333,14 +2337,23 @@ fn check_activity_visibility(harness: &mut Harness) -> Result<(), String> {
             "Activity-visible event types {visible_types:?} do not match {expected_visible_types:?}"
         ),
     )?;
+    let expected_declared_types: BTreeSet<String> = expected_visible_types
+        .iter()
+        .cloned()
+        .chain([
+            EVENT_TURN_CUTOFF_OPENED.to_string(),
+            EVENT_TURN_CUTOFF_RESOLVED.to_string(),
+            EVENT_TURN_CUTOFF_DISMISSED.to_string(),
+        ])
+        .collect();
     let declared: BTreeSet<String> = ACTIVITY_VISIBLE_EVENT_TYPES
         .iter()
         .map(|event_type| (*event_type).to_string())
         .collect();
     ensure(
-        declared == expected_visible_types,
+        declared == expected_declared_types,
         format!(
-            "contract ACTIVITY_VISIBLE_EVENT_TYPES {declared:?} does not match {expected_visible_types:?}"
+            "contract ACTIVITY_VISIBLE_EVENT_TYPES {declared:?} does not match {expected_declared_types:?}"
         ),
     )?;
     let visible_events = events
@@ -2524,7 +2537,9 @@ fn verify_post_shutdown_store(store: &Store, fixtures: &HarnessFixtures) -> Resu
     ensure(
         effect_resolution.result
             == CardResolutionResult::EffectFailed(CardEffectFailure {
-                effect: CardEffect::RetryTurn,
+                effect: CardEffect::RetryTurn(CardEffectRetryTurn {
+                    cutoff_id: host_effect_cutoff_id(),
+                }),
                 message: "host effect handler unavailable".to_string(),
             }),
         format!(
