@@ -12,7 +12,8 @@ use tessik_contract::{CutoffKind, ModelRole};
 /// Delay before the single automatic retry of a `network_transient` failure.
 pub const NETWORK_TRANSIENT_RETRY_DELAY_MS: i64 = 2_000;
 
-/// Durable per-Session retry progress carried across failed attempts.
+/// In-memory per-Session attempt progress supplied by the caller for one
+/// retry decision; not persisted state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryState {
     /// Whether the single automatic `network_transient` retry has been used.

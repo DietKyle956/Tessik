@@ -167,15 +167,31 @@ cut-offs in this spec.
 
 - `record_failed_turn(FailedTurnCutoffInput)` classifies one failed turn with
   the pure `tessik-core` classifier using only the raw typed fields
-  (`stopReason`, `errorStatus`, `errorId`, `retryable`), host
-  `ProviderKeyState`, and the adapter-attributed `failedMessageId` (the last
-  persisted user message id). Provider `errorMessage` prose is not accepted by
-  this type and never participates in classification. `aborted` and `length`
-  stop reasons return `Ok(None)` and write or publish nothing. A classified
+  (`stopReason`, `errorStatus`, `errorId`, `retryable`), the typed `role`
+  (`ModelRole`), host `ProviderKeyState`, and the adapter-attributed
+  `failedMessageId` (the last persisted user message id). Provider
+  `errorMessage` prose is not accepted by this type and never participates in
+  classification. `aborted` and `length` stop reasons return `Ok(None)` and
+  write or publish nothing. A failed `sub_mind` call (`role:
+  ModelRole::SubMind`) likewise returns `Ok(None)` with no cut-off, event,
+  Session pause, retry schedule, or control call. For a chat role, a classified
   cut-off commits the durable `turn_cutoffs` row and its Activity-visible
   `turn_cutoff_opened` event atomically through the store, then publishes the
   committed wire event only after commit. A duplicate open on the same Session
-  returns `TurnCutoffError::Conflict` and publishes nothing.
+  returns `TurnCutoffError::Conflict` and publishes nothing, except when the
+  open cut-off has an active automatic retry or compact recovery: a new failed
+  turn for that Session is then treated as the retry failing. The existing
+  cut-off row stays open with no duplicate event, typed classification selects
+  the final kind and recovery path, any pending scheduled task is cancelled,
+  and no further retry or compact is scheduled; the call returns the existing
+  open cut-off.
+- `record_retry_succeeded(sessionId)` is called by the Session runtime when a
+  retrying or healing turn completes cleanly. When the Session has an open
+  cut-off in scheduled automatic retry, overflow recovery, or retry-command-
+  in-flight state, it resolves that cut-off using the injected clock's current
+  `nowMs`, commits and publishes the `turn_cutoff_resolved` event, and clears
+  the in-memory retry state. When the Session has no such retrying cut-off it
+  is a no-op returning `Ok(None)` with no write or publish.
 - `check_pre_request(PreRequestCutoffInput)` probes the selected chat
   provider's keychain presence and stored sanitized `provider_status`
   verification through the shared provider status projection before any
@@ -197,28 +213,42 @@ cut-offs in this spec.
 
 `with_retry_clock(Arc<dyn TurnRetryClock>)` and
 `with_retry_control(Arc<dyn TurnRetryControl>)` inject the automatic retry
-time and post-commit RPC seams; the defaults use the system clock and an
-unavailable control. No retry schedule is persisted. After a classified
-failure commits and publishes `turn_cutoff_opened`, `tessik-core`'s
-`plan_retry` runs with the injected clock's `now_ms`:
+time and post-commit RPC command seams; the defaults use the system clock and
+an unavailable control. No retry schedule is persisted. `TurnRetryControl`
+methods are command-triggering operations: `retry_last_turn(sessionId)` and
+`compact(sessionId)` return only a typed command acknowledgment or
+`TurnRetryControlError` (`Unavailable` or `CommandFailed`), never a turn
+outcome. Turn outcomes arrive later through `record_retry_succeeded` or a
+subsequent `record_failed_turn`. After a classified failure, `tessik-core`'s
+`plan_retry` runs with the typed `role` and the injected clock's `now_ms`; a
+`SubMindNoRetry` plan returns without any write, while chat roles commit and
+publish `turn_cutoff_opened` and then execute the planned action:
 
 - The first `network_transient` failure for a Session opens the cut-off,
   schedules one in-memory retry at `now_ms + 2000`, and calls
-  `retry_last_turn(sessionId)` only after the delay. Success resolves the
-  cut-off with the injected clock time and publishes the committed
-  `turn_cutoff_resolved` event; failure keeps the cut-off open, classifies the
-  final failure from typed fields plus key state, and stops without a third
-  attempt. Dropping the service aborts scheduled retry tasks, and a fresh
-  service does not auto-retry an already-open cut-off.
+  `retry_last_turn(sessionId)` only after the delay, marking the retry command
+  in flight once acknowledged. The acknowledgment does not resolve the
+  cut-off. A clean retry outcome arrives via `record_retry_succeeded`,
+  resolving with the injected clock time and publishing
+  `turn_cutoff_resolved`; a failed retry arrives as a subsequent
+  `record_failed_turn`, which keeps the cut-off open, records the final kind's
+  recovery path, cancels any pending scheduled task, and stops without a
+  second retry. A control command error stops gracefully with the cut-off open
+  and the recovery path from the initial kind. Dropping the service aborts
+  scheduled retry tasks, and a fresh service does not auto-retry an
+  already-open cut-off.
 - Residual `context_overflow` runs one post-commit `compact(sessionId)` then
-  one `retry_last_turn(sessionId)` with no Card. Success resolves the cut-off;
-  compact failure, retry failure, or another overflow stops with the cut-off
-  open and no further compact or retry.
+  one `retry_last_turn(sessionId)` with no Card (Card emission belongs to
+  TES-82). The command acknowledgments do not resolve the cut-off. Success
+  arrives via `record_retry_succeeded`; failure arrives via a subsequent
+  `record_failed_turn` (or a compact/retry command error), which stops with the
+  cut-off open, no further compact or retry, and the recovery path from the
+  final kind (`context_overflow` yields `StartNewSession`).
 - `auth_missing`, `auth_rejected`, `rate_limited`, and `unknown` failures
   perform zero automatic retries.
 - `recovery_for(cutoffId)` exposes the in-memory final typed kind and selected
   `tessik-core` recovery path for a cut-off that stopped after automatic
-  recovery work; it is lost on restart and not persisted.
+  recovery work; it is ephemeral, lost on restart, and not persisted.
 
 The failed turn, its transcript, and any stored key value are untouched by
 cut-off handling. Snapshots expose the derived pause and open cut-off details

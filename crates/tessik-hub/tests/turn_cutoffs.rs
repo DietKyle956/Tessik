@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
     ACTIVITY_VISIBLE_EVENT_TYPES, CutoffKind, EVENT_TURN_CUTOFF_DISMISSED,
-    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, Provider, ProviderVerification,
-    SessionKind, TurnCutoffStatus,
+    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, ModelRole, Provider,
+    ProviderVerification, SessionKind, TurnCutoffStatus,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
@@ -29,7 +29,6 @@ use tessik_hub::artifacts::ArtifactStore;
 use tessik_hub::cutoffs::{
     FailedTurnCutoffInput, PRE_REQUEST_STOP_REASON, PreRequestCutoffInput, TurnCutoffError,
     TurnCutoffRecovery, TurnCutoffService, TurnRetryClock, TurnRetryControl, TurnRetryControlError,
-    TurnRetryFailure,
 };
 use tessik_hub::effects::UnavailableHostEffectHandler;
 use tessik_hub::logging::HubLogger;
@@ -38,6 +37,7 @@ use tessik_hub::runtime::{RuntimeState, RuntimeUnavailable, RuntimeUnavailableRe
 use tessik_hub::server::{self, ServeParams};
 use tessik_hub::session_roles::SessionRoleRegistry;
 use tessik_store::{EventsQuery, OpenTurnCutoffInput, Store, StoreError};
+use tokio::sync::watch;
 
 const TOKEN: &str = "turn-cutoff-loopback-token";
 
@@ -327,6 +327,7 @@ fn available_key_state() -> ProviderKeyState {
 
 fn failed_input(session_id: &str) -> FailedTurnCutoffInput {
     FailedTurnCutoffInput {
+        role: ModelRole::Mind,
         session_id: session_id.to_string(),
         project_id: Some(entity(101)),
         task_id: Some(entity(102)),
@@ -965,21 +966,54 @@ async fn pre_request_rejected_verification_opens_auth_rejected_without_leaking_k
 
 struct ManualClock {
     now_ms: AtomicI64,
-    sender: tokio::sync::watch::Sender<i64>,
+    sender: watch::Sender<i64>,
+    waiters: watch::Sender<usize>,
 }
 
 impl ManualClock {
     fn new(now_ms: i64) -> Arc<Self> {
-        let (sender, _receiver) = tokio::sync::watch::channel(now_ms);
+        let (sender, _receiver) = watch::channel(now_ms);
+        let (waiters, _receiver) = watch::channel(0usize);
         Arc::new(Self {
             now_ms: AtomicI64::new(now_ms),
             sender,
+            waiters,
         })
     }
 
     fn advance_to(&self, at_ms: i64) {
         self.now_ms.store(at_ms, Ordering::SeqCst);
         let _ = self.sender.send_replace(at_ms);
+    }
+
+    fn waiter_count(&self) -> usize {
+        *self.waiters.borrow()
+    }
+
+    async fn wait_for_waiter(&self) {
+        let mut receiver = self.waiters.subscribe();
+        loop {
+            if *receiver.borrow_and_update() > 0 {
+                return;
+            }
+            receiver
+                .changed()
+                .await
+                .expect("clock waiter channel closed");
+        }
+    }
+
+    async fn wait_for_no_waiters(&self) {
+        let mut receiver = self.waiters.subscribe();
+        loop {
+            if *receiver.borrow_and_update() == 0 {
+                return;
+            }
+            receiver
+                .changed()
+                .await
+                .expect("clock waiter channel closed");
+        }
     }
 }
 
@@ -988,9 +1022,18 @@ impl TurnRetryClock for ManualClock {
         self.now_ms.load(Ordering::SeqCst)
     }
 
-    fn wait_until_ms(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    fn wait_until_ms(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        struct WaiterGuard(watch::Sender<usize>);
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                self.0.send_modify(|count| *count = count.saturating_sub(1));
+            }
+        }
+        self.waiters.send_modify(|count| *count += 1);
+        let guard = WaiterGuard(self.waiters.clone());
         let mut receiver = self.sender.subscribe();
         Box::pin(async move {
+            let _guard = guard;
             loop {
                 if *receiver.borrow_and_update() >= at_ms {
                     break;
@@ -1022,10 +1065,12 @@ struct FakeControlState {
 
 struct FakeControl {
     state: Mutex<FakeControlState>,
+    calls_changed: watch::Sender<usize>,
 }
 
 impl FakeControl {
     fn new(store: Store) -> Arc<Self> {
+        let (calls_changed, _receiver) = watch::channel(0usize);
         Arc::new(Self {
             state: Mutex::new(FakeControlState {
                 calls: Vec::new(),
@@ -1036,6 +1081,7 @@ impl FakeControl {
                 default_retry: Ok(()),
                 store,
             }),
+            calls_changed,
         })
     }
 
@@ -1067,9 +1113,23 @@ impl FakeControl {
             .clone()
     }
 
+    async fn wait_for_calls(&self, expected: usize) {
+        let mut receiver = self.calls_changed.subscribe();
+        loop {
+            if *receiver.borrow_and_update() >= expected {
+                return;
+            }
+            receiver
+                .changed()
+                .await
+                .expect("control call channel closed");
+        }
+    }
+
     fn record_call(&self, call: String, session_id: &str) -> Result<(), TurnRetryControlError> {
         let mut state = self.state.lock().expect("lock fake control");
         state.calls.push(call.clone());
+        let call_count = state.calls.len();
         let open_cutoff_present = state
             .store
             .get_open_turn_cutoff(session_id)
@@ -1081,13 +1141,16 @@ impl FakeControl {
             open_cutoff_present,
             event_types: events,
         });
-        if call.starts_with("compact:") {
+        let result = if call.starts_with("compact:") {
             let default = state.default_compact.clone();
             state.compact_results.pop_front().unwrap_or(default)
         } else {
             let default = state.default_retry.clone();
             state.retry_results.pop_front().unwrap_or(default)
-        }
+        };
+        drop(state);
+        self.calls_changed.send_replace(call_count);
+        result
     }
 }
 
@@ -1120,46 +1183,13 @@ fn context_overflow_input(session_id: &str) -> FailedTurnCutoffInput {
     input
 }
 
-fn typed_failure(
-    stop_reason: &str,
-    error_status: Option<u16>,
-    error_id: Option<u64>,
-    retryable: Option<bool>,
-) -> TurnRetryControlError {
-    TurnRetryControlError::Failed(TurnRetryFailure {
-        stop_reason: stop_reason.to_string(),
-        error_status,
-        error_id,
-        retryable,
-    })
+async fn with_timeout<F: Future>(future: F, label: &str) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {label}"))
 }
 
-async fn yield_until(mut condition: impl FnMut() -> bool, message: &str) {
-    for _ in 0..100_000 {
-        if condition() {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("condition not reached: {message}");
-}
-
-async fn next_published(
-    receiver: &mut tokio::sync::broadcast::Receiver<tessik_contract::Event>,
-) -> tessik_contract::Event {
-    for _ in 0..100_000 {
-        match receiver.try_recv() {
-            Ok(event) => return event,
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                tokio::task::yield_now().await;
-            }
-            Err(error) => panic!("published event wait failed: {error}"),
-        }
-    }
-    panic!("published event did not arrive");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn first_transient_failure_retries_once_after_injected_delay_and_resolves_on_success() {
     let (_directory, home, store) = test_home();
     let session_a = entity(1000);
@@ -1203,11 +1233,14 @@ async fn first_transient_failure_retries_once_after_injected_delay_and_resolves_
     let opened = subscriber.try_recv().expect("opened event published");
     assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
 
+    with_timeout(
+        clock.wait_for_waiter(),
+        "scheduled transient retry registered its wait",
+    )
+    .await;
+    assert_eq!(clock.waiter_count(), 1);
     assert!(store.session_is_paused(&session_a).expect("paused a"));
     assert!(!store.session_is_paused(&session_b).expect("paused b"));
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
     assert!(
         control.calls().is_empty(),
         "control must not run before retry_at_ms: {:?}",
@@ -1221,17 +1254,40 @@ async fn first_transient_failure_retries_once_after_injected_delay_and_resolves_
 
     let retry_at_ms = 1_700_000_000_500 + NETWORK_TRANSIENT_RETRY_DELAY_MS;
     clock.advance_to(retry_at_ms);
-    yield_until(
-        || {
-            store
-                .get_open_turn_cutoff(&session_a)
-                .expect("open lookup")
-                .is_none()
-        },
-        "cutoff resolved after retry",
-    )
-    .await;
-    let resolved_event = next_published(&mut subscriber).await;
+    with_timeout(control.wait_for_calls(1), "transient retry command").await;
+    assert_eq!(control.calls(), vec![format!("retry:{session_a}")]);
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&session_a)
+            .expect("open lookup")
+            .expect("cutoff stays open until success event")
+            .id,
+        cutoff_id
+    );
+    assert!(store.session_is_paused(&session_a).expect("still paused"));
+    assert_eq!(
+        event_types(&store),
+        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+    );
+    assert_no_publish(&mut subscriber);
+
+    let resolved = service
+        .record_retry_succeeded(&session_a)
+        .await
+        .expect("record retry success")
+        .expect("resolved cutoff");
+    assert_eq!(resolved.cutoff.id, cutoff_id);
+    assert_eq!(resolved.cutoff.status, TurnCutoffStatus::Resolved);
+    assert_eq!(
+        resolved.cutoff.resolved_at.as_deref(),
+        Some("2023-11-14T22:13:22.500Z")
+    );
+    assert_eq!(resolved.committed_events.len(), 1);
+    assert_eq!(
+        resolved.committed_events[0].event_type,
+        EVENT_TURN_CUTOFF_RESOLVED
+    );
+    let resolved_event = subscriber.try_recv().expect("resolved event published");
     assert_eq!(resolved_event.event_type, EVENT_TURN_CUTOFF_RESOLVED);
     assert_eq!(
         resolved_event.payload.fields.get("cutoffId"),
@@ -1239,16 +1295,18 @@ async fn first_transient_failure_retries_once_after_injected_delay_and_resolves_
     );
     assert_no_publish(&mut subscriber);
 
-    assert_eq!(control.calls(), vec![format!("retry:{session_a}")]);
+    assert_eq!(
+        service
+            .record_retry_succeeded(&session_a)
+            .await
+            .expect("repeat success is a no-op"),
+        None
+    );
     let cutoff = store
         .get_turn_cutoff(&cutoff_id)
         .expect("cutoff lookup")
         .expect("cutoff row");
     assert_eq!(cutoff.status, TurnCutoffStatus::Resolved);
-    assert_eq!(
-        cutoff.resolved_at.as_deref(),
-        Some("2023-11-14T22:13:22.500Z")
-    );
     assert!(!store.session_is_paused(&session_a).expect("unpaused a"));
     assert!(!store.session_is_paused(&session_b).expect("unpaused b"));
     assert_eq!(
@@ -1273,7 +1331,7 @@ async fn first_transient_failure_retries_once_after_injected_delay_and_resolves_
     assert!(service.recovery_for(&cutoff_id).is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn second_transient_failure_stops_without_third_attempt() {
     let (_directory, _home, store) = test_home();
     let session = entity(1100);
@@ -1288,12 +1346,6 @@ async fn second_transient_failure_stops_without_third_attempt() {
     let mut subscriber = publisher.subscribe();
     let clock = ManualClock::new(1_700_000_000_000);
     let control = FakeControl::new(store.clone());
-    control.script_retry(Err(typed_failure(
-        "error",
-        None,
-        Some(OMP_ERROR_TRANSIENT),
-        Some(true),
-    )));
     let service = TurnCutoffService::new(store.clone(), publisher, None)
         .with_retry_clock(clock.clone())
         .with_retry_control(control.clone());
@@ -1306,14 +1358,29 @@ async fn second_transient_failure_stops_without_third_attempt() {
     let cutoff_id = outcome.cutoff.id.clone();
     let opened = subscriber.try_recv().expect("opened event published");
     assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
+    with_timeout(clock.wait_for_waiter(), "scheduled transient retry wait").await;
 
     let retry_at_ms = 1_700_000_000_000 + NETWORK_TRANSIENT_RETRY_DELAY_MS;
     clock.advance_to(retry_at_ms);
-    yield_until(
-        || service.recovery_for(&cutoff_id).is_some(),
-        "final recovery recorded",
-    )
-    .await;
+    with_timeout(control.wait_for_calls(1), "transient retry command").await;
+    assert_eq!(control.calls(), vec![format!("retry:{session}")]);
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&session)
+            .expect("open lookup")
+            .expect("still open after command ack")
+            .id,
+        cutoff_id
+    );
+
+    let second = service
+        .record_failed_turn(transient_input(&session))
+        .await
+        .expect("retry failure is handled without conflict")
+        .expect("existing cutoff returned");
+    assert_eq!(second.cutoff.id, cutoff_id);
+    assert_eq!(second.cutoff.status, TurnCutoffStatus::Open);
+    assert!(second.committed_events.is_empty());
 
     assert_eq!(control.calls(), vec![format!("retry:{session}")]);
     assert_eq!(
@@ -1336,13 +1403,22 @@ async fn second_transient_failure_stops_without_third_attempt() {
         vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
     );
     assert_no_publish(&mut subscriber);
+    assert_eq!(clock.waiter_count(), 0);
 
     clock.advance_to(retry_at_ms + 30_000);
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
     assert_eq!(control.calls(), vec![format!("retry:{session}")]);
     assert_no_publish(&mut subscriber);
+    assert_eq!(
+        service
+            .record_retry_succeeded(&session)
+            .await
+            .expect("stopped retry success is a no-op"),
+        None
+    );
+    assert_eq!(
+        event_types(&store),
+        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+    );
 
     let observations = control.observations();
     assert_eq!(observations.len(), 1);
@@ -1353,7 +1429,7 @@ async fn second_transient_failure_stops_without_third_attempt() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn auth_rate_and_unknown_failures_perform_zero_automatic_retries() {
     let (_directory, _home, store) = test_home();
     let auth_missing = entity(1200);
@@ -1434,13 +1510,11 @@ async fn auth_rate_and_unknown_failures_perform_zero_automatic_retries() {
             service.recovery_for(&outcome.cutoff.id),
             Some(TurnCutoffRecovery { kind, path })
         );
+        assert_eq!(clock.waiter_count(), 0);
         opened.push((session, outcome.cutoff.id));
     }
 
     clock.advance_to(1_700_000_010_500);
-    for _ in 0..30 {
-        tokio::task::yield_now().await;
-    }
     assert!(control.calls().is_empty(), "{:?}", control.calls());
     assert_no_publish(&mut subscriber);
     assert_eq!(
@@ -1460,7 +1534,50 @@ async fn auth_rate_and_unknown_failures_perform_zero_automatic_retries() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
+async fn sub_mind_failed_turn_is_noop_with_no_mutation_and_no_retry() {
+    let (_directory, _home, store) = test_home();
+    let session = entity(1250);
+    open_session(
+        &store,
+        &session,
+        "session-a",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let publisher = EventPublisher::new(16);
+    let mut subscriber = publisher.subscribe();
+    let clock = ManualClock::new(1_700_000_000_500);
+    let control = FakeControl::new(store.clone());
+    let service = TurnCutoffService::new(store.clone(), publisher, None)
+        .with_retry_clock(clock.clone())
+        .with_retry_control(control.clone());
+
+    let mut sub_mind = transient_input(&session);
+    sub_mind.role = ModelRole::SubMind;
+    let outcome = service
+        .record_failed_turn(sub_mind)
+        .await
+        .expect("sub-mind failure is a no-op");
+    assert!(outcome.is_none());
+
+    assert_eq!(store.snapshot().expect("snapshot").seq, 0);
+    assert_eq!(
+        store.get_open_turn_cutoff(&session).expect("open lookup"),
+        None
+    );
+    assert!(!store.session_is_paused(&session).expect("unpaused"));
+    assert!(event_types(&store).is_empty());
+    assert_no_publish(&mut subscriber);
+    assert_eq!(clock.waiter_count(), 0);
+    assert!(control.calls().is_empty());
+
+    clock.advance_to(1_700_000_005_000);
+    assert!(control.calls().is_empty());
+    assert_eq!(store.snapshot().expect("snapshot").seq, 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn context_overflow_runs_compact_then_one_retry_without_card_and_resolves() {
     let (_directory, _home, store) = test_home();
     let session = entity(1300);
@@ -1493,10 +1610,33 @@ async fn context_overflow_runs_compact_then_one_retry_without_card_and_resolves(
 
     let opened = subscriber.try_recv().expect("opened event published");
     assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
-    let resolved = subscriber.try_recv().expect("resolved event published");
-    assert_eq!(resolved.event_type, EVENT_TURN_CUTOFF_RESOLVED);
+    assert_no_publish(&mut subscriber);
     assert_eq!(
-        resolved.payload.fields.get("cutoffId"),
+        store
+            .get_open_turn_cutoff(&session)
+            .expect("open lookup")
+            .expect("cutoff stays open until success event")
+            .id,
+        cutoff_id
+    );
+    assert!(store.session_is_paused(&session).expect("still paused"));
+    assert_eq!(clock.waiter_count(), 0);
+
+    let resolved = service
+        .record_retry_succeeded(&session)
+        .await
+        .expect("record retry success")
+        .expect("resolved cutoff");
+    assert_eq!(resolved.cutoff.id, cutoff_id);
+    assert_eq!(resolved.cutoff.status, TurnCutoffStatus::Resolved);
+    assert_eq!(
+        resolved.cutoff.resolved_at.as_deref(),
+        Some("2023-11-14T22:13:20.500Z")
+    );
+    let resolved_event = subscriber.try_recv().expect("resolved event published");
+    assert_eq!(resolved_event.event_type, EVENT_TURN_CUTOFF_RESOLVED);
+    assert_eq!(
+        resolved_event.payload.fields.get("cutoffId"),
         Some(&json!(cutoff_id))
     );
     assert_no_publish(&mut subscriber);
@@ -1506,10 +1646,6 @@ async fn context_overflow_runs_compact_then_one_retry_without_card_and_resolves(
         .expect("cutoff lookup")
         .expect("cutoff row");
     assert_eq!(cutoff.status, TurnCutoffStatus::Resolved);
-    assert_eq!(
-        cutoff.resolved_at.as_deref(),
-        Some("2023-11-14T22:13:20.500Z")
-    );
     assert!(!store.session_is_paused(&session).expect("unpaused"));
     assert_eq!(
         event_types(&store),
@@ -1534,16 +1670,18 @@ async fn context_overflow_runs_compact_then_one_retry_without_card_and_resolves(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_open() {
     let (_directory, _home, store) = test_home();
-    let retry_fails = entity(1400);
-    let compact_fails = entity(1401);
-    let compact_unavailable = entity(1402);
+    let retry_fails_overflow = entity(1400);
+    let retry_fails_rate = entity(1401);
+    let compact_fails = entity(1402);
+    let retry_command_fails = entity(1403);
     for (session, dir, created_at_ms) in [
-        (&retry_fails, "session-a", 1_700_000_000_000),
-        (&compact_fails, "session-b", 1_700_000_000_100),
-        (&compact_unavailable, "session-c", 1_700_000_000_200),
+        (&retry_fails_overflow, "session-a", 1_700_000_000_000),
+        (&retry_fails_rate, "session-b", 1_700_000_000_100),
+        (&compact_fails, "session-c", 1_700_000_000_200),
+        (&retry_command_fails, "session-d", 1_700_000_000_300),
     ] {
         open_session(&store, session, dir, SessionKind::Mind, created_at_ms);
     }
@@ -1555,64 +1693,107 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
         .with_retry_clock(clock.clone())
         .with_retry_control(control.clone());
 
-    control.script_retry(Err(typed_failure(
-        "error",
-        None,
-        Some(OMP_ERROR_CONTEXT_OVERFLOW),
-        None,
-    )));
     let first = service
-        .record_failed_turn(context_overflow_input(&retry_fails))
+        .record_failed_turn(context_overflow_input(&retry_fails_overflow))
         .await
         .expect("record retry-fail overflow")
         .expect("cutoff opened");
     let first_event = subscriber.try_recv().expect("first opened");
     assert_eq!(first_event.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(control.calls().len(), 2);
+    let retried_overflow = service
+        .record_failed_turn(context_overflow_input(&retry_fails_overflow))
+        .await
+        .expect("overflow retry failure handled without conflict")
+        .expect("existing cutoff returned");
+    assert_eq!(retried_overflow.cutoff.id, first.cutoff.id);
+    assert!(retried_overflow.committed_events.is_empty());
+    assert_eq!(control.calls().len(), 2);
+    assert_eq!(
+        service.recovery_for(&first.cutoff.id),
+        Some(TurnCutoffRecovery {
+            kind: CutoffKind::ContextOverflow,
+            path: RecoveryPath::StartNewSession,
+        })
+    );
 
-    control.script_compact(Err(typed_failure(
-        "error",
-        None,
-        Some(OMP_ERROR_CONTEXT_OVERFLOW),
-        None,
-    )));
     let second = service
+        .record_failed_turn(context_overflow_input(&retry_fails_rate))
+        .await
+        .expect("record second overflow")
+        .expect("cutoff opened");
+    let second_event = subscriber.try_recv().expect("second opened");
+    assert_eq!(second_event.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(control.calls().len(), 4);
+    let mut rate_failure = failed_input(&retry_fails_rate);
+    rate_failure.card_id = None;
+    let retried_rate = service
+        .record_failed_turn(rate_failure)
+        .await
+        .expect("rate-limit retry failure handled without conflict")
+        .expect("existing cutoff returned");
+    assert_eq!(retried_rate.cutoff.id, second.cutoff.id);
+    assert!(retried_rate.committed_events.is_empty());
+    assert_eq!(control.calls().len(), 4);
+    assert_eq!(
+        service.recovery_for(&second.cutoff.id),
+        Some(TurnCutoffRecovery {
+            kind: CutoffKind::RateLimited,
+            path: RecoveryPath::RetryTurn,
+        })
+    );
+
+    control.script_compact(Err(TurnRetryControlError::Unavailable));
+    let third = service
         .record_failed_turn(context_overflow_input(&compact_fails))
         .await
         .expect("record compact-fail overflow")
         .expect("cutoff opened");
-    let second_event = subscriber.try_recv().expect("second opened");
-    assert_eq!(second_event.event_type, EVENT_TURN_CUTOFF_OPENED);
-
-    control.script_compact(Err(TurnRetryControlError::Unavailable));
-    let third = service
-        .record_failed_turn(context_overflow_input(&compact_unavailable))
-        .await
-        .expect("record compact-unavailable overflow")
-        .expect("cutoff opened");
     let third_event = subscriber.try_recv().expect("third opened");
     assert_eq!(third_event.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(
+        service.recovery_for(&third.cutoff.id),
+        Some(TurnCutoffRecovery {
+            kind: CutoffKind::ContextOverflow,
+            path: RecoveryPath::StartNewSession,
+        })
+    );
+
+    control.script_retry(Err(TurnRetryControlError::CommandFailed));
+    let fourth = service
+        .record_failed_turn(context_overflow_input(&retry_command_fails))
+        .await
+        .expect("record retry-command-fail overflow")
+        .expect("cutoff opened");
+    let fourth_event = subscriber.try_recv().expect("fourth opened");
+    assert_eq!(fourth_event.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(
+        service.recovery_for(&fourth.cutoff.id),
+        Some(TurnCutoffRecovery {
+            kind: CutoffKind::ContextOverflow,
+            path: RecoveryPath::StartNewSession,
+        })
+    );
 
     assert_eq!(
         control.calls(),
         vec![
-            format!("compact:{retry_fails}"),
-            format!("retry:{retry_fails}"),
+            format!("compact:{retry_fails_overflow}"),
+            format!("retry:{retry_fails_overflow}"),
+            format!("compact:{retry_fails_rate}"),
+            format!("retry:{retry_fails_rate}"),
             format!("compact:{compact_fails}"),
-            format!("compact:{compact_unavailable}"),
+            format!("compact:{retry_command_fails}"),
+            format!("retry:{retry_command_fails}"),
         ]
     );
+    assert_eq!(clock.waiter_count(), 0);
     for (outcome, session) in [
-        (first, retry_fails.clone()),
-        (second, compact_fails.clone()),
-        (third, compact_unavailable.clone()),
+        (first, retry_fails_overflow.clone()),
+        (second, retry_fails_rate.clone()),
+        (third, compact_fails.clone()),
+        (fourth, retry_command_fails.clone()),
     ] {
-        assert_eq!(
-            service.recovery_for(&outcome.cutoff.id),
-            Some(TurnCutoffRecovery {
-                kind: CutoffKind::ContextOverflow,
-                path: RecoveryPath::StartNewSession,
-            })
-        );
         let open = store
             .get_open_turn_cutoff(&session)
             .expect("open lookup")
@@ -1623,20 +1804,13 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
     }
     assert_eq!(
         event_types(&store),
-        vec![EVENT_TURN_CUTOFF_OPENED.to_string(); 3]
+        vec![EVENT_TURN_CUTOFF_OPENED.to_string(); 4]
     );
     assert_no_publish(&mut subscriber);
     assert!(store.snapshot().expect("snapshot").cards.is_empty());
-
-    clock.advance_to(1_700_000_030_000);
-    for _ in 0..30 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(control.calls().len(), 4);
-    assert_no_publish(&mut subscriber);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
 async fn dropping_service_cancels_scheduled_retry_and_fresh_service_does_not_retry_open_cutoff() {
     let (_directory, _home, store) = test_home();
     let session = entity(1500);
@@ -1663,12 +1837,20 @@ async fn dropping_service_cancels_scheduled_retry_and_fresh_service_does_not_ret
             .expect("cutoff opened");
         let event = subscriber.try_recv().expect("opened event published");
         assert_eq!(event.event_type, EVENT_TURN_CUTOFF_OPENED);
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        with_timeout(
+            clock.wait_for_waiter(),
+            "scheduled transient retry registered its wait",
+        )
+        .await;
+        assert_eq!(clock.waiter_count(), 1);
         assert!(control_a.calls().is_empty());
         outcome.cutoff.id
     };
+    with_timeout(
+        clock.wait_for_no_waiters(),
+        "scheduled retry task cancelled when service dropped",
+    )
+    .await;
 
     let control_b = FakeControl::new(store.clone());
     let service_b = TurnCutoffService::new(store.clone(), publisher, None)
@@ -1676,9 +1858,6 @@ async fn dropping_service_cancels_scheduled_retry_and_fresh_service_does_not_ret
         .with_retry_control(control_b.clone());
 
     clock.advance_to(1_700_000_000_000 + NETWORK_TRANSIENT_RETRY_DELAY_MS);
-    for _ in 0..50 {
-        tokio::task::yield_now().await;
-    }
     assert!(control_a.calls().is_empty(), "{:?}", control_a.calls());
     assert!(control_b.calls().is_empty(), "{:?}", control_b.calls());
     let open = store
@@ -1693,37 +1872,130 @@ async fn dropping_service_cancels_scheduled_retry_and_fresh_service_does_not_ret
     );
     assert_no_publish(&mut subscriber);
     assert!(service_b.recovery_for(&cutoff_id).is_none());
+    assert_eq!(
+        service_b
+            .record_retry_succeeded(&session)
+            .await
+            .expect("fresh service has no retrying state"),
+        None
+    );
+    assert!(store.session_is_paused(&session).expect("still paused"));
+    assert_eq!(
+        event_types(&store),
+        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+    );
+    assert_no_publish(&mut subscriber);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "current_thread")]
+async fn transient_retry_command_error_stops_without_further_attempt() {
+    let (_directory, _home, store) = test_home();
+    let session = entity(1550);
+    open_session(
+        &store,
+        &session,
+        "session-a",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let publisher = EventPublisher::new(16);
+    let mut subscriber = publisher.subscribe();
+    let clock = ManualClock::new(1_700_000_000_500);
+    let control = FakeControl::new(store.clone());
+    control.script_retry(Err(TurnRetryControlError::CommandFailed));
+    let service = TurnCutoffService::new(store.clone(), publisher, None)
+        .with_retry_clock(clock.clone())
+        .with_retry_control(control.clone());
+
+    let outcome = service
+        .record_failed_turn(transient_input(&session))
+        .await
+        .expect("record failed turn")
+        .expect("cutoff opened");
+    let cutoff_id = outcome.cutoff.id.clone();
+    let opened = subscriber.try_recv().expect("opened event published");
+    assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
+    with_timeout(clock.wait_for_waiter(), "scheduled transient retry wait").await;
+
+    let retry_at_ms = 1_700_000_000_500 + NETWORK_TRANSIENT_RETRY_DELAY_MS;
+    clock.advance_to(retry_at_ms);
+    with_timeout(control.wait_for_calls(1), "transient retry command").await;
+
+    assert_eq!(control.calls(), vec![format!("retry:{session}")]);
+    assert_eq!(
+        service.recovery_for(&cutoff_id),
+        Some(TurnCutoffRecovery {
+            kind: CutoffKind::NetworkTransient,
+            path: RecoveryPath::RetryTurn,
+        })
+    );
+    let open = store
+        .get_open_turn_cutoff(&session)
+        .expect("open lookup")
+        .expect("cutoff remains open");
+    assert_eq!(open.id, cutoff_id);
+    assert_eq!(open.resolved_at, None);
+    assert!(store.session_is_paused(&session).expect("stays paused"));
+    assert_eq!(
+        event_types(&store),
+        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+    );
+    assert_no_publish(&mut subscriber);
+    assert_eq!(clock.waiter_count(), 0);
+
+    clock.advance_to(retry_at_ms + 30_000);
+    assert_eq!(control.calls(), vec![format!("retry:{session}")]);
+    assert_no_publish(&mut subscriber);
+    assert_eq!(
+        service
+            .record_retry_succeeded(&session)
+            .await
+            .expect("stopped retry success is a no-op"),
+        None
+    );
+    assert_eq!(
+        event_types(&store),
+        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn retry_failure_selects_recovery_path_from_final_typed_kind() {
     let scenarios = [
         (
             "rate_limited",
-            typed_failure("error", Some(429), None, Some(false)),
+            Some(429),
+            None,
+            Some(false),
             CutoffKind::RateLimited,
             RecoveryPath::RetryTurn,
         ),
         (
             "auth_rejected",
-            typed_failure("error", Some(401), None, Some(false)),
+            Some(401),
+            None,
+            Some(false),
             CutoffKind::AuthRejected,
             RecoveryPath::OpenProviderSettings,
         ),
         (
             "unknown",
-            typed_failure("error", None, None, None),
+            None,
+            None,
+            None,
             CutoffKind::Unknown,
             RecoveryPath::RetryTurn,
         ),
         (
             "context_overflow",
-            typed_failure("error", None, Some(OMP_ERROR_CONTEXT_OVERFLOW), None),
+            None,
+            Some(OMP_ERROR_CONTEXT_OVERFLOW),
+            None,
             CutoffKind::ContextOverflow,
             RecoveryPath::StartNewSession,
         ),
     ];
-    for (label, failure, expected_kind, expected_path) in scenarios {
+    for (label, error_status, error_id, retryable, expected_kind, expected_path) in scenarios {
         let (_directory, _home, store) = test_home();
         let session = entity(1600);
         open_session(
@@ -1737,7 +2009,6 @@ async fn retry_failure_selects_recovery_path_from_final_typed_kind() {
         let mut subscriber = publisher.subscribe();
         let clock = ManualClock::new(1_700_000_000_500);
         let control = FakeControl::new(store.clone());
-        control.script_retry(Err(failure));
         let service = TurnCutoffService::new(store.clone(), publisher, None)
             .with_retry_clock(clock.clone())
             .with_retry_control(control.clone());
@@ -1750,14 +2021,30 @@ async fn retry_failure_selects_recovery_path_from_final_typed_kind() {
         let cutoff_id = outcome.cutoff.id.clone();
         let opened = subscriber.try_recv().expect("opened event published");
         assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
+        with_timeout(clock.wait_for_waiter(), "scheduled transient retry wait").await;
 
         let retry_at_ms = 1_700_000_000_500 + NETWORK_TRANSIENT_RETRY_DELAY_MS;
         clock.advance_to(retry_at_ms);
-        yield_until(
-            || service.recovery_for(&cutoff_id).is_some(),
-            "final recovery recorded",
-        )
-        .await;
+        with_timeout(control.wait_for_calls(1), "transient retry command").await;
+        assert_eq!(
+            control.calls(),
+            vec![format!("retry:{session}")],
+            "scenario {label}"
+        );
+
+        let mut failed = failed_input(&session);
+        failed.stop_reason = "error".to_string();
+        failed.error_status = error_status;
+        failed.error_id = error_id;
+        failed.retryable = retryable;
+        failed.card_id = None;
+        let stopped = service
+            .record_failed_turn(failed)
+            .await
+            .expect("retry failure handled without conflict")
+            .expect("existing cutoff returned");
+        assert_eq!(stopped.cutoff.id, cutoff_id, "scenario {label}");
+        assert!(stopped.committed_events.is_empty(), "scenario {label}");
         assert_eq!(
             service.recovery_for(&cutoff_id),
             Some(TurnCutoffRecovery {
@@ -1771,6 +2058,7 @@ async fn retry_failure_selects_recovery_path_from_final_typed_kind() {
             vec![format!("retry:{session}")],
             "scenario {label}"
         );
+        assert_eq!(clock.waiter_count(), 0, "scenario {label}");
         assert!(
             store.session_is_paused(&session).expect("paused"),
             "scenario {label}"
@@ -1781,6 +2069,12 @@ async fn retry_failure_selects_recovery_path_from_final_typed_kind() {
             "scenario {label}"
         );
         assert_no_publish(&mut subscriber);
+        clock.advance_to(retry_at_ms + 30_000);
+        assert_eq!(
+            control.calls(),
+            vec![format!("retry:{session}")],
+            "scenario {label}"
+        );
     }
 }
 
