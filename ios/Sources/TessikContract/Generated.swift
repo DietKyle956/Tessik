@@ -2765,10 +2765,13 @@ public struct SessionModelChanged: Codable {
 	public let provider: Provider
 	/// Provider model id selected after the change.
 	public let modelId: String
+	/// Thinking level selected after the change, omitted when absent.
+	public let thinkingLevel: ThinkingLevel?
 
-	public init(provider: Provider, modelId: String) {
+	public init(provider: Provider, modelId: String, thinkingLevel: ThinkingLevel?) {
 		self.provider = provider
 		self.modelId = modelId
+		self.thinkingLevel = thinkingLevel
 	}
 }
 

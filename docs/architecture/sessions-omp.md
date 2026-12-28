@@ -290,11 +290,31 @@ and accept a `get_state` response without `sessionFile`.
   through `compact`; compaction status and the normalized compacted event come
   from OMP events, never synthetic events.
 - `set_model` and `set_thinking_level` require an idle Session with no prompt in
-  flight. Changing provider requires caller-owned dispose and respawn because
-  the provider key is fixed at launch; before start a same-provider change
-  updates the prepared model and overlay without spawning, and after start the
-  Session sends the command and updates its model only on acknowledgement
-  success.
+  flight. Changing provider through `set_model` returns
+  `ProviderChangeRequiresRespawn`; before start a same-provider change updates
+  the prepared model and overlay without spawning, and after start the Session
+  sends the command, updates its model only on acknowledgement success, and
+  appends then queues one persisted `model_changed` carrying the final
+  `thinkingLevel`.
+- `apply_role_target` applies a resolved `SessionTarget` and returns
+  `Unchanged`, `Applied`, or `Respawned`. An identical target returns
+  `Unchanged` without idle, spawn, wire, or event work. Before start a changed
+  target updates the prepared model and overlay without spawning. A live
+  same-provider target requires idle before any mutation: model and/or thinking
+  changes use `set_model`/`set_thinking_level`, a later RPC failure performs a
+  best-effort compensating RPC and emits no `model_changed`, and success
+  appends the transcript event before queuing it once. A live provider target
+  also requires idle, then preflights the new provider key before disposing
+  anything; missing or unavailable keys return the typed authentication-missing
+  error with no dispose, spawn, mutation, or event, while other keychain
+  failures stay distinct. On success the old child is disposed without a
+  user-visible exited/disposed event, the prepared model/overlay and stored
+  model switch, and the child is eagerly started through the existing
+  resume/renewal flow so the new key, `--model`, and `--thinking` are used and
+  the native file resumes when stamp and cwd match (with ADR 0004 fresh renewal
+  on mismatch or failed resume).
+  Failure restores the previous prepared model and emits no `model_changed`;
+  success appends and queues one `model_changed` for the new target.
 - `abort` is a no-op before start; otherwise it cancels pending host tool calls
   with the turn-abort reason and sends `abort` with acknowledgement checking. It
   does not itself clear the in-flight prompt guard; drained lifecycle frames
@@ -311,6 +331,8 @@ from the Mind and Drone lifecycle. Registration validates logical keys, Task
 ids, and Mind/Drone profile matching. Status, interruption, and startup
 transitions never spawn a child. Only a Mind `prompt` or Drone `dispatch` can
 reach the lazy-spawn gate, and terminal Sessions refuse both.
+`apply_role_target` forwards to the registered Session's role-target behavior
+with the same unknown-key and terminal-session errors.
 
 Mind children follow the Hub-lifetime liveness policy: they stay alive across
 non-terminal states with no idle reaping and are disposed only on terminal
@@ -364,9 +386,21 @@ malformed or unknown frames. It handles `message_start`, `message_update`,
 The `SessionEvent` union in `tessik-contract` uses adjacent `{type, content}`
 tagging. Persisted transcript variants are `user_message`, `assistant_message`,
 `tool_call_started`, `tool_call_finished`, `turn_failed`,
-`context_compacted`, `model_changed`, and `notice`. Live-only variants are
-`assistant_delta`, `thinking_delta`, `steering_updated`, `session_status`
-(`idle`, `busy`, `compacting`, `exited`), `process_exited`, and
+`context_compacted`, `model_changed {provider, modelId, thinkingLevel?}`, and
+`notice`. The normalizer parses OMP's optional raw `thinkingLevel` string
+through the closed contract set, keeping the event with an absent thinking
+level when the raw value is missing or invalid. A successful host-applied
+switch records one suppression entry for its final target. The first inbound
+`model_changed` frame matching that target's provider and model with absent or
+equal thinking level is dropped and consumes the entry; any later matching
+frame is treated as external and emitted and persisted. A non-matching inbound
+`model_changed` frame clears stale suppression and is emitted and persisted.
+A combined `set_model` plus `set_thinking_level` host switch still emits one
+host `model_changed` and suppresses the first matching OMP echo; the scripted
+stand-in emits `model_changed` only from scenario-scripted steps (for example
+after `set_model`), not automatically from `set_thinking_level`. Live-only
+variants are `assistant_delta`, `thinking_delta`, `steering_updated`,
+`session_status` (`idle`, `busy`, `compacting`, `exited`), `process_exited`, and
 `session_snapshot`. Assistant blocks are text and thinking blocks. Optional
 fields are omitted when absent, including token counts, costs, exit codes, and
 error fields; absent values never become zero.

@@ -20,6 +20,7 @@ pub mod provider_keys;
 pub mod redaction;
 pub mod secret;
 mod session;
+pub mod session_roles;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use keychain::test_support::MemoryKeychain;
@@ -65,14 +66,17 @@ pub use host_tool::{
 pub use model_roles::{
     MAX_MODEL_ID_BYTES, ModelRoleValidationError, default_chat_assignment, default_role_assignment,
     parse_model_role_overrides, repin_role_assignment, resolve_model_roles,
-    validate_model_role_overrides, validate_role_assignment, validate_role_override,
-    validate_role_override_role,
+    validate_chat_assignment, validate_model_role_overrides, validate_role_assignment,
+    validate_role_override, validate_role_override_role,
 };
 pub use session::{
     OpenSessionRecord, RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError,
     SessionRecord, SessionRowStatus, new_session_id, parse_session_kind,
     validate_open_session_record, validate_renew_session_record, validate_session_dir,
     validate_session_hash, validate_session_id, validate_session_record,
+};
+pub use session_roles::{
+    RoleChangePlan, SessionTarget, SessionTargetError, plan_role_change, resolve_session_target,
 };
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).

@@ -29,5 +29,5 @@ pub use lifecycle::{
 };
 pub use session::{
     Session, SessionClock, SessionClockError, SessionCommandError, SessionEventError, SessionState,
-    SessionSubscription, SteerOutcome, SystemClock, UsageRecorder,
+    SessionSubscription, SessionTargetOutcome, SteerOutcome, SystemClock, UsageRecorder,
 };

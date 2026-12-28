@@ -17,7 +17,7 @@ use tessik_contract::{
     SessionDelta, SessionEvent, SessionModelChanged, SessionNotice, SessionPendingTool,
     SessionSnapshotPayload, SessionStatusPayload, SessionStatusState, SessionSteeringUpdated,
     SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted,
-    SessionUsage, SessionUserMessage, ToolOrigin,
+    SessionUsage, SessionUserMessage, ThinkingLevel, ToolOrigin,
 };
 use tessik_core::Secret;
 use tessik_core::redaction::Redactor;
@@ -1467,6 +1467,35 @@ fn auto_compaction_end_falls_back_to_start_action_and_keeps_reported_zero_tokens
 }
 
 #[test]
+fn model_changed_parses_optional_valid_thinking_level_and_ignores_invalid() {
+    for (raw, expected_level) in [
+        (json!("low"), Some(ThinkingLevel::Low)),
+        (json!("high"), Some(ThinkingLevel::High)),
+        (json!("turbo"), None),
+        (json!(7), None),
+        (json!(null), None),
+    ] {
+        let mut normalizer = normalizer();
+        let batch = normalizer.normalize(&json!({
+            "type": "model_changed",
+            "provider": "deepseek",
+            "modelId": "deepseek-v4-pro",
+            "thinkingLevel": raw,
+        }));
+        assert_eq!(
+            batch.events,
+            vec![SessionEvent::ModelChanged(SessionModelChanged {
+                provider: Provider::Deepseek,
+                model_id: "deepseek-v4-pro".to_string(),
+                thinking_level: expected_level,
+            })],
+            "raw thinkingLevel {raw}"
+        );
+        assert_no_raw_tags(&batch);
+    }
+}
+
+#[test]
 fn model_changed_maps_only_known_providers_and_non_empty_model_id() {
     for (provider, expected_provider) in [
         ("deepseek", Provider::Deepseek),
@@ -1484,6 +1513,7 @@ fn model_changed_maps_only_known_providers_and_non_empty_model_id() {
             vec![SessionEvent::ModelChanged(SessionModelChanged {
                 provider: expected_provider,
                 model_id: "model-1".to_string(),
+                thinking_level: None,
             })]
         );
         assert_no_raw_tags(&batch);
