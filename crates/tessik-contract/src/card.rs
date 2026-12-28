@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::{U53, typeshare};
 
-use crate::{EntityId, EventActor, EventRefs, Sequence, Timestamp};
+use crate::{EntityId, EventActor, EventRefs, ModelRole, Provider, Sequence, Timestamp};
 
 /// Maximum Card body size in bytes (64 KiB).
 pub const CARD_BODY_MAX_BYTES: usize = 65_536;
@@ -79,19 +79,60 @@ pub enum CardStatus {
     Withdrawn,
 }
 
+/// Payload for the `open_provider_settings` effect (ADR 0005).
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardEffectOpenProviderSettings {
+    /// Provider whose settings the Citizen should open.
+    pub provider: Provider,
+}
+
+/// Payload for the `retry_turn` effect (ADR 0005).
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardEffectRetryTurn {
+    /// Cut-off whose paused turn is retried.
+    pub cutoff_id: EntityId,
+}
+
+/// Payload for the `use_other_provider` effect (ADR 0005).
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardEffectUseOtherProvider {
+    /// Model role re-pinned to the other provider.
+    pub target_role: ModelRole,
+    /// Provider the role is re-pinned to.
+    pub provider: Provider,
+    /// Cut-off whose paused turn is retried after re-pinning.
+    pub cutoff_id: EntityId,
+}
+
+/// Payload for the `start_new_session` effect (ADR 0005).
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardEffectStartNewSession {
+    /// Cut-off whose paused turn is retried in a new Session.
+    pub cutoff_id: EntityId,
+}
+
 /// Typed effect dispatched by host chrome when the Citizen chooses an
 /// effect-bearing action.
 ///
 /// Exactly the four ADR 0005 cut-off recovery effects. Unknown effect kinds
-/// are refused; action ids never carry semantics.
+/// are refused; action ids never carry semantics. Each variant carries its
+/// typed payload under the adjacent `content` key.
 #[typeshare]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "content", rename_all = "snake_case")]
 pub enum CardEffect {
-    OpenProviderSettings,
-    RetryTurn,
-    UseOtherProvider,
-    StartNewSession,
+    OpenProviderSettings(CardEffectOpenProviderSettings),
+    RetryTurn(CardEffectRetryTurn),
+    UseOtherProvider(CardEffectUseOtherProvider),
+    StartNewSession(CardEffectStartNewSession),
 }
 
 /// Status of one evidence check row or check fact.

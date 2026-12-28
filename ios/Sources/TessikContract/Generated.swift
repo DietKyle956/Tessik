@@ -320,6 +320,74 @@ public struct BridgeOpenerRequest: Codable {
 	}
 }
 
+/// Provider that can serve a Session model or Sub-Mind request (ADR 0005).
+public enum Provider: String, Codable {
+	/// DeepSeek API provider.
+	case deepseek
+	/// z.AI API provider.
+	case zai
+	/// Optional local System One/JEV provider for Sub-Mind calls.
+	case localJev = "local_jev"
+}
+
+/// Payload for the `open_provider_settings` effect (ADR 0005).
+public struct CardEffectOpenProviderSettings: Codable {
+	/// Provider whose settings the Citizen should open.
+	public let provider: Provider
+
+	public init(provider: Provider) {
+		self.provider = provider
+	}
+}
+
+/// Payload for the `retry_turn` effect (ADR 0005).
+public struct CardEffectRetryTurn: Codable {
+	/// Cut-off whose paused turn is retried.
+	public let cutoffId: EntityId
+
+	public init(cutoffId: EntityId) {
+		self.cutoffId = cutoffId
+	}
+}
+
+/// Fixed model role slot (ADR 0005).
+public enum ModelRole: String, Codable {
+	/// Mind's persistent OMP Session.
+	case mind
+	/// Drone OMP Sessions carrying out build and do work.
+	case drone
+	/// Independent reviewer role dispatched to review another Drone.
+	case specialCircumstances = "special_circumstances"
+	/// Bounded one-shot decision role.
+	case subMind = "sub_mind"
+}
+
+/// Payload for the `use_other_provider` effect (ADR 0005).
+public struct CardEffectUseOtherProvider: Codable {
+	/// Model role re-pinned to the other provider.
+	public let targetRole: ModelRole
+	/// Provider the role is re-pinned to.
+	public let provider: Provider
+	/// Cut-off whose paused turn is retried after re-pinning.
+	public let cutoffId: EntityId
+
+	public init(targetRole: ModelRole, provider: Provider, cutoffId: EntityId) {
+		self.targetRole = targetRole
+		self.provider = provider
+		self.cutoffId = cutoffId
+	}
+}
+
+/// Payload for the `start_new_session` effect (ADR 0005).
+public struct CardEffectStartNewSession: Codable {
+	/// Cut-off whose paused turn is retried in a new Session.
+	public let cutoffId: EntityId
+
+	public init(cutoffId: EntityId) {
+		self.cutoffId = cutoffId
+	}
+}
+
 /// One ordered evidence picture reference.
 /// 
 /// Artifacts are referenced by id only, never embedded bytes. `isNew` is
@@ -485,12 +553,13 @@ public struct CheckFact: Codable {
 /// effect-bearing action.
 /// 
 /// Exactly the four ADR 0005 cut-off recovery effects. Unknown effect kinds
-/// are refused; action ids never carry semantics.
+/// are refused; action ids never carry semantics. Each variant carries its
+/// typed payload under the adjacent `content` key.
 public enum CardEffect: Codable {
-	case openProviderSettings
-	case retryTurn
-	case useOtherProvider
-	case startNewSession
+	case openProviderSettings(CardEffectOpenProviderSettings)
+	case retryTurn(CardEffectRetryTurn)
+	case useOtherProvider(CardEffectUseOtherProvider)
+	case startNewSession(CardEffectStartNewSession)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case openProviderSettings = "open_provider_settings",
@@ -508,17 +577,25 @@ public enum CardEffect: Codable {
 		if let type = try? container.decode(CodingKeys.self, forKey: .type) {
 			switch type {
 			case .openProviderSettings:
-				self = .openProviderSettings
-				return
+				if let content = try? container.decode(CardEffectOpenProviderSettings.self, forKey: .content) {
+					self = .openProviderSettings(content)
+					return
+				}
 			case .retryTurn:
-				self = .retryTurn
-				return
+				if let content = try? container.decode(CardEffectRetryTurn.self, forKey: .content) {
+					self = .retryTurn(content)
+					return
+				}
 			case .useOtherProvider:
-				self = .useOtherProvider
-				return
+				if let content = try? container.decode(CardEffectUseOtherProvider.self, forKey: .content) {
+					self = .useOtherProvider(content)
+					return
+				}
 			case .startNewSession:
-				self = .startNewSession
-				return
+				if let content = try? container.decode(CardEffectStartNewSession.self, forKey: .content) {
+					self = .startNewSession(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(CardEffect.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for CardEffect"))
@@ -527,14 +604,18 @@ public enum CardEffect: Codable {
 	public func encode(to encoder: Encoder) throws {
 		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
 		switch self {
-		case .openProviderSettings:
+		case .openProviderSettings(let content):
 			try container.encode(CodingKeys.openProviderSettings, forKey: .type)
-		case .retryTurn:
+			try container.encode(content, forKey: .content)
+		case .retryTurn(let content):
 			try container.encode(CodingKeys.retryTurn, forKey: .type)
-		case .useOtherProvider:
+			try container.encode(content, forKey: .content)
+		case .useOtherProvider(let content):
 			try container.encode(CodingKeys.useOtherProvider, forKey: .type)
-		case .startNewSession:
+			try container.encode(content, forKey: .content)
+		case .startNewSession(let content):
 			try container.encode(CodingKeys.startNewSession, forKey: .type)
+			try container.encode(content, forKey: .content)
 		}
 	}
 }
@@ -1744,16 +1825,6 @@ public struct ErrorEnvelope: Codable {
 	}
 }
 
-/// Provider that can serve a Session model or Sub-Mind request (ADR 0005).
-public enum Provider: String, Codable {
-	/// DeepSeek API provider.
-	case deepseek
-	/// z.AI API provider.
-	case zai
-	/// Optional local System One/JEV provider for Sub-Mind calls.
-	case localJev = "local_jev"
-}
-
 /// Reasoning effort level requested from a chat provider (ADR 0005).
 public enum ThinkingLevel: String, Codable {
 	/// Reasoning disabled.
@@ -2491,18 +2562,6 @@ public struct CommandResponse: Codable {
 		self.commandId = commandId
 		self.result = result
 	}
-}
-
-/// Fixed model role slot (ADR 0005).
-public enum ModelRole: String, Codable {
-	/// Mind's persistent OMP Session.
-	case mind
-	/// Drone OMP Sessions carrying out build and do work.
-	case drone
-	/// Independent reviewer role dispatched to review another Drone.
-	case specialCircumstances = "special_circumstances"
-	/// Bounded one-shot decision role.
-	case subMind = "sub_mind"
 }
 
 /// Result of setting a per-role model override.
@@ -4558,6 +4617,54 @@ public func encodeCardEffectFailureJSON(_ value: CardEffectFailure) throws -> St
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeCardEffectOpenProviderSettings(_ data: Data) throws -> CardEffectOpenProviderSettings {
+	try ContractWire.decode(CardEffectOpenProviderSettings.self, from: data)
+}
+
+public func decodeCardEffectOpenProviderSettings(_ json: String) throws -> CardEffectOpenProviderSettings {
+	try ContractWire.decode(CardEffectOpenProviderSettings.self, from: json)
+}
+
+public func encodeCardEffectOpenProviderSettings(_ value: CardEffectOpenProviderSettings) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardEffectOpenProviderSettingsJSON(_ value: CardEffectOpenProviderSettings) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardEffectRetryTurn(_ data: Data) throws -> CardEffectRetryTurn {
+	try ContractWire.decode(CardEffectRetryTurn.self, from: data)
+}
+
+public func decodeCardEffectRetryTurn(_ json: String) throws -> CardEffectRetryTurn {
+	try ContractWire.decode(CardEffectRetryTurn.self, from: json)
+}
+
+public func encodeCardEffectRetryTurn(_ value: CardEffectRetryTurn) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardEffectRetryTurnJSON(_ value: CardEffectRetryTurn) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardEffectStartNewSession(_ data: Data) throws -> CardEffectStartNewSession {
+	try ContractWire.decode(CardEffectStartNewSession.self, from: data)
+}
+
+public func decodeCardEffectStartNewSession(_ json: String) throws -> CardEffectStartNewSession {
+	try ContractWire.decode(CardEffectStartNewSession.self, from: json)
+}
+
+public func encodeCardEffectStartNewSession(_ value: CardEffectStartNewSession) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardEffectStartNewSessionJSON(_ value: CardEffectStartNewSession) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeCardEffectSucceeded(_ data: Data) throws -> CardEffectSucceeded {
 	try ContractWire.decode(CardEffectSucceeded.self, from: data)
 }
@@ -4571,6 +4678,22 @@ public func encodeCardEffectSucceeded(_ value: CardEffectSucceeded) throws -> Da
 }
 
 public func encodeCardEffectSucceededJSON(_ value: CardEffectSucceeded) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeCardEffectUseOtherProvider(_ data: Data) throws -> CardEffectUseOtherProvider {
+	try ContractWire.decode(CardEffectUseOtherProvider.self, from: data)
+}
+
+public func decodeCardEffectUseOtherProvider(_ json: String) throws -> CardEffectUseOtherProvider {
+	try ContractWire.decode(CardEffectUseOtherProvider.self, from: json)
+}
+
+public func encodeCardEffectUseOtherProvider(_ value: CardEffectUseOtherProvider) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCardEffectUseOtherProviderJSON(_ value: CardEffectUseOtherProvider) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 

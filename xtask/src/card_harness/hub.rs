@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tempfile::TempDir;
 use tessik_contract::{
-    CardActionAuthoring, CardAuthoring, CardCheckAuthoring, CardEffect, CardEvidence,
-    CardEvidenceAuthoring, CardPicture, CardPictureAuthoring, CardPictures, CardPicturesAuthoring,
-    CheckStatus,
+    CardActionAuthoring, CardAuthoring, CardCheckAuthoring, CardEffect, CardEffectRetryTurn,
+    CardEvidence, CardEvidenceAuthoring, CardPicture, CardPictureAuthoring, CardPictures,
+    CardPicturesAuthoring, CheckStatus,
 };
 use tessik_core::{Artifact, ArtifactLink, CardAuthorScope, CardIds, CardRevisionChange};
 use tessik_hub::artifacts::ArtifactStore;
@@ -115,6 +115,11 @@ pub type Result<T, E = HarnessError> = std::result::Result<T, E>;
 /// Deterministic UUIDv7-shaped entity identifier for fixtures.
 pub fn entity(n: u128) -> String {
     format!("018f0000-0000-7000-8000-{n:012x}")
+}
+
+/// Cut-off identifier carried by the Host effect Card `retry_turn` payload.
+pub fn host_effect_cutoff_id() -> String {
+    entity(1102)
 }
 
 /// Seeded Artifact metadata and exact payload bytes.
@@ -708,7 +713,9 @@ fn seed_into(store: &Store, artifacts: &ArtifactStore) -> Result<HarnessFixtures
                     HOST_EFFECT_ACTION,
                     "Retry turn",
                     true,
-                    Some(CardEffect::RetryTurn),
+                    Some(CardEffect::RetryTurn(CardEffectRetryTurn {
+                        cutoff_id: host_effect_cutoff_id(),
+                    })),
                 )],
                 evidence: Some(host_evidence_authoring(&picture.id, &log.id)),
             },

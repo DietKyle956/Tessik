@@ -1319,7 +1319,7 @@ async fn execute_answer_card(
         AnswerCardPreparation::Ready(plan) => plan,
     };
 
-    let result = match plan.effect {
+    let result = match &plan.effect {
         None => CardResolutionResult::ReplyChoice,
         Some(effect) => {
             let context = HostEffectContext {
@@ -1329,9 +1329,11 @@ async fn execute_answer_card(
                 answers: plan.answers.clone(),
             };
             match dispatch_host_effect(state.effect_handler.as_ref(), effect, &context) {
-                Ok(()) => CardResolutionResult::EffectSucceeded(CardEffectSucceeded { effect }),
+                Ok(()) => CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                    effect: effect.clone(),
+                }),
                 Err(error) => CardResolutionResult::EffectFailed(CardEffectFailure {
-                    effect,
+                    effect: effect.clone(),
                     message: normalize_effect_error_message(error.message()),
                 }),
             }
@@ -1466,14 +1468,16 @@ async fn execute_mark_card_read(
 
 fn dispatch_host_effect(
     handler: &dyn HostEffectHandler,
-    effect: CardEffect,
+    effect: &CardEffect,
     context: &HostEffectContext,
 ) -> Result<(), HostEffectError> {
     match effect {
-        CardEffect::OpenProviderSettings => handler.open_provider_settings(context),
-        CardEffect::RetryTurn => handler.retry_turn(context),
-        CardEffect::UseOtherProvider => handler.use_other_provider(context),
-        CardEffect::StartNewSession => handler.start_new_session(context),
+        CardEffect::OpenProviderSettings(payload) => {
+            handler.open_provider_settings(payload, context)
+        }
+        CardEffect::RetryTurn(payload) => handler.retry_turn(payload, context),
+        CardEffect::UseOtherProvider(payload) => handler.use_other_provider(payload, context),
+        CardEffect::StartNewSession(payload) => handler.start_new_session(payload, context),
     }
 }
 
@@ -2047,12 +2051,15 @@ mod tests {
     use tempfile::tempdir;
     use tessik_contract::{
         ActorKind, CardActionAuthoring, CardAnswered, CardAnsweredPayload, CardAuthor,
-        CardAuthoring, CardRead, CardReplied, CardRepliedWakePayload, CardStatus, CommandResult,
-        EVENT_CARD_ANSWERED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_HUB_NAME_SET, EventActor,
-        EventPayload, ProviderStatus, ProviderVerification, SaveProviderKey, WakeKind, WakePayload,
-        WakeRecipient,
+        CardAuthoring, CardEffectOpenProviderSettings, CardEffectRetryTurn,
+        CardEffectStartNewSession, CardEffectUseOtherProvider, CardRead, CardReplied,
+        CardRepliedWakePayload, CardStatus, CommandResult, CutoffKind, EVENT_CARD_ANSWERED,
+        EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_HUB_NAME_SET, EVENT_TURN_CUTOFF_DISMISSED,
+        EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, ProviderStatus, ProviderVerification,
+        SaveProviderKey, SessionKind, TurnCutoffStatus, WakeKind, WakePayload, WakeRecipient,
     };
-    use tessik_core::{CardAuthorScope, CardIds};
+    use tessik_core::{CardAuthorScope, CardIds, OpenSessionRecord};
+    use tessik_store::OpenTurnCutoffInput;
 
     use crate::effects::UnavailableHostEffectHandler;
 
@@ -2288,7 +2295,7 @@ mod tests {
     }
 
     struct RecordingHandler {
-        calls: Mutex<Vec<(EffectCall, HostEffectContext)>>,
+        calls: Mutex<Vec<(EffectCall, CardEffect, HostEffectContext)>>,
         failure: Option<String>,
     }
 
@@ -2307,19 +2314,20 @@ mod tests {
             }
         }
 
-        fn calls(&self) -> Vec<(EffectCall, HostEffectContext)> {
+        fn calls(&self) -> Vec<(EffectCall, CardEffect, HostEffectContext)> {
             self.calls.lock().expect("lock calls").clone()
         }
 
         fn record(
             &self,
             call: EffectCall,
+            effect: CardEffect,
             context: &HostEffectContext,
         ) -> Result<(), HostEffectError> {
             self.calls
                 .lock()
                 .expect("lock calls")
-                .push((call, context.clone()));
+                .push((call, effect, context.clone()));
             match &self.failure {
                 Some(message) => Err(HostEffectError::new(message.clone())),
                 None => Ok(()),
@@ -2330,21 +2338,50 @@ mod tests {
     impl HostEffectHandler for RecordingHandler {
         fn open_provider_settings(
             &self,
+            effect: &CardEffectOpenProviderSettings,
             context: &HostEffectContext,
         ) -> Result<(), HostEffectError> {
-            self.record(EffectCall::OpenProviderSettings, context)
+            self.record(
+                EffectCall::OpenProviderSettings,
+                CardEffect::OpenProviderSettings(effect.clone()),
+                context,
+            )
         }
 
-        fn retry_turn(&self, context: &HostEffectContext) -> Result<(), HostEffectError> {
-            self.record(EffectCall::RetryTurn, context)
+        fn retry_turn(
+            &self,
+            effect: &CardEffectRetryTurn,
+            context: &HostEffectContext,
+        ) -> Result<(), HostEffectError> {
+            self.record(
+                EffectCall::RetryTurn,
+                CardEffect::RetryTurn(effect.clone()),
+                context,
+            )
         }
 
-        fn use_other_provider(&self, context: &HostEffectContext) -> Result<(), HostEffectError> {
-            self.record(EffectCall::UseOtherProvider, context)
+        fn use_other_provider(
+            &self,
+            effect: &CardEffectUseOtherProvider,
+            context: &HostEffectContext,
+        ) -> Result<(), HostEffectError> {
+            self.record(
+                EffectCall::UseOtherProvider,
+                CardEffect::UseOtherProvider(effect.clone()),
+                context,
+            )
         }
 
-        fn start_new_session(&self, context: &HostEffectContext) -> Result<(), HostEffectError> {
-            self.record(EffectCall::StartNewSession, context)
+        fn start_new_session(
+            &self,
+            effect: &CardEffectStartNewSession,
+            context: &HostEffectContext,
+        ) -> Result<(), HostEffectError> {
+            self.record(
+                EffectCall::StartNewSession,
+                CardEffect::StartNewSession(effect.clone()),
+                context,
+            )
         }
     }
 
@@ -2633,30 +2670,42 @@ mod tests {
         let handler = Arc::new(RecordingHandler::new());
         let (state, store) = test_state_with_handler(&dir, handler.clone());
 
+        // Action ids deliberately name a different effect than the typed
+        // payload they carry, proving dispatch uses the payload variant only.
         let cases = [
             (
-                "action-unknown-name",
-                CardEffect::OpenProviderSettings,
+                "action-retry-turn",
+                CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                }),
                 EffectCall::OpenProviderSettings,
             ),
             (
-                "action-another-name",
-                CardEffect::RetryTurn,
+                "action-open-provider-settings",
+                CardEffect::RetryTurn(CardEffectRetryTurn {
+                    cutoff_id: entity(900),
+                }),
                 EffectCall::RetryTurn,
             ),
             (
-                "action-third-name",
-                CardEffect::UseOtherProvider,
+                "action-start-new-session",
+                CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                    target_role: ModelRole::Drone,
+                    provider: Provider::Zai,
+                    cutoff_id: entity(901),
+                }),
                 EffectCall::UseOtherProvider,
             ),
             (
-                "action-fourth-name",
-                CardEffect::StartNewSession,
+                "action-use-other-provider",
+                CardEffect::StartNewSession(CardEffectStartNewSession {
+                    cutoff_id: entity(902),
+                }),
                 EffectCall::StartNewSession,
             ),
         ];
 
-        for (index, &(action_id, effect, _call)) in cases.iter().enumerate() {
+        for (index, (action_id, effect, _call)) in cases.iter().enumerate() {
             let card_id = entity(200 + index as u128 * 2);
             let revision_id = entity(201 + index as u128 * 2);
             seed_card(
@@ -2664,7 +2713,7 @@ mod tests {
                 CardAuthorScope::Host,
                 &card_id,
                 &revision_id,
-                vec![test_action(action_id, "Choose", true, Some(effect))],
+                vec![test_action(action_id, "Choose", true, Some(effect.clone()))],
                 1_700_000_000_000 + index as i64 * 100,
             );
             let answers = vec![CardAnswer {
@@ -2689,7 +2738,9 @@ mod tests {
                 .expect("resolution recorded");
             assert_eq!(
                 resolution.result,
-                CardResolutionResult::EffectSucceeded(CardEffectSucceeded { effect })
+                CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                    effect: effect.clone(),
+                })
             );
             let card = store
                 .card_by_id(&card_id)
@@ -2701,16 +2752,17 @@ mod tests {
 
         let calls = handler.calls();
         assert_eq!(calls.len(), cases.len());
-        for (index, &(action_id, _effect, expected_call)) in cases.iter().enumerate() {
+        for (index, (action_id, effect, expected_call)) in cases.iter().enumerate() {
             let card_id = entity(200 + index as u128 * 2);
             let revision_id = entity(201 + index as u128 * 2);
-            assert_eq!(calls[index].0, expected_call);
+            assert_eq!(calls[index].0, *expected_call);
+            assert_eq!(calls[index].1, *effect);
             assert_eq!(
-                calls[index].1,
+                calls[index].2,
                 HostEffectContext {
                     card_id,
                     revision_id,
-                    action_id: action_id.to_string(),
+                    action_id: (*action_id).to_string(),
                     answers: vec![CardAnswer {
                         name: "q".to_string(),
                         value: format!("v{index}"),
@@ -2729,17 +2781,15 @@ mod tests {
 
         let card_id = entity(300);
         let revision_id = entity(301);
+        let effect = CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: entity(302),
+        });
         seed_card(
             &store,
             CardAuthorScope::Host,
             &card_id,
             &revision_id,
-            vec![test_action(
-                "retry",
-                "Retry",
-                true,
-                Some(CardEffect::RetryTurn),
-            )],
+            vec![test_action("retry", "Retry", true, Some(effect.clone()))],
             1_700_000_000_000,
         );
 
@@ -2757,11 +2807,12 @@ mod tests {
         assert_eq!(
             resolution.result,
             CardResolutionResult::EffectFailed(CardEffectFailure {
-                effect: CardEffect::RetryTurn,
+                effect: effect.clone(),
                 message: "effect failed".to_string(),
             })
         );
         assert_eq!(handler.calls().len(), 1);
+        assert_eq!(handler.calls()[0].1, effect);
         let event = receiver.try_recv().expect("card_answered published");
         assert_eq!(event.event_type, EVENT_CARD_ANSWERED);
         assert!(matches!(
@@ -2789,9 +2840,135 @@ mod tests {
         assert_eq!(
             resolution.result,
             CardResolutionResult::EffectFailed(CardEffectFailure {
-                effect: CardEffect::RetryTurn,
+                effect,
                 message: "effect failed".to_string(),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn open_provider_settings_leaves_cutoff_open() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::new());
+        let (state, store) = test_state_with_handler(&dir, handler.clone());
+
+        let card_id = entity(320);
+        let revision_id = entity(321);
+        let session_id = entity(322);
+        let provider = CardEffectOpenProviderSettings {
+            provider: Provider::Deepseek,
+        };
+        let effect = CardEffect::OpenProviderSettings(provider.clone());
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &card_id,
+            &revision_id,
+            vec![test_action(
+                "open-settings",
+                "Open Settings",
+                true,
+                Some(effect.clone()),
+            )],
+            1_700_000_000_000,
+        );
+        store
+            .open_session(OpenSessionRecord {
+                id: session_id.clone(),
+                kind: SessionKind::Mind,
+                drone_id: None,
+                session_dir: "session-open-settings".to_string(),
+                native_session_file: "native-open-settings.jsonl".to_string(),
+                stamp: "a".repeat(64),
+                prompt_hash: "b".repeat(64),
+                tools_hash: "c".repeat(64),
+                cwd: "/work".to_string(),
+                created_at_ms: 1_700_000_000_000,
+            })
+            .expect("open session");
+        let cutoff = store
+            .open_turn_cutoff(OpenTurnCutoffInput {
+                session_id: session_id.clone(),
+                project_id: Some(entity(323)),
+                task_id: Some(entity(324)),
+                drone_id: None,
+                kind: CutoffKind::AuthMissing,
+                stop_reason: "error".to_string(),
+                error_status: None,
+                error_id: None,
+                retryable: Some(false),
+                failed_message_id: Some(entity(325)),
+                card_id: Some(card_id.clone()),
+                created_at_ms: 1_700_000_000_001,
+            })
+            .expect("open cutoff");
+
+        let answers = vec![CardAnswer {
+            name: "q".to_string(),
+            value: "v".to_string(),
+        }];
+        let response = execute_command(
+            &state,
+            answer_command(
+                "cmd-open-settings",
+                &card_id,
+                "open-settings",
+                Some(answers.clone()),
+            ),
+        )
+        .await
+        .expect("effect answer commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+
+        let calls = handler.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, EffectCall::OpenProviderSettings);
+        assert_eq!(calls[0].1, effect);
+        assert_eq!(
+            calls[0].2,
+            HostEffectContext {
+                card_id: card_id.clone(),
+                revision_id: revision_id.clone(),
+                action_id: "open-settings".to_string(),
+                answers,
+            }
+        );
+
+        let resolution = store
+            .card_resolution(&card_id)
+            .expect("read resolution")
+            .expect("resolution recorded");
+        assert_eq!(
+            resolution.result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded { effect })
+        );
+        let card = store
+            .card_by_id(&card_id)
+            .expect("read card")
+            .expect("card exists");
+        assert_eq!(card.status, CardStatus::Answered);
+
+        let open_cutoff = store
+            .get_open_turn_cutoff(&session_id)
+            .expect("read open cutoff")
+            .expect("cutoff stays open");
+        assert_eq!(open_cutoff.id, cutoff.cutoff.id);
+        assert_eq!(open_cutoff.status, TurnCutoffStatus::Open);
+        assert_eq!(open_cutoff.resolved_at, None);
+        assert_eq!(open_cutoff.card_id, Some(card_id));
+
+        let events = store
+            .events(&EventsQuery {
+                limit: 100,
+                ..EventsQuery::default()
+            })
+            .expect("read events");
+        assert!(
+            events.iter().all(|event| {
+                event.event_type != EVENT_TURN_CUTOFF_RESOLVED
+                    && event.event_type != EVENT_TURN_CUTOFF_DISMISSED
+            }),
+            "open_provider_settings must not resolve or dismiss a cutoff"
         );
     }
 

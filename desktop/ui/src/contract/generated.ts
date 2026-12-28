@@ -202,6 +202,56 @@ export interface BridgeOpenerRequest {
 	value: string;
 }
 
+/** Provider that can serve a Session model or Sub-Mind request (ADR 0005). */
+export enum Provider {
+	/** DeepSeek API provider. */
+	Deepseek = "deepseek",
+	/** z.AI API provider. */
+	Zai = "zai",
+	/** Optional local System One/JEV provider for Sub-Mind calls. */
+	LocalJev = "local_jev",
+}
+
+/** Payload for the `open_provider_settings` effect (ADR 0005). */
+export interface CardEffectOpenProviderSettings {
+	/** Provider whose settings the Citizen should open. */
+	provider: Provider;
+}
+
+/** Payload for the `retry_turn` effect (ADR 0005). */
+export interface CardEffectRetryTurn {
+	/** Cut-off whose paused turn is retried. */
+	cutoffId: EntityId;
+}
+
+/** Fixed model role slot (ADR 0005). */
+export enum ModelRole {
+	/** Mind's persistent OMP Session. */
+	Mind = "mind",
+	/** Drone OMP Sessions carrying out build and do work. */
+	Drone = "drone",
+	/** Independent reviewer role dispatched to review another Drone. */
+	SpecialCircumstances = "special_circumstances",
+	/** Bounded one-shot decision role. */
+	SubMind = "sub_mind",
+}
+
+/** Payload for the `use_other_provider` effect (ADR 0005). */
+export interface CardEffectUseOtherProvider {
+	/** Model role re-pinned to the other provider. */
+	targetRole: ModelRole;
+	/** Provider the role is re-pinned to. */
+	provider: Provider;
+	/** Cut-off whose paused turn is retried after re-pinning. */
+	cutoffId: EntityId;
+}
+
+/** Payload for the `start_new_session` effect (ADR 0005). */
+export interface CardEffectStartNewSession {
+	/** Cut-off whose paused turn is retried in a new Session. */
+	cutoffId: EntityId;
+}
+
 /**
  * One ordered evidence picture reference.
  * 
@@ -305,13 +355,14 @@ export interface CheckFact {
  * effect-bearing action.
  * 
  * Exactly the four ADR 0005 cut-off recovery effects. Unknown effect kinds
- * are refused; action ids never carry semantics.
+ * are refused; action ids never carry semantics. Each variant carries its
+ * typed payload under the adjacent `content` key.
  */
 export type CardEffect = 
-	| { type: "open_provider_settings", content?: undefined }
-	| { type: "retry_turn", content?: undefined }
-	| { type: "use_other_provider", content?: undefined }
-	| { type: "start_new_session", content?: undefined };
+	| { type: "open_provider_settings", content: CardEffectOpenProviderSettings }
+	| { type: "retry_turn", content: CardEffectRetryTurn }
+	| { type: "use_other_provider", content: CardEffectUseOtherProvider }
+	| { type: "start_new_session", content: CardEffectStartNewSession };
 
 /** One typed action on a decision Card. */
 export interface CardAction {
@@ -899,16 +950,6 @@ export interface ErrorEnvelope {
 	error: ErrorBody;
 }
 
-/** Provider that can serve a Session model or Sub-Mind request (ADR 0005). */
-export enum Provider {
-	/** DeepSeek API provider. */
-	Deepseek = "deepseek",
-	/** z.AI API provider. */
-	Zai = "zai",
-	/** Optional local System One/JEV provider for Sub-Mind calls. */
-	LocalJev = "local_jev",
-}
-
 /** Reasoning effort level requested from a chat provider (ADR 0005). */
 export enum ThinkingLevel {
 	/** Reasoning disabled. */
@@ -1277,18 +1318,6 @@ export type CommandResult =
 export interface CommandResponse {
 	commandId: EntityId;
 	result: CommandResult;
-}
-
-/** Fixed model role slot (ADR 0005). */
-export enum ModelRole {
-	/** Mind's persistent OMP Session. */
-	Mind = "mind",
-	/** Drone OMP Sessions carrying out build and do work. */
-	Drone = "drone",
-	/** Independent reviewer role dispatched to review another Drone. */
-	SpecialCircumstances = "special_circumstances",
-	/** Bounded one-shot decision role. */
-	SubMind = "sub_mind",
 }
 
 /** Result of setting a per-role model override. */
@@ -3203,6 +3232,54 @@ function decodeCardEffectFailureValue(input: unknown, path: string): CardEffectF
 	return result as unknown as CardEffectFailure;
 }
 
+export function decodeCardEffectOpenProviderSettings(input: unknown): CardEffectOpenProviderSettings {
+	return decodeCardEffectOpenProviderSettingsValue(parseJsonInput(input), "CardEffectOpenProviderSettings");
+}
+
+export function encodeCardEffectOpenProviderSettings(value: CardEffectOpenProviderSettings): string {
+	return canonicalJson(decodeCardEffectOpenProviderSettingsValue(value, "CardEffectOpenProviderSettings")) + "\n";
+}
+
+function decodeCardEffectOpenProviderSettingsValue(input: unknown, path: string): CardEffectOpenProviderSettings {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["provider"];
+	result["provider"] = decodeProviderValue(raw0, fieldPath(path, "provider"));
+	return result as unknown as CardEffectOpenProviderSettings;
+}
+
+export function decodeCardEffectRetryTurn(input: unknown): CardEffectRetryTurn {
+	return decodeCardEffectRetryTurnValue(parseJsonInput(input), "CardEffectRetryTurn");
+}
+
+export function encodeCardEffectRetryTurn(value: CardEffectRetryTurn): string {
+	return canonicalJson(decodeCardEffectRetryTurnValue(value, "CardEffectRetryTurn")) + "\n";
+}
+
+function decodeCardEffectRetryTurnValue(input: unknown, path: string): CardEffectRetryTurn {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["cutoffId"];
+	result["cutoffId"] = expectString(raw0, fieldPath(path, "cutoffId"));
+	return result as unknown as CardEffectRetryTurn;
+}
+
+export function decodeCardEffectStartNewSession(input: unknown): CardEffectStartNewSession {
+	return decodeCardEffectStartNewSessionValue(parseJsonInput(input), "CardEffectStartNewSession");
+}
+
+export function encodeCardEffectStartNewSession(value: CardEffectStartNewSession): string {
+	return canonicalJson(decodeCardEffectStartNewSessionValue(value, "CardEffectStartNewSession")) + "\n";
+}
+
+function decodeCardEffectStartNewSessionValue(input: unknown, path: string): CardEffectStartNewSession {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["cutoffId"];
+	result["cutoffId"] = expectString(raw0, fieldPath(path, "cutoffId"));
+	return result as unknown as CardEffectStartNewSession;
+}
+
 export function decodeCardEffectSucceeded(input: unknown): CardEffectSucceeded {
 	return decodeCardEffectSucceededValue(parseJsonInput(input), "CardEffectSucceeded");
 }
@@ -3217,6 +3294,26 @@ function decodeCardEffectSucceededValue(input: unknown, path: string): CardEffec
 	const raw0 = value["effect"];
 	result["effect"] = decodeCardEffectValue(raw0, fieldPath(path, "effect"));
 	return result as unknown as CardEffectSucceeded;
+}
+
+export function decodeCardEffectUseOtherProvider(input: unknown): CardEffectUseOtherProvider {
+	return decodeCardEffectUseOtherProviderValue(parseJsonInput(input), "CardEffectUseOtherProvider");
+}
+
+export function encodeCardEffectUseOtherProvider(value: CardEffectUseOtherProvider): string {
+	return canonicalJson(decodeCardEffectUseOtherProviderValue(value, "CardEffectUseOtherProvider")) + "\n";
+}
+
+function decodeCardEffectUseOtherProviderValue(input: unknown, path: string): CardEffectUseOtherProvider {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["targetRole"];
+	result["targetRole"] = decodeModelRoleValue(raw0, fieldPath(path, "targetRole"));
+	const raw1 = value["provider"];
+	result["provider"] = decodeProviderValue(raw1, fieldPath(path, "provider"));
+	const raw2 = value["cutoffId"];
+	result["cutoffId"] = expectString(raw2, fieldPath(path, "cutoffId"));
+	return result as unknown as CardEffectUseOtherProvider;
 }
 
 export function decodeCardEvidence(input: unknown): CardEvidence {
@@ -5519,14 +5616,22 @@ function decodeCardEffectValue(input: unknown, path: string): CardEffect {
 	const value = expectRecord(input, path);
 	const tag = expectString(value["type"], fieldPath(path, "type"));
 	switch (tag) {
-		case "open_provider_settings":
-			return { "type": "open_provider_settings" } as unknown as CardEffect;
-		case "retry_turn":
-			return { "type": "retry_turn" } as unknown as CardEffect;
-		case "use_other_provider":
-			return { "type": "use_other_provider" } as unknown as CardEffect;
-		case "start_new_session":
-			return { "type": "start_new_session" } as unknown as CardEffect;
+		case "open_provider_settings": {
+			const content = decodeCardEffectOpenProviderSettingsValue(value["content"], fieldPath(path, "content"));
+			return { "type": "open_provider_settings", "content": content } as unknown as CardEffect;
+		}
+		case "retry_turn": {
+			const content = decodeCardEffectRetryTurnValue(value["content"], fieldPath(path, "content"));
+			return { "type": "retry_turn", "content": content } as unknown as CardEffect;
+		}
+		case "use_other_provider": {
+			const content = decodeCardEffectUseOtherProviderValue(value["content"], fieldPath(path, "content"));
+			return { "type": "use_other_provider", "content": content } as unknown as CardEffect;
+		}
+		case "start_new_session": {
+			const content = decodeCardEffectStartNewSessionValue(value["content"], fieldPath(path, "content"));
+			return { "type": "start_new_session", "content": content } as unknown as CardEffect;
+		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown CardEffect tag ${JSON.stringify(tag)}`);
 	}

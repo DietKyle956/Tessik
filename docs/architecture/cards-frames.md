@@ -55,14 +55,31 @@ refuse control characters. A decision carries 1 to 4 actions with exactly one
 author's own decline option, and notes are never answerable
 ([ADR 0006](../adr/0006-cards-evidence-and-rendering-contract.md)).
 
-`CardEffect` is the closed typed union in `tessik-contract`;
+`CardEffect` is the closed, payload-carrying typed union in
+`crates/tessik-contract/src/card.rs` (it is not `Copy`);
 [ADR 0005](../adr/0005-model-roles-providers-and-failure-handling.md) owns the
-four cut-off recovery effects (`open_provider_settings`, `retry_turn`,
-`use_other_provider`, `start_new_session`). Unknown effect kinds are refused
-on decode and at authoring. Effect-bearing actions are allowed only on
-host-authored Cards; Mind- and Drone-authored Cards declare only effect-free
-replies, and the host dispatches on the typed effect kind, never on the action
-id.
+four cut-off recovery effects and their typed payload structs:
+`open_provider_settings` (`CardEffectOpenProviderSettings { provider }`),
+`retry_turn` (`CardEffectRetryTurn { cutoffId }`), `use_other_provider`
+(`CardEffectUseOtherProvider { targetRole, provider, cutoffId }`), and
+`start_new_session` (`CardEffectStartNewSession { cutoffId }`). The wire shape
+is `{type, content}` with a snake_case effect `type` and camelCase payload
+fields; `provider` and `targetRole` use the contract wire values (`deepseek`,
+`zai`; `mind`, `drone`, `special_circumstances`), while Citizen-visible Card
+prose uses the display names `DeepSeek` and `z.AI`. Unknown effect kinds are
+refused on decode and at authoring. Effect-bearing actions are allowed only on
+host-authored Cards, including the Hub's cut-off recovery Cards; Mind- and
+Drone-authored Cards declare only effect-free replies and are refused when
+they attempt an effect. The host dispatches on the typed effect kind and its
+payload, never on the action id.
+
+The Hub cut-off service emits host-authored recovery Cards carrying these
+effects for all six cut-off kinds with the exact ADR 0005 titles, bodies,
+action labels, and defaults; see
+[Hub API](hub-api.md#turn-cut-offs). Answering a recovery action with
+`open_provider_settings` leaves the cut-off open, and atomic Card
+answer/effect execution, verification-triggered retry, role-override
+execution, and Card-driven dismissal remain future TES-83/TES-84 work.
 
 ### Evidence
 
@@ -109,9 +126,9 @@ or other mutations except read state.
 requested action on its current revision, and that any effect-bearing action
 comes from host chrome on a host-authored Card. Collected answers are bounded
 by count, unique names, 128-byte names, and 4,096-byte values. A resolution
-result must match the planned effect: `reply_choice` for effect-free actions,
-or `effect_succeeded` / `effect_failed` carrying the same effect. A failed
-effect message must be non-empty and at most 1,024 bytes.
+result must match the planned effect and its full payload: `reply_choice` for
+effect-free actions, or `effect_succeeded` / `effect_failed` carrying the same
+effect. A failed effect message must be non-empty and at most 1,024 bytes.
 
 Answering a Card records one immutable `card_resolutions` row, sets
 `answeredAt`, emits a compact `card_answered` event, inserts a Wake for an

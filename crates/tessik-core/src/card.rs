@@ -17,7 +17,7 @@ use tessik_contract::{
     CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS, CardAction, CardActionAuthoring, CardAnswer,
     CardAuthor, CardAuthoring, CardCheck, CardCreatedPayload, CardEffect, CardEvidence,
     CardEvidenceAuthoring, CardPicture, CardPictureAuthoring, CardPictures, CardResolutionResult,
-    CardStatus, CheckFact, EntityId, EventActor, EventRefs, Sequence as U53,
+    CardStatus, CheckFact, EntityId, EventActor, EventRefs, ModelRole, Provider, Sequence as U53,
 };
 use uuid::Uuid;
 
@@ -35,7 +35,15 @@ const AUTHORING_TOP_LEVEL_FIELDS: &[&str] = &[
 const AUTHORING_ACTION_FIELDS: &[&str] =
     &["id", "label", "default", "danger", "declines", "effect"];
 
-const AUTHORING_EFFECT_FIELDS: &[&str] = &["type"];
+const AUTHORING_EFFECT_FIELDS: &[&str] = &["type", "content"];
+
+const AUTHORING_OPEN_PROVIDER_SETTINGS_FIELDS: &[&str] = &["provider"];
+
+const AUTHORING_RETRY_TURN_FIELDS: &[&str] = &["cutoffId"];
+
+const AUTHORING_USE_OTHER_PROVIDER_FIELDS: &[&str] = &["targetRole", "provider", "cutoffId"];
+
+const AUTHORING_START_NEW_SESSION_FIELDS: &[&str] = &["cutoffId"];
 
 const AUTHORING_EVIDENCE_FIELDS: &[&str] = &[
     "whatChanged",
@@ -268,6 +276,8 @@ pub enum CardValidationError {
     InvalidArtifactId,
     /// A check log artifact id was not a structurally valid entity id.
     InvalidLogArtifactId,
+    /// A Card action effect cutoff id was not a structurally valid entity id.
+    InvalidEffectCutoffId,
     /// A non-host author supplied evidence check rows.
     ChecksNotAllowedForAuthor,
     /// A check status string was not one of the defined statuses.
@@ -349,6 +359,9 @@ impl CardValidationError {
             CardValidationError::InvalidArtifactId => "card evidence artifact id is invalid",
             CardValidationError::InvalidLogArtifactId => {
                 "card evidence check log artifact id is invalid"
+            }
+            CardValidationError::InvalidEffectCutoffId => {
+                "card action effect cutoff id must be a valid UUID"
             }
             CardValidationError::ChecksNotAllowedForAuthor => {
                 "only host-authored cards may declare evidence checks"
@@ -491,21 +504,90 @@ fn validate_action_authoring_value(action: &Value) -> Result<(), CardValidationE
         if effect.is_null() {
             return Ok(());
         }
-        let effect = effect
-            .as_object()
-            .ok_or(CardValidationError::MalformedAuthoring)?;
-        reject_unknown_fields(effect, AUTHORING_EFFECT_FIELDS)?;
-        let effect_type = effect
-            .get("type")
-            .ok_or(CardValidationError::MissingAuthoringField)?
-            .as_str()
-            .ok_or(CardValidationError::MalformedAuthoring)?;
-        if !matches!(
-            effect_type,
-            "open_provider_settings" | "retry_turn" | "use_other_provider" | "start_new_session"
-        ) {
-            return Err(CardValidationError::UnknownEffectKind);
+        validate_effect_authoring_value(effect)?;
+    }
+    Ok(())
+}
+
+fn validate_effect_authoring_value(effect: &Value) -> Result<(), CardValidationError> {
+    let object = effect
+        .as_object()
+        .ok_or(CardValidationError::MalformedAuthoring)?;
+    reject_unknown_fields(object, AUTHORING_EFFECT_FIELDS)?;
+    let effect_type = object
+        .get("type")
+        .ok_or(CardValidationError::MissingAuthoringField)?
+        .as_str()
+        .ok_or(CardValidationError::MalformedAuthoring)?;
+    match effect_type {
+        "open_provider_settings" => {
+            let content = effect_content(object, AUTHORING_OPEN_PROVIDER_SETTINGS_FIELDS)?;
+            validate_provider_field(content, "provider")?;
+            Ok(())
         }
+        "retry_turn" => {
+            let content = effect_content(object, AUTHORING_RETRY_TURN_FIELDS)?;
+            validate_cutoff_id_field(content)?;
+            Ok(())
+        }
+        "use_other_provider" => {
+            let content = effect_content(object, AUTHORING_USE_OTHER_PROVIDER_FIELDS)?;
+            let role = required_string_field(content, "targetRole")?;
+            if ModelRole::parse(role).is_none() {
+                return Err(CardValidationError::MalformedAuthoring);
+            }
+            validate_provider_field(content, "provider")?;
+            validate_cutoff_id_field(content)?;
+            Ok(())
+        }
+        "start_new_session" => {
+            let content = effect_content(object, AUTHORING_START_NEW_SESSION_FIELDS)?;
+            validate_cutoff_id_field(content)?;
+            Ok(())
+        }
+        _ => Err(CardValidationError::UnknownEffectKind),
+    }
+}
+
+fn effect_content<'a>(
+    effect: &'a Map<String, Value>,
+    allowed: &[&str],
+) -> Result<&'a Map<String, Value>, CardValidationError> {
+    let content = effect
+        .get("content")
+        .ok_or(CardValidationError::MissingAuthoringField)?
+        .as_object()
+        .ok_or(CardValidationError::MalformedAuthoring)?;
+    reject_unknown_fields(content, allowed)?;
+    Ok(content)
+}
+
+fn required_string_field<'a>(
+    object: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a str, CardValidationError> {
+    object
+        .get(key)
+        .ok_or(CardValidationError::MissingAuthoringField)?
+        .as_str()
+        .ok_or(CardValidationError::MalformedAuthoring)
+}
+
+fn validate_provider_field(
+    content: &Map<String, Value>,
+    key: &str,
+) -> Result<(), CardValidationError> {
+    let provider = required_string_field(content, key)?;
+    if Provider::parse(provider).is_none() {
+        return Err(CardValidationError::MalformedAuthoring);
+    }
+    Ok(())
+}
+
+fn validate_cutoff_id_field(content: &Map<String, Value>) -> Result<(), CardValidationError> {
+    let cutoff_id = required_string_field(content, "cutoffId")?;
+    if !is_valid_entity_id(cutoff_id) {
+        return Err(CardValidationError::MalformedAuthoring);
     }
     Ok(())
 }
@@ -819,7 +901,7 @@ fn validate_card_actions(
             default: action.default,
             danger: action.danger,
             declines: action.declines,
-            effect: action.effect,
+            effect: action.effect.clone(),
         });
     }
     if !validated.is_empty() && default_count != 1 {
@@ -901,8 +983,24 @@ fn validate_action(
     if action.default == Some(true) {
         *default_count += 1;
     }
-    if action.effect.is_some() && author != CardAuthor::Host {
-        return Err(CardValidationError::EffectNotAllowedForAuthor);
+    if let Some(effect) = &action.effect {
+        if author != CardAuthor::Host {
+            return Err(CardValidationError::EffectNotAllowedForAuthor);
+        }
+        validate_card_effect(effect)?;
+    }
+    Ok(())
+}
+
+fn validate_card_effect(effect: &CardEffect) -> Result<(), CardValidationError> {
+    let cutoff_id = match effect {
+        CardEffect::OpenProviderSettings(_) => return Ok(()),
+        CardEffect::RetryTurn(payload) => &payload.cutoff_id,
+        CardEffect::UseOtherProvider(payload) => &payload.cutoff_id,
+        CardEffect::StartNewSession(payload) => &payload.cutoff_id,
+    };
+    if !is_valid_entity_id(cutoff_id) {
+        return Err(CardValidationError::InvalidEffectCutoffId);
     }
     Ok(())
 }
@@ -1265,7 +1363,7 @@ pub fn plan_card_answer(
         revision_id: card.current_revision_id.to_string(),
         action_id: action.id.clone(),
         answers: answers.to_vec(),
-        effect: action.effect,
+        effect: action.effect.clone(),
         author: card.author,
     })
 }

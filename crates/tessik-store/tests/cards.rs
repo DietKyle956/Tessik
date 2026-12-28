@@ -2,9 +2,9 @@ use rusqlite::{Connection, params};
 use tempfile::tempdir;
 use tessik_contract::{
     ActorKind, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring, CardCheck,
-    CardCheckAuthoring, CardCreatedPayload, CardEffect, CardEvidence, CardEvidenceAuthoring,
-    CardPicture, CardPictureAuthoring, CardPictures, CardPicturesAuthoring, CardStatus,
-    CheckStatus, EVENT_CARD_CREATED, EventActor, EventPayload, EventRefs,
+    CardCheckAuthoring, CardCreatedPayload, CardEffect, CardEffectRetryTurn, CardEvidence,
+    CardEvidenceAuthoring, CardPicture, CardPictureAuthoring, CardPictures, CardPicturesAuthoring,
+    CardStatus, CheckStatus, EVENT_CARD_CREATED, EventActor, EventPayload, EventRefs,
 };
 use tessik_core::{CardAuthorScope, CardIds, CardValidationError};
 use tessik_store::{
@@ -18,6 +18,12 @@ const MEDIA_SCRIPT_SHA256: &str =
 
 fn entity(n: u128) -> String {
     format!("018f0000-0000-7000-8000-{n:012x}")
+}
+
+fn retry_turn_effect() -> CardEffect {
+    CardEffect::RetryTurn(CardEffectRetryTurn {
+        cutoff_id: entity(900),
+    })
 }
 
 fn ids(card: u128, revision: u128) -> CardIds {
@@ -73,7 +79,7 @@ fn host_decision_authoring(title: &str, body: &str) -> CardAuthoring {
                 Some(true),
                 Some(false),
                 Some(false),
-                Some(CardEffect::RetryTurn),
+                Some(retry_turn_effect()),
             ),
             decision_action(
                 "decline",
@@ -769,7 +775,7 @@ fn emit_card_host_decision_creates_card_revision_and_compact_event() {
             default: Some(true),
             danger: Some(false),
             declines: Some(false),
-            effect: Some(CardEffect::RetryTurn),
+            effect: Some(retry_turn_effect()),
         },
         CardAction {
             id: "decline".to_string(),

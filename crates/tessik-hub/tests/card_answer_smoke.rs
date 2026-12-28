@@ -18,9 +18,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
     Card, CardActionAuthoring, CardAnsweredPayload, CardAuthoring, CardEffect, CardEffectFailure,
-    CardResolutionResult, CardRevisedPayload, CardRevision, CardStatus, CardWithdrawnPayload,
-    CommandResponse, CommandResult, ErrorCode, ErrorEnvelope, EventPayload, EventsResponse,
-    Sequence,
+    CardEffectRetryTurn, CardResolutionResult, CardRevisedPayload, CardRevision, CardStatus,
+    CardWithdrawnPayload, CommandResponse, CommandResult, ErrorCode, ErrorEnvelope, EventPayload,
+    EventsResponse, Sequence,
 };
 use tessik_core::{CardAuthorScope, CardIds, CardRevisionChange};
 use tessik_store::Store;
@@ -722,6 +722,9 @@ fn answer_host_effect_card_over_http_records_typed_failure_and_replays() {
     let sandbox = Sandbox::new();
     let card_id = entity(20);
     let revision_id = entity(21);
+    let retry_effect = CardEffect::RetryTurn(CardEffectRetryTurn {
+        cutoff_id: entity(900),
+    });
     {
         let store = sandbox.seed_store();
         seed_card(
@@ -729,7 +732,7 @@ fn answer_host_effect_card_over_http_records_typed_failure_and_replays() {
             CardAuthorScope::Host,
             &card_id,
             &revision_id,
-            vec![action("recover", "Recover", Some(CardEffect::RetryTurn))],
+            vec![action("recover", "Recover", Some(retry_effect.clone()))],
             1_700_000_000_000,
         );
         store.close_clean().expect("close seeded store");
@@ -798,7 +801,7 @@ fn answer_host_effect_card_over_http_records_typed_failure_and_replays() {
     assert_eq!(
         resolution.result,
         CardResolutionResult::EffectFailed(CardEffectFailure {
-            effect: CardEffect::RetryTurn,
+            effect: retry_effect,
             message: "host effect handler unavailable".to_string(),
         })
     );

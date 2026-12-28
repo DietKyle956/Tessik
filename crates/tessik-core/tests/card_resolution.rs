@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use tessik_contract::{
     BRIDGE_CONTROL_NAME_MAX_BYTES, CARD_BRIDGE_VALUE_MAX_BYTES, CARD_EFFECT_ERROR_MAX_BYTES,
     CARD_QUESTIONS_MAX, CardAction, CardAnswer, CardAuthor, CardEffect, CardEffectFailure,
-    CardEffectSucceeded, CardResolutionResult, CardStatus,
+    CardEffectOpenProviderSettings, CardEffectRetryTurn, CardEffectStartNewSession,
+    CardEffectSucceeded, CardEffectUseOtherProvider, CardResolutionResult, CardStatus, ModelRole,
+    Provider,
 };
 use tessik_core::{
     CardActionSource, CardAnswerPlan, CardAnswerView, CardResolutionError, new_card_resolution_id,
@@ -13,6 +15,17 @@ use uuid::Uuid;
 
 const CARD_ID: &str = "0190d8f0-0000-7000-8000-000000000101";
 const REVISION_ID: &str = "0190d8f0-0000-7000-8000-000000000102";
+const CUTOFF_ID: &str = "0190d8f0-0000-7000-8000-000000000901";
+
+fn retry_turn() -> CardEffect {
+    CardEffect::RetryTurn(CardEffectRetryTurn {
+        cutoff_id: CUTOFF_ID.to_string(),
+    })
+}
+
+fn open_settings(provider: Provider) -> CardEffect {
+    CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings { provider })
+}
 
 fn action(id: &str, effect: Option<CardEffect>) -> CardAction {
     CardAction {
@@ -28,8 +41,8 @@ fn action(id: &str, effect: Option<CardEffect>) -> CardAction {
 fn actions() -> Vec<CardAction> {
     vec![
         action("reply", None),
-        action("retry", Some(CardEffect::RetryTurn)),
-        action("settings", Some(CardEffect::OpenProviderSettings)),
+        action("retry", Some(retry_turn())),
+        action("settings", Some(open_settings(Provider::Deepseek))),
     ]
 }
 
@@ -213,8 +226,8 @@ fn empty_and_unknown_actions_are_refused() {
 #[test]
 fn effect_bearing_actions_are_host_chrome_only_and_host_authored_only() {
     let effect_actions = [
-        ("retry", CardEffect::RetryTurn),
-        ("settings", CardEffect::OpenProviderSettings),
+        ("retry", retry_turn()),
+        ("settings", open_settings(Provider::Deepseek)),
     ];
     for (action_id, effect) in effect_actions {
         let plan = plan_card_answer(
@@ -289,10 +302,16 @@ fn effect_bearing_actions_are_host_chrome_only_and_host_authored_only() {
 #[test]
 fn all_four_effect_kinds_plan_for_host_chrome_on_host_cards() {
     let effects = [
-        CardEffect::OpenProviderSettings,
-        CardEffect::RetryTurn,
-        CardEffect::UseOtherProvider,
-        CardEffect::StartNewSession,
+        open_settings(Provider::Zai),
+        retry_turn(),
+        CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+            target_role: ModelRole::Drone,
+            provider: Provider::Zai,
+            cutoff_id: CUTOFF_ID.to_string(),
+        }),
+        CardEffect::StartNewSession(CardEffectStartNewSession {
+            cutoff_id: CUTOFF_ID.to_string(),
+        }),
     ];
     for effect in effects {
         let plan = plan_card_answer(
@@ -301,7 +320,7 @@ fn all_four_effect_kinds_plan_for_host_chrome_on_host_cards() {
                 status: CardStatus::Open,
                 author: CardAuthor::Host,
                 current_revision_id: REVISION_ID,
-                actions: &[action("go", Some(effect))],
+                actions: &[action("go", Some(effect.clone()))],
                 source: CardActionSource::HostChrome,
             },
             "go",
@@ -431,7 +450,7 @@ fn resolution_result_matches_planned_effect() {
         validate_resolution_result(
             None,
             &CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: CardEffect::RetryTurn,
+                effect: retry_turn(),
             }),
         ),
         Err(CardResolutionError::EffectResultMismatch)
@@ -440,30 +459,38 @@ fn resolution_result_matches_planned_effect() {
         validate_resolution_result(
             None,
             &CardResolutionResult::EffectFailed(CardEffectFailure {
-                effect: CardEffect::RetryTurn,
+                effect: retry_turn(),
                 message: "failed".to_string(),
             }),
         ),
         Err(CardResolutionError::EffectResultMismatch)
     );
     assert_eq!(
-        validate_resolution_result(
-            Some(&CardEffect::RetryTurn),
-            &CardResolutionResult::ReplyChoice
-        ),
+        validate_resolution_result(Some(&retry_turn()), &CardResolutionResult::ReplyChoice),
         Err(CardResolutionError::EffectResultMismatch)
     );
 
-    for effect in [
-        CardEffect::OpenProviderSettings,
-        CardEffect::RetryTurn,
-        CardEffect::UseOtherProvider,
-        CardEffect::StartNewSession,
-    ] {
+    let all_effects = || {
+        [
+            open_settings(Provider::Deepseek),
+            retry_turn(),
+            CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                target_role: ModelRole::Drone,
+                provider: Provider::Zai,
+                cutoff_id: CUTOFF_ID.to_string(),
+            }),
+            CardEffect::StartNewSession(CardEffectStartNewSession {
+                cutoff_id: CUTOFF_ID.to_string(),
+            }),
+        ]
+    };
+    for effect in all_effects() {
         assert_eq!(
             validate_resolution_result(
                 Some(&effect),
-                &CardResolutionResult::EffectSucceeded(CardEffectSucceeded { effect }),
+                &CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                    effect: effect.clone(),
+                }),
             ),
             Ok(())
         );
@@ -471,25 +498,20 @@ fn resolution_result_matches_planned_effect() {
             validate_resolution_result(
                 Some(&effect),
                 &CardResolutionResult::EffectFailed(CardEffectFailure {
-                    effect,
+                    effect: effect.clone(),
                     message: "provider unavailable".to_string(),
                 }),
             ),
             Ok(())
         );
 
-        for other in [
-            CardEffect::OpenProviderSettings,
-            CardEffect::RetryTurn,
-            CardEffect::UseOtherProvider,
-            CardEffect::StartNewSession,
-        ] {
+        for other in all_effects() {
             if other != effect {
                 assert_eq!(
                     validate_resolution_result(
                         Some(&effect),
                         &CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                            effect: other
+                            effect: other.clone()
                         }),
                     ),
                     Err(CardResolutionError::EffectResultMismatch)
@@ -510,26 +532,113 @@ fn resolution_result_matches_planned_effect() {
 }
 
 #[test]
+fn resolution_result_compares_effect_payloads_not_only_variants() {
+    let expected = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+        target_role: ModelRole::Drone,
+        provider: Provider::Zai,
+        cutoff_id: CUTOFF_ID.to_string(),
+    });
+    let mismatches = [
+        CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+            target_role: ModelRole::Mind,
+            provider: Provider::Zai,
+            cutoff_id: CUTOFF_ID.to_string(),
+        }),
+        CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+            target_role: ModelRole::Drone,
+            provider: Provider::Deepseek,
+            cutoff_id: CUTOFF_ID.to_string(),
+        }),
+        CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+            target_role: ModelRole::Drone,
+            provider: Provider::Zai,
+            cutoff_id: "0190d8f0-0000-7000-8000-000000000902".to_string(),
+        }),
+        CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: CUTOFF_ID.to_string(),
+        }),
+    ];
+    for mismatch in mismatches {
+        assert_eq!(
+            validate_resolution_result(
+                Some(&expected),
+                &CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                    effect: mismatch.clone(),
+                }),
+            ),
+            Err(CardResolutionError::EffectResultMismatch)
+        );
+        assert_eq!(
+            validate_resolution_result(
+                Some(&expected),
+                &CardResolutionResult::EffectFailed(CardEffectFailure {
+                    effect: mismatch,
+                    message: "failed".to_string(),
+                }),
+            ),
+            Err(CardResolutionError::EffectResultMismatch)
+        );
+    }
+
+    let other_cutoff = |cutoff_id: &str| {
+        CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: cutoff_id.to_string(),
+        })
+    };
+    assert_eq!(
+        validate_resolution_result(
+            Some(&other_cutoff(CUTOFF_ID)),
+            &CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: other_cutoff("0190d8f0-0000-7000-8000-000000000902"),
+            }),
+        ),
+        Err(CardResolutionError::EffectResultMismatch)
+    );
+    assert_eq!(
+        validate_resolution_result(
+            Some(&open_settings(Provider::Deepseek)),
+            &CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: open_settings(Provider::Zai),
+            }),
+        ),
+        Err(CardResolutionError::EffectResultMismatch)
+    );
+    assert_eq!(
+        validate_resolution_result(
+            Some(&CardEffect::StartNewSession(CardEffectStartNewSession {
+                cutoff_id: CUTOFF_ID.to_string(),
+            })),
+            &CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: CardEffect::StartNewSession(CardEffectStartNewSession {
+                    cutoff_id: "0190d8f0-0000-7000-8000-000000000902".to_string(),
+                }),
+            }),
+        ),
+        Err(CardResolutionError::EffectResultMismatch)
+    );
+}
+
+#[test]
 fn effect_failure_message_must_be_non_empty_and_bounded_in_bytes() {
     let failed = |message: String| {
         CardResolutionResult::EffectFailed(CardEffectFailure {
-            effect: CardEffect::RetryTurn,
+            effect: retry_turn(),
             message,
         })
     };
     assert_eq!(
-        validate_resolution_result(Some(&CardEffect::RetryTurn), &failed(String::new())),
+        validate_resolution_result(Some(&retry_turn()), &failed(String::new())),
         Err(CardResolutionError::InvalidEffectFailureMessage)
     );
 
     let at_limit = "x".repeat(CARD_EFFECT_ERROR_MAX_BYTES);
     assert_eq!(
-        validate_resolution_result(Some(&CardEffect::RetryTurn), &failed(at_limit)),
+        validate_resolution_result(Some(&retry_turn()), &failed(at_limit)),
         Ok(())
     );
     let over_limit = "x".repeat(CARD_EFFECT_ERROR_MAX_BYTES + 1);
     assert_eq!(
-        validate_resolution_result(Some(&CardEffect::RetryTurn), &failed(over_limit)),
+        validate_resolution_result(Some(&retry_turn()), &failed(over_limit)),
         Err(CardResolutionError::InvalidEffectFailureMessage)
     );
 
@@ -537,11 +646,11 @@ fn effect_failure_message_must_be_non_empty_and_bounded_in_bytes() {
     assert_eq!(multibyte_at_limit.len(), CARD_EFFECT_ERROR_MAX_BYTES);
     let multibyte_over_limit = format!("{multibyte_at_limit}a");
     assert_eq!(
-        validate_resolution_result(Some(&CardEffect::RetryTurn), &failed(multibyte_at_limit)),
+        validate_resolution_result(Some(&retry_turn()), &failed(multibyte_at_limit)),
         Ok(())
     );
     assert_eq!(
-        validate_resolution_result(Some(&CardEffect::RetryTurn), &failed(multibyte_over_limit)),
+        validate_resolution_result(Some(&retry_turn()), &failed(multibyte_over_limit)),
         Err(CardResolutionError::InvalidEffectFailureMessage)
     );
 }

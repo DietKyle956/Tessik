@@ -1,12 +1,16 @@
 use rusqlite::{Connection, params};
+use serde_json::json;
 use tempfile::tempdir;
 use tessik_contract::{
-    ActorKind, CutoffKind, EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED,
+    ActorKind, CardActionAuthoring, CardAuthor, CardAuthoring, CardEffect, CardEffectRetryTurn,
+    CutoffKind, EVENT_CARD_CREATED, EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED,
     EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs, Sequence, SessionKind,
     SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload, TurnCutoffOpenedPayload,
     TurnCutoffResolvedPayload, TurnCutoffStatus,
 };
-use tessik_core::{OpenSessionRecord, new_session_id};
+use tessik_core::{
+    CardAuthorScope, CardIds, OpenSessionRecord, new_session_id, new_turn_cutoff_id,
+};
 use tessik_store::{EventsQuery, OpenTurnCutoffInput, SUPPORTED_SCHEMA_VERSION, Store, StoreError};
 
 const CREATED_AT_MS: i64 = 1_700_000_000_000;
@@ -1587,5 +1591,276 @@ fn cutoff_lifecycle_never_mutates_session_or_transcript_files() {
         payloads
             .iter()
             .all(|payload| !payload.contains("PRIVATE_FAILED_TURN_BODY"))
+    );
+}
+
+fn recovery_authoring(session_id: &str, cutoff_id: &str) -> CardAuthoring {
+    CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.to_string()),
+        title: "Try the turn again".to_string(),
+        body: "The turn stopped before finishing.".to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "action_retry".to_string(),
+            label: "Try again".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::RetryTurn(CardEffectRetryTurn {
+                cutoff_id: cutoff_id.to_string(),
+            })),
+        }],
+        evidence: None,
+    }
+}
+
+#[test]
+fn open_turn_cutoff_with_card_commits_card_cutoff_and_ordered_events_atomically() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "card-cutoff-session");
+
+    let cutoff_id = new_turn_cutoff_id();
+    let ids = CardIds {
+        card_id: entity(901),
+        revision_id: entity(902),
+    };
+    let mut input = full_input(&session_id);
+    input.card_id = Some(ids.card_id.clone());
+    let authoring = recovery_authoring(&session_id, &cutoff_id);
+    let outcome = store
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &authoring,
+            ids.clone(),
+        )
+        .expect("open cutoff with card");
+
+    assert_eq!(outcome.cutoff.id, cutoff_id);
+    assert_eq!(
+        outcome.cutoff.card_id.as_deref(),
+        Some(ids.card_id.as_str())
+    );
+    assert_eq!(outcome.committed_events.len(), 2);
+    let card_event = &outcome.committed_events[0];
+    assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
+    assert_eq!(card_event.seq, 1);
+    assert_eq!(
+        card_event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(card_event.created_at_ms, CREATED_AT_MS);
+    assert_eq!(
+        card_event.refs.card_id.as_deref(),
+        Some(ids.card_id.as_str())
+    );
+    assert_eq!(
+        card_event.refs.session_id.as_deref(),
+        Some(session_id.as_str())
+    );
+    let opened_event = &outcome.committed_events[1];
+    assert_eq!(opened_event.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(opened_event.seq, 2);
+    assert_eq!(opened_event.created_at_ms, CREATED_AT_MS);
+    assert_eq!(
+        opened_event.refs.card_id.as_deref(),
+        Some(ids.card_id.as_str())
+    );
+    assert_eq!(
+        opened_event.payload.fields.get("cardId"),
+        Some(&json!(ids.card_id))
+    );
+    assert_eq!(
+        opened_event.payload.fields.get("cutoffId"),
+        Some(&json!(cutoff_id))
+    );
+
+    let card = store
+        .card_by_id(&ids.card_id)
+        .expect("card lookup")
+        .expect("emitted card");
+    assert_eq!(card.author, CardAuthor::Host);
+    assert_eq!(card.created_at_ms, CREATED_AT_MS);
+    assert_eq!(card.title, "Try the turn again");
+    let revision = store
+        .card_revision(&ids.card_id, &ids.revision_id)
+        .expect("revision lookup")
+        .expect("emitted revision");
+    assert_eq!(revision.body, "The turn stopped before finishing.");
+    assert_eq!(
+        store.events(&events_query()).expect("events"),
+        outcome.committed_events
+    );
+    assert!(store.session_is_paused(&session_id).expect("paused"));
+    assert_eq!(store.snapshot().expect("snapshot").cards.len(), 1);
+}
+
+#[test]
+fn open_turn_cutoff_with_card_duplicate_open_rolls_back_card_and_events() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "duplicate-card-session");
+
+    let first = store
+        .open_turn_cutoff(full_input(&session_id))
+        .expect("first cutoff");
+    let cutoff_id = new_turn_cutoff_id();
+    let ids = CardIds {
+        card_id: entity(911),
+        revision_id: entity(912),
+    };
+    let mut input = full_input(&session_id);
+    input.card_id = Some(ids.card_id.clone());
+    let authoring = recovery_authoring(&session_id, &cutoff_id);
+    let error = store
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &authoring,
+            ids.clone(),
+        )
+        .expect_err("duplicate open must be refused");
+    assert!(
+        matches!(error, StoreError::Conflict),
+        "unexpected errors: {error:?}"
+    );
+
+    assert_eq!(store.card_by_id(&ids.card_id).expect("card lookup"), None);
+    assert_eq!(
+        store
+            .card_revision(&ids.card_id, &ids.revision_id)
+            .expect("revision lookup"),
+        None
+    );
+    assert_eq!(
+        store.events(&events_query()).expect("events"),
+        first.committed_events
+    );
+    assert_eq!(store.snapshot().expect("snapshot").seq, 1);
+    assert!(store.snapshot().expect("snapshot").cards.is_empty());
+    assert_eq!(store.get_turn_cutoff(&cutoff_id).expect("lookup"), None);
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&session_id)
+            .expect("open lookup"),
+        Some(first.cutoff)
+    );
+}
+
+#[test]
+fn attach_card_to_open_turn_cutoff_links_card_emits_event_and_refuses_duplicates() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "attach-card-session");
+
+    let mut input = full_input(&session_id);
+    input.card_id = None;
+    let opened = store.open_turn_cutoff(input).expect("open cutoff");
+    assert_eq!(opened.cutoff.card_id, None);
+
+    let ids = CardIds {
+        card_id: entity(921),
+        revision_id: entity(922),
+    };
+    let authoring = recovery_authoring(&session_id, &opened.cutoff.id);
+    let attached_at_ms = CREATED_AT_MS + 100;
+    let attached = store
+        .attach_card_to_turn_cutoff(
+            &opened.cutoff.id,
+            &CardAuthorScope::Host,
+            &authoring,
+            ids.clone(),
+            attached_at_ms,
+        )
+        .expect("attach card");
+    assert_eq!(attached.cutoff.id, opened.cutoff.id);
+    assert_eq!(
+        attached.cutoff.card_id.as_deref(),
+        Some(ids.card_id.as_str())
+    );
+    assert_eq!(attached.committed_events.len(), 1);
+    let card_event = &attached.committed_events[0];
+    assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
+    assert_eq!(card_event.seq, 2);
+    assert_eq!(card_event.created_at_ms, attached_at_ms);
+    assert_eq!(
+        card_event.refs.card_id.as_deref(),
+        Some(ids.card_id.as_str())
+    );
+
+    let open = store
+        .get_open_turn_cutoff(&session_id)
+        .expect("open lookup")
+        .expect("cutoff stays open");
+    assert_eq!(open.card_id.as_deref(), Some(ids.card_id.as_str()));
+    let card = store
+        .card_by_id(&ids.card_id)
+        .expect("card lookup")
+        .expect("attached card");
+    assert_eq!(card.created_at_ms, attached_at_ms);
+    assert_eq!(card.author, CardAuthor::Host);
+    assert_eq!(store.events(&events_query()).expect("events").len(), 2);
+
+    let duplicate_ids = CardIds {
+        card_id: entity(923),
+        revision_id: entity(924),
+    };
+    let duplicate_authoring = recovery_authoring(&session_id, &opened.cutoff.id);
+    let error = store
+        .attach_card_to_turn_cutoff(
+            &opened.cutoff.id,
+            &CardAuthorScope::Host,
+            &duplicate_authoring,
+            duplicate_ids.clone(),
+            attached_at_ms + 100,
+        )
+        .expect_err("second card attach must be refused");
+    assert!(
+        matches!(error, StoreError::Conflict),
+        "unexpected error: {error:?}"
+    );
+    assert_eq!(
+        store
+            .card_by_id(&duplicate_ids.card_id)
+            .expect("card lookup"),
+        None
+    );
+    assert_eq!(store.events(&events_query()).expect("events").len(), 2);
+
+    let missing_id = new_turn_cutoff_id();
+    let missing_ids = CardIds {
+        card_id: entity(925),
+        revision_id: entity(926),
+    };
+    let missing_authoring = recovery_authoring(&session_id, &missing_id);
+    let missing_error = store
+        .attach_card_to_turn_cutoff(
+            &missing_id,
+            &CardAuthorScope::Host,
+            &missing_authoring,
+            missing_ids.clone(),
+            attached_at_ms + 200,
+        )
+        .expect_err("missing cutoff attach must be refused");
+    assert!(
+        matches!(missing_error, StoreError::NotFound),
+        "unexpected error: {missing_error:?}"
+    );
+    assert_eq!(
+        store.card_by_id(&missing_ids.card_id).expect("card lookup"),
+        None
     );
 }
