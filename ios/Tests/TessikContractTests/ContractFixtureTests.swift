@@ -3866,4 +3866,190 @@ final class ContractFixtureTests: XCTestCase {
             root["content"] = content
         }
     }
+
+    func testCutoffWireValuesMatchDocumentedValues() throws {
+        let kinds: [(CutoffKind, String)] = [
+            (.authMissing, "auth_missing"),
+            (.authRejected, "auth_rejected"),
+            (.rateLimited, "rate_limited"),
+            (.contextOverflow, "context_overflow"),
+            (.networkTransient, "network_transient"),
+            (.unknown, "unknown"),
+        ]
+        for (kind, wire) in kinds {
+            XCTAssertEqual(kind.rawValue, wire)
+            XCTAssertEqual(try encodeCutoffKindJSON(kind), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeCutoffKind("\"\(wire)\""), kind)
+        }
+        XCTAssertNil(CutoffKind(rawValue: "future_kind"))
+
+        let statuses: [(TurnCutoffStatus, String)] = [
+            (.open, "open"),
+            (.resolved, "resolved"),
+            (.dismissed, "dismissed"),
+        ]
+        for (status, wire) in statuses {
+            XCTAssertEqual(status.rawValue, wire)
+            XCTAssertEqual(try encodeTurnCutoffStatusJSON(status), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeTurnCutoffStatus("\"\(wire)\""), status)
+        }
+        XCTAssertNil(TurnCutoffStatus(rawValue: "future_status"))
+    }
+
+    func testTurnCutoffFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("turn_cutoff.json")
+        let cutoff = try decodeTurnCutoff(fixtureText)
+
+        XCTAssertEqual(cutoff.id, "0190d8f0-0000-7000-8000-000000000901")
+        XCTAssertEqual(cutoff.sessionId, "0190d8f0-0000-7000-8000-000000000902")
+        XCTAssertEqual(cutoff.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(cutoff.taskId, "0190d8f0-0000-7000-8000-000000000004")
+        XCTAssertNil(cutoff.droneId)
+        XCTAssertEqual(cutoff.kind, .rateLimited)
+        XCTAssertEqual(cutoff.stopReason, "error")
+        XCTAssertEqual(cutoff.errorStatus, 429)
+        XCTAssertEqual(cutoff.errorId, 524288)
+        XCTAssertEqual(cutoff.retryable, true)
+        XCTAssertEqual(cutoff.failedMessageId, "0190d8f0-0000-7000-8000-000000000911")
+        XCTAssertEqual(cutoff.cardId, "0190d8f0-0000-7000-8000-000000000913")
+        XCTAssertEqual(cutoff.status, .open)
+        XCTAssertEqual(cutoff.createdAt, "2026-12-16T16:56:00.000Z")
+        XCTAssertNil(cutoff.resolvedAt)
+
+        assertFixtureBytes(try encodeTurnCutoffJSON(cutoff), equalsFixture: fixtureText)
+    }
+
+    func testTurnCutoffOpenedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("turn_cutoff_opened_event.json")
+        let event = try decodeTurnCutoffOpenedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 8)
+        XCTAssertEqual(event.type, "turn_cutoff_opened")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:56:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.refs.taskId, "0190d8f0-0000-7000-8000-000000000004")
+        XCTAssertEqual(event.refs.droneId, "0190d8f0-0000-7000-8000-000000000005")
+        XCTAssertEqual(event.refs.sessionId, "0190d8f0-0000-7000-8000-000000000902")
+        XCTAssertEqual(event.refs.cardId, "0190d8f0-0000-7000-8000-000000000913")
+        XCTAssertEqual(event.payload.cutoffId, "0190d8f0-0000-7000-8000-000000000901")
+        XCTAssertEqual(event.payload.sessionId, "0190d8f0-0000-7000-8000-000000000902")
+        XCTAssertEqual(event.payload.kind, .rateLimited)
+        XCTAssertEqual(event.payload.status, .open)
+        XCTAssertEqual(event.payload.stopReason, "error")
+        XCTAssertEqual(event.payload.errorStatus, 429)
+        XCTAssertEqual(event.payload.errorId, 524288)
+        XCTAssertEqual(event.payload.retryable, true)
+        XCTAssertEqual(event.payload.failedMessageId, "0190d8f0-0000-7000-8000-000000000911")
+        XCTAssertEqual(event.payload.cardId, "0190d8f0-0000-7000-8000-000000000913")
+
+        assertFixtureBytes(try encodeTurnCutoffOpenedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testTurnCutoffResolvedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("turn_cutoff_resolved_event.json")
+        let event = try decodeTurnCutoffResolvedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 9)
+        XCTAssertEqual(event.type, "turn_cutoff_resolved")
+        XCTAssertEqual(event.payload.cutoffId, "0190d8f0-0000-7000-8000-000000000901")
+        XCTAssertEqual(event.payload.sessionId, "0190d8f0-0000-7000-8000-000000000902")
+        XCTAssertEqual(event.payload.kind, .rateLimited)
+        XCTAssertEqual(event.payload.status, .resolved)
+
+        assertFixtureBytes(try encodeTurnCutoffResolvedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testTurnCutoffDismissedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("turn_cutoff_dismissed_event.json")
+        let event = try decodeTurnCutoffDismissedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 10)
+        XCTAssertEqual(event.type, "turn_cutoff_dismissed")
+        XCTAssertEqual(event.payload.cutoffId, "0190d8f0-0000-7000-8000-000000000901")
+        XCTAssertEqual(event.payload.sessionId, "0190d8f0-0000-7000-8000-000000000902")
+        XCTAssertEqual(event.payload.kind, .rateLimited)
+        XCTAssertEqual(event.payload.status, .dismissed)
+
+        assertFixtureBytes(try encodeTurnCutoffDismissedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testTurnCutoffWireTypesIgnoreUnknownFields() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "turn_cutoff.json",
+            decode: { try decodeTurnCutoff($0) },
+            encode: { try encodeTurnCutoffJSON($0) }
+        ) { root in
+            root["futureCutoffField"] = true
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "turn_cutoff_opened_event.json",
+            decode: { try decodeTurnCutoffOpenedEvent($0) },
+            encode: { try encodeTurnCutoffOpenedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var actor = try XCTUnwrap(root["actor"] as? [String: Any])
+            actor["futureActorField"] = "ignored"
+            root["actor"] = actor
+            var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+            refs["futureRefId"] = "ignored"
+            root["refs"] = refs
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "turn_cutoff_resolved_event.json",
+            decode: { try decodeTurnCutoffResolvedEvent($0) },
+            encode: { try encodeTurnCutoffResolvedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "turn_cutoff_dismissed_event.json",
+            decode: { try decodeTurnCutoffDismissedEvent($0) },
+            encode: { try encodeTurnCutoffDismissedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+    }
+
+    func testSessionSnapshotExposesDerivedPauseState() throws {
+        let cutoff = try decodeTurnCutoff(try loadFixture("turn_cutoff.json"))
+        let paused = SessionSnapshot(
+            id: "0190d8f0-0000-7000-8000-000000000902",
+            kind: .drone,
+            paused: true,
+            openCutoff: cutoff
+        )
+        let encodedPaused = try encodeSessionSnapshotJSON(paused)
+        let decodedPaused = try decodeSessionSnapshot(encodedPaused)
+        XCTAssertEqual(decodedPaused.id, paused.id)
+        XCTAssertEqual(decodedPaused.kind, .drone)
+        XCTAssertTrue(decodedPaused.paused)
+        XCTAssertEqual(decodedPaused.openCutoff?.id, cutoff.id)
+        XCTAssertEqual(decodedPaused.openCutoff?.kind, .rateLimited)
+
+        let idle = SessionSnapshot(
+            id: "0190d8f0-0000-7000-8000-000000000903",
+            kind: .mind,
+            paused: false,
+            openCutoff: nil
+        )
+        let encodedIdle = try encodeSessionSnapshotJSON(idle)
+        XCTAssertTrue(encodedIdle.contains("\"openCutoff\":null"))
+        let decodedIdle = try decodeSessionSnapshot(encodedIdle)
+        XCTAssertEqual(decodedIdle.kind, .mind)
+        XCTAssertFalse(decodedIdle.paused)
+        XCTAssertNil(decodedIdle.openCutoff)
+    }
 }

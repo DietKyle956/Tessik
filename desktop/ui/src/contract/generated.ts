@@ -740,6 +740,125 @@ export interface Wake {
 	acknowledgedAt?: Timestamp;
 }
 
+/** Closed set of provider cut-off kinds (ADR 0005). */
+export enum CutoffKind {
+	/** The selected provider key is absent or the OS keychain is unavailable. */
+	AuthMissing = "auth_missing",
+	/** The provider rejected the saved key. */
+	AuthRejected = "auth_rejected",
+	/** The provider is rate limiting requests. */
+	RateLimited = "rate_limited",
+	/** The failed turn exceeded the model context window. */
+	ContextOverflow = "context_overflow",
+	/** A transient network or timeout failure. */
+	NetworkTransient = "network_transient",
+	/** Any other failed turn. */
+	Unknown = "unknown",
+}
+
+/** Lifecycle status of one durable `turn_cutoffs` row (ADR 0005). */
+export enum TurnCutoffStatus {
+	/** The cut-off pauses the affected Session. */
+	Open = "open",
+	/** The cut-off was resolved and the Session resumes. */
+	Resolved = "resolved",
+	/** The cut-off was dismissed without resuming a retry. */
+	Dismissed = "dismissed",
+}
+
+/**
+ * One durable turn cut-off row (ADR 0005).
+ * 
+ * Nullable scope references, raw typed adapter fields, lifecycle timestamps,
+ * and `cardId`/`failedMessageId` encode as explicit `null`, matching
+ * [`crate::Card`] and [`crate::Wake`]. Prompts, transcripts, and provider
+ * error prose never appear here; `failedMessageId` references the normalized
+ * transcript user message instead.
+ */
+export interface TurnCutoff {
+	id: EntityId;
+	sessionId: EntityId;
+	projectId?: EntityId;
+	taskId?: EntityId;
+	droneId?: EntityId;
+	kind: CutoffKind;
+	stopReason: string;
+	errorStatus?: number;
+	errorId?: number;
+	retryable?: boolean;
+	failedMessageId?: EntityId;
+	cardId?: EntityId;
+	status: TurnCutoffStatus;
+	createdAt: Timestamp;
+	resolvedAt?: Timestamp;
+}
+
+/**
+ * Compact payload carried by the durable `turn_cutoff_opened` event.
+ * 
+ * Self-contained typed facts only: ids, kind, status, and the raw typed
+ * adapter failure fields. Absent optional fields are omitted; `errorMessage`
+ * prose, prompts, and transcript bodies never travel in event payloads.
+ */
+export interface TurnCutoffOpenedPayload {
+	cutoffId: EntityId;
+	sessionId: EntityId;
+	kind: CutoffKind;
+	status: TurnCutoffStatus;
+	stopReason: string;
+	errorStatus?: number;
+	errorId?: number;
+	retryable?: boolean;
+	failedMessageId?: EntityId;
+	cardId?: EntityId;
+}
+
+/** Wire shape of the durable `turn_cutoff_opened` event. */
+export interface TurnCutoffOpenedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: TurnCutoffOpenedPayload;
+}
+
+/** Compact payload carried by the durable `turn_cutoff_resolved` event. */
+export interface TurnCutoffResolvedPayload {
+	cutoffId: EntityId;
+	sessionId: EntityId;
+	kind: CutoffKind;
+	status: TurnCutoffStatus;
+}
+
+/** Wire shape of the durable `turn_cutoff_resolved` event. */
+export interface TurnCutoffResolvedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: TurnCutoffResolvedPayload;
+}
+
+/** Compact payload carried by the durable `turn_cutoff_dismissed` event. */
+export interface TurnCutoffDismissedPayload {
+	cutoffId: EntityId;
+	sessionId: EntityId;
+	kind: CutoffKind;
+	status: TurnCutoffStatus;
+}
+
+/** Wire shape of the durable `turn_cutoff_dismissed` event. */
+export interface TurnCutoffDismissedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: TurnCutoffDismissedPayload;
+}
+
 /** Unauthenticated protocol metadata returned by `GET /api/meta`. */
 export interface MetaResponse {
 	hubName: string;
@@ -906,13 +1025,26 @@ export interface TaskSnapshot {
 export interface DroneSnapshot {
 }
 
+/** Kind of Session profile: orchestrator Mind or Task Drone. */
+export enum SessionKind {
+	/** Orchestrator Mind Session. */
+	Mind = "mind",
+	/** Task Drone Session. */
+	Drone = "drone",
+}
+
 /**
- * Placeholder snapshot entity for a session.
+ * Snapshot projection of a Session including derived pause state (ADR 0005).
  * 
- * Populated by the session subsystem specification without changing the
- * snapshot envelope.
+ * `paused` is always equivalent to `openCutoff.isSome()`; pause derives from
+ * an open `turn_cutoffs` row, never from a separate Session status. Nullable
+ * `openCutoff` encodes as an explicit `null`, matching [`Card`].
  */
 export interface SessionSnapshot {
+	id: EntityId;
+	kind: SessionKind;
+	paused: boolean;
+	openCutoff?: TurnCutoff;
 }
 
 /**
@@ -1680,14 +1812,6 @@ export type BridgeEnvelope =
 	| { type: "key_offer", content: BridgeKeyOffer }
 	| { type: "opener_request", content: BridgeOpenerRequest };
 
-/** Kind of Session profile: orchestrator Mind or Task Drone. */
-export enum SessionKind {
-	/** Orchestrator Mind Session. */
-	Mind = "mind",
-	/** Task Drone Session. */
-	Drone = "drone",
-}
-
 /**
  * Normalized Session event union used for both live streams and persisted
  * transcript entries (ADR 0004).
@@ -1983,6 +2107,24 @@ export function encodeClientFrameKind(value: ClientFrameKind): string {
 	return canonicalJson(decodeClientFrameKindValue(value, "ClientFrameKind")) + "\n";
 }
 
+const CUTOFF_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["auth_missing", "auth_rejected", "rate_limited", "context_overflow", "network_transient", "unknown"]);
+
+function decodeCutoffKindValue(input: unknown, path: string): CutoffKind {
+	const value = expectString(input, path);
+	if (!CUTOFF_KIND_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown CutoffKind value ${JSON.stringify(value)}`);
+	}
+	return value as CutoffKind;
+}
+
+export function decodeCutoffKind(input: unknown): CutoffKind {
+	return decodeCutoffKindValue(parseJsonInput(input), "CutoffKind");
+}
+
+export function encodeCutoffKind(value: CutoffKind): string {
+	return canonicalJson(decodeCutoffKindValue(value, "CutoffKind")) + "\n";
+}
+
 const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable", "keychain_unavailable", "keychain_failure"]);
 
 function decodeErrorCodeValue(input: unknown, path: string): ErrorCode {
@@ -2233,6 +2375,24 @@ export function decodeToolOrigin(input: unknown): ToolOrigin {
 
 export function encodeToolOrigin(value: ToolOrigin): string {
 	return canonicalJson(decodeToolOriginValue(value, "ToolOrigin")) + "\n";
+}
+
+const TURN_CUTOFF_STATUS_WIRE_VALUES: ReadonlySet<string> = new Set(["open", "resolved", "dismissed"]);
+
+function decodeTurnCutoffStatusValue(input: unknown, path: string): TurnCutoffStatus {
+	const value = expectString(input, path);
+	if (!TURN_CUTOFF_STATUS_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown TurnCutoffStatus value ${JSON.stringify(value)}`);
+	}
+	return value as TurnCutoffStatus;
+}
+
+export function decodeTurnCutoffStatus(input: unknown): TurnCutoffStatus {
+	return decodeTurnCutoffStatusValue(parseJsonInput(input), "TurnCutoffStatus");
+}
+
+export function encodeTurnCutoffStatus(value: TurnCutoffStatus): string {
+	return canonicalJson(decodeTurnCutoffStatusValue(value, "TurnCutoffStatus")) + "\n";
 }
 
 const WAKE_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["drone_report", "drone_failed", "drone_cancelled", "drone_card", "card_answered", "card_replied"]);
@@ -4469,7 +4629,16 @@ export function encodeSessionSnapshot(value: SessionSnapshot): string {
 
 function decodeSessionSnapshotValue(input: unknown, path: string): SessionSnapshot {
 	const value = expectRecord(input, path);
-	return {} as unknown as SessionSnapshot;
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["kind"];
+	result["kind"] = decodeSessionKindValue(raw1, fieldPath(path, "kind"));
+	const raw2 = value["paused"];
+	result["paused"] = expectBoolean(raw2, fieldPath(path, "paused"));
+	const raw3 = value["openCutoff"];
+	result["openCutoff"] = raw3 === undefined || raw3 === null ? null : decodeTurnCutoffValue(raw3, fieldPath(path, "openCutoff"));
+	return result as unknown as SessionSnapshot;
 }
 
 export function decodeSessionSnapshotPayload(input: unknown): SessionSnapshotPayload {
@@ -4910,6 +5079,216 @@ export function encodeTaskSnapshot(value: TaskSnapshot): string {
 function decodeTaskSnapshotValue(input: unknown, path: string): TaskSnapshot {
 	const value = expectRecord(input, path);
 	return {} as unknown as TaskSnapshot;
+}
+
+export function decodeTurnCutoff(input: unknown): TurnCutoff {
+	return decodeTurnCutoffValue(parseJsonInput(input), "TurnCutoff");
+}
+
+export function encodeTurnCutoff(value: TurnCutoff): string {
+	return canonicalJson(decodeTurnCutoffValue(value, "TurnCutoff")) + "\n";
+}
+
+function decodeTurnCutoffValue(input: unknown, path: string): TurnCutoff {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["sessionId"];
+	result["sessionId"] = expectString(raw1, fieldPath(path, "sessionId"));
+	const raw2 = value["projectId"];
+	result["projectId"] = raw2 === undefined || raw2 === null ? null : expectString(raw2, fieldPath(path, "projectId"));
+	const raw3 = value["taskId"];
+	result["taskId"] = raw3 === undefined || raw3 === null ? null : expectString(raw3, fieldPath(path, "taskId"));
+	const raw4 = value["droneId"];
+	result["droneId"] = raw4 === undefined || raw4 === null ? null : expectString(raw4, fieldPath(path, "droneId"));
+	const raw5 = value["kind"];
+	result["kind"] = decodeCutoffKindValue(raw5, fieldPath(path, "kind"));
+	const raw6 = value["stopReason"];
+	result["stopReason"] = expectString(raw6, fieldPath(path, "stopReason"));
+	const raw7 = value["errorStatus"];
+	result["errorStatus"] = raw7 === undefined || raw7 === null ? null : expectNumber(raw7, fieldPath(path, "errorStatus"));
+	const raw8 = value["errorId"];
+	result["errorId"] = raw8 === undefined || raw8 === null ? null : expectU53(raw8, fieldPath(path, "errorId"));
+	const raw9 = value["retryable"];
+	result["retryable"] = raw9 === undefined || raw9 === null ? null : expectBoolean(raw9, fieldPath(path, "retryable"));
+	const raw10 = value["failedMessageId"];
+	result["failedMessageId"] = raw10 === undefined || raw10 === null ? null : expectString(raw10, fieldPath(path, "failedMessageId"));
+	const raw11 = value["cardId"];
+	result["cardId"] = raw11 === undefined || raw11 === null ? null : expectString(raw11, fieldPath(path, "cardId"));
+	const raw12 = value["status"];
+	result["status"] = decodeTurnCutoffStatusValue(raw12, fieldPath(path, "status"));
+	const raw13 = value["createdAt"];
+	result["createdAt"] = expectString(raw13, fieldPath(path, "createdAt"));
+	const raw14 = value["resolvedAt"];
+	result["resolvedAt"] = raw14 === undefined || raw14 === null ? null : expectString(raw14, fieldPath(path, "resolvedAt"));
+	return result as unknown as TurnCutoff;
+}
+
+export function decodeTurnCutoffDismissedEvent(input: unknown): TurnCutoffDismissedEvent {
+	return decodeTurnCutoffDismissedEventValue(parseJsonInput(input), "TurnCutoffDismissedEvent");
+}
+
+export function encodeTurnCutoffDismissedEvent(value: TurnCutoffDismissedEvent): string {
+	return canonicalJson(decodeTurnCutoffDismissedEventValue(value, "TurnCutoffDismissedEvent")) + "\n";
+}
+
+function decodeTurnCutoffDismissedEventValue(input: unknown, path: string): TurnCutoffDismissedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeTurnCutoffDismissedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as TurnCutoffDismissedEvent;
+}
+
+export function decodeTurnCutoffDismissedPayload(input: unknown): TurnCutoffDismissedPayload {
+	return decodeTurnCutoffDismissedPayloadValue(parseJsonInput(input), "TurnCutoffDismissedPayload");
+}
+
+export function encodeTurnCutoffDismissedPayload(value: TurnCutoffDismissedPayload): string {
+	return canonicalJson(decodeTurnCutoffDismissedPayloadValue(value, "TurnCutoffDismissedPayload")) + "\n";
+}
+
+function decodeTurnCutoffDismissedPayloadValue(input: unknown, path: string): TurnCutoffDismissedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["cutoffId"];
+	result["cutoffId"] = expectString(raw0, fieldPath(path, "cutoffId"));
+	const raw1 = value["sessionId"];
+	result["sessionId"] = expectString(raw1, fieldPath(path, "sessionId"));
+	const raw2 = value["kind"];
+	result["kind"] = decodeCutoffKindValue(raw2, fieldPath(path, "kind"));
+	const raw3 = value["status"];
+	result["status"] = decodeTurnCutoffStatusValue(raw3, fieldPath(path, "status"));
+	return result as unknown as TurnCutoffDismissedPayload;
+}
+
+export function decodeTurnCutoffOpenedEvent(input: unknown): TurnCutoffOpenedEvent {
+	return decodeTurnCutoffOpenedEventValue(parseJsonInput(input), "TurnCutoffOpenedEvent");
+}
+
+export function encodeTurnCutoffOpenedEvent(value: TurnCutoffOpenedEvent): string {
+	return canonicalJson(decodeTurnCutoffOpenedEventValue(value, "TurnCutoffOpenedEvent")) + "\n";
+}
+
+function decodeTurnCutoffOpenedEventValue(input: unknown, path: string): TurnCutoffOpenedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeTurnCutoffOpenedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as TurnCutoffOpenedEvent;
+}
+
+export function decodeTurnCutoffOpenedPayload(input: unknown): TurnCutoffOpenedPayload {
+	return decodeTurnCutoffOpenedPayloadValue(parseJsonInput(input), "TurnCutoffOpenedPayload");
+}
+
+export function encodeTurnCutoffOpenedPayload(value: TurnCutoffOpenedPayload): string {
+	return canonicalJson(decodeTurnCutoffOpenedPayloadValue(value, "TurnCutoffOpenedPayload")) + "\n";
+}
+
+function decodeTurnCutoffOpenedPayloadValue(input: unknown, path: string): TurnCutoffOpenedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["cutoffId"];
+	result["cutoffId"] = expectString(raw0, fieldPath(path, "cutoffId"));
+	const raw1 = value["sessionId"];
+	result["sessionId"] = expectString(raw1, fieldPath(path, "sessionId"));
+	const raw2 = value["kind"];
+	result["kind"] = decodeCutoffKindValue(raw2, fieldPath(path, "kind"));
+	const raw3 = value["status"];
+	result["status"] = decodeTurnCutoffStatusValue(raw3, fieldPath(path, "status"));
+	const raw4 = value["stopReason"];
+	result["stopReason"] = expectString(raw4, fieldPath(path, "stopReason"));
+	const raw5 = value["errorStatus"];
+	if (raw5 !== undefined && raw5 !== null) {
+		result["errorStatus"] = expectNumber(raw5, fieldPath(path, "errorStatus"));
+	}
+	const raw6 = value["errorId"];
+	if (raw6 !== undefined && raw6 !== null) {
+		result["errorId"] = expectU53(raw6, fieldPath(path, "errorId"));
+	}
+	const raw7 = value["retryable"];
+	if (raw7 !== undefined && raw7 !== null) {
+		result["retryable"] = expectBoolean(raw7, fieldPath(path, "retryable"));
+	}
+	const raw8 = value["failedMessageId"];
+	if (raw8 !== undefined && raw8 !== null) {
+		result["failedMessageId"] = expectString(raw8, fieldPath(path, "failedMessageId"));
+	}
+	const raw9 = value["cardId"];
+	if (raw9 !== undefined && raw9 !== null) {
+		result["cardId"] = expectString(raw9, fieldPath(path, "cardId"));
+	}
+	return result as unknown as TurnCutoffOpenedPayload;
+}
+
+export function decodeTurnCutoffResolvedEvent(input: unknown): TurnCutoffResolvedEvent {
+	return decodeTurnCutoffResolvedEventValue(parseJsonInput(input), "TurnCutoffResolvedEvent");
+}
+
+export function encodeTurnCutoffResolvedEvent(value: TurnCutoffResolvedEvent): string {
+	return canonicalJson(decodeTurnCutoffResolvedEventValue(value, "TurnCutoffResolvedEvent")) + "\n";
+}
+
+function decodeTurnCutoffResolvedEventValue(input: unknown, path: string): TurnCutoffResolvedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeTurnCutoffResolvedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as TurnCutoffResolvedEvent;
+}
+
+export function decodeTurnCutoffResolvedPayload(input: unknown): TurnCutoffResolvedPayload {
+	return decodeTurnCutoffResolvedPayloadValue(parseJsonInput(input), "TurnCutoffResolvedPayload");
+}
+
+export function encodeTurnCutoffResolvedPayload(value: TurnCutoffResolvedPayload): string {
+	return canonicalJson(decodeTurnCutoffResolvedPayloadValue(value, "TurnCutoffResolvedPayload")) + "\n";
+}
+
+function decodeTurnCutoffResolvedPayloadValue(input: unknown, path: string): TurnCutoffResolvedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["cutoffId"];
+	result["cutoffId"] = expectString(raw0, fieldPath(path, "cutoffId"));
+	const raw1 = value["sessionId"];
+	result["sessionId"] = expectString(raw1, fieldPath(path, "sessionId"));
+	const raw2 = value["kind"];
+	result["kind"] = decodeCutoffKindValue(raw2, fieldPath(path, "kind"));
+	const raw3 = value["status"];
+	result["status"] = decodeTurnCutoffStatusValue(raw3, fieldPath(path, "status"));
+	return result as unknown as TurnCutoffResolvedPayload;
 }
 
 export function decodeUnsubscribeStreamFrame(input: unknown): UnsubscribeStreamFrame {
@@ -5513,6 +5892,9 @@ export type EventDispatchOutcome =
 	| { kind: "event"; eventType: "model_role_changed"; event: ModelRoleChangedEvent }
 	| { kind: "event"; eventType: "provider_status_changed"; event: ProviderStatusChangedEvent }
 	| { kind: "event"; eventType: "session_renewed"; event: SessionRenewedEvent }
+	| { kind: "event"; eventType: "turn_cutoff_dismissed"; event: TurnCutoffDismissedEvent }
+	| { kind: "event"; eventType: "turn_cutoff_opened"; event: TurnCutoffOpenedEvent }
+	| { kind: "event"; eventType: "turn_cutoff_resolved"; event: TurnCutoffResolvedEvent }
 	| { kind: "snapshot_resync"; reason: string };
 
 export function dispatchEvent(input: unknown): EventDispatchOutcome {
@@ -5590,6 +5972,24 @@ export function dispatchEvent(input: unknown): EventDispatchOutcome {
 		case "session_renewed":
 			try {
 				return { kind: "event", eventType: "session_renewed", event: decodeSessionRenewedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "turn_cutoff_dismissed":
+			try {
+				return { kind: "event", eventType: "turn_cutoff_dismissed", event: decodeTurnCutoffDismissedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "turn_cutoff_opened":
+			try {
+				return { kind: "event", eventType: "turn_cutoff_opened", event: decodeTurnCutoffOpenedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "turn_cutoff_resolved":
+			try {
+				return { kind: "event", eventType: "turn_cutoff_resolved", event: decodeTurnCutoffResolvedEventValue(object, "Event") };
 			} catch (error) {
 				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
 			}

@@ -6,6 +6,7 @@ import {
   CardStatus,
   CheckSource,
   CheckStatus,
+  CutoffKind,
   ErrorCode,
   ModelRole,
   NoticeLevel,
@@ -17,6 +18,7 @@ import {
   SessionStatusState,
   ThinkingLevel,
   ToolOrigin,
+  TurnCutoffStatus,
   decodeBridgeEnvelope,
   decodeBridgeOpenerKind,
   decodeBridgeTheme,
@@ -45,6 +47,7 @@ import {
   decodeCheckStatus,
   decodeCommandRequest,
   decodeCommandResponse,
+  decodeCutoffKind,
   decodeErrorCode,
   decodeErrorEnvelope,
   decodeErrorFrame,
@@ -69,6 +72,7 @@ import {
   decodeSessionRenewedEvent,
   decodeSessionRenewedReason,
   decodeSessionRenewedResumeFailure,
+  decodeSessionSnapshot,
   decodeSessionStatusState,
   decodeSessionTruncationMarker,
   decodeSettings,
@@ -77,6 +81,11 @@ import {
   decodeSubscribeStreamFrame,
   decodeThinkingLevel,
   decodeToolOrigin,
+  decodeTurnCutoff,
+  decodeTurnCutoffDismissedEvent,
+  decodeTurnCutoffOpenedEvent,
+  decodeTurnCutoffResolvedEvent,
+  decodeTurnCutoffStatus,
   decodeUnsubscribeStreamFrame,
   decodeWake,
   decodeWakeKind,
@@ -106,6 +115,7 @@ import {
   encodeCheckStatus,
   encodeCommandRequest,
   encodeCommandResponse,
+  encodeCutoffKind,
   encodeErrorCode,
   encodeErrorEnvelope,
   encodeErrorFrame,
@@ -130,12 +140,18 @@ import {
   encodeSessionRenewedEvent,
   encodeSessionRenewedReason,
   encodeSessionRenewedResumeFailure,
+  encodeSessionSnapshot,
   encodeSessionStatusState,
   encodeSnapshot,
   encodeStreamFrame,
   encodeSubscribeStreamFrame,
   encodeThinkingLevel,
   encodeToolOrigin,
+  encodeTurnCutoff,
+  encodeTurnCutoffDismissedEvent,
+  encodeTurnCutoffOpenedEvent,
+  encodeTurnCutoffResolvedEvent,
+  encodeTurnCutoffStatus,
   encodeUnsubscribeStreamFrame,
   encodeWake,
   encodeWakeKind,
@@ -1001,6 +1017,51 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "turn_cutoff.json",
+    "turn-cutoff",
+    decodeTurnCutoff,
+    encodeTurnCutoff,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "turn_cutoff_opened_event.json",
+    "event",
+    decodeTurnCutoffOpenedEvent,
+    encodeTurnCutoffOpenedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "turn_cutoff_resolved_event.json",
+    "event",
+    decodeTurnCutoffResolvedEvent,
+    encodeTurnCutoffResolvedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "turn_cutoff_dismissed_event.json",
+    "event",
+    decodeTurnCutoffDismissedEvent,
+    encodeTurnCutoffDismissedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
     "events.json",
     "events",
     decodeEventsResponse,
@@ -1457,7 +1518,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 111 fixture files and every contract category", () => {
+  test("cover all 115 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -1559,6 +1620,10 @@ describe("canonical fixtures", () => {
       "session_user_message.json",
       "set_role_override_command.json",
       "snapshot.json",
+      "turn_cutoff.json",
+      "turn_cutoff_dismissed_event.json",
+      "turn_cutoff_opened_event.json",
+      "turn_cutoff_resolved_event.json",
       "verify_provider_key_command.json",
       "wake_card_answered.json",
       "wake_card_replied.json",
@@ -1645,6 +1710,9 @@ describe("canonical fixtures", () => {
       "event",
       "event",
       "event",
+      "event",
+      "event",
+      "event",
       "events",
       "meta",
       "model-roles",
@@ -1676,6 +1744,7 @@ describe("canonical fixtures", () => {
       "session",
       "session",
       "snapshot",
+      "turn-cutoff",
       "wake",
       "wake",
       "ws-error",
@@ -3172,5 +3241,137 @@ describe("session event contract coverage", () => {
         },
       }),
     ).toThrow();
+  });
+});
+
+describe("turn cutoff wire contract", () => {
+  test("CutoffKind and TurnCutoffStatus wire values round-trip", () => {
+    const kinds: readonly [CutoffKind, string][] = [
+      [CutoffKind.AuthMissing, "auth_missing"],
+      [CutoffKind.AuthRejected, "auth_rejected"],
+      [CutoffKind.RateLimited, "rate_limited"],
+      [CutoffKind.ContextOverflow, "context_overflow"],
+      [CutoffKind.NetworkTransient, "network_transient"],
+      [CutoffKind.Unknown, "unknown"],
+    ];
+    for (const [value, wire] of kinds) {
+      expect(decodeCutoffKind(JSON.stringify(wire))).toBe(value);
+      expect(encodeCutoffKind(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeCutoffKind(JSON.stringify("future_kind"))).toThrow();
+
+    const statuses: readonly [TurnCutoffStatus, string][] = [
+      [TurnCutoffStatus.Open, "open"],
+      [TurnCutoffStatus.Resolved, "resolved"],
+      [TurnCutoffStatus.Dismissed, "dismissed"],
+    ];
+    for (const [value, wire] of statuses) {
+      expect(decodeTurnCutoffStatus(JSON.stringify(wire))).toBe(value);
+      expect(encodeTurnCutoffStatus(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() =>
+      decodeTurnCutoffStatus(JSON.stringify("future_status")),
+    ).toThrow();
+  });
+
+  test("turn_cutoff fixture decodes the typed row", async () => {
+    const raw = await readFixture("turn_cutoff.json");
+    const cutoff = decodeTurnCutoff(raw);
+    expect(cutoff).toEqual({
+      id: "0190d8f0-0000-7000-8000-000000000901",
+      sessionId: "0190d8f0-0000-7000-8000-000000000902",
+      projectId: "0190d8f0-0000-7000-8000-000000000003",
+      taskId: "0190d8f0-0000-7000-8000-000000000004",
+      droneId: null,
+      kind: CutoffKind.RateLimited,
+      stopReason: "error",
+      errorStatus: 429,
+      errorId: 524288,
+      retryable: true,
+      failedMessageId: "0190d8f0-0000-7000-8000-000000000911",
+      cardId: "0190d8f0-0000-7000-8000-000000000913",
+      status: TurnCutoffStatus.Open,
+      createdAt: "2026-12-16T16:56:00.000Z",
+      resolvedAt: null,
+    });
+    expect(encodeTurnCutoff(cutoff)).toBe(raw);
+  });
+
+  test("turn cutoff event fixtures decode compact typed payloads", async () => {
+    const opened = decodeTurnCutoffOpenedEvent(
+      await readFixture("turn_cutoff_opened_event.json"),
+    );
+    expect(opened.seq).toBe(8);
+    expect(opened.type).toBe("turn_cutoff_opened");
+    expect(opened.payload).toEqual({
+      cutoffId: "0190d8f0-0000-7000-8000-000000000901",
+      sessionId: "0190d8f0-0000-7000-8000-000000000902",
+      kind: CutoffKind.RateLimited,
+      status: TurnCutoffStatus.Open,
+      stopReason: "error",
+      errorStatus: 429,
+      errorId: 524288,
+      retryable: true,
+      failedMessageId: "0190d8f0-0000-7000-8000-000000000911",
+      cardId: "0190d8f0-0000-7000-8000-000000000913",
+    });
+    expect(opened.payload).not.toHaveProperty("errorMessage");
+
+    const resolved = decodeTurnCutoffResolvedEvent(
+      await readFixture("turn_cutoff_resolved_event.json"),
+    );
+    expect(resolved.seq).toBe(9);
+    expect(resolved.type).toBe("turn_cutoff_resolved");
+    expect(resolved.payload).toEqual({
+      cutoffId: "0190d8f0-0000-7000-8000-000000000901",
+      sessionId: "0190d8f0-0000-7000-8000-000000000902",
+      kind: CutoffKind.RateLimited,
+      status: TurnCutoffStatus.Resolved,
+    });
+
+    const dismissed = decodeTurnCutoffDismissedEvent(
+      await readFixture("turn_cutoff_dismissed_event.json"),
+    );
+    expect(dismissed.seq).toBe(10);
+    expect(dismissed.type).toBe("turn_cutoff_dismissed");
+    expect(dismissed.payload).toEqual({
+      cutoffId: "0190d8f0-0000-7000-8000-000000000901",
+      sessionId: "0190d8f0-0000-7000-8000-000000000902",
+      kind: CutoffKind.RateLimited,
+      status: TurnCutoffStatus.Dismissed,
+    });
+  });
+
+  test("SessionSnapshot exposes derived pause state and open cutoff", async () => {
+    const cutoff = decodeTurnCutoff(await readFixture("turn_cutoff.json"));
+    const paused = {
+      id: "0190d8f0-0000-7000-8000-000000000902",
+      kind: SessionKind.Drone,
+      openCutoff: cutoff,
+      paused: true,
+    };
+    const decodedPaused = decodeSessionSnapshot(paused);
+    expect(decodedPaused).toEqual({
+      id: "0190d8f0-0000-7000-8000-000000000902",
+      kind: SessionKind.Drone,
+      paused: true,
+      openCutoff: cutoff,
+    });
+    expect(JSON.parse(encodeSessionSnapshot(decodedPaused))).toEqual(paused);
+
+    const idle = {
+      id: "0190d8f0-0000-7000-8000-000000000903",
+      kind: SessionKind.Mind,
+      openCutoff: null,
+      paused: false,
+    };
+    const decodedIdle = decodeSessionSnapshot(idle);
+    expect(decodedIdle).toEqual({
+      id: "0190d8f0-0000-7000-8000-000000000903",
+      kind: SessionKind.Mind,
+      paused: false,
+      openCutoff: null,
+    });
+    expect(JSON.parse(encodeSessionSnapshot(decodedIdle))).toEqual(idle);
   });
 });

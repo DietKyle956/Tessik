@@ -32,10 +32,11 @@ use tessik_contract::{
     CardRepliedWakePayload, CardResolution, CardResolutionResult, CardRevisedEvent,
     CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn, CardWithdrawnEvent,
     CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus, ClearRoleOverride, ClientFrame,
-    ClientFrameKind, Command, CommandRequest, CommandResponse, CommandResult, EVENT_CARD_ANSWERED,
-    EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED,
-    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED,
-    EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED, ErrorBody, ErrorCode, ErrorEnvelope,
+    ClientFrameKind, Command, CommandRequest, CommandResponse, CommandResult, CutoffKind,
+    EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED,
+    EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED,
+    EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED, EVENT_TURN_CUTOFF_DISMISSED,
+    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, ErrorBody, ErrorCode, ErrorEnvelope,
     ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs, EventsResponse,
     FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC, FRAME_CSP_FORM_ACTION,
     FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN, FRAME_PARENT_FRAME_SRC,
@@ -50,15 +51,17 @@ use tessik_contract::{
     SessionActiveMessage, SessionAssistantMessage, SessionContextCompacted, SessionDelta,
     SessionEvent, SessionKind, SessionModelChanged, SessionNotice, SessionPendingTool,
     SessionProcessExited, SessionRenewedEvent, SessionRenewedPayload, SessionRenewedReason,
-    SessionRenewedResumeFailure, SessionSnapshotPayload, SessionStatusPayload, SessionStatusState,
-    SessionSteeringUpdated, SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished,
-    SessionToolCallStarted, SessionTruncationMarker, SessionTurnFailed, SessionUsage,
-    SessionUserMessage, SetRoleOverride, Settings, Snapshot, StreamFrame, StreamTopic,
-    StreamTopicKind, SubscribeStreamFrame, ThinkingLevel, ToolOrigin, UnsubscribeStreamFrame,
-    VerifyProviderKey, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED,
-    Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard,
-    bridge_direction, parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
-    validate_bridge_envelope,
+    SessionRenewedResumeFailure, SessionSnapshot, SessionSnapshotPayload, SessionStatusPayload,
+    SessionStatusState, SessionSteeringUpdated, SessionTextBlock, SessionThinkingBlock,
+    SessionToolCallFinished, SessionToolCallStarted, SessionTruncationMarker, SessionTurnFailed,
+    SessionUsage, SessionUserMessage, SetRoleOverride, Settings, Snapshot, StreamFrame,
+    StreamTopic, StreamTopicKind, SubscribeStreamFrame, ThinkingLevel, ToolOrigin, TurnCutoff,
+    TurnCutoffDismissedEvent, TurnCutoffDismissedPayload, TurnCutoffOpenedEvent,
+    TurnCutoffOpenedPayload, TurnCutoffResolvedEvent, TurnCutoffResolvedPayload, TurnCutoffStatus,
+    UnsubscribeStreamFrame, VerifyProviderKey, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
+    WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
+    WithdrawCard, bridge_direction, parse_bridge_envelope_strict, parse_protocol_major,
+    protocol_major_matches, validate_bridge_envelope,
 };
 use typeshare::U53;
 
@@ -5828,7 +5831,10 @@ fn activity_visible_event_types_match_visible_card_event_fixtures() {
         &[
             EVENT_CARD_CREATED,
             EVENT_CARD_ANSWERED,
-            EVENT_CARD_WITHDRAWN
+            EVENT_CARD_WITHDRAWN,
+            EVENT_TURN_CUTOFF_OPENED,
+            EVENT_TURN_CUTOFF_RESOLVED,
+            EVENT_TURN_CUTOFF_DISMISSED
         ]
     );
 
@@ -5836,6 +5842,9 @@ fn activity_visible_event_types_match_visible_card_event_fixtures() {
         "card_created_event.json",
         "card_answered_event.json",
         "card_withdrawn_event.json",
+        "turn_cutoff_opened_event.json",
+        "turn_cutoff_resolved_event.json",
+        "turn_cutoff_dismissed_event.json",
     ]
     .into_iter()
     .map(|name| decode_fixture::<Event>(name).event_type)
@@ -6652,4 +6661,347 @@ fn every_session_fixture_round_trips_and_ignores_unknown_fields() {
             .unwrap_or_else(|error| panic!("{name} must ignore unknown fields: {error}"));
         assert_eq!(decoded, decode_fixture::<SessionEvent>(name));
     }
+}
+
+const CUTOFF_ID: &str = "0190d8f0-0000-7000-8000-000000000901";
+const CUTOFF_SESSION_ID: &str = "0190d8f0-0000-7000-8000-000000000902";
+const CUTOFF_FAILED_MESSAGE_ID: &str = "0190d8f0-0000-7000-8000-000000000911";
+const CUTOFF_CARD_ID: &str = "0190d8f0-0000-7000-8000-000000000913";
+
+fn rate_limited_opened_payload() -> TurnCutoffOpenedPayload {
+    TurnCutoffOpenedPayload {
+        cutoff_id: CUTOFF_ID.to_string(),
+        session_id: CUTOFF_SESSION_ID.to_string(),
+        kind: CutoffKind::RateLimited,
+        status: TurnCutoffStatus::Open,
+        stop_reason: "error".to_string(),
+        error_status: Some(429),
+        error_id: Some(u53(524_288)),
+        retryable: Some(true),
+        failed_message_id: Some(CUTOFF_FAILED_MESSAGE_ID.to_string()),
+        card_id: Some(CUTOFF_CARD_ID.to_string()),
+    }
+}
+
+fn resolved_cutoff_payload() -> TurnCutoffResolvedPayload {
+    TurnCutoffResolvedPayload {
+        cutoff_id: CUTOFF_ID.to_string(),
+        session_id: CUTOFF_SESSION_ID.to_string(),
+        kind: CutoffKind::RateLimited,
+        status: TurnCutoffStatus::Resolved,
+    }
+}
+
+fn dismissed_cutoff_payload() -> TurnCutoffDismissedPayload {
+    TurnCutoffDismissedPayload {
+        cutoff_id: CUTOFF_ID.to_string(),
+        session_id: CUTOFF_SESSION_ID.to_string(),
+        kind: CutoffKind::RateLimited,
+        status: TurnCutoffStatus::Dismissed,
+    }
+}
+
+#[test]
+fn turn_cutoff_fixture_round_trips_and_matches_literals() {
+    let cutoff: TurnCutoff = assert_canonical_round_trip("turn_cutoff.json");
+    assert_eq!(cutoff.id, CUTOFF_ID);
+    assert_eq!(cutoff.session_id, CUTOFF_SESSION_ID);
+    assert_eq!(
+        cutoff.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        cutoff.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(cutoff.drone_id, None);
+    assert_eq!(cutoff.kind, CutoffKind::RateLimited);
+    assert_eq!(cutoff.stop_reason, "error");
+    assert_eq!(cutoff.error_status, Some(429));
+    assert_eq!(cutoff.error_id, Some(u53(524_288)));
+    assert_eq!(cutoff.retryable, Some(true));
+    assert_eq!(
+        cutoff.failed_message_id.as_deref(),
+        Some(CUTOFF_FAILED_MESSAGE_ID)
+    );
+    assert_eq!(cutoff.card_id.as_deref(), Some(CUTOFF_CARD_ID));
+    assert_eq!(cutoff.status, TurnCutoffStatus::Open);
+    assert_eq!(cutoff.created_at, "2026-12-16T16:56:00.000Z");
+    assert_eq!(cutoff.resolved_at, None);
+}
+
+#[test]
+fn cutoff_wire_values_round_trip() {
+    let kinds = [
+        (CutoffKind::AuthMissing, "auth_missing"),
+        (CutoffKind::AuthRejected, "auth_rejected"),
+        (CutoffKind::RateLimited, "rate_limited"),
+        (CutoffKind::ContextOverflow, "context_overflow"),
+        (CutoffKind::NetworkTransient, "network_transient"),
+        (CutoffKind::Unknown, "unknown"),
+    ];
+    for (kind, wire) in kinds {
+        assert_eq!(kind.as_str(), wire);
+        assert_eq!(CutoffKind::parse(wire), Some(kind));
+        assert_eq!(wire.parse::<CutoffKind>(), Ok(kind));
+        let value = serde_json::to_value(kind).expect("kind must encode");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: CutoffKind = serde_json::from_value(value).expect("kind must decode");
+        assert_eq!(decoded, kind);
+    }
+    assert_eq!(CutoffKind::parse("future_kind"), None);
+    assert!("future_kind".parse::<CutoffKind>().is_err());
+
+    let statuses = [
+        (TurnCutoffStatus::Open, "open"),
+        (TurnCutoffStatus::Resolved, "resolved"),
+        (TurnCutoffStatus::Dismissed, "dismissed"),
+    ];
+    for (status, wire) in statuses {
+        assert_eq!(status.as_str(), wire);
+        assert_eq!(TurnCutoffStatus::parse(wire), Some(status));
+        assert_eq!(wire.parse::<TurnCutoffStatus>(), Ok(status));
+        let value = serde_json::to_value(status).expect("status must encode");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: TurnCutoffStatus = serde_json::from_value(value).expect("status must decode");
+        assert_eq!(decoded, status);
+    }
+    assert_eq!(TurnCutoffStatus::parse("future_status"), None);
+    assert!("future_status".parse::<TurnCutoffStatus>().is_err());
+}
+
+#[test]
+fn turn_cutoff_opened_event_fixture_round_trips_and_matches_literals() {
+    let event: TurnCutoffOpenedEvent = assert_canonical_round_trip("turn_cutoff_opened_event.json");
+    assert_eq!(event.seq, sequence(8));
+    assert_eq!(event.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(event.event_type, "turn_cutoff_opened");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:56:00.000Z");
+    assert_eq!(
+        event.refs.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        event.refs.task_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000004")
+    );
+    assert_eq!(
+        event.refs.drone_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000005")
+    );
+    assert_eq!(event.refs.session_id.as_deref(), Some(CUTOFF_SESSION_ID));
+    assert_eq!(event.refs.card_id.as_deref(), Some(CUTOFF_CARD_ID));
+    assert_eq!(event.payload, rate_limited_opened_payload());
+}
+
+#[test]
+fn turn_cutoff_resolved_event_fixture_round_trips_and_matches_literals() {
+    let event: TurnCutoffResolvedEvent =
+        assert_canonical_round_trip("turn_cutoff_resolved_event.json");
+    assert_eq!(event.seq, sequence(9));
+    assert_eq!(event.event_type, EVENT_TURN_CUTOFF_RESOLVED);
+    assert_eq!(event.event_type, "turn_cutoff_resolved");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:57:00.000Z");
+    assert_eq!(event.payload, resolved_cutoff_payload());
+}
+
+#[test]
+fn turn_cutoff_dismissed_event_fixture_round_trips_and_matches_literals() {
+    let event: TurnCutoffDismissedEvent =
+        assert_canonical_round_trip("turn_cutoff_dismissed_event.json");
+    assert_eq!(event.seq, sequence(10));
+    assert_eq!(event.event_type, EVENT_TURN_CUTOFF_DISMISSED);
+    assert_eq!(event.event_type, "turn_cutoff_dismissed");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:58:00.000Z");
+    assert_eq!(event.payload, dismissed_cutoff_payload());
+}
+
+#[test]
+fn event_payload_from_turn_cutoff_events_produces_compact_fields() {
+    let opened = EventPayload::from_turn_cutoff_opened(&rate_limited_opened_payload());
+    assert_eq!(opened.fields.len(), 10);
+    assert_eq!(
+        serde_json::to_string(&opened).expect("payload must encode"),
+        concat!(
+            r#"{"cardId":"0190d8f0-0000-7000-8000-000000000913","#,
+            r#""cutoffId":"0190d8f0-0000-7000-8000-000000000901","#,
+            r#""errorId":524288,"errorStatus":429,"#,
+            r#""failedMessageId":"0190d8f0-0000-7000-8000-000000000911","#,
+            r#""kind":"rate_limited","retryable":true,"#,
+            r#""sessionId":"0190d8f0-0000-7000-8000-000000000902","#,
+            r#""status":"open","stopReason":"error"}"#
+        )
+    );
+
+    let minimal = TurnCutoffOpenedPayload {
+        cutoff_id: CUTOFF_ID.to_string(),
+        session_id: CUTOFF_SESSION_ID.to_string(),
+        kind: CutoffKind::AuthMissing,
+        status: TurnCutoffStatus::Open,
+        stop_reason: "error".to_string(),
+        error_status: None,
+        error_id: None,
+        retryable: None,
+        failed_message_id: None,
+        card_id: None,
+    };
+    assert_eq!(
+        serde_json::to_string(&EventPayload::from_turn_cutoff_opened(&minimal))
+            .expect("payload must encode"),
+        concat!(
+            r#"{"cutoffId":"0190d8f0-0000-7000-8000-000000000901","#,
+            r#""kind":"auth_missing","#,
+            r#""sessionId":"0190d8f0-0000-7000-8000-000000000902","#,
+            r#""status":"open","stopReason":"error"}"#
+        )
+    );
+
+    assert_eq!(
+        serde_json::to_string(&EventPayload::from_turn_cutoff_resolved(
+            &resolved_cutoff_payload()
+        ))
+        .expect("payload must encode"),
+        concat!(
+            r#"{"cutoffId":"0190d8f0-0000-7000-8000-000000000901","#,
+            r#""kind":"rate_limited","#,
+            r#""sessionId":"0190d8f0-0000-7000-8000-000000000902","#,
+            r#""status":"resolved"}"#
+        )
+    );
+
+    assert_eq!(
+        serde_json::to_string(&EventPayload::from_turn_cutoff_dismissed(
+            &dismissed_cutoff_payload()
+        ))
+        .expect("payload must encode"),
+        concat!(
+            r#"{"cutoffId":"0190d8f0-0000-7000-8000-000000000901","#,
+            r#""kind":"rate_limited","#,
+            r#""sessionId":"0190d8f0-0000-7000-8000-000000000902","#,
+            r#""status":"dismissed"}"#
+        )
+    );
+}
+
+#[test]
+fn generic_event_decodes_turn_cutoff_fixtures_preserving_payload() {
+    let opened: Event = decode_fixture("turn_cutoff_opened_event.json");
+    assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(
+        opened.payload,
+        EventPayload::from_turn_cutoff_opened(&rate_limited_opened_payload())
+    );
+
+    let resolved: Event = decode_fixture("turn_cutoff_resolved_event.json");
+    assert_eq!(resolved.event_type, EVENT_TURN_CUTOFF_RESOLVED);
+    assert_eq!(
+        resolved.payload,
+        EventPayload::from_turn_cutoff_resolved(&resolved_cutoff_payload())
+    );
+
+    let dismissed: Event = decode_fixture("turn_cutoff_dismissed_event.json");
+    assert_eq!(dismissed.event_type, EVENT_TURN_CUTOFF_DISMISSED);
+    assert_eq!(
+        dismissed.payload,
+        EventPayload::from_turn_cutoff_dismissed(&dismissed_cutoff_payload())
+    );
+}
+
+#[test]
+fn turn_cutoff_wire_types_tolerate_unknown_fields_on_decode() {
+    let mut cutoff = fixture_value("turn_cutoff.json");
+    cutoff["futureCutoffField"] = serde_json::json!(true);
+    let decoded: TurnCutoff =
+        serde_json::from_value(cutoff).expect("unknown cutoff fields must decode");
+    assert_eq!(decoded, decode_fixture::<TurnCutoff>("turn_cutoff.json"));
+
+    let mut opened = fixture_value("turn_cutoff_opened_event.json");
+    opened["futureEventField"] = serde_json::json!(true);
+    opened["actor"]["futureActorField"] = serde_json::json!("ignored");
+    opened["refs"]["futureRefId"] = serde_json::json!("0190d8f0-0000-7000-8000-000000000099");
+    opened["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let decoded: TurnCutoffOpenedEvent =
+        serde_json::from_value(opened).expect("unknown opened fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<TurnCutoffOpenedEvent>("turn_cutoff_opened_event.json")
+    );
+
+    let mut resolved = fixture_value("turn_cutoff_resolved_event.json");
+    resolved["futureEventField"] = serde_json::json!(true);
+    resolved["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let decoded: TurnCutoffResolvedEvent =
+        serde_json::from_value(resolved).expect("unknown resolved fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<TurnCutoffResolvedEvent>("turn_cutoff_resolved_event.json")
+    );
+
+    let mut dismissed = fixture_value("turn_cutoff_dismissed_event.json");
+    dismissed["futureEventField"] = serde_json::json!(true);
+    dismissed["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let decoded: TurnCutoffDismissedEvent =
+        serde_json::from_value(dismissed).expect("unknown dismissed fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<TurnCutoffDismissedEvent>("turn_cutoff_dismissed_event.json")
+    );
+}
+
+#[test]
+fn session_snapshot_wire_shape_exposes_derived_pause_state() {
+    let cutoff_value = fixture_value("turn_cutoff.json");
+    let paused_value = serde_json::json!({
+        "id": CUTOFF_SESSION_ID,
+        "kind": "drone",
+        "paused": true,
+        "openCutoff": cutoff_value,
+    });
+    let paused: SessionSnapshot =
+        serde_json::from_value(paused_value.clone()).expect("paused SessionSnapshot must decode");
+    assert_eq!(paused.id, CUTOFF_SESSION_ID);
+    assert_eq!(paused.kind, SessionKind::Drone);
+    assert!(paused.paused);
+    assert_eq!(
+        paused.open_cutoff.as_ref().map(|cutoff| cutoff.id.as_str()),
+        Some(CUTOFF_ID)
+    );
+    assert_eq!(
+        serde_json::to_value(&paused).expect("snapshot must encode"),
+        paused_value
+    );
+
+    let idle_value = serde_json::json!({
+        "id": "0190d8f0-0000-7000-8000-000000000903",
+        "kind": "mind",
+        "paused": false,
+        "openCutoff": null,
+    });
+    let idle: SessionSnapshot =
+        serde_json::from_value(idle_value.clone()).expect("idle SessionSnapshot must decode");
+    assert_eq!(idle.kind, SessionKind::Mind);
+    assert!(!idle.paused);
+    assert_eq!(idle.open_cutoff, None);
+    assert_eq!(
+        serde_json::to_value(&idle).expect("snapshot must encode"),
+        idle_value
+    );
 }
