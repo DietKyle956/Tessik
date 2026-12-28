@@ -786,40 +786,6 @@ mod unix {
         assert_eq!(session.session_id(), facts.id);
         assert_eq!(session.session_dir(), "sess-fresh-activate");
         assert!(session.is_spawned());
-        let new_observation = read_observation(&observation_path(&session));
-        let new_pid = observation_pid(&new_observation);
-        assert_ne!(new_pid, old_pid);
-        assert!(pid_alive(new_pid));
-        assert!(new_observation["flags"]["resume"].is_null());
-        assert_eq!(
-            new_observation["flags"]["sessionDir"].as_str(),
-            Some(
-                session
-                    .prepared()
-                    .paths()
-                    .native_session_dir
-                    .to_string_lossy()
-                    .as_ref()
-            )
-        );
-        let commands = new_observation["lifecycle"]["controlCommands"]
-            .as_array()
-            .expect("controlCommands array");
-        let handshake_types: Vec<&str> = commands
-            .iter()
-            .filter_map(|command| command["type"].as_str())
-            .filter(|command_type| *command_type != "prompt")
-            .collect();
-        assert_eq!(
-            handshake_types,
-            [
-                "negotiate_protocol",
-                "get_state",
-                "set_host_tools",
-                "get_state",
-            ],
-            "activation must perform exactly one open handshake"
-        );
         let session_header: Value = serde_json::from_str(
             fs::read_to_string(&new_native)
                 .expect("read materialized native file")
@@ -882,6 +848,46 @@ mod unix {
             session.next_event(QUIET_TIMEOUT),
             Err(SessionEventError::Timeout { .. })
         ));
+
+        // Read the shared observation after the retained retry has been
+        // acknowledged: disposing the previous child closes its stdin, and the
+        // stand-in persists an EOF observation there before SIGKILL can
+        // arrive, racing the fresh child's startup observation on macOS.
+        // The retry forces the surviving fresh child to persist again.
+        let new_observation = read_observation(&observation_path(&session));
+        let new_pid = observation_pid(&new_observation);
+        assert_ne!(new_pid, old_pid);
+        assert!(pid_alive(new_pid));
+        assert!(new_observation["flags"]["resume"].is_null());
+        assert_eq!(
+            new_observation["flags"]["sessionDir"].as_str(),
+            Some(
+                session
+                    .prepared()
+                    .paths()
+                    .native_session_dir
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        let commands = new_observation["lifecycle"]["controlCommands"]
+            .as_array()
+            .expect("controlCommands array");
+        let handshake_types: Vec<&str> = commands
+            .iter()
+            .filter_map(|command| command["type"].as_str())
+            .filter(|command_type| *command_type != "prompt")
+            .collect();
+        assert_eq!(
+            handshake_types,
+            [
+                "negotiate_protocol",
+                "get_state",
+                "set_host_tools",
+                "get_state",
+            ],
+            "activation must perform exactly one open handshake"
+        );
 
         let persisted = transcript_events(&transcript);
         let original_user = persisted
