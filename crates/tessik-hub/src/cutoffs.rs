@@ -186,6 +186,8 @@ struct CutoffScope {
     drone_id: Option<String>,
     failed_message_id: Option<String>,
     created_at_ms: i64,
+    role: ModelRole,
+    provider: Provider,
 }
 
 impl CutoffScope {
@@ -209,6 +211,8 @@ impl CutoffScope {
             retryable,
             failed_message_id: self.failed_message_id,
             card_id: None,
+            role: Some(self.role),
+            provider: Some(self.provider),
             created_at_ms: self.created_at_ms,
         }
     }
@@ -776,6 +780,8 @@ impl TurnCutoffService {
             drone_id,
             failed_message_id,
             created_at_ms,
+            role,
+            provider,
         }
         .into_open_input(kind, stop_reason, error_status, error_id, retryable);
         let mut opened = if matches!(action, RetryAction::StopForRecovery { .. }) {
@@ -903,6 +909,8 @@ impl TurnCutoffService {
             drone_id,
             failed_message_id,
             created_at_ms,
+            role,
+            provider,
         }
         .into_open_input(kind, PRE_REQUEST_STOP_REASON.to_string(), None, None, None);
         let emitter = RecoveryCardEmitter::from_service(self);

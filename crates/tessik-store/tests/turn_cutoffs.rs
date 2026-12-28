@@ -5,8 +5,9 @@ use tessik_contract::{
     ActorKind, CardActionAuthoring, CardAuthor, CardAuthoring, CardEffect, CardEffectRetryTurn,
     CutoffKind, EVENT_CARD_CREATED, EVENT_CARD_WITHDRAWN, EVENT_TURN_CUTOFF_DISMISSED,
     EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs,
-    Sequence, SessionKind, SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload,
-    TurnCutoffOpenedPayload, TurnCutoffResolvedPayload, TurnCutoffStatus,
+    ModelRole, Provider, Sequence, SessionKind, SessionSnapshot, TurnCutoff,
+    TurnCutoffDismissedPayload, TurnCutoffOpenedPayload, TurnCutoffResolvedPayload,
+    TurnCutoffStatus,
 };
 use tessik_core::{
     CardAuthorScope, CardIds, OpenSessionRecord, new_session_id, new_turn_cutoff_id,
@@ -63,6 +64,8 @@ fn full_input(session_id: &str) -> OpenTurnCutoffInput {
         retryable: Some(true),
         failed_message_id: Some("msg-user-failed".to_string()),
         card_id: Some(entity(104)),
+        role: None,
+        provider: None,
         created_at_ms: CREATED_AT_MS,
     }
 }
@@ -83,6 +86,8 @@ const TURN_CUTOFF_COLUMNS: &[&str] = &[
     "status",
     "created_at",
     "resolved_at",
+    "role",
+    "provider",
 ];
 
 const INSERT_SQL: &str = "INSERT INTO turn_cutoffs (id, session_id, project_id, task_id, \
@@ -122,13 +127,13 @@ fn insert_cutoff(
 }
 
 #[test]
-fn migration_v8_creates_turn_cutoffs_table_checks_and_indexes() {
+fn migration_creates_turn_cutoffs_table_checks_indexes_and_context_columns() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     let store = Store::open(&db).expect("open store");
     store.close_clean().expect("close clean");
 
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 8);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 9);
 
     let conn = Connection::open(&db).expect("direct open");
     let version: i64 = conn
@@ -145,6 +150,56 @@ fn migration_v8_creates_turn_cutoffs_table_checks_and_indexes() {
         .collect::<Result<_, _>>()
         .expect("column names");
     assert_eq!(columns, TURN_CUTOFF_COLUMNS);
+
+    // Context columns are nullable store-only fields. The role CHECK spans
+    // the full model-role vocabulary; the provider CHECK covers chat
+    // providers only because local_jev is the non-chat Sub-Mind endpoint and
+    // must never appear in the Record or its persisted schema text (ADR 0005).
+    let mut context_stmt = conn
+        .prepare("PRAGMA table_info(turn_cutoffs)")
+        .expect("context table info");
+    let context_notnull: Vec<i64> = context_stmt
+        .query_map([], |row| row.get(3))
+        .expect("context notnull rows")
+        .collect::<Result<_, _>>()
+        .expect("context notnull values");
+    assert_eq!(context_notnull.len(), TURN_CUTOFF_COLUMNS.len());
+    for (name, notnull) in TURN_CUTOFF_COLUMNS.iter().zip(&context_notnull) {
+        if *name == "role" || *name == "provider" {
+            assert_eq!(*notnull, 0, "column {name} must be nullable");
+        }
+    }
+    let insert_with_context = |id: &str, role: Option<&str>, provider: Option<&str>| {
+        conn.execute(
+            "INSERT INTO turn_cutoffs (id, session_id, kind, stop_reason, status, created_at, \
+             role, provider) \
+             VALUES (?1, ?2, 'unknown', 'error', 'open', 100, ?3, ?4)",
+            params![id, format!("ctx-{id}"), role, provider],
+        )
+    };
+    assert!(insert_with_context("ctx-plain", None, None).is_ok());
+    assert!(insert_with_context("ctx-chat", Some("drone"), Some("deepseek")).is_ok());
+    assert!(insert_with_context("ctx-review", Some("special_circumstances"), Some("zai")).is_ok());
+    assert!(insert_with_context("ctx-sub-mind", Some("sub_mind"), None).is_ok());
+    assert!(insert_with_context("ctx-bad-role", Some("bogus"), None).is_err());
+    assert!(insert_with_context("ctx-bad-provider", None, Some("openai")).is_err());
+    assert!(insert_with_context("ctx-jev-provider", None, Some("local_jev")).is_err());
+    assert!(insert_with_context("ctx-empty-role", Some(""), None).is_err());
+    assert!(insert_with_context("ctx-empty-provider", None, Some("")).is_err());
+
+    // The persisted schema text must not reference local_jev anywhere; the
+    // hub key-absence sweep rejects any occurrence inside hub.db bytes.
+    let mut schema_stmt = conn
+        .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")
+        .expect("schema query");
+    let schema_text: Vec<String> = schema_stmt
+        .query_map([], |row| row.get(0))
+        .expect("schema rows")
+        .collect::<Result<_, _>>()
+        .expect("schema text");
+    for sql in &schema_text {
+        assert!(!sql.contains("local_jev"), "schema leaked local_jev: {sql}");
+    }
 
     for index in [
         "idx_turn_cutoffs_one_open_per_session",
@@ -411,7 +466,7 @@ fn insert_existing_session(conn: &Connection, id: &str, session_dir: &str) {
 }
 
 #[test]
-fn upgrades_version_7_database_to_version_8_preserving_sessions() {
+fn upgrades_version_7_database_preserving_sessions() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     {
@@ -460,7 +515,7 @@ fn upgrades_version_7_database_to_version_8_preserving_sessions() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 8);
+    assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
     assert!(
         insert_cutoff(
             &conn,
@@ -1297,6 +1352,8 @@ fn open_turn_cutoff_persists_boundary_values_and_minimal_optional_fields() {
         retryable: None,
         failed_message_id: None,
         card_id: None,
+        role: None,
+        provider: None,
         created_at_ms: CREATED_AT_MS,
     };
     let minimal_outcome = store.open_turn_cutoff(minimal).expect("minimal cutoff");
@@ -1925,5 +1982,208 @@ fn attached_recovery_card_stays_open_until_withdrawal_dismisses_cutoff() {
         outcome.committed_events[1].refs.card_id.as_deref(),
         Some(ids.card_id.as_str())
     );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn open_turn_cutoff_round_trips_role_and_provider_context_through_reads() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let context_session = new_session_id();
+    let plain_session = new_session_id();
+    open_session(&store, &context_session, "context-session");
+    open_session(&store, &plain_session, "plain-session");
+
+    let mut input = full_input(&context_session);
+    input.role = Some(ModelRole::Drone);
+    input.provider = Some(Provider::Deepseek);
+    let opened = store
+        .open_turn_cutoff(input)
+        .expect("open cutoff with context");
+    let plain = store
+        .open_turn_cutoff(full_input(&plain_session))
+        .expect("open cutoff without context");
+
+    // The wire cut-off read back by id never carries the store-only context.
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&context_session)
+            .expect("get open cutoff"),
+        Some(opened.cutoff.clone())
+    );
+
+    let listed = store.list_open_turn_cutoffs().expect("list open cutoffs");
+    assert_eq!(listed.len(), 2);
+    let context_entry = listed
+        .iter()
+        .find(|entry| entry.cutoff.session_id == context_session)
+        .expect("context entry");
+    assert_eq!(context_entry.cutoff, opened.cutoff);
+    assert_eq!(context_entry.role, Some(ModelRole::Drone));
+    assert_eq!(context_entry.provider, Some(Provider::Deepseek));
+    let plain_entry = listed
+        .iter()
+        .find(|entry| entry.cutoff.session_id == plain_session)
+        .expect("plain entry");
+    assert_eq!(plain_entry.cutoff, plain.cutoff);
+    assert_eq!(plain_entry.role, None);
+    assert_eq!(plain_entry.provider, None);
+
+    // Persisted context survives closing and reopening the store.
+    store.close_clean().expect("close clean");
+    let reopened = Store::open(&db).expect("reopen store");
+    let listed = reopened
+        .list_open_turn_cutoffs()
+        .expect("list after reopen");
+    assert_eq!(listed.len(), 2);
+    let context_entry = listed
+        .iter()
+        .find(|entry| entry.cutoff.session_id == context_session)
+        .expect("context entry after reopen");
+    assert_eq!(context_entry.role, Some(ModelRole::Drone));
+    assert_eq!(context_entry.provider, Some(Provider::Deepseek));
+    reopened.close_clean().expect("close clean");
+}
+
+#[test]
+fn list_open_turn_cutoffs_excludes_resolved_and_dismissed_cutoffs() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let resolved_session = new_session_id();
+    let dismissed_session = new_session_id();
+    let open_survivor = new_session_id();
+    open_session(&store, &resolved_session, "resolved-session");
+    open_session(&store, &dismissed_session, "dismissed-session");
+    open_session(&store, &open_survivor, "open-session");
+
+    let mut resolved_input = full_input(&resolved_session);
+    resolved_input.role = Some(ModelRole::SpecialCircumstances);
+    resolved_input.provider = Some(Provider::Zai);
+    let resolved = store
+        .open_turn_cutoff(resolved_input)
+        .expect("open cutoff later resolved");
+    let dismissed = store
+        .open_turn_cutoff(full_input(&dismissed_session))
+        .expect("open cutoff later dismissed");
+    let mut survivor_input = full_input(&open_survivor);
+    survivor_input.role = Some(ModelRole::Mind);
+    survivor_input.provider = Some(Provider::Deepseek);
+    let survivor = store
+        .open_turn_cutoff(survivor_input)
+        .expect("open cutoff that stays open");
+
+    store
+        .resolve_turn_cutoff(&resolved.cutoff.id, RESOLVED_AT_MS)
+        .expect("resolve cutoff");
+    store
+        .dismiss_turn_cutoff(&dismissed.cutoff.id, RESOLVED_AT_MS)
+        .expect("dismiss cutoff");
+
+    let listed = store.list_open_turn_cutoffs().expect("list open cutoffs");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].cutoff.id, survivor.cutoff.id);
+    assert_eq!(listed[0].cutoff.session_id, open_survivor);
+    assert_eq!(listed[0].role, Some(ModelRole::Mind));
+    assert_eq!(listed[0].provider, Some(Provider::Deepseek));
+
+    // With no open row left, the list is empty rather than an error.
+    store
+        .resolve_turn_cutoff(&survivor.cutoff.id, RESOLVED_AT_MS)
+        .expect("resolve last cutoff");
+    assert!(
+        store
+            .list_open_turn_cutoffs()
+            .expect("list after all closed")
+            .is_empty()
+    );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn upgrades_version_8_database_leaving_existing_cutoff_context_null() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        for migration in [
+            include_str!("../migrations/0001_baseline.sql"),
+            include_str!("../migrations/0002_cards.sql"),
+            include_str!("../migrations/0003_cards_resolution.sql"),
+            include_str!("../migrations/0004_card_freeze.sql"),
+            include_str!("../migrations/0005_card_evidence.sql"),
+            include_str!("../migrations/0006_card_threads_read_state.sql"),
+            include_str!("../migrations/0007_sessions.sql"),
+            include_str!("../migrations/0008_turn_cutoffs.sql"),
+        ] {
+            conn.execute_batch(migration).expect("apply migration");
+        }
+        conn.execute_batch("PRAGMA user_version = 8;")
+            .expect("set version");
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('record_id', 'test-record')",
+            [],
+        )
+        .expect("meta");
+        insert_existing_session(&conn, "s-legacy", "legacy-dir");
+        assert!(
+            insert_cutoff(
+                &conn,
+                "legacy-open",
+                "s-legacy",
+                "unknown",
+                "open",
+                100,
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    let store = Store::open(&db).expect("open upgrades database");
+    let listed = store.list_open_turn_cutoffs().expect("list after upgrade");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].cutoff.id, "legacy-open");
+    assert_eq!(listed[0].cutoff.session_id, "s-legacy");
+    assert_eq!(listed[0].role, None);
+    assert_eq!(listed[0].provider, None);
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct reopen");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("version");
+    assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
+}
+
+#[test]
+fn open_turn_cutoff_refuses_non_chat_provider_context_without_writing() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "jev-context-session");
+
+    let mut input = full_input(&session_id);
+    input.role = Some(ModelRole::SubMind);
+    input.provider = Some(Provider::LocalJev);
+    let error = store
+        .open_turn_cutoff(input)
+        .expect_err("non-chat provider context refused");
+    assert!(
+        matches!(error, StoreError::InvalidInput(_)),
+        "unexpected error: {error:?}"
+    );
+
+    // The refusal writes nothing: no row, no event, Session not paused.
+    assert!(
+        store
+            .get_open_turn_cutoff(&session_id)
+            .expect("get open cutoff")
+            .is_none()
+    );
+    assert!(store.events(&events_query()).expect("events").is_empty());
+    assert!(!store.session_is_paused(&session_id).expect("paused check"));
     store.close_clean().expect("close clean");
 }

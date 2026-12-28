@@ -2530,6 +2530,8 @@ mod tests {
             retryable: Some(false),
             failed_message_id: Some("msg-user-failed".to_string()),
             card_id: Some(card_id.to_string()),
+            role: None,
+            provider: None,
             created_at_ms: 1_700_000_001_000,
         };
         store
@@ -3534,6 +3536,8 @@ mod tests {
                 retryable: Some(false),
                 failed_message_id: Some(entity(325)),
                 card_id: Some(card_id.clone()),
+                role: None,
+                provider: None,
                 created_at_ms: 1_700_000_000_001,
             })
             .expect("open cutoff");

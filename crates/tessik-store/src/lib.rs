@@ -57,7 +57,7 @@ pub const META_RECORD_ID: &str = "record_id";
 pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
 
 /// Latest schema version understood by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 8;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 9;
 
 /// Settings key holding sanitized provider verification status.
 const PROVIDER_STATUS_SETTING_KEY: &str = "provider_status";
@@ -101,6 +101,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 8,
         sql: include_str!("../migrations/0008_turn_cutoffs.sql"),
+    },
+    Migration {
+        version: 9,
+        sql: include_str!("../migrations/0009_turn_cutoff_context.sql"),
     },
 ];
 
@@ -242,7 +246,9 @@ pub struct CardAnswerOutcome {
 /// The store generates the UUIDv7 cut-off id and never classifies failures;
 /// callers pass the already classified kind plus the raw typed adapter
 /// fields. `failed_message_id` references the normalized transcript user
-/// message and never carries its body.
+/// message and never carries its body. `role` and `provider` are store-only
+/// recovery context recorded for re-pinning; they never travel on the wire
+/// or in events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenTurnCutoffInput {
     pub session_id: String,
@@ -256,6 +262,12 @@ pub struct OpenTurnCutoffInput {
     pub retryable: Option<bool>,
     pub failed_message_id: Option<String>,
     pub card_id: Option<String>,
+    /// Store-only model role context for recovery re-pinning; absent when
+    /// unknown.
+    pub role: Option<ModelRole>,
+    /// Store-only chat-provider context for recovery re-pinning; absent when
+    /// unknown.
+    pub provider: Option<Provider>,
     pub created_at_ms: i64,
 }
 
@@ -264,6 +276,16 @@ pub struct OpenTurnCutoffInput {
 pub struct TurnCutoffOutcome {
     pub cutoff: TurnCutoff,
     pub committed_events: Vec<StoredEvent>,
+}
+
+/// One open turn cut-off with its persisted store-only role and provider
+/// context. The context is never part of the wire [`TurnCutoff`] type or of
+/// any event payload.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenTurnCutoff {
+    pub cutoff: TurnCutoff,
+    pub role: Option<ModelRole>,
+    pub provider: Option<Provider>,
 }
 
 /// Result of preparing an `answer_card` command against the read-only pool.
@@ -1713,6 +1735,15 @@ impl Store {
         let mut pooled = self.inner.read_pool.checkout()?;
         let conn = pooled.connection();
         query_turn_cutoff(conn, "id = ?1", cutoff_id)
+    }
+
+    /// Reads every open turn cut-off with its persisted store-only role and
+    /// provider context through the read-only pool, ordered by creation time
+    /// and id. Resolved and dismissed cut-offs are excluded.
+    pub fn list_open_turn_cutoffs(&self) -> Result<Vec<OpenTurnCutoff>, StoreError> {
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        query_open_turn_cutoffs(conn)
     }
 
     /// Whether a Session is paused by an open turn cut-off row.
@@ -4467,7 +4498,7 @@ const MAX_U53: u64 = (1u64 << 53) - 1;
 
 const TURN_CUTOFF_SELECT_COLUMNS: &str = "id, session_id, project_id, task_id, drone_id, kind, \
      stop_reason, error_status, error_id, retryable, failed_message_id, card_id, status, \
-     created_at, resolved_at";
+     created_at, resolved_at, role, provider";
 
 /// OMP error bitmask stored in `turn_cutoffs.error_id`. The contract exposes
 /// the U53 wire integer under the `Sequence` alias.
@@ -4511,6 +4542,13 @@ fn validate_open_turn_cutoff_input(input: &OpenTurnCutoffInput) -> Result<(), St
     validate_optional_turn_cutoff_reference("drone id", &input.drone_id)?;
     validate_optional_turn_cutoff_reference("failed message id", &input.failed_message_id)?;
     validate_optional_turn_cutoff_reference("card id", &input.card_id)?;
+    if let Some(provider) = input.provider
+        && !provider.is_chat()
+    {
+        return Err(StoreError::InvalidInput(
+            "turn cutoff provider must be a chat provider".to_string(),
+        ));
+    }
     if input.created_at_ms < 0 {
         return Err(StoreError::InvalidInput(
             "turn cutoff timestamp must not be negative".to_string(),
@@ -4571,6 +4609,8 @@ struct RawTurnCutoffRow {
     status: String,
     created_at_ms: i64,
     resolved_at_ms: Option<i64>,
+    role: Option<String>,
+    provider: Option<String>,
 }
 
 impl RawTurnCutoffRow {
@@ -4595,6 +4635,8 @@ impl RawTurnCutoffRow {
             status: row.get(offset + 11)?,
             created_at_ms: row.get(offset + 12)?,
             resolved_at_ms: row.get(offset + 13)?,
+            role: row.get(offset + 14)?,
+            provider: row.get(offset + 15)?,
         })
     }
 
@@ -4658,6 +4700,31 @@ impl RawTurnCutoffRow {
             resolved_at,
         })
     }
+
+    /// Parses the persisted store-only role context. Unknown values are
+    /// corruption because the schema CHECK bounds written values.
+    fn stored_role(&self) -> Result<Option<ModelRole>, StoreError> {
+        match self.role.as_deref() {
+            Some(value) => ModelRole::parse(value).ok_or(StoreError::Corrupt).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Parses the persisted store-only provider context. Cut-offs belong to
+    /// chat Sessions, so unknown values and non-chat providers are corruption;
+    /// the schema CHECK bounds written values to the chat vocabularies.
+    fn stored_provider(&self) -> Result<Option<Provider>, StoreError> {
+        match self.provider.as_deref() {
+            Some(value) => {
+                let provider = Provider::parse(value).ok_or(StoreError::Corrupt)?;
+                if !provider.is_chat() {
+                    return Err(StoreError::Corrupt);
+                }
+                Ok(Some(provider))
+            }
+            None => Ok(None),
+        }
+    }
 }
 
 struct RawSessionCutoffJoinRow {
@@ -4717,6 +4784,31 @@ fn query_turn_cutoff_with_created_at(
     Ok(Some((cutoff, created_at_ms)))
 }
 
+fn query_open_turn_cutoffs(conn: &Connection) -> Result<Vec<OpenTurnCutoff>, StoreError> {
+    let sql = format!(
+        "SELECT {TURN_CUTOFF_SELECT_COLUMNS} FROM turn_cutoffs \
+         WHERE status = 'open' ORDER BY created_at ASC, id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], RawTurnCutoffRow::from_row)?;
+    let mut open_cutoffs = Vec::new();
+    for row in rows {
+        let raw = row?;
+        let role = raw.stored_role()?;
+        let provider = raw.stored_provider()?;
+        let cutoff = raw.into_turn_cutoff()?;
+        if cutoff.status != TurnCutoffStatus::Open {
+            return Err(StoreError::Corrupt);
+        }
+        open_cutoffs.push(OpenTurnCutoff {
+            cutoff,
+            role,
+            provider,
+        });
+    }
+    Ok(open_cutoffs)
+}
+
 fn query_session_snapshots(conn: &Connection) -> Result<Vec<SessionSnapshot>, StoreError> {
     let sql = format!(
         "SELECT s.id, s.kind, {} \
@@ -4769,8 +4861,8 @@ fn insert_open_turn_cutoff_in_tx(
     tx.execute(
         "INSERT INTO turn_cutoffs (id, session_id, project_id, task_id, drone_id, kind, \
          stop_reason, error_status, error_id, retryable, failed_message_id, card_id, status, \
-         created_at, resolved_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open', ?13, NULL)",
+         created_at, resolved_at, role, provider) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open', ?13, NULL, ?14, ?15)",
         params![
             id,
             input.session_id,
@@ -4785,6 +4877,8 @@ fn insert_open_turn_cutoff_in_tx(
             input.failed_message_id,
             input.card_id,
             input.created_at_ms,
+            input.role.map(ModelRole::as_str),
+            input.provider.map(Provider::as_str),
         ],
     )
     .map_err(constraint_write_error)?;

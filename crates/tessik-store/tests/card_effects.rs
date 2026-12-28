@@ -82,6 +82,8 @@ fn cutoff_input(session_id: &str, card_id: &str) -> OpenTurnCutoffInput {
         retryable: Some(false),
         failed_message_id: Some("msg-user-failed".to_string()),
         card_id: Some(card_id.to_string()),
+        role: None,
+        provider: None,
         created_at_ms: CUTOFF_CREATED_MS,
     }
 }

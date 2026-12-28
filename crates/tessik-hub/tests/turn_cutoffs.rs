@@ -269,6 +269,8 @@ async fn snapshot_projects_session_pause_and_open_cutoff_without_mutating_status
                 retryable: Some(true),
                 failed_message_id: Some("msg-user-failed".to_string()),
                 card_id: Some(card_ids.card_id.clone()),
+                role: None,
+                provider: None,
                 created_at_ms: 1_700_000_000_000,
             },
             &CardAuthorScope::Host,

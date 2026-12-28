@@ -768,6 +768,8 @@ fn answer_host_effect_card_over_http_records_typed_failure_and_replays() {
                     retryable: Some(false),
                     failed_message_id: Some("msg-user-failed".to_string()),
                     card_id: Some(card_id.clone()),
+                    role: None,
+                    provider: None,
                     created_at_ms: 1_700_000_001_000,
                 },
                 &CardAuthorScope::Host,
