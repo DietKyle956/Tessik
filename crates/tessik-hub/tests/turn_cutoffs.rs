@@ -115,6 +115,7 @@ async fn start_hub(home: &Path, store: Store) -> TestServer {
         keychain: Arc::new(tessik_core::MemoryKeychain::new()),
         provider_keys: Arc::new(tessik_hub::provider_keys::HttpsVerificationTransport::new()),
         session_roles: Arc::new(SessionRoleRegistry::new()),
+        turn_retry_control: None,
     };
     let handle = tokio::spawn(async move {
         if let Err(error) = server::serve(listener, params, std::future::pending::<()>()).await {

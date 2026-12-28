@@ -275,6 +275,25 @@ impl HubLogger {
         }))
     }
 
+    /// Log one sanitized post-commit turn cut-off recovery failure.
+    ///
+    /// Only the provider keychain account name and the typed error's static,
+    /// payload-free message are accepted; no raw store error, key material, or
+    /// prompts reach the log line.
+    pub fn log_turn_cutoff_recovery_error(
+        &self,
+        provider: &str,
+        reason: &str,
+    ) -> Result<(), HubError> {
+        self.write_value(json!({
+            "timestamp": timestamp_now(),
+            "level": "warn",
+            "event": "turn_cutoff_recovery_error",
+            "provider": provider,
+            "reason": reason,
+        }))
+    }
+
     fn lock(&self) -> MutexGuard<'_, LoggerState> {
         self.inner.lock().unwrap_or_else(|err| err.into_inner())
     }

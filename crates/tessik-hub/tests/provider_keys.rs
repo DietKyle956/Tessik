@@ -9,20 +9,28 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tessik_contract::{CardActionAuthoring, CardAuthoring, Command, CommandRequest, Provider};
+use tessik_contract::{
+    CardAction, CardActionAuthoring, CardAuthor, CardAuthoring, CardEffect,
+    CardEffectOpenProviderSettings, CardStatus, Command, CommandRequest, CutoffKind,
+    EVENT_CARD_CREATED, EVENT_CARD_REVISED, EVENT_MODEL_ROLE_CHANGED,
+    EVENT_PROVIDER_STATUS_CHANGED, EVENT_TURN_CUTOFF_RESOLVED, ModelRole, Provider, SessionKind,
+    TurnCutoffStatus,
+};
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
-    CardAuthorScope, CardIds, MemoryKeychain, Secret, VerificationRequest,
-    VerificationTransportFailure,
+    CardActionSource, CardAuthorScope, CardEffectHostFacts, CardIds, MemoryKeychain,
+    OpenSessionRecord, RecoveryCardInput, Secret, VerificationRequest,
+    VerificationTransportFailure, new_card_ids, new_turn_cutoff_id, recovery_card_authoring,
 };
 use tessik_hub::artifacts::ArtifactStore;
+use tessik_hub::cutoffs::{TurnRetryControl, TurnRetryControlError};
 use tessik_hub::effects::{UnavailableHostEffectExecutor, UnavailableHostEffectHandler};
 use tessik_hub::logging::HubLogger;
 use tessik_hub::provider_keys::ProviderKeyVerificationTransport;
 use tessik_hub::runtime::{RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 use tessik_hub::server::{self, ServeParams};
 use tessik_hub::session_roles::SessionRoleRegistry;
-use tessik_store::{EventsQuery, Store};
+use tessik_store::{AnswerCardInput, EventsQuery, OpenTurnCutoffInput, Store};
 
 const TOKEN: &str = "provider-key-loopback-token";
 
@@ -121,6 +129,16 @@ async fn start_hub(
     keychain: Arc<dyn Keychain + Send + Sync>,
     transport: Arc<ScriptedTransport>,
 ) -> TestServer {
+    start_hub_with_retry_control(home, store, keychain, transport, None).await
+}
+
+async fn start_hub_with_retry_control(
+    home: PathBuf,
+    store: Store,
+    keychain: Arc<dyn Keychain + Send + Sync>,
+    transport: Arc<ScriptedTransport>,
+    turn_retry_control: Option<Arc<dyn TurnRetryControl>>,
+) -> TestServer {
     let logger = Arc::new(HubLogger::open(&home).expect("open test logger"));
     let artifacts = ArtifactStore::new(home, store.clone());
     let (listener, port) = server::bind_loopback(0).await.expect("bind loopback");
@@ -140,6 +158,7 @@ async fn start_hub(
         keychain,
         provider_keys: transport,
         session_roles: Arc::new(SessionRoleRegistry::new()),
+        turn_retry_control,
     };
     let handle = tokio::spawn(async move {
         if let Err(error) = server::serve(listener, params, std::future::pending::<()>()).await {
@@ -150,6 +169,178 @@ async fn start_hub(
         port,
         handle: Some(handle),
     }
+}
+
+struct RecordingControl {
+    calls: Mutex<Vec<String>>,
+}
+
+impl RecordingControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("lock control calls").clone()
+    }
+}
+
+impl TurnRetryControl for RecordingControl {
+    fn retry_last_turn(&self, session_id: &str) -> Result<(), TurnRetryControlError> {
+        self.calls
+            .lock()
+            .expect("lock control calls")
+            .push(format!("retry:{session_id}"));
+        Ok(())
+    }
+
+    fn compact(&self, session_id: &str) -> Result<(), TurnRetryControlError> {
+        self.calls
+            .lock()
+            .expect("lock control calls")
+            .push(format!("compact:{session_id}"));
+        Ok(())
+    }
+}
+
+fn hash(ch: char) -> String {
+    std::iter::repeat_n(ch, 64).collect()
+}
+
+fn entity(n: u128) -> String {
+    format!("018f0000-0000-7000-8000-{n:012x}")
+}
+
+fn open_session(store: &Store, id: &str, dir: &str, kind: SessionKind, created_at_ms: i64) {
+    store
+        .open_session(OpenSessionRecord {
+            id: id.to_string(),
+            kind,
+            drone_id: (kind == SessionKind::Drone).then(|| entity(900)),
+            session_dir: dir.to_string(),
+            native_session_file: format!("native-{dir}.jsonl"),
+            stamp: hash('a'),
+            prompt_hash: hash('b'),
+            tools_hash: hash('c'),
+            cwd: "/work".to_string(),
+            created_at_ms,
+        })
+        .expect("open session");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_open_auth_cutoff(
+    store: &Store,
+    session_id: &str,
+    cutoff_id: &str,
+    kind: CutoffKind,
+    provider: Provider,
+    role: ModelRole,
+    created_at_ms: i64,
+) -> String {
+    let card_ids = new_card_ids();
+    let authoring = recovery_card_authoring(&RecoveryCardInput {
+        kind,
+        cutoff_id,
+        session_id,
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        provider,
+        target_role: role,
+        other_provider_configured: false,
+    });
+    store
+        .open_turn_cutoff_with_card(
+            cutoff_id,
+            OpenTurnCutoffInput {
+                session_id: session_id.to_string(),
+                project_id: None,
+                task_id: None,
+                drone_id: None,
+                kind,
+                stop_reason: "error".to_string(),
+                error_status: None,
+                error_id: None,
+                retryable: None,
+                failed_message_id: None,
+                card_id: Some(card_ids.card_id.clone()),
+                role: Some(role),
+                provider: Some(provider),
+                created_at_ms,
+            },
+            &CardAuthorScope::Host,
+            &authoring,
+            card_ids.clone(),
+        )
+        .expect("open cutoff with recovery card");
+    card_ids.card_id
+}
+
+fn event_types(store: &Store) -> Vec<String> {
+    store
+        .events(&EventsQuery {
+            limit: 100,
+            ..EventsQuery::default()
+        })
+        .expect("events")
+        .into_iter()
+        .map(|event| event.event_type)
+        .collect()
+}
+
+fn model_roles_setting(store: &Store) -> Option<Value> {
+    store
+        .snapshot()
+        .expect("snapshot")
+        .settings
+        .get("model_roles")
+        .cloned()
+}
+
+fn snapshot_session(snapshot: &Value, session_id: &str) -> Value {
+    snapshot["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .find(|session| session["id"] == session_id)
+        .cloned()
+        .unwrap_or_else(|| panic!("missing session {session_id}: {snapshot}"))
+}
+
+fn expected_auth_rejected_action() -> CardAction {
+    CardAction {
+        id: "action_open_settings".to_string(),
+        label: "Replace key".to_string(),
+        default: Some(true),
+        danger: None,
+        declines: None,
+        effect: Some(CardEffect::OpenProviderSettings(
+            CardEffectOpenProviderSettings {
+                provider: Provider::Deepseek,
+            },
+        )),
+    }
+}
+
+fn assert_auth_rejected_wording(store: &Store, card_id: &str) {
+    let card = store
+        .card_by_id(card_id)
+        .expect("card lookup")
+        .expect("card row");
+    let revision = store
+        .card_revision(card_id, &card.current_revision_id)
+        .expect("revision lookup")
+        .expect("revision row");
+    assert_eq!(card.title, "Your DeepSeek key was rejected");
+    assert_eq!(
+        revision.body,
+        "DeepSeek did not accept the saved API key. Replace it in Settings; the unfinished \
+         turn will run again once the key is verified."
+    );
+    assert_eq!(card.actions, vec![expected_auth_rejected_action()]);
 }
 
 struct HttpResponse {
@@ -960,4 +1151,874 @@ async fn provider_status_snapshot_remains_sanitized_with_configured_keys() {
     assert!(!text.contains("local_jev"));
     assert!(!text.contains(key));
     let _ = keychain.load("deepseek");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_key_command_recovers_matching_open_auth_cutoff_once_and_replays_cleanly() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session_main = entity(700);
+    let session_zai = entity(701);
+    open_session(
+        &store,
+        &session_main,
+        "session-main",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    open_session(
+        &store,
+        &session_zai,
+        "session-zai",
+        SessionKind::Mind,
+        1_700_000_000_100,
+    );
+
+    let cutoff_main = new_turn_cutoff_id();
+    let card_main = seed_open_auth_cutoff(
+        &store,
+        &session_main,
+        &cutoff_main,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_zai = new_turn_cutoff_id();
+    let card_zai = seed_open_auth_cutoff(
+        &store,
+        &session_zai,
+        &cutoff_zai,
+        CutoffKind::AuthMissing,
+        Provider::Zai,
+        ModelRole::SpecialCircumstances,
+        1_700_000_000_100,
+    );
+
+    let override_json =
+        r#"{"drone":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#;
+    store
+        .set_setting("model_roles", override_json, 1_700_000_000_050)
+        .expect("seed model roles");
+    let expected_override: Value = serde_json::from_str(override_json).expect("override json");
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    keychain
+        .store("deepseek", &Secret::new("notarealverifiedrecoverykey"))
+        .expect("store deepseek key");
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.push(Ok(200));
+    let control = RecordingControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    let before = json(&get_json(server.port, "/api/snapshot"));
+    assert_eq!(
+        snapshot_session(&before, &session_main)["paused"],
+        json!(true)
+    );
+    assert_eq!(
+        snapshot_session(&before, &session_main)["openCutoff"]["id"],
+        json!(cutoff_main)
+    );
+    assert_eq!(
+        snapshot_session(&before, &session_zai)["paused"],
+        json!(true)
+    );
+
+    let response = post_command(
+        server.port,
+        "cmd-verify-recovery",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(
+        json(&response)["result"],
+        json!({
+            "type": "provider_key_verified",
+            "content": {
+                "provider": "deepseek",
+                "configured": true,
+                "verification": "verified",
+            }
+        })
+    );
+    assert_eq!(transport.captures().len(), 1);
+    assert_eq!(control.calls(), vec![format!("retry:{session_main}")]);
+
+    let main_after = store
+        .get_turn_cutoff(&cutoff_main)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(main_after.status, TurnCutoffStatus::Resolved);
+    assert!(main_after.resolved_at.is_some());
+    assert_eq!(
+        store
+            .card_by_id(&card_main)
+            .expect("lookup")
+            .expect("card row")
+            .status,
+        CardStatus::Open
+    );
+    let zai_after = store
+        .get_turn_cutoff(&cutoff_zai)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(zai_after.status, TurnCutoffStatus::Open);
+    assert_eq!(zai_after.kind, CutoffKind::AuthMissing);
+    assert_eq!(zai_after.card_id.as_deref(), Some(card_zai.as_str()));
+
+    let events = event_types(&store);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == EVENT_TURN_CUTOFF_RESOLVED)
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == EVENT_PROVIDER_STATUS_CHANGED)
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|event| event == EVENT_MODEL_ROLE_CHANGED));
+    let api_events = json(&get_json(server.port, "/api/events"));
+    let wire_types: Vec<&str> = api_events["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    assert!(wire_types.contains(&EVENT_TURN_CUTOFF_RESOLVED));
+    assert!(wire_types.contains(&EVENT_PROVIDER_STATUS_CHANGED));
+
+    let after = json(&get_json(server.port, "/api/snapshot"));
+    let main_session = snapshot_session(&after, &session_main);
+    assert_eq!(main_session["paused"], json!(false));
+    assert_eq!(main_session["openCutoff"], Value::Null);
+    assert_eq!(
+        snapshot_session(&after, &session_zai)["paused"],
+        json!(true)
+    );
+    assert_eq!(
+        model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+
+    let seq_after = store.snapshot().expect("snapshot").seq;
+    let events_after = event_types(&store);
+    let replay = post_command(
+        server.port,
+        "cmd-verify-recovery",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(replay.status, 200);
+    assert_eq!(json(&replay)["result"], json(&response)["result"]);
+    assert_eq!(transport.captures().len(), 1);
+    assert_eq!(control.calls(), vec![format!("retry:{session_main}")]);
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_after);
+    assert_eq!(event_types(&store), events_after);
+    assert_eq!(
+        model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_key_command_updates_auth_cutoff_cards_without_retry_or_role_changes() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session_open = entity(710);
+    let session_answered = entity(711);
+    open_session(
+        &store,
+        &session_open,
+        "session-open",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    open_session(
+        &store,
+        &session_answered,
+        "session-answered",
+        SessionKind::Mind,
+        1_700_000_000_100,
+    );
+
+    let cutoff_open = new_turn_cutoff_id();
+    let card_open = seed_open_auth_cutoff(
+        &store,
+        &session_open,
+        &cutoff_open,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_answered = new_turn_cutoff_id();
+    let card_answered = seed_open_auth_cutoff(
+        &store,
+        &session_answered,
+        &cutoff_answered,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_100,
+    );
+    let open_original = store
+        .card_by_id(&card_open)
+        .expect("lookup")
+        .expect("card row");
+    let open_original_revision_id = open_original.current_revision_id.clone();
+    let open_original_created_at_ms = open_original.created_at_ms;
+
+    store
+        .answer_card(AnswerCardInput {
+            command_id: entity(800),
+            payload_hash: hash('f'),
+            card_id: card_answered.clone(),
+            action_id: "action_open_settings".to_string(),
+            answers: Vec::new(),
+            source: CardActionSource::HostChrome,
+            host_facts: CardEffectHostFacts::default(),
+            created_at_ms: 1_700_000_005_000,
+        })
+        .expect("answer recovery card");
+    let answered_before = store
+        .card_by_id(&card_answered)
+        .expect("lookup")
+        .expect("card row");
+    assert_eq!(answered_before.status, CardStatus::Answered);
+    let frozen_revision_id = answered_before.current_revision_id.clone();
+    let frozen_revision = store
+        .card_revision(&card_answered, &frozen_revision_id)
+        .expect("lookup")
+        .expect("revision row");
+
+    let override_json =
+        r#"{"drone":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#;
+    store
+        .set_setting("model_roles", override_json, 1_700_000_000_050)
+        .expect("seed model roles");
+    let expected_override: Value = serde_json::from_str(override_json).expect("override json");
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    keychain
+        .store("deepseek", &Secret::new("notarealrejectedrecoverykey"))
+        .expect("store deepseek key");
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.push(Ok(401));
+    let control = RecordingControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    let response = post_command(
+        server.port,
+        "cmd-verify-rejected-recovery",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(
+        json(&response)["result"],
+        json!({
+            "type": "provider_key_verified",
+            "content": {
+                "provider": "deepseek",
+                "configured": true,
+                "verification": "rejected",
+            }
+        })
+    );
+    assert_eq!(transport.captures().len(), 1);
+    assert!(control.calls().is_empty(), "rejected never retries");
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(
+        snapshot
+            .settings
+            .get("provider_status")
+            .expect("provider_status setting")["deepseek"]["verification"],
+        json!("rejected")
+    );
+
+    let open_cutoff_after = store
+        .get_turn_cutoff(&cutoff_open)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(open_cutoff_after.kind, CutoffKind::AuthRejected);
+    assert_eq!(open_cutoff_after.status, TurnCutoffStatus::Open);
+    assert_eq!(
+        open_cutoff_after.card_id.as_deref(),
+        Some(card_open.as_str())
+    );
+    let open_card_after = store
+        .card_by_id(&card_open)
+        .expect("lookup")
+        .expect("card row");
+    assert_eq!(open_card_after.status, CardStatus::Open);
+    assert_eq!(open_card_after.created_at_ms, open_original_created_at_ms);
+    assert_ne!(
+        open_card_after.current_revision_id,
+        open_original_revision_id
+    );
+    assert_auth_rejected_wording(&store, &card_open);
+    let old_revision = store
+        .card_revision(&card_open, &open_original_revision_id)
+        .expect("lookup")
+        .expect("old revision");
+    assert_eq!(
+        old_revision.body,
+        "Tessik can't use DeepSeek because no API key is saved. Add one in Settings; the \
+         unfinished turn will run again once the key is verified."
+    );
+
+    let answered_cutoff_after = store
+        .get_turn_cutoff(&cutoff_answered)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(answered_cutoff_after.kind, CutoffKind::AuthRejected);
+    assert_eq!(answered_cutoff_after.status, TurnCutoffStatus::Open);
+    let replacement_card_id = answered_cutoff_after
+        .card_id
+        .clone()
+        .expect("relinked card");
+    assert_ne!(replacement_card_id, card_answered);
+    let replacement_card = store
+        .card_by_id(&replacement_card_id)
+        .expect("lookup")
+        .expect("replacement card row");
+    assert_eq!(replacement_card.author, CardAuthor::Host);
+    assert_eq!(replacement_card.status, CardStatus::Open);
+    assert_eq!(
+        replacement_card.created_at_ms,
+        replacement_card.updated_at_ms
+    );
+    assert_auth_rejected_wording(&store, &replacement_card_id);
+
+    let frozen_after = store
+        .card_by_id(&card_answered)
+        .expect("lookup")
+        .expect("old card row");
+    assert_eq!(frozen_after, answered_before);
+    let frozen_revision_after = store
+        .card_revision(&card_answered, &frozen_revision_id)
+        .expect("lookup")
+        .expect("old revision row");
+    assert_eq!(frozen_revision_after, frozen_revision);
+
+    let events = event_types(&store);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == EVENT_CARD_REVISED)
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == EVENT_CARD_CREATED)
+            .count(),
+        3
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == EVENT_TURN_CUTOFF_RESOLVED)
+            .count(),
+        0
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == EVENT_PROVIDER_STATUS_CHANGED)
+            .count(),
+        1
+    );
+    assert!(!events.iter().any(|event| event == EVENT_MODEL_ROLE_CHANGED));
+    assert_eq!(
+        model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unverified_key_command_leaves_open_auth_cutoff_and_card_unchanged() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session = entity(720);
+    open_session(
+        &store,
+        &session,
+        "session-unverified",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_id = new_turn_cutoff_id();
+    let card_id = seed_open_auth_cutoff(
+        &store,
+        &session,
+        &cutoff_id,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+    let override_json =
+        r#"{"drone":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#;
+    store
+        .set_setting("model_roles", override_json, 1_700_000_000_050)
+        .expect("seed model roles");
+    let expected_override: Value = serde_json::from_str(override_json).expect("override json");
+
+    let cutoff_before = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff row");
+    let card_before = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    let events_before = event_types(&store);
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    keychain
+        .store("deepseek", &Secret::new("notarealunverifiedrecoverykey"))
+        .expect("store deepseek key");
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.push(Ok(500));
+    let control = RecordingControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    let response = post_command(
+        server.port,
+        "cmd-verify-unverified-recovery",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(
+        json(&response)["result"],
+        json!({
+            "type": "provider_key_verified",
+            "content": {
+                "provider": "deepseek",
+                "configured": true,
+                "verification": "unverified",
+            }
+        })
+    );
+    assert_eq!(transport.captures().len(), 1);
+    assert!(control.calls().is_empty(), "unverified never retries");
+    assert_eq!(
+        store.snapshot().expect("snapshot").settings["provider_status"]["deepseek"]["verification"],
+        json!("unverified")
+    );
+    assert_eq!(
+        store
+            .get_turn_cutoff(&cutoff_id)
+            .expect("lookup")
+            .expect("cutoff row"),
+        cutoff_before
+    );
+    assert_eq!(
+        store
+            .card_by_id(&card_id)
+            .expect("lookup")
+            .expect("card row"),
+        card_before
+    );
+    let mut expected_events = events_before;
+    expected_events.push(EVENT_PROVIDER_STATUS_CHANGED.to_string());
+    assert_eq!(event_types(&store), expected_events);
+    assert_eq!(
+        model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_key_verify_stays_receipt_only_without_network_retry_or_cutoff_changes() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session = entity(730);
+    open_session(
+        &store,
+        &session,
+        "session-missing",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_id = new_turn_cutoff_id();
+    let card_id = seed_open_auth_cutoff(
+        &store,
+        &session,
+        &cutoff_id,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+    let override_json =
+        r#"{"drone":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#;
+    store
+        .set_setting("model_roles", override_json, 1_700_000_000_050)
+        .expect("seed model roles");
+    let expected_override: Value = serde_json::from_str(override_json).expect("override json");
+
+    let cutoff_before = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff row");
+    let card_before = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    let events_before = event_types(&store);
+    let seq_before = store.snapshot().expect("snapshot").seq;
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    let transport = Arc::new(ScriptedTransport::new());
+    let control = RecordingControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    let response = post_command(
+        server.port,
+        "cmd-verify-missing-recovery",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(
+        json(&response)["result"],
+        json!({
+            "type": "provider_key_verified",
+            "content": {
+                "provider": "deepseek",
+                "configured": false,
+                "verification": "unverified",
+            }
+        })
+    );
+    assert!(transport.captures().is_empty());
+    assert!(control.calls().is_empty());
+    assert_eq!(
+        store
+            .get_turn_cutoff(&cutoff_id)
+            .expect("lookup")
+            .expect("cutoff row"),
+        cutoff_before
+    );
+    assert_eq!(
+        store
+            .card_by_id(&card_id)
+            .expect("lookup")
+            .expect("card row"),
+        card_before
+    );
+    assert_eq!(event_types(&store), events_before);
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+    assert!(
+        !store
+            .snapshot()
+            .expect("snapshot")
+            .settings
+            .contains_key("provider_status")
+    );
+    assert_eq!(
+        model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+
+    let replay = post_command(
+        server.port,
+        "cmd-verify-missing-recovery",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(replay.status, 200);
+    assert_eq!(json(&replay)["result"], json(&response)["result"]);
+    assert!(transport.captures().is_empty());
+    assert!(control.calls().is_empty());
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+    assert_eq!(event_types(&store), events_before);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keychain_unavailable_key_commands_return_503_without_cutoff_recovery() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session = entity(740);
+    open_session(
+        &store,
+        &session,
+        "session-unavailable",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_id = new_turn_cutoff_id();
+    let card_id = seed_open_auth_cutoff(
+        &store,
+        &session,
+        &cutoff_id,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+    let override_json =
+        r#"{"drone":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#;
+    store
+        .set_setting("model_roles", override_json, 1_700_000_000_050)
+        .expect("seed model roles");
+    let expected_override: Value = serde_json::from_str(override_json).expect("override json");
+
+    let cutoff_before = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff row");
+    let card_before = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    let events_before = event_types(&store);
+    let seq_before = store.snapshot().expect("snapshot").seq;
+
+    let keychain: Arc<dyn Keychain + Send + Sync> =
+        Arc::new(write_failed_keychain(KeychainError::Unavailable));
+    let transport = Arc::new(ScriptedTransport::new());
+    let control = RecordingControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        keychain,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    for (id, command) in [
+        (
+            "cmd-unavailable-recovery-verify",
+            Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+                provider: Provider::Deepseek,
+            }),
+        ),
+        (
+            "cmd-unavailable-recovery-save",
+            Command::SaveProviderKey(tessik_contract::SaveProviderKey {
+                provider: Provider::Deepseek,
+                key: "notarealunavailablerecoverykey".to_string(),
+            }),
+        ),
+    ] {
+        let response = post_command(server.port, id, command);
+        assert_error(&response, 503, "keychain_unavailable");
+        assert_absent(&response.body, "notarealunavailablerecoverykey", "response");
+    }
+    assert!(transport.captures().is_empty());
+    assert!(control.calls().is_empty());
+    assert_eq!(
+        store
+            .get_turn_cutoff(&cutoff_id)
+            .expect("lookup")
+            .expect("cutoff row"),
+        cutoff_before
+    );
+    assert_eq!(
+        store
+            .card_by_id(&card_id)
+            .expect("lookup")
+            .expect("card row"),
+        card_before
+    );
+    assert_eq!(event_types(&store), events_before);
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+    assert_eq!(
+        model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_provider_key_never_retries_or_changes_open_cutoff_or_model_roles() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session = entity(750);
+    open_session(
+        &store,
+        &session,
+        "session-remove",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_id = new_turn_cutoff_id();
+    let card_id = seed_open_auth_cutoff(
+        &store,
+        &session,
+        &cutoff_id,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+    let override_json =
+        r#"{"drone":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#;
+    store
+        .set_setting("model_roles", override_json, 1_700_000_000_050)
+        .expect("seed model roles");
+    let expected_override: Value = serde_json::from_str(override_json).expect("override json");
+
+    let cutoff_before = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff row");
+    let card_before = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    let events_before = event_types(&store);
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    keychain
+        .store("deepseek", &Secret::new("notarealremoverecoverykey"))
+        .expect("store deepseek key");
+    let transport = Arc::new(ScriptedTransport::new());
+    let control = RecordingControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    let response = post_command(
+        server.port,
+        "cmd-remove-recovery",
+        Command::RemoveProviderKey(tessik_contract::RemoveProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(
+        json(&response)["result"],
+        json!({
+            "type": "provider_key_removed",
+            "content": {
+                "provider": "deepseek",
+                "configured": false,
+                "verification": "unverified",
+            }
+        })
+    );
+    assert!(transport.captures().is_empty());
+    assert!(control.calls().is_empty());
+    assert_eq!(
+        store
+            .get_turn_cutoff(&cutoff_id)
+            .expect("lookup")
+            .expect("cutoff row"),
+        cutoff_before
+    );
+    assert_eq!(
+        store
+            .card_by_id(&card_id)
+            .expect("lookup")
+            .expect("card row"),
+        card_before
+    );
+    let mut expected_events = events_before;
+    expected_events.push(EVENT_PROVIDER_STATUS_CHANGED.to_string());
+    assert_eq!(event_types(&store), expected_events);
+    assert_eq!(
+        model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+
+    server.stop().await;
 }

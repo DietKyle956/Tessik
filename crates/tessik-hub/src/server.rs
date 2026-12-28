@@ -54,6 +54,7 @@ use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
 
 use crate::artifacts::ArtifactStore;
+use crate::cutoffs::{TurnCutoffService, TurnRetryControl};
 use crate::effects::{HostEffectContext, HostEffectError, HostEffectExecutor, HostEffectHandler};
 use crate::error::HubError;
 use crate::logging::{HubLogger, RequestId};
@@ -93,6 +94,8 @@ pub(crate) struct AppState {
     pub(crate) provider_keys: Arc<dyn ProviderKeyVerificationTransport>,
     /// Runtime registry of chat Sessions and their role targets.
     pub(crate) session_roles: Arc<SessionRoleRegistry>,
+    /// Cut-off recovery service sharing the Hub publisher and command lock.
+    pub(crate) turn_cutoffs: TurnCutoffService,
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
@@ -130,6 +133,8 @@ pub struct ServeParams {
     pub provider_keys: Arc<dyn ProviderKeyVerificationTransport>,
     /// Runtime registry of chat Sessions and their role targets.
     pub session_roles: Arc<SessionRoleRegistry>,
+    /// Optional injected post-commit retry/compact control for turn cut-offs.
+    pub turn_retry_control: Option<Arc<dyn TurnRetryControl>>,
 }
 
 /// Serve the Hub HTTP API on `listener` until `shutdown` resolves.
@@ -138,6 +143,17 @@ pub async fn serve(
     params: ServeParams,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    let publisher = EventPublisher::new(EVENT_PUBLISHER_CAPACITY);
+    let command_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let mut turn_cutoffs = TurnCutoffService::new(
+        params.store.clone(),
+        publisher.clone(),
+        Some(Arc::clone(&params.keychain)),
+    )
+    .with_command_lock(Arc::clone(&command_lock));
+    if let Some(control) = params.turn_retry_control {
+        turn_cutoffs = turn_cutoffs.with_retry_control(control);
+    }
     let state = AppState {
         boot_hub_name: params.hub_name,
         token: params.token,
@@ -145,7 +161,7 @@ pub async fn serve(
         expected_host: format!("127.0.0.1:{}", params.port),
         store: params.store,
         artifacts: params.artifacts,
-        publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
+        publisher,
         logger: params.logger,
         effect_handler: params.effect_handler,
         effect_executor: params.effect_executor,
@@ -153,7 +169,8 @@ pub async fn serve(
         keychain: params.keychain,
         provider_keys: params.provider_keys,
         session_roles: params.session_roles,
-        command_lock: Arc::new(tokio::sync::Mutex::new(())),
+        turn_cutoffs,
+        command_lock,
         #[cfg(test)]
         fail_next_publish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
@@ -911,11 +928,11 @@ async fn commit_provider_key_status(
     state: &AppState,
     input: ProviderKeyStatusInput,
     command_id: String,
-) -> Result<CommandResponse, (ErrorCode, String)> {
+) -> Result<(CommandResponse, bool), (ErrorCode, String)> {
     let store = state.store.clone();
     // Acquire the global command lock only for the store commit and the
     // post-commit publish; keychain and network work happen before this.
-    let outcome = {
+    let (outcome, committed) = {
         let _command_guard = state.command_lock.lock().await;
         let outcome =
             match tokio::task::spawn_blocking(move || store.provider_key_status(input)).await {
@@ -933,14 +950,18 @@ async fn commit_provider_key_status(
             result,
             committed_events,
         } = outcome;
+        let committed = !committed_events.is_empty();
         publish_committed_events(state, committed_events)?;
-        result
+        (result, committed)
     };
 
-    Ok(CommandResponse {
-        command_id,
-        result: outcome,
-    })
+    Ok((
+        CommandResponse {
+            command_id,
+            result: outcome,
+        },
+        committed,
+    ))
 }
 
 enum ProviderKeyVerificationWork {
@@ -996,7 +1017,9 @@ async fn execute_provider_key_verification(
                         outcome: ProviderKeyStatusOutcome::MissingKey,
                         completed_at_ms,
                     };
-                    return commit_provider_key_status(state, input, command_id).await;
+                    return commit_provider_key_status(state, input, command_id)
+                        .await
+                        .map(|(response, _)| response);
                 }
                 Ok(Err(error)) => return Err(map_keychain_error(error)),
                 Err(_) => {
@@ -1033,7 +1056,22 @@ async fn execute_provider_key_verification(
         outcome,
         completed_at_ms,
     };
-    commit_provider_key_status(state, input, command_id).await
+    let (response, committed) = commit_provider_key_status(state, input, command_id).await?;
+    if committed {
+        // The provider status commit already holds and released the shared
+        // command lock; recovery reacquires it for its own commits.
+        if let Err(error) = state
+            .turn_cutoffs
+            .recover_after_provider_key_verification(provider, verification, completed_at_ms)
+            .await
+        {
+            let account = provider_key_account(provider).unwrap_or("unknown");
+            let _ = state
+                .logger
+                .log_turn_cutoff_recovery_error(account, error.message());
+        }
+    }
+    Ok(response)
 }
 
 async fn execute_save_provider_key(
@@ -1102,7 +1140,9 @@ async fn execute_remove_provider_key(
         outcome: ProviderKeyStatusOutcome::Removed,
         completed_at_ms,
     };
-    commit_provider_key_status(state, input, command_id).await
+    commit_provider_key_status(state, input, command_id)
+        .await
+        .map(|(response, _)| response)
 }
 
 async fn execute_set_hub_name(
@@ -2377,6 +2417,14 @@ mod tests {
         keychain: Arc<dyn Keychain + Send + Sync>,
     ) -> AppState {
         let logger = Arc::new(HubLogger::open(dir.path()).expect("open test logger"));
+        let publisher = EventPublisher::new(EVENT_PUBLISHER_CAPACITY);
+        let command_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let turn_cutoffs = TurnCutoffService::new(
+            store.clone(),
+            publisher.clone(),
+            Some(Arc::clone(&keychain)),
+        )
+        .with_command_lock(Arc::clone(&command_lock));
         AppState {
             boot_hub_name: "Tessik".to_string(),
             token: "token".to_string(),
@@ -2384,7 +2432,7 @@ mod tests {
             expected_host: "127.0.0.1:0".to_string(),
             store: store.clone(),
             artifacts: ArtifactStore::new(dir.path(), store),
-            publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
+            publisher,
             logger,
             effect_handler,
             effect_executor,
@@ -2392,7 +2440,8 @@ mod tests {
             keychain,
             provider_keys: Arc::new(ScriptedTransport::new()),
             session_roles: Arc::new(SessionRoleRegistry::new()),
-            command_lock: Arc::new(tokio::sync::Mutex::new(())),
+            turn_cutoffs,
+            command_lock,
             fail_next_publish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
