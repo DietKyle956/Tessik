@@ -152,7 +152,15 @@ hashes, and negative timestamps are refused before reaching the writer thread.
 
 Provider key status commands use one writer transaction to commit the
 sanitized `provider_status` setting, an optional durable
-`provider_status_changed` event, and the command receipt together. The stored
+`provider_status_changed` event, and the command receipt together. When a
+fresh save or verify result is `verified` or `rejected`, that same transaction
+also commits matching open `auth_missing`/`auth_rejected` cut-off recovery:
+`verified` resolves each matching cut-off with `turn_cutoff_resolved`;
+`rejected` flips each matching cut-off to `auth_rejected` and revises its open
+Card (`card_revised`) or emits a replacement host Card (`card_created`) and
+relinks `turn_cutoffs.card_id`. `provider_status_changed` is committed first,
+then any recovery events. An invalid recovery fails and rolls back the whole
+command, leaving no provider status, receipt, or events. The stored
 setting is a JSON object keyed only by the known chat provider accounts
 (`deepseek`, `zai`) with entries `{verification, checkedAt?}`; `checkedAt` is a
 non-negative epoch-millisecond integer. Writing sanitizes existing stored JSON
@@ -163,16 +171,18 @@ way snapshot projection does, refusing malformed known-account entries with
 the timestamp captured when keychain/verification work completed; that same
 timestamp is the durable event `created_at` and the command receipt
 `created_at` committed in the same transaction. Removing resets that account
-to `{verification: "unverified"}` with no `checkedAt`. A verify that finds no
-stored key commits only the command receipt — no setting write and no event —
-and returns the sanitized unconfigured status the snapshot projection shows.
-The durable
+to `{verification: "unverified"}` with no `checkedAt` and performs no
+recovery. A verify that finds no stored key commits only the command receipt —
+no setting write, event, or recovery — and returns the sanitized unconfigured
+status the snapshot projection shows. The durable
 `provider_status_changed` event is written for Host with empty entity refs and
 carries only `{provider, configured, verification}`, never a key or
 `checkedAt`. The store also exposes a receipt lookup method so the Hub can
 return a stored result before keychain or network side effects; the command
-transaction rechecks the receipt for race safety and replays return the stored
-result with no events or writes.
+transaction rechecks the receipt for race safety, so replays return the stored
+result with no events, writes, or recovery even if a matching open cut-off
+exists later, and a concurrent duplicate command loser commits nothing and
+does not recover. `model_roles` is never modified by provider key commands.
 
 `Store::snapshot` performs one read transaction and returns the `record_id`,
 the current maximum event `seq` (zero when no events exist), all `settings`
@@ -335,7 +345,8 @@ transcripts, token deltas, and native OMP files stay outside `hub.db`.
 The `turn_cutoffs` table stores one durable row per provider cut-off: `id`
 (UUIDv7), `session_id`, nullable `project_id`/`task_id`/`drone_id`, nullable
 store-only `role` and `provider` context columns added by migration
-`0009_turn_cutoff_context.sql` (CHECK-constrained to the contract labels;
+`0009_turn_cutoff_context.sql` (CHECK-constrained: `role` spans the model-role
+labels and `provider` admits only the chat providers `deepseek` and `zai`;
 rows opened before that migration keep NULL), `kind`
 (`auth_missing`, `auth_rejected`, `rate_limited`, `context_overflow`,
 `network_transient`, or `unknown`), raw `stop_reason`, nullable
@@ -344,11 +355,15 @@ rows opened before that migration keep NULL), `kind`
 `status` (`open`, `resolved`, or `dismissed`), `created_at`, and nullable
 `resolved_at`. The id columns are plain text references matching `events` and
 `cards`, not foreign keys. `role` and `provider` record which model role and
-provider the cut-off was opened for so key-verification recovery can match a
-cut-off to its provider without re-deriving it; they never change the wire
-`TurnCutoff` contract. `failed_message_id` points at the user message in
-the normalized transcript and never duplicates its body; the store has no
-transcript table or transcript mutation path.
+provider the cut-off was opened for; key-verification recovery matches an open
+`auth_missing` or `auth_rejected` cut-off to the verified or rejected provider
+by requiring the stored `provider` to equal it and resolving the stored
+`role` through the current `model_roles` settings, so cut-offs without context
+or whose role now resolves to another provider are skipped. They never change
+the wire `TurnCutoff` contract and never appear in events.
+`failed_message_id` points at the user message in the normalized transcript
+and never duplicates its body; the store has no transcript table or
+transcript mutation path.
 
 A partial unique index allows at most one `open` row per Session. `status`
 and `resolved_at` are consistent by SQL check: open rows have no
@@ -381,22 +396,23 @@ action still references the cut-off, when the owning Session is renewed
 (closing the previous Session row without retry), and as part of a
 `start_new_session` Card answer.
 
-A rejected provider key verification calls `Store::record_auth_rejection`:
-one atomic writer transaction against the matching open auth cut-off that
-flips `kind` to `auth_rejected`, revises the linked Card with the ADR 0005
-`auth_rejected` wording and appends the durable `card_revised` event when the
-Card is still open, or emits a new host Card and appends `card_created` when
-the prior Card was answered, relinking `turn_cutoffs.card_id`. The input
-carries the cut-off id, timestamp, and either the open-Card revision or the
-new-Card authoring; only `card_revised`/`card_created` events are emitted and
-the committed outcome returns the updated cut-off with its events. The update
-refuses without writing when no matching open auth cut-off exists. A
-`verified` result instead resolves the matching open `auth_missing` or
-`auth_rejected` cut-off with `turn_cutoff_resolved` so the paused turn retries
-once; `unverified` writes nothing beyond the sanitized status setting
-committed by the provider key command itself. Receipt replay of a save or
-verify command returns the stored result and never repeats the retry or the
-rejection update.
+A rejected provider key verification updates each matching open auth cut-off
+inside the provider key command's writer transaction (through
+`Store::record_auth_rejection`): it flips `kind` to `auth_rejected`, revises
+the linked Card with the ADR 0005 `auth_rejected` wording and appends the
+durable `card_revised` event when the Card is still open, or emits a new host
+Card and appends `card_created` when the prior Card was answered, relinking
+`turn_cutoffs.card_id`. Only `card_revised` and `card_created` recovery events
+are emitted for a rejection, after `provider_status_changed`. A `verified`
+result instead resolves each matching open `auth_missing` or `auth_rejected`
+cut-off with `turn_cutoff_resolved` in the same command transaction so the
+paused turn retries once; the post-commit `retry_last_turn` call is an
+external effect invoked once per resolved Session after a fresh verified
+commit, and its error is logged sanitized without rolling back the committed
+provider status. `unverified` writes nothing beyond the sanitized status
+setting and event committed by the provider key command itself. Receipt
+replay of a save or verify command returns the stored result and never repeats
+the recovery, retry, or rejection update.
 
 ## Retention and cleanup
 

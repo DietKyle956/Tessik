@@ -46,15 +46,15 @@ use tessik_core::{
 };
 use tessik_store::{
     AnswerCardInput, AnswerCardPreparation, CardAnswerOutcome, CardMessagesQuery,
-    ClearRoleOverrideInput, EventsQuery, MarkCardReadInput, ProviderKeyStatusInput,
-    ProviderKeyStatusOutcome, ReplyCardInput, SetRoleOverrideInput, Store, StoreError, StoredCard,
-    StoredCardMessage, StoredCardRevision, StoredEvent, WithdrawCardInput,
+    ClearRoleOverrideInput, EventsQuery, MarkCardReadInput, ProviderKeyRecoveryInput,
+    ProviderKeyStatusInput, ProviderKeyStatusOutcome, ReplyCardInput, SetRoleOverrideInput, Store,
+    StoreError, StoredCard, StoredCardMessage, StoredCardRevision, StoredEvent, WithdrawCardInput,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
 
 use crate::artifacts::ArtifactStore;
-use crate::cutoffs::{TurnCutoffService, TurnRetryControl};
+use crate::cutoffs::{TurnCutoffError, TurnCutoffService, TurnRetryControl};
 use crate::effects::{HostEffectContext, HostEffectError, HostEffectExecutor, HostEffectHandler};
 use crate::error::HubError;
 use crate::logging::{HubLogger, RequestId};
@@ -924,27 +924,46 @@ async fn lookup_provider_key_receipt(
     }
 }
 
+fn map_provider_key_recovery_plan_error(error: TurnCutoffError) -> (ErrorCode, String) {
+    match error {
+        TurnCutoffError::Conflict => (
+            ErrorCode::Conflict,
+            "turn cutoff conflicts with current state".to_string(),
+        ),
+        _ => (ErrorCode::Internal, "internal error".to_string()),
+    }
+}
+
 async fn commit_provider_key_status(
     state: &AppState,
     input: ProviderKeyStatusInput,
+    recovery: ProviderKeyRecoveryInput,
     command_id: String,
 ) -> Result<(CommandResponse, bool), (ErrorCode, String)> {
     let store = state.store.clone();
     // Acquire the global command lock only for the store commit and the
-    // post-commit publish; keychain and network work happen before this.
+    // post-commit publish; keychain, network, and recovery planning happen
+    // before this. Provider status plus matching auth recovery commit in one
+    // store transaction.
     let (outcome, committed) = {
         let _command_guard = state.command_lock.lock().await;
-        let outcome =
-            match tokio::task::spawn_blocking(move || store.provider_key_status(input)).await {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(StoreError::Conflict)) => {
-                    return Err((
-                        ErrorCode::Conflict,
-                        PROVIDER_KEY_CONFLICT_MESSAGE.to_string(),
-                    ));
-                }
-                _ => return Err((ErrorCode::Internal, "internal error".to_string())),
-            };
+        let outcome = match tokio::task::spawn_blocking(move || {
+            store.provider_key_status_with_recovery(input, recovery)
+        })
+        .await
+        {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(StoreError::Conflict)) => {
+                return Err((
+                    ErrorCode::Conflict,
+                    PROVIDER_KEY_CONFLICT_MESSAGE.to_string(),
+                ));
+            }
+            Ok(Err(StoreError::CardNotOpen)) => {
+                return Err((ErrorCode::Conflict, "card is not open".to_string()));
+            }
+            _ => return Err((ErrorCode::Internal, "internal error".to_string())),
+        };
 
         let tessik_store::CommandOutcome {
             result,
@@ -1017,9 +1036,14 @@ async fn execute_provider_key_verification(
                         outcome: ProviderKeyStatusOutcome::MissingKey,
                         completed_at_ms,
                     };
-                    return commit_provider_key_status(state, input, command_id)
-                        .await
-                        .map(|(response, _)| response);
+                    return commit_provider_key_status(
+                        state,
+                        input,
+                        ProviderKeyRecoveryInput::None,
+                        command_id,
+                    )
+                    .await
+                    .map(|(response, _)| response);
                 }
                 Ok(Err(error)) => return Err(map_keychain_error(error)),
                 Err(_) => {
@@ -1049,6 +1073,12 @@ async fn execute_provider_key_verification(
     } else {
         ProviderKeyStatusOutcome::Verified { verification }
     };
+    let recovery_plan = state
+        .turn_cutoffs
+        .plan_provider_key_recovery(provider, verification, completed_at_ms)
+        .await
+        .map_err(map_provider_key_recovery_plan_error)?;
+    let recovery = recovery_plan.store_recovery_input();
     let input = ProviderKeyStatusInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -1056,14 +1086,14 @@ async fn execute_provider_key_verification(
         outcome,
         completed_at_ms,
     };
-    let (response, committed) = commit_provider_key_status(state, input, command_id).await?;
+    let (response, committed) =
+        commit_provider_key_status(state, input, recovery, command_id).await?;
     if committed {
-        // The provider status commit already holds and released the shared
-        // command lock; recovery reacquires it for its own commits.
+        // The combined commit released the shared command lock; post-commit
+        // retries run outside it and only for a fresh commit, never on replay.
         if let Err(error) = state
             .turn_cutoffs
-            .recover_after_provider_key_verification(provider, verification, completed_at_ms)
-            .await
+            .apply_committed_provider_key_recovery(recovery_plan)
         {
             let account = provider_key_account(provider).unwrap_or("unknown");
             let _ = state
@@ -1140,7 +1170,7 @@ async fn execute_remove_provider_key(
         outcome: ProviderKeyStatusOutcome::Removed,
         completed_at_ms,
     };
-    commit_provider_key_status(state, input, command_id)
+    commit_provider_key_status(state, input, ProviderKeyRecoveryInput::None, command_id)
         .await
         .map(|(response, _)| response)
 }

@@ -35,7 +35,8 @@ use tessik_core::{
 };
 use tessik_store::{
     AuthRejectionCardChange, AuthRejectionInput, AuthRejectionOutcome, OpenTurnCutoff,
-    OpenTurnCutoffInput, Store, StoreError, StoredEvent, TurnCutoffOutcome,
+    OpenTurnCutoffInput, ProviderKeyRecoveryInput, Store, StoreError, StoredEvent,
+    TurnCutoffOutcome,
 };
 
 use crate::provider_status::{KeychainPresence, keychain_presence, project_provider_status};
@@ -301,6 +302,38 @@ fn map_store_error(error: StoreError) -> TurnCutoffError {
     match error {
         StoreError::Conflict => TurnCutoffError::Conflict,
         other => TurnCutoffError::Store(other),
+    }
+}
+
+/// Prepared auth cut-off recovery for one provider key verification result.
+///
+/// The plan holds the store recovery mutations to commit atomically with the
+/// provider key status command and the resolved Session list used for
+/// post-commit retry control calls. Planning performs only reads and keychain
+/// presence checks; it writes nothing and publishes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderKeyRecoveryPlan {
+    recovery: ProviderKeyRecoveryInput,
+    resolved_cutoffs: Vec<ProviderKeyResolvedCutoff>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderKeyResolvedCutoff {
+    cutoff_id: String,
+    session_id: String,
+}
+
+impl ProviderKeyRecoveryPlan {
+    fn none() -> Self {
+        Self {
+            recovery: ProviderKeyRecoveryInput::None,
+            resolved_cutoffs: Vec::new(),
+        }
+    }
+
+    /// Store recovery input for the atomic provider key status commit.
+    pub fn store_recovery_input(&self) -> ProviderKeyRecoveryInput {
+        self.recovery.clone()
     }
 }
 
@@ -977,8 +1010,8 @@ impl TurnCutoffService {
         Ok(Some(outcome))
     }
 
-    /// Recover matching open auth cut-offs after a provider key verification
-    /// result (ADR 0005, TES-84).
+    /// Prepare the auth cut-off recovery matching one provider key
+    /// verification result (ADR 0005, TES-84) without writing or publishing.
     ///
     /// Matching requires an open `auth_missing` or `auth_rejected` cut-off
     /// whose stored role and provider context are both present, whose stored
@@ -988,54 +1021,80 @@ impl TurnCutoffService {
     /// different provider are skipped untouched. Model role settings are never
     /// modified and no provider switch is performed.
     ///
-    /// `Verified` resolves each matching cut-off (committing and publishing
-    /// `turn_cutoff_resolved`) before asking
-    /// [`TurnRetryControl::retry_last_turn`] for that Session once. If a retry
-    /// command is refused, the remaining matching cut-offs are still resolved
-    /// and retried; the first refusal is returned as
-    /// [`TurnCutoffError::RetryControl`] after all matching work completes. Any
-    /// earlier store or publish failure likewise does not stop the remaining
-    /// cut-offs and returns the first error after the loop. The cut-off
-    /// resolution is already committed when a retry error is returned; server
-    /// wiring should still return its committed provider status and must not
-    /// repeat the recovery call.
-    ///
-    /// `Rejected` never retries. Each matching cut-off is updated through
-    /// [`Store::record_auth_rejection`] to kind `auth_rejected` with the
-    /// matching AuthRejected Card wording, revising the linked open Card in
-    /// place (`card_revised`) or authoring a replacement host Card
-    /// (`card_created`) once the linked Card is terminal. Committed events are
-    /// published in order after commit under the shared command lock.
-    ///
-    /// `Unverified` writes nothing, performs no retry, and returns `Ok(())`.
-    pub async fn recover_after_provider_key_verification(
+    /// `Verified` plans cutoff resolutions and the matching Session ids to
+    /// retry after commit. `Rejected` plans each `auth_rejected` Card revision
+    /// or host replacement Card authoring and never retries. `Unverified`
+    /// returns an empty plan.
+    pub async fn plan_provider_key_recovery(
         &self,
         provider: Provider,
         verification: ProviderVerification,
         now_ms: i64,
-    ) -> Result<(), TurnCutoffError> {
-        if matches!(verification, ProviderVerification::Unverified) {
-            return Ok(());
+    ) -> Result<ProviderKeyRecoveryPlan, TurnCutoffError> {
+        match verification {
+            ProviderVerification::Unverified => Ok(ProviderKeyRecoveryPlan::none()),
+            ProviderVerification::Verified => {
+                let cutoffs = self.matching_open_auth_cutoffs(provider).await?;
+                if cutoffs.is_empty() {
+                    return Ok(ProviderKeyRecoveryPlan::none());
+                }
+                let resolved_cutoffs: Vec<ProviderKeyResolvedCutoff> = cutoffs
+                    .into_iter()
+                    .map(|open| ProviderKeyResolvedCutoff {
+                        cutoff_id: open.cutoff.id,
+                        session_id: open.cutoff.session_id,
+                    })
+                    .collect();
+                let cutoff_ids = resolved_cutoffs
+                    .iter()
+                    .map(|resolved| resolved.cutoff_id.clone())
+                    .collect();
+                Ok(ProviderKeyRecoveryPlan {
+                    recovery: ProviderKeyRecoveryInput::ResolveCutoffs {
+                        resolved_at_ms: now_ms,
+                        cutoff_ids,
+                    },
+                    resolved_cutoffs,
+                })
+            }
+            ProviderVerification::Rejected => {
+                let cutoffs = self.matching_open_auth_cutoffs(provider).await?;
+                if cutoffs.is_empty() {
+                    return Ok(ProviderKeyRecoveryPlan::none());
+                }
+                let mut rejections = Vec::with_capacity(cutoffs.len());
+                for open in &cutoffs {
+                    rejections.push(self.plan_rejected_cutoff(open, provider, now_ms).await?);
+                }
+                Ok(ProviderKeyRecoveryPlan {
+                    recovery: ProviderKeyRecoveryInput::RejectCutoffs { rejections },
+                    resolved_cutoffs: Vec::new(),
+                })
+            }
         }
-        let cutoffs = self.matching_open_auth_cutoffs(provider).await?;
+    }
+
+    /// Apply post-commit provider key recovery effects that must run only after
+    /// the combined store transaction committed freshly.
+    ///
+    /// For a verified plan, cancels any scheduled retry task, clears in-memory
+    /// attempt state for each resolved cut-off, and asks
+    /// [`TurnRetryControl::retry_last_turn`] for each resolved Session once.
+    /// Every matching Session is attempted; the first refusal is returned as
+    /// [`TurnCutoffError::RetryControl`]. Rejected and unverified plans perform
+    /// no retry.
+    pub fn apply_committed_provider_key_recovery(
+        &self,
+        plan: ProviderKeyRecoveryPlan,
+    ) -> Result<(), TurnCutoffError> {
         let mut first_error = None;
-        for open in cutoffs {
-            let result = match verification {
-                ProviderVerification::Verified => {
-                    match self.resolve_cutoff(&open.cutoff.id, now_ms).await {
-                        Ok(_) => self
-                            .retry_control
-                            .retry_last_turn(&open.cutoff.session_id)
-                            .map_err(TurnCutoffError::RetryControl),
-                        Err(error) => Err(error),
-                    }
-                }
-                ProviderVerification::Rejected => {
-                    self.record_rejected_cutoff(&open, provider, now_ms).await
-                }
-                ProviderVerification::Unverified => Ok(()),
-            };
-            if let Err(error) = result
+        for resolved in plan.resolved_cutoffs {
+            cancel_scheduled_task(&self.retry.tasks, &resolved.cutoff_id);
+            remove_attempt_for_cutoff(&self.retry.sessions, &resolved.cutoff_id);
+            if let Err(error) = self
+                .retry_control
+                .retry_last_turn(&resolved.session_id)
+                .map_err(TurnCutoffError::RetryControl)
                 && first_error.is_none()
             {
                 first_error = Some(error);
@@ -1044,6 +1103,78 @@ impl TurnCutoffService {
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+
+    /// Recover matching open auth cut-offs after a provider key verification
+    /// result (ADR 0005, TES-84).
+    ///
+    /// This standalone compatibility entry point plans the recovery and then
+    /// commits each matching store operation in its own transaction and
+    /// publish under the shared command lock. `Verified` resolves each matching
+    /// cut-off before asking [`TurnRetryControl::retry_last_turn`] for that
+    /// Session once; `Rejected` never retries; `Unverified` writes nothing.
+    /// For each matching item, failures do not stop the remaining items and
+    /// the first error is returned after the loop.
+    pub async fn recover_after_provider_key_verification(
+        &self,
+        provider: Provider,
+        verification: ProviderVerification,
+        now_ms: i64,
+    ) -> Result<(), TurnCutoffError> {
+        let plan = self
+            .plan_provider_key_recovery(provider, verification, now_ms)
+            .await?;
+        match verification {
+            ProviderVerification::Unverified => Ok(()),
+            ProviderVerification::Verified => {
+                let mut first_error = None;
+                for resolved in plan.resolved_cutoffs {
+                    let result = match self.resolve_cutoff(&resolved.cutoff_id, now_ms).await {
+                        Ok(_) => self
+                            .retry_control
+                            .retry_last_turn(&resolved.session_id)
+                            .map_err(TurnCutoffError::RetryControl),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
+                }
+                match first_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                }
+            }
+            ProviderVerification::Rejected => {
+                let rejections = match plan.recovery {
+                    ProviderKeyRecoveryInput::RejectCutoffs { rejections } => rejections,
+                    ProviderKeyRecoveryInput::None
+                    | ProviderKeyRecoveryInput::ResolveCutoffs { .. } => return Ok(()),
+                };
+                let mut first_error = None;
+                for rejection in rejections {
+                    let store = self.store.clone();
+                    let publisher = self.publisher.clone();
+                    let command_lock = Arc::clone(&self.command_lock);
+                    let result = commit_and_publish(&publisher, &command_lock, move || {
+                        store.record_auth_rejection(rejection)
+                    })
+                    .await
+                    .map(|_| ());
+                    if let Err(error) = result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
+                }
+                match first_error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                }
+            }
         }
     }
 
@@ -1091,12 +1222,12 @@ impl TurnCutoffService {
             .collect())
     }
 
-    async fn record_rejected_cutoff(
+    async fn plan_rejected_cutoff(
         &self,
         open: &OpenTurnCutoff,
         provider: Provider,
         now_ms: i64,
-    ) -> Result<(), TurnCutoffError> {
+    ) -> Result<AuthRejectionInput, TurnCutoffError> {
         let role = open.role.ok_or(TurnCutoffError::Conflict)?;
         let card_id = open
             .cutoff
@@ -1147,19 +1278,11 @@ impl TurnCutoffService {
                 ids: new_card_ids(),
             }
         };
-        let cutoff_id = open.cutoff.id.clone();
-        let store = self.store.clone();
-        let publisher = self.publisher.clone();
-        let command_lock = Arc::clone(&self.command_lock);
-        commit_and_publish(&publisher, &command_lock, move || {
-            store.record_auth_rejection(AuthRejectionInput {
-                cutoff_id,
-                created_at_ms: now_ms,
-                card: change,
-            })
+        Ok(AuthRejectionInput {
+            cutoff_id: open.cutoff.id.clone(),
+            created_at_ms: now_ms,
+            card: change,
         })
-        .await?;
-        Ok(())
     }
 
     /// Resolve one open cut-off, clearing Session pause and publishing the

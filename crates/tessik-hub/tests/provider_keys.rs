@@ -32,6 +32,8 @@ use tessik_hub::server::{self, ServeParams};
 use tessik_hub::session_roles::SessionRoleRegistry;
 use tessik_store::{AnswerCardInput, EventsQuery, OpenTurnCutoffInput, Store};
 
+mod common;
+
 const TOKEN: &str = "provider-key-loopback-token";
 
 struct ScriptedTransport {
@@ -289,15 +291,6 @@ fn event_types(store: &Store) -> Vec<String> {
         .into_iter()
         .map(|event| event.event_type)
         .collect()
-}
-
-fn model_roles_setting(store: &Store) -> Option<Value> {
-    store
-        .snapshot()
-        .expect("snapshot")
-        .settings
-        .get("model_roles")
-        .cloned()
 }
 
 fn snapshot_session(snapshot: &Value, session_id: &str) -> Value {
@@ -1299,6 +1292,14 @@ async fn verified_key_command_recovers_matching_open_auth_cutoff_once_and_replay
         1
     );
     assert!(!events.iter().any(|event| event == EVENT_MODEL_ROLE_CHANGED));
+    assert_eq!(
+        events[events.len() - 2..],
+        [
+            EVENT_PROVIDER_STATUS_CHANGED.to_string(),
+            EVENT_TURN_CUTOFF_RESOLVED.to_string()
+        ],
+        "provider status event must precede cutoff recovery event"
+    );
     let api_events = json(&get_json(server.port, "/api/events"));
     let wire_types: Vec<&str> = api_events["events"]
         .as_array()
@@ -1318,10 +1319,28 @@ async fn verified_key_command_recovers_matching_open_auth_cutoff_once_and_replay
         json!(true)
     );
     assert_eq!(
-        model_roles_setting(&store).as_ref(),
+        common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
     );
 
+    // A new matching open cut-off seeded after the fresh commit must stay
+    // untouched when the same commandId replays: the receipt returns its
+    // stored result without re-running recovery or retrying the Session.
+    let new_cutoff = new_turn_cutoff_id();
+    let new_card = seed_open_auth_cutoff(
+        &store,
+        &session_main,
+        &new_cutoff,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_020_000,
+    );
+    let paused_after_seed = json(&get_json(server.port, "/api/snapshot"));
+    assert_eq!(
+        snapshot_session(&paused_after_seed, &session_main)["paused"],
+        json!(true)
+    );
     let seq_after = store.snapshot().expect("snapshot").seq;
     let events_after = event_types(&store);
     let replay = post_command(
@@ -1337,8 +1356,22 @@ async fn verified_key_command_recovers_matching_open_auth_cutoff_once_and_replay
     assert_eq!(control.calls(), vec![format!("retry:{session_main}")]);
     assert_eq!(store.snapshot().expect("snapshot").seq, seq_after);
     assert_eq!(event_types(&store), events_after);
+    let new_cutoff_after = store
+        .get_turn_cutoff(&new_cutoff)
+        .expect("lookup")
+        .expect("new cutoff row");
+    assert_eq!(new_cutoff_after.status, TurnCutoffStatus::Open);
+    assert_eq!(new_cutoff_after.kind, CutoffKind::AuthMissing);
     assert_eq!(
-        model_roles_setting(&store).as_ref(),
+        store
+            .card_by_id(&new_card)
+            .expect("lookup")
+            .expect("new card row")
+            .status,
+        CardStatus::Open
+    );
+    assert_eq!(
+        common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
     );
 
@@ -1572,8 +1605,237 @@ async fn rejected_key_command_updates_auth_cutoff_cards_without_retry_or_role_ch
     );
     assert!(!events.iter().any(|event| event == EVENT_MODEL_ROLE_CHANGED));
     assert_eq!(
-        model_roles_setting(&store).as_ref(),
+        events[events.len() - 3..],
+        [
+            EVENT_PROVIDER_STATUS_CHANGED.to_string(),
+            EVENT_CARD_REVISED.to_string(),
+            EVENT_CARD_CREATED.to_string()
+        ],
+        "provider status event must precede cutoff Card recovery events"
+    );
+    assert_eq!(
+        common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_save_key_command_recovers_matching_open_auth_cutoff_once_and_replays_cleanly() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session = entity(760);
+    open_session(
+        &store,
+        &session,
+        "session-save-recovery",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_id = new_turn_cutoff_id();
+    let card_id = seed_open_auth_cutoff(
+        &store,
+        &session,
+        &cutoff_id,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.push(Ok(200));
+    let control = RecordingControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    let response = post_command(
+        server.port,
+        "cmd-save-recovery",
+        Command::SaveProviderKey(tessik_contract::SaveProviderKey {
+            provider: Provider::Deepseek,
+            key: "notarealverifiedsaverecoverykey".to_string(),
+        }),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(
+        json(&response)["result"],
+        json!({
+            "type": "provider_key_saved",
+            "content": {
+                "provider": "deepseek",
+                "configured": true,
+                "verification": "verified",
+            }
+        })
+    );
+    assert_eq!(transport.captures().len(), 1);
+    assert_eq!(control.calls(), vec![format!("retry:{session}")]);
+    let cutoff_after = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(cutoff_after.status, TurnCutoffStatus::Resolved);
+    let events = event_types(&store);
+    assert_eq!(
+        events[events.len() - 2..],
+        [
+            EVENT_PROVIDER_STATUS_CHANGED.to_string(),
+            EVENT_TURN_CUTOFF_RESOLVED.to_string()
+        ],
+        "provider status event must precede cutoff recovery event"
+    );
+
+    let new_cutoff = new_turn_cutoff_id();
+    let new_card = seed_open_auth_cutoff(
+        &store,
+        &session,
+        &new_cutoff,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_020_000,
+    );
+    let seq_after = store.snapshot().expect("snapshot").seq;
+    let events_after = event_types(&store);
+    let replay = post_command(
+        server.port,
+        "cmd-save-recovery",
+        Command::SaveProviderKey(tessik_contract::SaveProviderKey {
+            provider: Provider::Deepseek,
+            key: "notarealverifiedsaverecoverykey".to_string(),
+        }),
+    );
+    assert_eq!(replay.status, 200);
+    assert_eq!(json(&replay)["result"], json(&response)["result"]);
+    assert_eq!(transport.captures().len(), 1);
+    assert_eq!(control.calls(), vec![format!("retry:{session}")]);
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_after);
+    assert_eq!(event_types(&store), events_after);
+    assert_eq!(
+        store
+            .get_turn_cutoff(&new_cutoff)
+            .expect("lookup")
+            .expect("new cutoff row")
+            .status,
+        TurnCutoffStatus::Open
+    );
+    assert_eq!(
+        store
+            .card_by_id(&new_card)
+            .expect("lookup")
+            .expect("new card row")
+            .status,
+        CardStatus::Open
+    );
+    assert_eq!(
+        store
+            .card_by_id(&card_id)
+            .expect("lookup")
+            .expect("resolved cutoff card row")
+            .status,
+        CardStatus::Open
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_save_key_command_updates_auth_cutoff_card_wording_without_retry() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session = entity(761);
+    open_session(
+        &store,
+        &session,
+        "session-save-rejected",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_id = new_turn_cutoff_id();
+    let card_id = seed_open_auth_cutoff(
+        &store,
+        &session,
+        &cutoff_id,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.push(Ok(401));
+    let control = RecordingControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    let response = post_command(
+        server.port,
+        "cmd-save-rejected-recovery",
+        Command::SaveProviderKey(tessik_contract::SaveProviderKey {
+            provider: Provider::Deepseek,
+            key: "notarealrejectedsaverecoverykey".to_string(),
+        }),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(
+        json(&response)["result"],
+        json!({
+            "type": "provider_key_saved",
+            "content": {
+                "provider": "deepseek",
+                "configured": true,
+                "verification": "rejected",
+            }
+        })
+    );
+    assert_eq!(transport.captures().len(), 1);
+    assert!(control.calls().is_empty(), "rejected never retries");
+    let cutoff_after = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(cutoff_after.kind, CutoffKind::AuthRejected);
+    assert_eq!(cutoff_after.status, TurnCutoffStatus::Open);
+    assert_eq!(cutoff_after.card_id.as_deref(), Some(card_id.as_str()));
+    assert_auth_rejected_wording(&store, &card_id);
+    let events = event_types(&store);
+    assert_eq!(
+        events[events.len() - 2..],
+        [
+            EVENT_PROVIDER_STATUS_CHANGED.to_string(),
+            EVENT_CARD_REVISED.to_string()
+        ],
+        "provider status event must precede Card recovery event"
     );
 
     server.stop().await;
@@ -1684,7 +1946,7 @@ async fn unverified_key_command_leaves_open_auth_cutoff_and_card_unchanged() {
     expected_events.push(EVENT_PROVIDER_STATUS_CHANGED.to_string());
     assert_eq!(event_types(&store), expected_events);
     assert_eq!(
-        model_roles_setting(&store).as_ref(),
+        common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
     );
 
@@ -1795,7 +2057,7 @@ async fn missing_key_verify_stays_receipt_only_without_network_retry_or_cutoff_c
             .contains_key("provider_status")
     );
     assert_eq!(
-        model_roles_setting(&store).as_ref(),
+        common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
     );
 
@@ -1909,7 +2171,7 @@ async fn keychain_unavailable_key_commands_return_503_without_cutoff_recovery() 
     assert_eq!(event_types(&store), events_before);
     assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
     assert_eq!(
-        model_roles_setting(&store).as_ref(),
+        common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
     );
 
@@ -2016,7 +2278,7 @@ async fn remove_provider_key_never_retries_or_changes_open_cutoff_or_model_roles
     expected_events.push(EVENT_PROVIDER_STATUS_CHANGED.to_string());
     assert_eq!(event_types(&store), expected_events);
     assert_eq!(
-        model_roles_setting(&store).as_ref(),
+        common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
     );
 

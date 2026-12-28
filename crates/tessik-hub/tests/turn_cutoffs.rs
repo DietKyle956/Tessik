@@ -46,6 +46,8 @@ use tessik_store::{
 };
 use tokio::sync::watch;
 
+mod common;
+
 const TOKEN: &str = "turn-cutoff-loopback-token";
 
 fn hash(ch: char) -> String {
@@ -428,15 +430,6 @@ fn auth_rejected_input(
     input.error_id = None;
     input.retryable = Some(false);
     input
-}
-
-fn model_roles_setting(store: &Store) -> Option<Value> {
-    store
-        .snapshot()
-        .expect("snapshot")
-        .settings
-        .get("model_roles")
-        .cloned()
 }
 
 fn drain_open_pair(receiver: &mut tokio::sync::broadcast::Receiver<tessik_contract::Event>) {
@@ -3461,7 +3454,7 @@ async fn verified_recovery_resolves_matching_auth_cutoffs_before_one_retry_each(
             EVENT_TURN_CUTOFF_RESOLVED.to_string()
         ]
     );
-    assert_eq!(model_roles_setting(&store), None);
+    assert_eq!(common::model_roles_setting(&store), None);
 
     let seq_before_repeat = store.snapshot().expect("snapshot").seq;
     service
@@ -3569,7 +3562,7 @@ async fn verified_recovery_respects_current_model_role_provider_resolution() {
         .expect("cutoff row");
     assert_eq!(default_after.status, TurnCutoffStatus::Open);
     assert_eq!(
-        model_roles_setting(&store).as_ref(),
+        common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
     );
     let published = subscriber.try_recv().expect("published repinned resolved");
@@ -3769,7 +3762,7 @@ async fn rejected_recovery_revises_open_card_without_retry_and_without_changing_
         ]
     );
     assert_eq!(
-        model_roles_setting(&store).as_ref(),
+        common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
     );
 
@@ -3817,7 +3810,7 @@ async fn rejected_recovery_revises_open_card_without_retry_and_without_changing_
         ]
     );
     assert_eq!(
-        model_roles_setting(&store).as_ref(),
+        common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
     );
 }
@@ -3956,7 +3949,7 @@ async fn rejected_recovery_replaces_terminal_linked_card_and_keeps_old_card_froz
         ]
     );
     assert_eq!(store.snapshot().expect("snapshot").cards.len(), 2);
-    assert_eq!(model_roles_setting(&store), None);
+    assert_eq!(common::model_roles_setting(&store), None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3991,7 +3984,7 @@ async fn unverified_recovery_changes_nothing_and_does_not_retry() {
         .expect("card row");
     let events_before = event_types(&store);
     let seq_before = store.snapshot().expect("snapshot").seq;
-    let roles_before = model_roles_setting(&store);
+    let roles_before = common::model_roles_setting(&store);
 
     service
         .recover_after_provider_key_verification(
@@ -4015,7 +4008,7 @@ async fn unverified_recovery_changes_nothing_and_does_not_retry() {
     assert_eq!(card_after, card_before);
     assert_eq!(event_types(&store), events_before);
     assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
-    assert_eq!(model_roles_setting(&store), roles_before);
+    assert_eq!(common::model_roles_setting(&store), roles_before);
     assert_no_publish(&mut subscriber);
 }
 
@@ -4087,7 +4080,7 @@ async fn rejected_provider_status_opens_auth_rejected_with_matching_card() {
         Some(&json!("auth_rejected"))
     );
     assert_no_publish(&mut subscriber);
-    assert_eq!(model_roles_setting(&store), None);
+    assert_eq!(common::model_roles_setting(&store), None);
     let snapshot = store.snapshot().expect("snapshot");
     let serialized =
         serde_json::to_string(&(snapshot.settings, snapshot.sessions)).expect("serialize");
