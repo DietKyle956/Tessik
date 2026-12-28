@@ -4,10 +4,12 @@ use rusqlite::{Connection, params};
 use tempfile::tempdir;
 use tessik_contract::{
     ActorKind, CardActionAuthoring, CardAuthor, CardAuthoring, CardRead, CardReplied,
-    CardRepliedWakePayload, CardResolutionResult, CardStatus, CommandResult, EVENT_CARD_READ,
-    EVENT_CARD_REPLIED, EventActor, EventPayload, WakeKind, WakePayload, WakeRecipient, WakeStatus,
+    CardRepliedWakePayload, CardStatus, CommandResult, EVENT_CARD_READ, EVENT_CARD_REPLIED,
+    EventActor, EventPayload, WakeKind, WakePayload, WakeRecipient, WakeStatus,
 };
-use tessik_core::{CardActionSource, CardAuthorScope, CardIds, DEFAULT_CARD_MESSAGES_LIMIT};
+use tessik_core::{
+    CardActionSource, CardAuthorScope, CardEffectHostFacts, CardIds, DEFAULT_CARD_MESSAGES_LIMIT,
+};
 use tessik_store::{
     AnswerCardInput, AuthorReplyCardInput, CardMessagesQuery, EventsQuery, MarkCardReadInput,
     ReplyCardInput, Store, StoreError,
@@ -550,7 +552,7 @@ fn reply_card_wakes_drone_author_skips_host_author_and_allows_closed_cards() {
             action_id: "approve".to_string(),
             answers: Vec::new(),
             source: CardActionSource::HostChrome,
-            result: CardResolutionResult::ReplyChoice,
+            host_facts: CardEffectHostFacts::default(),
             created_at_ms: 1_800,
         })
         .expect("answer card");
@@ -769,7 +771,7 @@ fn mark_card_read_is_set_once_quiet_and_works_on_terminal_cards() {
             action_id: "approve".to_string(),
             answers: Vec::new(),
             source: CardActionSource::HostChrome,
-            result: CardResolutionResult::ReplyChoice,
+            host_facts: CardEffectHostFacts::default(),
             created_at_ms: 2_000,
         })
         .expect("answer card");

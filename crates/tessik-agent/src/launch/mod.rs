@@ -120,6 +120,9 @@ pub enum LaunchError {
     SessionRowClosed,
     /// A fresh renewal launch did not create a distinct native Session file.
     NativeFileNotRenewed,
+    /// A prepared fresh Session generation does not match the Session it was
+    /// activated on.
+    PreparedSessionMismatch,
     /// Reading the current time from the Session clock failed.
     Clock(SessionClockError),
 }
@@ -225,6 +228,9 @@ impl fmt::Display for LaunchError {
             Self::SessionRowClosed => formatter.write_str("session row is closed"),
             Self::NativeFileNotRenewed => {
                 formatter.write_str("renewed session did not create a new native session file")
+            }
+            Self::PreparedSessionMismatch => {
+                formatter.write_str("prepared session does not match this session")
             }
             Self::Clock(error) => write!(formatter, "session clock failure: {error}"),
         }

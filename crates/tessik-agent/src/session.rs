@@ -9,6 +9,8 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,9 +23,9 @@ use tessik_contract::{
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::redaction::Redactor;
 use tessik_core::{
-    HostToolHandler, OpenSessionRecord, RenewSessionRecord, RoleChangePlan, SessionLedger,
-    SessionLedgerError, SessionRecord, SessionRowStatus, SessionTarget, new_session_id,
-    plan_role_change, provider_key_account, validate_open_session_record,
+    HostToolHandler, OpenSessionRecord, PreparedNewSession, RenewSessionRecord, RoleChangePlan,
+    SessionLedger, SessionLedgerError, SessionRecord, SessionRowStatus, SessionTarget,
+    new_session_id, plan_role_change, provider_key_account, validate_open_session_record,
 };
 
 use crate::host_tool::{HostToolBridge, HostToolCancelReason, HostToolFailure};
@@ -475,6 +477,68 @@ impl TurnRetryState {
     }
 }
 
+/// Uncommitted fresh Session generation prepared for the `start_new_session`
+/// Card effect.
+///
+/// Preparation spawns and handshakes a fresh child for a new Session id under
+/// the previous Session's stable directory, producing the exact
+/// [`PreparedNewSession`] facts the host needs for the atomic ledger
+/// transaction, without mutating the ledger. The live child and its new
+/// native session file stay held until [`Self::discard`] cleans them up or
+/// [`Session::activate_new_session`] adopts them after commit. Dropping the
+/// generation without activation also disposes the child and removes the
+/// uncommitted native file.
+pub struct PreparedNewSessionGeneration {
+    inner: Option<PreparedGenerationInner>,
+}
+
+struct PreparedGenerationInner {
+    facts: PreparedNewSession,
+    prepared: PreparedSession,
+    connection: Option<RpcConnection>,
+    native_path: PathBuf,
+}
+
+impl PreparedNewSessionGeneration {
+    /// Ledger facts for the prepared generation.
+    pub fn facts(&self) -> &PreparedNewSession {
+        &self
+            .inner
+            .as_ref()
+            .expect("prepared session generation is active")
+            .facts
+    }
+
+    /// Dispose the held child and remove the uncommitted native session file.
+    pub fn discard(mut self) -> Result<(), LaunchError> {
+        match self.inner.take() {
+            Some(inner) => inner.discard(),
+            None => Ok(()),
+        }
+    }
+
+    fn into_inner(mut self) -> Option<PreparedGenerationInner> {
+        self.inner.take()
+    }
+}
+
+impl PreparedGenerationInner {
+    fn discard(mut self) -> Result<(), LaunchError> {
+        if let Some(connection) = self.connection.take() {
+            connection.dispose();
+        }
+        remove_uncommitted_native_file(&self.native_path)
+    }
+}
+
+impl Drop for PreparedNewSessionGeneration {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _ = inner.discard();
+        }
+    }
+}
+
 /// An open OMP Session whose child spawns lazily on the first prompt or
 /// dispatch.
 ///
@@ -485,6 +549,9 @@ impl TurnRetryState {
 /// the whole map on every call.
 pub struct Session<'a> {
     prepared: PreparedSession,
+    /// Static system prompt text needed to prepare a fresh Session generation
+    /// under the same stable session directory.
+    system_prompt: String,
     model: SessionModel,
     host: HostEnvironment,
     binary: VerifiedOmpBinary,
@@ -598,8 +665,10 @@ impl<'a> Session<'a> {
         ));
         let normalizer = SessionNormalizer::new(session_id.clone(), redactor.clone());
         let model = prepared.model().clone();
+        let system_prompt = request.system_prompt.to_owned();
         Ok(Self {
             prepared,
+            system_prompt,
             model,
             host,
             binary,
@@ -676,6 +745,240 @@ impl<'a> Session<'a> {
     /// Stable Session directory key reused across renewals.
     pub fn session_dir(&self) -> &str {
         &self.session_dir
+    }
+
+    /// Prepare a fresh Session generation for the `start_new_session` Card
+    /// effect without mutating the Session ledger.
+    ///
+    /// Requires the current Session row to be open. Prepares the same stable
+    /// session directory for a newly generated Session id, spawns and
+    /// handshakes a fresh child with no `--resume`, and returns the new
+    /// [`PreparedNewSession`] facts together with the held live connection.
+    /// The new native session file must be newly materialized and distinct
+    /// from the previous generation's file. Any failure disposes the child
+    /// and removes files created by the failed attempt. The returned
+    /// [`PreparedNewSessionGeneration`] is either discarded or activated after
+    /// the ledger transaction commits.
+    pub fn prepare_new_session(&self) -> Result<PreparedNewSessionGeneration, LaunchError> {
+        let previous = match &self.current_row {
+            Some(row) if row.status == SessionRowStatus::Open => row.clone(),
+            Some(_) => return Err(LaunchError::SessionRowClosed),
+            None => return Err(LaunchError::SessionLedger(SessionLedgerError::NotFound)),
+        };
+        let cwd = self.cwd_string()?;
+        let stamp = compute_resume_stamp(
+            &self.system_prompt,
+            self.prepared.profile(),
+            &self.host_tools,
+        )
+        .map_err(LaunchError::ResumeStamp)?;
+        let created_at_ms = self.now_unix_ms()?;
+        let new_session_id = new_session_id();
+        let effective_drone_id = previous.drone_id.as_deref().or(self.drone_id.as_deref());
+        let new_request = SessionRequest::new(
+            &self.tessik_home,
+            &new_session_id,
+            *self.prepared.profile(),
+            &self.model,
+            &self.system_prompt,
+            if self.prepared.profile().is_drone() {
+                Some(self.prepared.cwd())
+            } else {
+                None
+            },
+        )
+        .with_drone_id(effective_drone_id);
+        let snapshot = NativeDirSnapshot::capture(&self.prepared.paths().native_session_dir);
+        let prepared = match prepare_session_for_dir_key(&new_request, &self.session_dir) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                snapshot.cleanup_new_jsonl_files();
+                return Err(error);
+            }
+        };
+        let started = match self.spawn_and_handshake_for(&prepared, None) {
+            Ok(started) => started,
+            Err(error) => {
+                snapshot.cleanup_new_jsonl_files();
+                return Err(error);
+            }
+        };
+        let normalized = match started.normalize(&self.tessik_home, &self.session_dir) {
+            Ok(normalized) => normalized,
+            Err(error) => {
+                snapshot.cleanup_new_jsonl_files();
+                return Err(error);
+            }
+        };
+        if normalized.native_session_file == previous.native_session_file {
+            normalized.connection.dispose();
+            snapshot.cleanup_new_jsonl_files();
+            return Err(LaunchError::NativeFileNotRenewed);
+        }
+        let native_path = match resolve_native_session_file(
+            &self.tessik_home,
+            &self.session_dir,
+            &normalized.native_session_file,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                normalized.connection.dispose();
+                snapshot.cleanup_new_jsonl_files();
+                return Err(LaunchError::NativeFileRef(error));
+            }
+        };
+        if snapshot.contains(&native_path) {
+            normalized.connection.dispose();
+            snapshot.cleanup_new_jsonl_files();
+            return Err(LaunchError::NativeFileNotRenewed);
+        }
+        let facts = PreparedNewSession {
+            previous_session_id: previous.id,
+            id: new_session_id,
+            kind: self.prepared.profile().kind(),
+            session_dir: self.session_dir.clone(),
+            native_session_file: normalized.native_session_file,
+            stamp: stamp.stamp,
+            prompt_hash: stamp.prompt_hash,
+            tools_hash: stamp.tools_hash,
+            cwd,
+            created_at_ms,
+        };
+        Ok(PreparedNewSessionGeneration {
+            inner: Some(PreparedGenerationInner {
+                facts,
+                prepared,
+                connection: Some(normalized.connection),
+                native_path,
+            }),
+        })
+    }
+
+    /// Adopt a prepared fresh Session generation after the ledger committed
+    /// the renewal for the `start_new_session` effect.
+    ///
+    /// Validates that the prepared generation belongs to this Session's
+    /// previous generation, disposes the old child without queueing a
+    /// terminated transition for the new conversation, installs the fresh
+    /// child, prepared files, new Session id, and open Session row, and
+    /// retries the retained failed turn once when one is held. The retry uses
+    /// the existing failed-turn suppression so the shared append-only
+    /// transcript keeps one `user_message`. A mismatched generation is
+    /// discarded and fails closed.
+    pub fn activate_new_session(
+        &mut self,
+        prepared: PreparedNewSessionGeneration,
+    ) -> Result<(), SessionCommandError> {
+        let current_stamp = match compute_resume_stamp(
+            &self.system_prompt,
+            self.prepared.profile(),
+            &self.host_tools,
+        ) {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                let _ = prepared.discard();
+                return Err(LaunchError::ResumeStamp(error).into());
+            }
+        };
+        let cwd = match self.cwd_string() {
+            Ok(cwd) => cwd,
+            Err(error) => {
+                let _ = prepared.discard();
+                return Err(error.into());
+            }
+        };
+        let Some(inner) = prepared.into_inner() else {
+            return Err(SessionCommandError::Launch(
+                LaunchError::PreparedSessionMismatch,
+            ));
+        };
+        let PreparedGenerationInner {
+            facts,
+            prepared: prepared_session,
+            connection,
+            native_path,
+        } = inner;
+        if facts.previous_session_id != self.session_id
+            || facts.session_dir != self.session_dir
+            || facts.kind != self.prepared.profile().kind()
+            || facts.cwd != cwd
+            || prepared_session.profile() != self.prepared.profile()
+            || prepared_session.cwd() != self.prepared.cwd()
+            || prepared_session.model() != &self.model
+            || facts.stamp != current_stamp.stamp
+            || facts.prompt_hash != current_stamp.prompt_hash
+            || facts.tools_hash != current_stamp.tools_hash
+        {
+            let _ = PreparedGenerationInner {
+                facts,
+                prepared: prepared_session,
+                connection,
+                native_path,
+            }
+            .discard();
+            return Err(SessionCommandError::Launch(
+                LaunchError::PreparedSessionMismatch,
+            ));
+        }
+        let Some(connection) = connection else {
+            return Err(SessionCommandError::Launch(
+                LaunchError::PreparedSessionMismatch,
+            ));
+        };
+        let previous_drone_id = self
+            .current_row
+            .as_ref()
+            .and_then(|row| row.drone_id.clone())
+            .or_else(|| self.drone_id.clone());
+        let retained_user_message_id = self.turn_retry.last_persisted_user_message_id.clone();
+        let retained_failed_text = self.turn_retry.failed_text.clone();
+
+        self.prompt_in_flight = false;
+        self.host_tool_bridge
+            .cancel_all(HostToolCancelReason::Disposed);
+        if let Some(old_connection) = self.connection.take() {
+            old_connection.dispose();
+        }
+        self.terminal = None;
+        self.terminal_reported = false;
+        self.pending_outputs.clear();
+        self.last_steering = None;
+        self.suppressed_model_echoes.clear();
+        self.normalizer.mark_restarted();
+
+        self.prepared = prepared_session;
+        self.stamp = ResumeStamp {
+            stamp: facts.stamp.clone(),
+            prompt_hash: facts.prompt_hash.clone(),
+            tools_hash: facts.tools_hash.clone(),
+        };
+        self.session_dir = facts.session_dir.clone();
+        self.session_id = facts.id.clone();
+        self.drone_id = previous_drone_id.clone();
+        self.current_row = Some(SessionRecord {
+            id: facts.id.clone(),
+            kind: facts.kind,
+            drone_id: previous_drone_id,
+            session_dir: facts.session_dir.clone(),
+            native_session_file: facts.native_session_file.clone(),
+            stamp: facts.stamp.clone(),
+            prompt_hash: facts.prompt_hash.clone(),
+            tools_hash: facts.tools_hash.clone(),
+            cwd: facts.cwd.clone(),
+            status: SessionRowStatus::Open,
+            created_at_ms: facts.created_at_ms,
+            updated_at_ms: facts.created_at_ms,
+            closed_at_ms: None,
+        });
+        self.connection = Some(connection);
+
+        self.turn_retry = TurnRetryState::default();
+        self.turn_retry.last_persisted_user_message_id = retained_user_message_id;
+        self.turn_retry.failed_text = retained_failed_text;
+        if self.turn_retry.failed_text.is_some() {
+            self.retry_last_turn()?;
+        }
+        Ok(())
     }
 
     /// Single lazy-spawn gate called before the first prompt or dispatch sends
@@ -903,7 +1206,15 @@ impl<'a> Session<'a> {
     }
 
     fn spawn_and_handshake(&self, resume: Option<&Path>) -> Result<StartedSession, LaunchError> {
-        let plan = LaunchPlan::with_resume(&self.prepared, &self.host, resume);
+        self.spawn_and_handshake_for(&self.prepared, resume)
+    }
+
+    fn spawn_and_handshake_for(
+        &self,
+        prepared: &PreparedSession,
+        resume: Option<&Path>,
+    ) -> Result<StartedSession, LaunchError> {
+        let plan = LaunchPlan::with_resume(prepared, &self.host, resume);
         let connection = plan.spawn(
             &self.binary,
             self.keychain,
@@ -912,7 +1223,7 @@ impl<'a> Session<'a> {
         )?;
         match perform_open_handshake(
             &connection,
-            *self.prepared.profile(),
+            *prepared.profile(),
             &self.host_tools,
             &self.host_tool_names,
             &self.limits,
@@ -1884,6 +2195,80 @@ fn map_model_validation(error: LaunchError) -> SessionCommandError {
     }
 }
 
+/// Snapshot of the native session directory before an uncommitted attempt so
+/// fail-closed cleanup removes only newly created `.jsonl` files.
+struct NativeDirSnapshot {
+    dir: PathBuf,
+    existing: HashSet<String>,
+}
+
+impl NativeDirSnapshot {
+    fn capture(dir: &Path) -> Self {
+        let mut existing = HashSet::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                existing.insert(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        Self {
+            dir: dir.to_path_buf(),
+            existing,
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        path.parent() == Some(self.dir.as_path())
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| self.existing.contains(name))
+    }
+
+    fn cleanup_new_jsonl_files(&self) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if self.existing.contains(&name) || !name.ends_with(".jsonl") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                continue;
+            }
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn remove_uncommitted_native_file(path: &Path) -> Result<(), LaunchError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(LaunchError::UnsafePath {
+                    path: path.to_path_buf(),
+                    reason: "not a regular file",
+                });
+            }
+            fs::remove_file(path).map_err(|error| LaunchError::Io {
+                operation: "remove uncommitted native session file",
+                path: path.to_path_buf(),
+                kind: error.kind(),
+            })
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(LaunchError::Io {
+            operation: "inspect uncommitted native session file",
+            path: path.to_path_buf(),
+            kind: error.kind(),
+        }),
+    }
+}
+
 fn validate_drone_id(drone_id: &str) -> Result<(), LaunchError> {
     if drone_id.is_empty() || drone_id.chars().any(char::is_control) {
         return Err(LaunchError::SessionLedger(
@@ -1934,6 +2319,7 @@ fn resume_failure_from_launch(error: LaunchError) -> SessionRenewedResumeFailure
         LaunchError::ResumeStamp(_) => Cause::ResumeStampInvalid,
         LaunchError::NativeFileRef(error) => resume_failure_from_native_ref(error),
         LaunchError::NativeFileNotRenewed => Cause::ReportedFileMismatch,
+        LaunchError::PreparedSessionMismatch => Cause::LaunchConfigInvalid,
     }
 }
 

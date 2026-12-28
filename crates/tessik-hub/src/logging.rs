@@ -244,6 +244,21 @@ impl HubLogger {
         }))
     }
 
+    /// Log one sanitized post-commit host effect executor failure.
+    ///
+    /// Only the typed effect kind and normalized failure message are recorded;
+    /// the message passes through the standard redactor and rotation path.
+    pub fn log_host_effect_error(&self, effect: &str, message: &str) -> Result<(), HubError> {
+        let message = tessik_core::normalize_effect_error_message(message);
+        self.write_value(json!({
+            "timestamp": timestamp_now(),
+            "level": "warn",
+            "event": "host_effect_error",
+            "effect": effect,
+            "message": message,
+        }))
+    }
+
     fn lock(&self) -> MutexGuard<'_, LoggerState> {
         self.inner.lock().unwrap_or_else(|err| err.into_inner())
     }

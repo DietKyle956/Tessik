@@ -21,11 +21,13 @@ use tempfile::TempDir;
 use tessik_contract::{
     CardActionAuthoring, CardAuthoring, CardCheckAuthoring, CardEffect, CardEffectRetryTurn,
     CardEvidence, CardEvidenceAuthoring, CardPicture, CardPictureAuthoring, CardPictures,
-    CardPicturesAuthoring, CheckStatus,
+    CardPicturesAuthoring, CheckStatus, CutoffKind, SessionKind,
 };
-use tessik_core::{Artifact, ArtifactLink, CardAuthorScope, CardIds, CardRevisionChange};
+use tessik_core::{
+    Artifact, ArtifactLink, CardAuthorScope, CardIds, CardRevisionChange, OpenSessionRecord,
+};
 use tessik_hub::artifacts::ArtifactStore;
-use tessik_store::Store;
+use tessik_store::{OpenTurnCutoffInput, Store};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -122,6 +124,11 @@ pub fn host_effect_cutoff_id() -> String {
     entity(1102)
 }
 
+/// Owning Session identifier for the Host effect Card and its cut-off.
+pub fn host_effect_session_id() -> String {
+    entity(1103)
+}
+
 /// Seeded Artifact metadata and exact payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactFixture {
@@ -205,6 +212,7 @@ impl Sandbox {
             "TESSIK_DEV_ORIGIN",
             "TESSIK_TEST_ARTIFACT_GC_PERIOD_MS",
             "TESSIK_TEST_WS_PING_INTERVAL_MS",
+            "TESSIK_TEST_HOST_EFFECTS_SUCCEED",
             "XDG_DATA_HOME",
             "LOCALAPPDATA",
         ] {
@@ -213,6 +221,7 @@ impl Sandbox {
         cmd.env_remove("TESSIK_HOME");
         cmd.env("TESSIK_HOME", &self.home);
         cmd.env("HOME", &self.fake_home);
+        cmd.env("TESSIK_TEST_HOST_EFFECTS_SUCCEED", "1");
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -693,20 +702,53 @@ fn seed_into(store: &Store, artifacts: &ArtifactStore) -> Result<HarnessFixtures
     let mind_decision_revision2_id = entity(1002);
     let host_effect_card_id = entity(1100);
     let host_effect_revision_id = entity(1101);
+    let host_effect_session_id = host_effect_session_id();
     let host_withdraw_card_id = entity(1200);
     let host_withdraw_revision_id = entity(1201);
     let mind_thread_card_id = entity(1300);
     let mind_thread_revision_id = entity(1301);
 
-    // Host effect Card carries narrative evidence, pictures, and a check log.
     store
-        .emit_card(
+        .open_session(OpenSessionRecord {
+            id: host_effect_session_id.clone(),
+            kind: SessionKind::Mind,
+            drone_id: None,
+            session_dir: "harness-host-effect-session".to_string(),
+            native_session_file: "harness-host-effect-native.jsonl".to_string(),
+            stamp: "a".repeat(64),
+            prompt_hash: "b".repeat(64),
+            tools_hash: "c".repeat(64),
+            cwd: "/work".to_string(),
+            created_at_ms,
+        })
+        .map_err(|error| HarnessError::new(format!("seeding host effect session: {error}")))?;
+
+    // Host effect Card carries narrative evidence, pictures, and a check log.
+    // The retry_turn effect requires an open cut-off row linked to the Card and
+    // its owning Session; answering resolves it atomically.
+    store
+        .open_turn_cutoff_with_card(
+            &host_effect_cutoff_id(),
+            OpenTurnCutoffInput {
+                session_id: host_effect_session_id.clone(),
+                project_id: None,
+                task_id: None,
+                drone_id: None,
+                kind: CutoffKind::RateLimited,
+                stop_reason: "error".to_string(),
+                error_status: Some(429),
+                error_id: None,
+                retryable: Some(true),
+                failed_message_id: None,
+                card_id: Some(host_effect_card_id.clone()),
+                created_at_ms: created_at_ms + 10,
+            },
             &CardAuthorScope::Host,
             &CardAuthoring {
                 project_id: None,
                 task_id: None,
                 drone_id: None,
-                session_id: None,
+                session_id: Some(host_effect_session_id),
                 title: HOST_EFFECT_TITLE.to_string(),
                 body: HOST_EFFECT_BODY.to_string(),
                 actions: vec![action(
@@ -723,9 +765,8 @@ fn seed_into(store: &Store, artifacts: &ArtifactStore) -> Result<HarnessFixtures
                 card_id: host_effect_card_id.clone(),
                 revision_id: host_effect_revision_id.clone(),
             },
-            created_at_ms + 10,
         )
-        .map_err(|error| HarnessError::new(format!("seeding host effect card: {error}")))?;
+        .map_err(|error| HarnessError::new(format!("seeding host effect cutoff: {error}")))?;
 
     // Mind decision Card with an old revision action and a revised action set.
     store

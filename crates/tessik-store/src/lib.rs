@@ -17,31 +17,33 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use tessik_contract::{
     ActorKind, CardAction, CardAnswer, CardAnswered, CardAnsweredPayload, CardAnsweredWakePayload,
-    CardAuthor, CardAuthoring, CardEvidence, CardRead, CardReplied, CardRepliedWakePayload,
-    CardResolution, CardResolutionResult, CardRevisedPayload, CardStatus, CardWithdrawn,
-    CardWithdrawnPayload, CommandResult, CutoffKind, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED,
-    EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN,
-    EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED, EVENT_PROVIDER_STATUS_CHANGED,
-    EVENT_SESSION_RENEWED, EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED,
-    EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs, HubNameSet, ModelRole,
-    ModelRoleChangedPayload, Provider, ProviderStatusChangedPayload, ProviderVerification,
-    RoleAssignment, RoleOverrideCleared, RoleOverrideSet, Sequence, SessionRenewedPayload,
-    SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload, TurnCutoffOpenedPayload,
-    TurnCutoffResolvedPayload, TurnCutoffStatus, Wake, WakeKind, WakePayload, WakeRecipient,
-    WakeStatus,
+    CardAuthor, CardAuthoring, CardEffect, CardEffectFailure, CardEffectSucceeded, CardEvidence,
+    CardRead, CardReplied, CardRepliedWakePayload, CardResolution, CardResolutionResult,
+    CardRevisedPayload, CardStatus, CardWithdrawn, CardWithdrawnPayload, CommandResult, CutoffKind,
+    EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED,
+    EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED,
+    EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED, EVENT_TURN_CUTOFF_DISMISSED,
+    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs,
+    HubNameSet, ModelRole, ModelRoleChangedPayload, Provider, ProviderStatusChangedPayload,
+    ProviderVerification, RoleAssignment, RoleOverrideCleared, RoleOverrideSet, Sequence,
+    SessionRenewedPayload, SessionRenewedReason, SessionSnapshot, TurnCutoff,
+    TurnCutoffDismissedPayload, TurnCutoffOpenedPayload, TurnCutoffResolvedPayload,
+    TurnCutoffStatus, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{
     Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
-    CardIds, CardReplyView, CardResolutionError, CardRevisionChange, CardRevisionView,
-    CardValidationError, CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord,
-    PROVIDER_KEY_ACCOUNTS, RenewSessionOutcome, RenewSessionRecord, SessionLedger,
-    SessionLedgerError, SessionRecord, SessionRowStatus, emit_card as core_emit_card,
+    CardEffectExecutionPlan, CardEffectHostFacts, CardEffectPlanOutcome, CardIds, CardReplyView,
+    CardResolutionError, CardRevisionChange, CardRevisionView, CardValidationError,
+    CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord, PROVIDER_KEY_ACCOUNTS,
+    RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError, SessionRecord,
+    SessionRowStatus, card_actions_reference_cutoff, emit_card as core_emit_card,
     new_card_message_id, new_card_resolution_id, new_turn_cutoff_id, new_wake_id,
-    parse_model_role_overrides, parse_session_kind, plan_card_answer, plan_card_author_reply,
-    plan_card_withdraw, provider_key_account, provider_status_for, revise_card as core_revise_card,
-    validate_artifact, validate_artifact_link, validate_card_message_body,
-    validate_open_session_record, validate_renew_session_record, validate_resolution_result,
-    validate_session_dir, validate_session_id, validate_session_record,
+    normalize_effect_error_message, parse_model_role_overrides, parse_session_kind,
+    plan_card_answer, plan_card_author_reply, plan_card_effect, plan_card_withdraw,
+    provider_key_account, provider_status_for, revise_card as core_revise_card, validate_artifact,
+    validate_artifact_link, validate_card_message_body, validate_open_session_record,
+    validate_renew_session_record, validate_resolution_result, validate_session_dir,
+    validate_session_id, validate_session_record,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -218,8 +220,27 @@ pub struct AnswerCardInput {
     pub action_id: String,
     pub answers: Vec<CardAnswer>,
     pub source: CardActionSource,
-    pub result: CardResolutionResult,
+    pub host_facts: CardEffectHostFacts,
     pub created_at_ms: i64,
+}
+
+/// Result of committing one `answer_card` command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardAnswerOutcome {
+    pub result: CommandResult,
+    pub committed_events: Vec<StoredEvent>,
+    /// Ephemeral host operation to execute after commit; present only on a
+    /// live first commit whose typed effect succeeded.
+    pub effect_plan: Option<CardEffectExecutionPlan>,
+    /// Whether this call committed new state rather than replaying a receipt.
+    pub committed: bool,
+}
+
+/// Result of explicitly closing one Session generation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionCloseOutcome {
+    pub session: SessionRecord,
+    pub committed_events: Vec<StoredEvent>,
 }
 
 /// Validated input for opening one durable turn cut-off.
@@ -596,7 +617,7 @@ enum WriterCommand {
     },
     AnswerCard {
         input: AnswerCardInput,
-        reply: Sender<Result<CommandOutcome, StoreError>>,
+        reply: Sender<Result<CardAnswerOutcome, StoreError>>,
     },
     ReviseCard {
         author: CardAuthorScope,
@@ -668,6 +689,11 @@ enum WriterCommand {
     RenewSession {
         renewal: RenewSessionRecord,
         reply: Sender<Result<RenewSessionOutcome, StoreError>>,
+    },
+    CloseSession {
+        session_id: String,
+        closed_at_ms: i64,
+        reply: Sender<Result<SessionCloseOutcome, StoreError>>,
     },
     Close {
         reply: Sender<Result<(), StoreError>>,
@@ -1052,8 +1078,9 @@ impl Store {
     }
 
     /// Commits one validated `answer_card` command atomically with its
-    /// resolution, event, wake (when the author is an agent), and receipt.
-    pub fn answer_card(&self, input: AnswerCardInput) -> Result<CommandOutcome, StoreError> {
+    /// resolution, typed effect, events, wake (when the author is an agent),
+    /// and receipt.
+    pub fn answer_card(&self, input: AnswerCardInput) -> Result<CardAnswerOutcome, StoreError> {
         if input.command_id.is_empty() {
             return Err(StoreError::InvalidInput(
                 "command id must not be empty".to_string(),
@@ -1553,6 +1580,27 @@ impl Store {
     ) -> Result<RenewSessionOutcome, StoreError> {
         validate_renew_session_record(&renewal).map_err(StoreError::Session)?;
         self.roundtrip_writer(|reply| WriterCommand::RenewSession { renewal, reply })
+    }
+
+    /// Atomically closes one open Session row and dismisses any open turn
+    /// cut-off for that Session, recording `turn_cutoff_dismissed` when one
+    /// was dismissed.
+    pub fn close_session(
+        &self,
+        session_id: &str,
+        closed_at_ms: i64,
+    ) -> Result<SessionCloseOutcome, StoreError> {
+        validate_session_id(session_id).map_err(StoreError::Session)?;
+        if closed_at_ms < 0 {
+            return Err(StoreError::Session(SessionLedgerError::InvalidTimestamp));
+        }
+        format_timestamp_ms(closed_at_ms)
+            .map_err(|_| StoreError::Session(SessionLedgerError::InvalidTimestamp))?;
+        self.roundtrip_writer(|reply| WriterCommand::CloseSession {
+            session_id: session_id.to_string(),
+            closed_at_ms,
+            reply,
+        })
     }
 
     /// Atomically inserts one open turn cut-off row and its Activity-visible
@@ -2706,6 +2754,13 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
             Ok(WriterCommand::RenewSession { renewal, reply }) => {
                 let _ = reply.send(renew_session_command(&mut conn, renewal));
             }
+            Ok(WriterCommand::CloseSession {
+                session_id,
+                closed_at_ms,
+                reply,
+            }) => {
+                let _ = reply.send(close_session_command(&mut conn, &session_id, closed_at_ms));
+            }
             Ok(WriterCommand::Close { reply }) => {
                 let result = mark_clean_shutdown(&mut conn);
                 break Some((reply, result));
@@ -2943,33 +2998,31 @@ fn emit_card_command(
     })
 }
 
+fn card_effect_cutoff_id(effect: &CardEffect) -> Option<&str> {
+    match effect {
+        CardEffect::RetryTurn(payload) => Some(&payload.cutoff_id),
+        CardEffect::UseOtherProvider(payload) => Some(&payload.cutoff_id),
+        CardEffect::StartNewSession(payload) => Some(&payload.cutoff_id),
+        CardEffect::OpenProviderSettings(_) => None,
+    }
+}
+
 fn answer_card_command(
     conn: &mut Connection,
     input: AnswerCardInput,
-) -> Result<CommandOutcome, StoreError> {
+) -> Result<CardAnswerOutcome, StoreError> {
     let tx = conn.transaction()?;
 
     if let Some(result) = lookup_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
-        return Ok(CommandOutcome {
+        return Ok(CardAnswerOutcome {
             result,
             committed_events: Vec::new(),
+            effect_plan: None,
+            committed: false,
         });
     }
 
-    let raw = tx
-        .query_row(
-            "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
-             current_revision_id, actions_json, evidence_json, read_at, answered_at, withdrawn_at, \
-             created_at, updated_at FROM cards WHERE id = ?1",
-            params![input.card_id],
-            raw_card_from_row,
-        )
-        .optional()?;
-    let card = match raw {
-        Some(raw) => raw.into_stored()?,
-        None => return Err(StoreError::NotFound),
-    };
-
+    let card = load_card_in_tx(&tx, &input.card_id)?;
     let plan = plan_card_answer(
         CardAnswerView {
             card_id: &card.id,
@@ -2983,13 +3036,72 @@ fn answer_card_command(
         &input.answers,
     )
     .map_err(map_resolution_error)?;
-    validate_resolution_result(plan.effect.as_ref(), &input.result)
+
+    let mut planned_cutoff: Option<(TurnCutoff, i64)> = None;
+    let mut effect_plan: Option<CardEffectExecutionPlan> = None;
+    let resolution_result = match &plan.effect {
+        None => CardResolutionResult::ReplyChoice,
+        Some(effect) => {
+            let loaded = match card_effect_cutoff_id(effect) {
+                Some(cutoff_id) => query_turn_cutoff_with_created_at(&tx, "id = ?1", cutoff_id)?,
+                None => None,
+            };
+            let session = match &loaded {
+                Some((cutoff, _)) => load_session_opt_in_tx(&tx, &cutoff.session_id)?,
+                None => None,
+            };
+            let outcome = plan_card_effect(
+                effect,
+                &card.id,
+                card.session_id.as_deref(),
+                loaded.as_ref().map(|(cutoff, _)| cutoff),
+                session.as_ref(),
+                &input.host_facts,
+            );
+            planned_cutoff = loaded;
+            match outcome {
+                CardEffectPlanOutcome::Failed { message } => {
+                    CardResolutionResult::EffectFailed(CardEffectFailure {
+                        effect: effect.clone(),
+                        message: normalize_effect_error_message(&message),
+                    })
+                }
+                CardEffectPlanOutcome::Succeeded(plan) => {
+                    let duplicate_session_id = match &plan {
+                        CardEffectExecutionPlan::StartNewSession { session_id, .. } => tx
+                            .query_row(
+                                "SELECT 1 FROM sessions WHERE id = ?1",
+                                params![session_id],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .optional()?
+                            .is_some(),
+                        _ => false,
+                    };
+                    if duplicate_session_id {
+                        CardResolutionResult::EffectFailed(CardEffectFailure {
+                            effect: effect.clone(),
+                            message: normalize_effect_error_message(
+                                SessionLedgerError::DuplicateId.message(),
+                            ),
+                        })
+                    } else {
+                        effect_plan = Some(plan);
+                        CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                            effect: effect.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    };
+    validate_resolution_result(plan.effect.as_ref(), &resolution_result)
         .map_err(map_resolution_error)?;
 
     let resolution_id = new_card_resolution_id();
     let answers_json = serde_json::to_string(&plan.answers)
         .map_err(|_| StoreError::InvalidInput("card answers are not serializable".to_string()))?;
-    let result_json = serde_json::to_string(&input.result).map_err(|_| {
+    let result_json = serde_json::to_string(&resolution_result).map_err(|_| {
         StoreError::InvalidInput("card resolution result is not serializable".to_string())
     })?;
     // The resolution is inserted while the Card is still open so terminal Card
@@ -3031,29 +3143,22 @@ fn answer_card_command(
         resolution_id: resolution_id.clone(),
         status: CardStatus::Answered,
     });
-    let actor_json = serde_json::to_string(&actor)
-        .map_err(|_| StoreError::InvalidInput("event actor is not serializable".to_string()))?;
-    let payload_json = serde_json::to_string(&payload)
-        .map_err(|_| StoreError::InvalidInput("event payload is not serializable".to_string()))?;
-    tx.execute(
-        "INSERT INTO events (type, actor, project_id, task_id, drone_id, card_id, session_id, \
-         payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            EVENT_CARD_ANSWERED,
-            actor_json,
-            refs.project_id,
-            refs.task_id,
-            refs.drone_id,
-            refs.card_id,
-            refs.session_id,
-            payload_json,
-            input.created_at_ms,
-        ],
-    )
-    .map_err(constraint_write_error)?;
-    let seq_raw = tx.last_insert_rowid();
-    let seq = u64::try_from(seq_raw)
-        .map_err(|_| StoreError::InvalidInput("invalid event sequence".to_string()))?;
+    let seq = insert_event_in_tx(
+        &tx,
+        EVENT_CARD_ANSWERED,
+        &actor,
+        &refs,
+        &payload,
+        input.created_at_ms,
+    )?;
+    let mut committed_events = vec![StoredEvent {
+        seq,
+        event_type: EVENT_CARD_ANSWERED.to_string(),
+        actor,
+        created_at_ms: input.created_at_ms,
+        refs: refs.clone(),
+        payload,
+    }];
 
     let wake_recipient = match card.author {
         CardAuthor::Mind => Some(WakeRecipient::Mind),
@@ -3073,7 +3178,7 @@ fn answer_card_command(
             action_id: plan.action_id.clone(),
             resolution_id: resolution_id.clone(),
             answers: plan.answers.clone(),
-            result: input.result.clone(),
+            result: resolution_result.clone(),
         });
         let wake_payload_json = serde_json::to_string(&wake_payload).map_err(|_| {
             StoreError::InvalidInput("wake payload is not serializable".to_string())
@@ -3099,6 +3204,62 @@ fn answer_card_command(
         .map_err(constraint_write_error)?;
     }
 
+    if let Some(execution_plan) = &effect_plan {
+        match execution_plan {
+            CardEffectExecutionPlan::OpenProviderSettings { .. } => {}
+            CardEffectExecutionPlan::RetryTurn { .. } => {
+                let (cutoff, created_at_ms) = planned_cutoff.as_ref().ok_or(StoreError::Corrupt)?;
+                let (_, resolved_event) = transition_turn_cutoff_in_tx(
+                    &tx,
+                    cutoff,
+                    *created_at_ms,
+                    TurnCutoffTransition::Resolve,
+                    input.created_at_ms,
+                )?;
+                committed_events.push(resolved_event);
+            }
+            CardEffectExecutionPlan::UseOtherProvider {
+                role, assignment, ..
+            } => {
+                let (cutoff, created_at_ms) = planned_cutoff.as_ref().ok_or(StoreError::Corrupt)?;
+                let role_event =
+                    apply_role_override_in_tx(&tx, *role, assignment, input.created_at_ms)?;
+                committed_events.push(role_event);
+                let (_, resolved_event) = transition_turn_cutoff_in_tx(
+                    &tx,
+                    cutoff,
+                    *created_at_ms,
+                    TurnCutoffTransition::Resolve,
+                    input.created_at_ms,
+                )?;
+                committed_events.push(resolved_event);
+            }
+            CardEffectExecutionPlan::StartNewSession { .. } => {
+                let prepared = input
+                    .host_facts
+                    .prepared_new_session
+                    .as_ref()
+                    .ok_or(StoreError::Corrupt)?;
+                let renewal = RenewSessionRecord {
+                    previous_session_id: prepared.previous_session_id.clone(),
+                    id: prepared.id.clone(),
+                    kind: prepared.kind,
+                    session_dir: prepared.session_dir.clone(),
+                    native_session_file: prepared.native_session_file.clone(),
+                    stamp: prepared.stamp.clone(),
+                    prompt_hash: prepared.prompt_hash.clone(),
+                    tools_hash: prepared.tools_hash.clone(),
+                    cwd: prepared.cwd.clone(),
+                    reason: SessionRenewedReason::ContextOverflow,
+                    resume_failure: None,
+                    created_at_ms: prepared.created_at_ms,
+                };
+                let (_, _, events) = renew_session_in_tx(&tx, &renewal)?;
+                committed_events.extend(events);
+            }
+        }
+    }
+
     let result = CommandResult::CardAnswered(CardAnswered {
         card_id: card.id.clone(),
         resolution_id: resolution_id.clone(),
@@ -3119,16 +3280,11 @@ fn answer_card_command(
 
     tx.commit()?;
 
-    Ok(CommandOutcome {
+    Ok(CardAnswerOutcome {
         result,
-        committed_events: vec![StoredEvent {
-            seq,
-            event_type: EVENT_CARD_ANSWERED.to_string(),
-            actor,
-            created_at_ms: input.created_at_ms,
-            refs,
-            payload,
-        }],
+        committed_events,
+        effect_plan,
+        committed: true,
     })
 }
 
@@ -3264,6 +3420,28 @@ fn revise_card_command(
     let seq_raw = tx.last_insert_rowid();
     let seq = u64::try_from(seq_raw)
         .map_err(|_| StoreError::InvalidInput("invalid event sequence".to_string()))?;
+    let mut committed_events = vec![StoredEvent {
+        seq,
+        event_type: EVENT_CARD_REVISED.to_string(),
+        actor,
+        created_at_ms,
+        refs,
+        payload,
+    }];
+
+    if let Some((cutoff, cutoff_created_at_ms)) =
+        query_turn_cutoff_with_created_at(&tx, "card_id = ?1 AND status = 'open'", &card.id)?
+        && !card_actions_reference_cutoff(&plan.actions, &cutoff.id)
+    {
+        let (_, dismissed_event) = transition_turn_cutoff_in_tx(
+            &tx,
+            &cutoff,
+            cutoff_created_at_ms,
+            TurnCutoffTransition::Dismiss,
+            created_at_ms,
+        )?;
+        committed_events.push(dismissed_event);
+    }
 
     tx.commit()?;
 
@@ -3285,15 +3463,28 @@ fn revise_card_command(
     Ok(CardOutcome {
         card,
         revision,
-        committed_events: vec![StoredEvent {
-            seq,
-            event_type: EVENT_CARD_REVISED.to_string(),
-            actor,
-            created_at_ms,
-            refs,
-            payload,
-        }],
+        committed_events,
     })
+}
+
+fn dismiss_open_cutoff_for_card_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    card_id: &str,
+    dismissed_at_ms: i64,
+) -> Result<Option<StoredEvent>, StoreError> {
+    let Some((cutoff, created_at_ms)) =
+        query_turn_cutoff_with_created_at(tx, "card_id = ?1 AND status = 'open'", card_id)?
+    else {
+        return Ok(None);
+    };
+    let (_, event) = transition_turn_cutoff_in_tx(
+        tx,
+        &cutoff,
+        created_at_ms,
+        TurnCutoffTransition::Dismiss,
+        dismissed_at_ms,
+    )?;
+    Ok(Some(event))
 }
 
 fn withdraw_card_in_tx(
@@ -3301,7 +3492,7 @@ fn withdraw_card_in_tx(
     author: &CardAuthorScope,
     card_id: &str,
     created_at_ms: i64,
-) -> Result<(StoredCard, StoredEvent), StoreError> {
+) -> Result<(StoredCard, Vec<StoredEvent>), StoreError> {
     let raw = tx
         .query_row(
             "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
@@ -3373,15 +3564,19 @@ fn withdraw_card_in_tx(
     card.status = CardStatus::Withdrawn;
     card.withdrawn_at_ms = Some(created_at_ms);
     card.updated_at_ms = created_at_ms;
-    let event = StoredEvent {
+    let mut committed_events = vec![StoredEvent {
         seq,
         event_type: EVENT_CARD_WITHDRAWN.to_string(),
         actor,
         created_at_ms,
         refs,
         payload,
-    };
-    Ok((card, event))
+    }];
+    if let Some(dismissed_event) = dismiss_open_cutoff_for_card_in_tx(tx, &card.id, created_at_ms)?
+    {
+        committed_events.push(dismissed_event);
+    }
+    Ok((card, committed_events))
 }
 
 fn withdraw_card_authoring_command(
@@ -3391,11 +3586,11 @@ fn withdraw_card_authoring_command(
     created_at_ms: i64,
 ) -> Result<CardWithdrawOutcome, StoreError> {
     let tx = conn.transaction()?;
-    let (card, event) = withdraw_card_in_tx(&tx, author, card_id, created_at_ms)?;
+    let (card, committed_events) = withdraw_card_in_tx(&tx, author, card_id, created_at_ms)?;
     tx.commit()?;
     Ok(CardWithdrawOutcome {
         card,
-        committed_events: vec![event],
+        committed_events,
     })
 }
 
@@ -3412,7 +3607,7 @@ fn withdraw_card_command(
         });
     }
 
-    let (card, event) = withdraw_card_in_tx(
+    let (card, committed_events) = withdraw_card_in_tx(
         &tx,
         &CardAuthorScope::Host,
         &input.card_id,
@@ -3436,7 +3631,7 @@ fn withdraw_card_command(
 
     Ok(CommandOutcome {
         result,
-        committed_events: vec![event],
+        committed_events,
     })
 }
 
@@ -3934,6 +4129,47 @@ fn commit_command_with_optional_event(
     })
 }
 
+fn apply_role_override_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    role: ModelRole,
+    assignment: &RoleAssignment,
+    updated_at_ms: i64,
+) -> Result<StoredEvent, StoreError> {
+    let mut map = load_sparse_model_roles(tx)?;
+    let assignment_value = serde_json::to_value(assignment)
+        .map_err(|_| StoreError::InvalidInput("role assignment is not serializable".to_string()))?;
+    map.insert(role.as_str().to_string(), assignment_value);
+    upsert_sparse_model_roles(tx, &map, updated_at_ms)?;
+
+    let payload = ModelRoleChangedPayload {
+        role,
+        provider: Some(assignment.provider),
+        model_id: Some(assignment.model_id.clone()),
+        thinking_level: assignment.thinking_level,
+    };
+    let event_payload = EventPayload::from_model_role_changed(&payload);
+    let actor = EventActor {
+        kind: ActorKind::Host,
+    };
+    let refs = EventRefs::default();
+    let seq = insert_event_in_tx(
+        tx,
+        EVENT_MODEL_ROLE_CHANGED,
+        &actor,
+        &refs,
+        &event_payload,
+        updated_at_ms,
+    )?;
+    Ok(StoredEvent {
+        seq,
+        event_type: EVENT_MODEL_ROLE_CHANGED.to_string(),
+        actor,
+        created_at_ms: updated_at_ms,
+        refs,
+        payload: event_payload,
+    })
+}
+
 fn set_role_override_command(
     conn: &mut Connection,
     input: SetRoleOverrideInput,
@@ -3943,31 +4179,30 @@ fn set_role_override_command(
         return Ok(outcome);
     }
 
-    let mut map = load_sparse_model_roles(&tx)?;
-    let assignment_value = serde_json::to_value(&input.assignment)
-        .map_err(|_| StoreError::InvalidInput("role assignment is not serializable".to_string()))?;
-    map.insert(input.role.as_str().to_string(), assignment_value);
-    upsert_sparse_model_roles(&tx, &map, input.created_at_ms)?;
-
+    let role_event =
+        apply_role_override_in_tx(&tx, input.role, &input.assignment, input.created_at_ms)?;
     let result = CommandResult::RoleOverrideSet(RoleOverrideSet {
         role: input.role,
         assignment: input.assignment.clone(),
     });
-    let payload = ModelRoleChangedPayload {
-        role: input.role,
-        provider: Some(input.assignment.provider),
-        model_id: Some(input.assignment.model_id.clone()),
-        thinking_level: input.assignment.thinking_level,
-    };
-    let event_payload = EventPayload::from_model_role_changed(&payload);
-    commit_command_with_optional_event(
-        tx,
-        &input.command_id,
-        &input.payload_hash,
-        input.created_at_ms,
-        result,
-        Some((EVENT_MODEL_ROLE_CHANGED, event_payload)),
+    let result_json = serde_json::to_string(&result)
+        .map_err(|_| StoreError::InvalidInput("command result is not serializable".to_string()))?;
+    tx.execute(
+        "INSERT INTO command_receipts (command_id, payload_hash, result_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            input.command_id,
+            input.payload_hash,
+            result_json,
+            input.created_at_ms,
+        ],
     )
+    .map_err(constraint_write_error)?;
+    tx.commit()?;
+    Ok(CommandOutcome {
+        result,
+        committed_events: vec![role_event],
+    })
 }
 
 fn clear_role_override_command(
@@ -4266,6 +4501,13 @@ fn load_session_in_tx(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
 ) -> Result<SessionRecord, StoreError> {
+    load_session_opt_in_tx(tx, id)?.ok_or(StoreError::NotFound)
+}
+
+fn load_session_opt_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> Result<Option<SessionRecord>, StoreError> {
     let raw = tx
         .query_row(
             "SELECT id, kind, drone_id, session_dir, native_session_file, stamp, \
@@ -4275,10 +4517,7 @@ fn load_session_in_tx(
             raw_session_from_row,
         )
         .optional()?;
-    match raw {
-        Some(raw) => raw.into_record(),
-        None => Err(StoreError::NotFound),
-    }
+    raw.map(RawSessionRow::into_record).transpose()
 }
 
 const MAX_U53: u64 = (1u64 << 53) - 1;
@@ -4522,6 +4761,19 @@ fn query_turn_cutoff(
         .transpose()
 }
 
+fn query_turn_cutoff_with_created_at(
+    conn: &Connection,
+    filter: &str,
+    param: &str,
+) -> Result<Option<(TurnCutoff, i64)>, StoreError> {
+    let Some(raw) = query_turn_cutoff_row(conn, filter, param)? else {
+        return Ok(None);
+    };
+    let created_at_ms = raw.created_at_ms;
+    let cutoff = raw.into_turn_cutoff()?;
+    Ok(Some((cutoff, created_at_ms)))
+}
+
 fn query_session_snapshots(conn: &Connection) -> Result<Vec<SessionSnapshot>, StoreError> {
     let sql = format!(
         "SELECT s.id, s.kind, {} \
@@ -4714,17 +4966,13 @@ fn attach_card_to_turn_cutoff_command(
     })
 }
 
-fn transition_turn_cutoff_command(
-    conn: &mut Connection,
-    cutoff_id: &str,
+fn transition_turn_cutoff_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    current: &TurnCutoff,
+    created_at_ms: i64,
     transition: TurnCutoffTransition,
     resolved_at_ms: i64,
-) -> Result<TurnCutoffOutcome, StoreError> {
-    let resolved_at = format_timestamp_ms(resolved_at_ms)?;
-    let tx = conn.transaction()?;
-    let raw = query_turn_cutoff_row(&tx, "id = ?1", cutoff_id)?.ok_or(StoreError::NotFound)?;
-    let created_at_ms = raw.created_at_ms;
-    let current = raw.into_turn_cutoff()?;
+) -> Result<(TurnCutoff, StoredEvent), StoreError> {
     if current.status != TurnCutoffStatus::Open {
         return Err(StoreError::Conflict);
     }
@@ -4733,16 +4981,17 @@ fn transition_turn_cutoff_command(
             "turn cutoff resolved timestamp precedes creation".to_string(),
         ));
     }
+    let resolved_at = format_timestamp_ms(resolved_at_ms)?;
     let TurnCutoffTransitionDetails {
         target_status,
         event_type,
         payload,
-    } = transition.details(cutoff_id, &current);
+    } = transition.details(&current.id, current);
     let updated = tx
         .execute(
             "UPDATE turn_cutoffs SET status = ?2, resolved_at = ?3 \
              WHERE id = ?1 AND status = 'open'",
-            params![cutoff_id, target_status.as_str(), resolved_at_ms],
+            params![current.id, target_status.as_str(), resolved_at_ms],
         )
         .map_err(constraint_write_error)?;
     if updated != 1 {
@@ -4758,12 +5007,11 @@ fn transition_turn_cutoff_command(
         card_id: current.card_id.clone(),
         session_id: Some(current.session_id.clone()),
     };
-    let seq = insert_event_in_tx(&tx, event_type, &actor, &refs, &payload, resolved_at_ms)?;
-    tx.commit()?;
+    let seq = insert_event_in_tx(tx, event_type, &actor, &refs, &payload, resolved_at_ms)?;
     let cutoff = TurnCutoff {
         status: target_status,
         resolved_at: Some(resolved_at),
-        ..current
+        ..current.clone()
     };
     let event = StoredEvent {
         seq,
@@ -4773,6 +5021,22 @@ fn transition_turn_cutoff_command(
         refs,
         payload,
     };
+    Ok((cutoff, event))
+}
+
+fn transition_turn_cutoff_command(
+    conn: &mut Connection,
+    cutoff_id: &str,
+    transition: TurnCutoffTransition,
+    resolved_at_ms: i64,
+) -> Result<TurnCutoffOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    let raw = query_turn_cutoff_row(&tx, "id = ?1", cutoff_id)?.ok_or(StoreError::NotFound)?;
+    let created_at_ms = raw.created_at_ms;
+    let current = raw.into_turn_cutoff()?;
+    let (cutoff, event) =
+        transition_turn_cutoff_in_tx(&tx, &current, created_at_ms, transition, resolved_at_ms)?;
+    tx.commit()?;
     Ok(TurnCutoffOutcome {
         cutoff,
         committed_events: vec![event],
@@ -4873,12 +5137,11 @@ fn open_session_command(
     })
 }
 
-fn renew_session_command(
-    conn: &mut Connection,
-    renewal: RenewSessionRecord,
-) -> Result<RenewSessionOutcome, StoreError> {
-    let tx = conn.transaction()?;
-    let previous = load_session_in_tx(&tx, &renewal.previous_session_id)?;
+fn renew_session_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    renewal: &RenewSessionRecord,
+) -> Result<(SessionRecord, SessionRecord, Vec<StoredEvent>), StoreError> {
+    let previous = load_session_in_tx(tx, &renewal.previous_session_id)?;
     if previous.status != SessionRowStatus::Open {
         return Err(StoreError::Session(SessionLedgerError::PreviousNotOpen));
     }
@@ -4911,8 +5174,8 @@ fn renew_session_command(
     }
 
     insert_session_row_in_tx(
-        &tx,
-        NewSessionRow::from_renewal(&renewal, previous.drone_id.as_deref()),
+        tx,
+        NewSessionRow::from_renewal(renewal, previous.drone_id.as_deref()),
     )?;
 
     let actor = EventActor {
@@ -4931,15 +5194,35 @@ fn renew_session_command(
         reason: renewal.reason,
         resume_failure: renewal.resume_failure,
     });
-    insert_event_in_tx(
-        &tx,
+    let seq = insert_event_in_tx(
+        tx,
         EVENT_SESSION_RENEWED,
         &actor,
         &refs,
         &payload,
         renewal.created_at_ms,
     )?;
-    tx.commit()?;
+    let mut committed_events = vec![StoredEvent {
+        seq,
+        event_type: EVENT_SESSION_RENEWED.to_string(),
+        actor,
+        created_at_ms: renewal.created_at_ms,
+        refs,
+        payload,
+    }];
+
+    if let Some((cutoff, created_at_ms)) =
+        query_turn_cutoff_with_created_at(tx, "session_id = ?1 AND status = 'open'", &previous.id)?
+    {
+        let (_, dismissed_event) = transition_turn_cutoff_in_tx(
+            tx,
+            &cutoff,
+            created_at_ms,
+            TurnCutoffTransition::Dismiss,
+            renewal.created_at_ms,
+        )?;
+        committed_events.push(dismissed_event);
+    }
 
     let previous_closed = SessionRecord {
         status: SessionRowStatus::Closed,
@@ -4948,23 +5231,79 @@ fn renew_session_command(
         ..previous
     };
     let current = SessionRecord {
-        id: renewal.id,
+        id: renewal.id.clone(),
         kind: renewal.kind,
         drone_id: previous_closed.drone_id.clone(),
-        session_dir: renewal.session_dir,
-        native_session_file: renewal.native_session_file,
-        stamp: renewal.stamp,
-        prompt_hash: renewal.prompt_hash,
-        tools_hash: renewal.tools_hash,
-        cwd: renewal.cwd,
+        session_dir: renewal.session_dir.clone(),
+        native_session_file: renewal.native_session_file.clone(),
+        stamp: renewal.stamp.clone(),
+        prompt_hash: renewal.prompt_hash.clone(),
+        tools_hash: renewal.tools_hash.clone(),
+        cwd: renewal.cwd.clone(),
         status: SessionRowStatus::Open,
         created_at_ms: renewal.created_at_ms,
         updated_at_ms: renewal.created_at_ms,
         closed_at_ms: None,
     };
-    Ok(RenewSessionOutcome {
-        previous: previous_closed,
-        current,
+    Ok((previous_closed, current, committed_events))
+}
+
+fn renew_session_command(
+    conn: &mut Connection,
+    renewal: RenewSessionRecord,
+) -> Result<RenewSessionOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    let (previous, current, _) = renew_session_in_tx(&tx, &renewal)?;
+    tx.commit()?;
+    Ok(RenewSessionOutcome { previous, current })
+}
+
+fn close_session_command(
+    conn: &mut Connection,
+    session_id: &str,
+    closed_at_ms: i64,
+) -> Result<SessionCloseOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    let previous = load_session_in_tx(&tx, session_id)?;
+    if previous.status != SessionRowStatus::Open {
+        return Err(StoreError::Session(SessionLedgerError::PreviousNotOpen));
+    }
+    if closed_at_ms < previous.created_at_ms {
+        return Err(StoreError::Session(SessionLedgerError::InvalidTimestamp));
+    }
+    let updated = tx
+        .execute(
+            "UPDATE sessions SET status = 'closed', updated_at = ?2, closed_at = ?3 \
+             WHERE id = ?1 AND status = 'open'",
+            params![previous.id, closed_at_ms, closed_at_ms],
+        )
+        .map_err(constraint_write_error)?;
+    if updated != 1 {
+        return Err(StoreError::Session(SessionLedgerError::PreviousNotOpen));
+    }
+    let mut committed_events = Vec::new();
+    if let Some((cutoff, created_at_ms)) =
+        query_turn_cutoff_with_created_at(&tx, "session_id = ?1 AND status = 'open'", session_id)?
+    {
+        let (_, dismissed_event) = transition_turn_cutoff_in_tx(
+            &tx,
+            &cutoff,
+            created_at_ms,
+            TurnCutoffTransition::Dismiss,
+            closed_at_ms,
+        )?;
+        committed_events.push(dismissed_event);
+    }
+    tx.commit()?;
+    let session = SessionRecord {
+        status: SessionRowStatus::Closed,
+        updated_at_ms: closed_at_ms,
+        closed_at_ms: Some(closed_at_ms),
+        ..previous
+    };
+    Ok(SessionCloseOutcome {
+        session,
+        committed_events,
     })
 }
 

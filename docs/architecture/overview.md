@@ -39,7 +39,7 @@ summary; decisions live in [docs/adr/](../adr/) and vocabulary lives in
 | Cards and frames | [cards-frames.md](cards-frames.md) | Card model, revisions, threads, read state, evidence, frame policy, and host effect dispatch. |
 | Store and events | [store-events.md](store-events.md) | SQLite schema, migrations, writer and read pool, commit-then-emit events, artifacts, and wakes. |
 | Sessions and OMP | [sessions-omp.md](sessions-omp.md) | Pinned OMP binary, launch and isolation, RPC v2 transport, host tools, normalization, and Session lifecycle. |
-| CLI | [cli.md](cli.md) | `tessik-cli` discovery, authenticated reads, and the `status` command. |
+| CLI | [cli.md](cli.md) | `tessik-cli` discovery, authenticated reads, and the `status`, settings role, provider, and `card answer` commands. |
 
 ## Implemented and reserved
 
@@ -50,26 +50,32 @@ Implemented behavior, scoped by component:
   fixtures under `contract/fixtures/`; `cargo xtask gen` generates TypeScript
   and Swift contract and bridge outputs (ADR 0003, 0004).
 - **Core** - `tessik-core` implements pure domain logic for Cards, Artifacts,
-  Sessions, the host-tool gate, Card body and frame policy, the secret wrapper,
-  keychain seam, redaction, and the egress allowlist (ADR 0001, 0006, 0011).
+  Sessions, the Card typed effect gate and execution planning, the host-tool
+  gate, Card body and frame policy, the secret wrapper, keychain seam,
+  redaction, and the egress allowlist (ADR 0001, 0005, 0006, 0011).
 - **Store** - `tessik-store` implements the SQLite Record, single writer thread
   with read-only pool, embedded forward-only migrations, commit-then-emit
   transactions, command receipts, settings, Events, Cards, wakes, Sessions, and
-  Artifact metadata (ADR 0002, 0003).
+  Artifact metadata, including atomic Card answer/effect transactions,
+  Card-driven and Session-driven cut-off dismissal, and explicit Session close
+  (ADR 0002, 0003).
 - **Hub** - `tessik-hub` implements the foreground lifecycle, home and lock
   handling, strict configuration, bootstrap token and `hub.json` discovery,
   structured redacted logging, the loopback HTTP and WebSocket server, Card and
   Artifact reads, the `CardFrameRegistry` per-Card frame listener seam, Artifact
-  storage and garbage collection, the keychain backend, the Unavailable
-  host-effect handler seam, and the cached OMP startup capability probe
-  (ADR 0001, 0004, 0006, 0009, 0011).
+  storage and garbage collection, the keychain backend, the pre-commit
+  `HostEffectHandler` gate and post-commit `HostEffectExecutor` seam with
+  unavailable production wiring, cut-off recovery Card emission, and the cached
+  OMP startup capability probe (ADR 0001, 0004, 0005, 0006, 0009, 0011).
 - **Agent runtime** - `tessik-agent` implements pinned OMP binary resolution
   and verification, launch preparation and environment sanitization, strict
   Session overlays, RPC v2 framing and connection transport, the host-tool
   adapter, Session normalization, and the Session lifecycle coordinator
   (ADR 0004, 0005, 0007, 0011).
 - **CLI** - `tessik-cli` implements home discovery, loopback authentication,
-  protocol-major checks, and the `status` command (ADR 0001, 0003, 0009).
+  protocol-major checks, `status`, `settings roles get|set|clear`,
+  `provider status`, `provider key save|remove|verify`, and
+  `card answer <card_id> <action_id>` (ADR 0001, 0003, 0009).
 - **Dev tooling** - `xtask` implements `gen`, `check-gen`, `check-docs`,
   `card-harness`, `omp-manifest`, and `omp-probe`.
 
@@ -87,7 +93,8 @@ Reserved areas, with no implemented behavior:
   the generated bridge runtime, and bridge tests (ADR 0009).
 - The Neural Lace iOS application is reserved; `ios/` holds the generated
   `TessikContract` Swift module and its tests (ADR 0010).
-- CLI commands beyond `status` are reserved (ADR 0009).
+- CLI WebSocket streaming, token refresh, and interactive output are reserved
+  (ADR 0009).
 
 ## Decisions and vocabulary
 

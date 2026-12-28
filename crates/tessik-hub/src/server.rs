@@ -26,34 +26,35 @@ use axum::{Json, Router};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tessik_contract::{
-    AnswerCard, CARD_EFFECT_ERROR_MAX_BYTES, Card, CardAnswer, CardEffect, CardEffectFailure,
-    CardEffectSucceeded, CardMessage, CardMessagesResponse, CardResolutionResult, CardRevision,
+    AnswerCard, Card, CardAnswer, CardEffect, CardMessage, CardMessagesResponse, CardRevision,
     CardSnapshot, ClearRoleOverride, Command, CommandRequest, CommandResponse, CommandResult,
     ErrorBody, ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet, MarkCardRead,
     MetaResponse, ModelRole, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider,
     RemoveProviderKey, ReplyToCard, RoleAssignment, Sequence, SetRoleOverride, Settings, Snapshot,
-    VerifyProviderKey, WithdrawCard, protocol_major_matches,
+    TurnCutoff, VerifyProviderKey, WithdrawCard, protocol_major_matches,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
-    Artifact, CardActionSource, DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT,
-    MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES, Secret, SessionTarget,
+    Artifact, CardActionSource, CardEffectExecutionPlan, CardEffectHostFacts,
+    DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT, MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT,
+    MAX_HTTP_BODY_BYTES, PreparedNewSession, Secret, SessionRecord, SessionTarget,
     VerificationRequest, VerificationTransportFailure, default_role_assignment,
-    parse_model_role_overrides, provider_key_account, resolve_model_roles, validate_command_id,
-    validate_hub_name, validate_provider_key, validate_role_override, validate_role_override_role,
+    normalize_effect_error_message, parse_model_role_overrides, provider_key_account,
+    repin_role_assignment, resolve_model_roles, validate_command_id, validate_hub_name,
+    validate_provider_key, validate_role_override, validate_role_override_role,
     verification_for_result,
 };
 use tessik_store::{
-    AnswerCardInput, AnswerCardPreparation, CardMessagesQuery, ClearRoleOverrideInput, EventsQuery,
-    MarkCardReadInput, ProviderKeyStatusInput, ProviderKeyStatusOutcome, ReplyCardInput,
-    SetRoleOverrideInput, Store, StoreError, StoredCard, StoredCardMessage, StoredCardRevision,
-    StoredEvent, WithdrawCardInput,
+    AnswerCardInput, AnswerCardPreparation, CardAnswerOutcome, CardMessagesQuery,
+    ClearRoleOverrideInput, EventsQuery, MarkCardReadInput, ProviderKeyStatusInput,
+    ProviderKeyStatusOutcome, ReplyCardInput, SetRoleOverrideInput, Store, StoreError, StoredCard,
+    StoredCardMessage, StoredCardRevision, StoredEvent, WithdrawCardInput,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
 
 use crate::artifacts::ArtifactStore;
-use crate::effects::{HostEffectContext, HostEffectError, HostEffectHandler};
+use crate::effects::{HostEffectContext, HostEffectError, HostEffectExecutor, HostEffectHandler};
 use crate::error::HubError;
 use crate::logging::{HubLogger, RequestId};
 use crate::provider_status::{KeychainPresence, keychain_presence, project_provider_status};
@@ -85,6 +86,7 @@ pub(crate) struct AppState {
     pub(crate) publisher: EventPublisher,
     pub(crate) logger: Arc<HubLogger>,
     pub(crate) effect_handler: Arc<dyn HostEffectHandler>,
+    pub(crate) effect_executor: Arc<dyn HostEffectExecutor>,
     pub(crate) runtime: RuntimeState,
     pub(crate) keychain: Arc<dyn Keychain + Send + Sync>,
     /// Injected provider key verification transport seam.
@@ -116,6 +118,7 @@ pub struct ServeParams {
     pub artifacts: ArtifactStore,
     pub logger: Arc<HubLogger>,
     pub effect_handler: Arc<dyn HostEffectHandler>,
+    pub effect_executor: Arc<dyn HostEffectExecutor>,
     /// OMP runtime availability resolved once from the cached startup probe.
     pub runtime: RuntimeState,
     /// Keychain seam used to derive provider `configured` presence.
@@ -142,6 +145,7 @@ pub async fn serve(
         publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
         logger: params.logger,
         effect_handler: params.effect_handler,
+        effect_executor: params.effect_executor,
         runtime: params.runtime,
         keychain: params.keychain,
         provider_keys: params.provider_keys,
@@ -776,6 +780,32 @@ async fn execute_command(
         };
     }
 
+    // Answer-card preparation probes the keychain and prepares host effects
+    // outside the global command lock; only the atomic store commit and event
+    // publish take it.
+    if matches!(&request.command, Command::AnswerCard(_)) {
+        let payload_hash = payload_hash(&request.command)
+            .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+        return match request.command {
+            Command::AnswerCard(AnswerCard {
+                card_id,
+                action_id,
+                answers,
+            }) => {
+                execute_answer_card(
+                    state,
+                    command_id,
+                    payload_hash,
+                    card_id,
+                    action_id,
+                    answers.unwrap_or_default(),
+                )
+                .await
+            }
+            _ => Err((ErrorCode::Internal, "internal error".to_string())),
+        };
+    }
+
     // Held across commit and publication so concurrent commands broadcast in
     // ascending sequence order, keeping WebSocket live handoff gap-free.
     let _command_guard = state.command_lock.lock().await;
@@ -806,22 +836,6 @@ async fn execute_command(
                 validated_clear_role.ok_or((ErrorCode::Internal, "internal error".to_string()))?;
             execute_clear_role_override(state, command_id, payload_hash, role, created_at_ms).await
         }
-        Command::AnswerCard(AnswerCard {
-            card_id,
-            action_id,
-            answers,
-        }) => {
-            execute_answer_card(
-                state,
-                command_id,
-                payload_hash,
-                card_id,
-                action_id,
-                answers.unwrap_or_default(),
-                created_at_ms,
-            )
-            .await
-        }
         Command::WithdrawCard(WithdrawCard { card_id }) => {
             execute_withdraw_card(state, command_id, payload_hash, card_id, created_at_ms).await
         }
@@ -839,7 +853,8 @@ async fn execute_command(
         Command::MarkCardRead(MarkCardRead { card_id }) => {
             execute_mark_card_read(state, command_id, payload_hash, card_id, created_at_ms).await
         }
-        Command::SaveProviderKey(_)
+        Command::AnswerCard(_)
+        | Command::SaveProviderKey(_)
         | Command::RemoveProviderKey(_)
         | Command::VerifyProviderKey(_) => Err((ErrorCode::Internal, "internal error".to_string())),
     }
@@ -1289,7 +1304,6 @@ async fn execute_answer_card(
     card_id: String,
     action_id: String,
     answers: Vec<CardAnswer>,
-    created_at_ms: i64,
 ) -> Result<CommandResponse, (ErrorCode, String)> {
     let store = state.store.clone();
     let prepare_command_id = command_id.clone();
@@ -1319,27 +1333,53 @@ async fn execute_answer_card(
         AnswerCardPreparation::Ready(plan) => plan,
     };
 
-    let result = match &plan.effect {
-        None => CardResolutionResult::ReplyChoice,
-        Some(effect) => {
-            let context = HostEffectContext {
-                card_id: plan.card_id.clone(),
-                revision_id: plan.revision_id.clone(),
-                action_id: plan.action_id.clone(),
-                answers: plan.answers.clone(),
-            };
-            match dispatch_host_effect(state.effect_handler.as_ref(), effect, &context) {
-                Ok(()) => CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                    effect: effect.clone(),
-                }),
-                Err(error) => CardResolutionResult::EffectFailed(CardEffectFailure {
-                    effect: effect.clone(),
-                    message: normalize_effect_error_message(error.message()),
-                }),
+    let mut host_facts = CardEffectHostFacts::default();
+    let mut prepared_new_session: Option<PreparedNewSession> = None;
+    if let Some(effect) = &plan.effect {
+        let (cutoff, session) = match effect_cutoff_id(effect) {
+            Some(cutoff_id) => load_effect_cutoff_and_session(state, cutoff_id).await?,
+            None => (None, None),
+        };
+        let context = HostEffectContext {
+            card_id: plan.card_id.clone(),
+            revision_id: plan.revision_id.clone(),
+            action_id: plan.action_id.clone(),
+            answers: plan.answers.clone(),
+            cutoff,
+            session,
+        };
+
+        if let CardEffect::UseOtherProvider(payload) = effect {
+            let presence =
+                keychain_presence(Arc::clone(&state.keychain), Some(Arc::clone(&state.logger)))
+                    .await;
+            host_facts.other_provider_configured = presence.configured(payload.provider);
+            host_facts.other_provider_assignment =
+                repin_role_assignment(payload.target_role, payload.provider).ok();
+        }
+
+        match prepare_host_effect(state, effect, &context).await {
+            HostEffectInvocation::Gate(Ok(())) => {}
+            HostEffectInvocation::Gate(Err(error)) => {
+                host_facts.host_failure = Some(normalize_effect_error_message(error.message()));
+            }
+            HostEffectInvocation::Prepared(Ok(prepared)) => {
+                host_facts.prepared_new_session = Some(prepared.clone());
+                prepared_new_session = Some(prepared);
+            }
+            HostEffectInvocation::Prepared(Err(error)) => {
+                host_facts.host_failure = Some(normalize_effect_error_message(error.message()));
             }
         }
-    };
+    }
 
+    let created_at_ms = match current_epoch_ms() {
+        Some(timestamp) => timestamp,
+        None => {
+            discard_if_prepared(state, prepared_new_session).await;
+            return Err((ErrorCode::Internal, "internal error".to_string()));
+        }
+    };
     let input = AnswerCardInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -1347,22 +1387,177 @@ async fn execute_answer_card(
         action_id: plan.action_id,
         answers: plan.answers,
         source: CardActionSource::HostChrome,
-        result,
+        host_facts,
         created_at_ms,
     };
     let store = state.store.clone();
-    let outcome = match tokio::task::spawn_blocking(move || store.answer_card(input)).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => return Err(map_card_command_store_error(error)),
-        Err(_) => return Err((ErrorCode::Internal, "internal error".to_string())),
+    enum AnswerCommitFailure {
+        Store(StoreError),
+        Join,
+    }
+    let commit_result = {
+        let _command_guard = state.command_lock.lock().await;
+        match tokio::task::spawn_blocking(move || store.answer_card(input)).await {
+            Ok(Ok(outcome)) => {
+                let CardAnswerOutcome {
+                    result,
+                    committed_events,
+                    effect_plan,
+                    committed,
+                } = outcome;
+                let publish_result = publish_committed_events(state, committed_events);
+                Ok((result, effect_plan, committed, publish_result))
+            }
+            Ok(Err(error)) => Err(AnswerCommitFailure::Store(error)),
+            Err(_) => Err(AnswerCommitFailure::Join),
+        }
     };
 
-    publish_committed_events(state, outcome.committed_events)?;
+    let (result, effect_plan, committed, publish_result) = match commit_result {
+        Ok(committed_answer) => committed_answer,
+        Err(AnswerCommitFailure::Store(error)) => {
+            discard_if_prepared(state, prepared_new_session).await;
+            return Err(map_card_command_store_error(error));
+        }
+        Err(AnswerCommitFailure::Join) => {
+            discard_if_prepared(state, prepared_new_session).await;
+            return Err((ErrorCode::Internal, "internal error".to_string()));
+        }
+    };
 
-    Ok(CommandResponse {
-        command_id,
-        result: outcome.result,
+    if !committed || effect_plan.is_none() {
+        discard_if_prepared(state, prepared_new_session).await;
+    }
+    publish_result?;
+
+    if let Some(plan) = effect_plan.as_ref()
+        && plan_requires_external_execution(plan)
+    {
+        execute_post_commit_effect(state, plan).await;
+    }
+
+    Ok(CommandResponse { command_id, result })
+}
+
+enum HostEffectInvocation {
+    Gate(Result<(), HostEffectError>),
+    Prepared(Result<PreparedNewSession, HostEffectError>),
+}
+
+fn effect_cutoff_id(effect: &CardEffect) -> Option<&str> {
+    match effect {
+        CardEffect::OpenProviderSettings(_) => None,
+        CardEffect::RetryTurn(payload) => Some(&payload.cutoff_id),
+        CardEffect::UseOtherProvider(payload) => Some(&payload.cutoff_id),
+        CardEffect::StartNewSession(payload) => Some(&payload.cutoff_id),
+    }
+}
+
+async fn load_effect_cutoff_and_session(
+    state: &AppState,
+    cutoff_id: &str,
+) -> Result<(Option<TurnCutoff>, Option<SessionRecord>), (ErrorCode, String)> {
+    let store = state.store.clone();
+    let lookup_cutoff_id = cutoff_id.to_string();
+    let cutoff =
+        match tokio::task::spawn_blocking(move || store.get_turn_cutoff(&lookup_cutoff_id)).await {
+            Ok(Ok(cutoff)) => cutoff,
+            Ok(Err(StoreError::InvalidInput(_))) => None,
+            _ => return Err((ErrorCode::Internal, "internal error".to_string())),
+        };
+    let Some(cutoff) = cutoff else {
+        return Ok((None, None));
+    };
+    let store = state.store.clone();
+    let session_id = cutoff.session_id.clone();
+    let session = match tokio::task::spawn_blocking(move || store.get_session(&session_id)).await {
+        Ok(Ok(session)) => session,
+        _ => return Err((ErrorCode::Internal, "internal error".to_string())),
+    };
+    Ok((Some(cutoff), session))
+}
+
+fn invoke_host_effect_handler(
+    handler: &dyn HostEffectHandler,
+    effect: &CardEffect,
+    context: &HostEffectContext,
+) -> HostEffectInvocation {
+    match effect {
+        CardEffect::OpenProviderSettings(payload) => {
+            HostEffectInvocation::Gate(handler.open_provider_settings(payload, context))
+        }
+        CardEffect::RetryTurn(payload) => {
+            HostEffectInvocation::Gate(handler.retry_turn(payload, context))
+        }
+        CardEffect::UseOtherProvider(payload) => {
+            HostEffectInvocation::Gate(handler.use_other_provider(payload, context))
+        }
+        CardEffect::StartNewSession(payload) => {
+            HostEffectInvocation::Prepared(handler.start_new_session(payload, context))
+        }
+    }
+}
+
+async fn prepare_host_effect(
+    state: &AppState,
+    effect: &CardEffect,
+    context: &HostEffectContext,
+) -> HostEffectInvocation {
+    let handler = Arc::clone(&state.effect_handler);
+    let is_start_new_session = matches!(effect, CardEffect::StartNewSession(_));
+    let effect = effect.clone();
+    let context = context.clone();
+    match tokio::task::spawn_blocking(move || {
+        invoke_host_effect_handler(handler.as_ref(), &effect, &context)
     })
+    .await
+    {
+        Ok(invocation) => invocation,
+        Err(_) => {
+            let failure = HostEffectError::new("host effect handler unavailable");
+            if is_start_new_session {
+                HostEffectInvocation::Prepared(Err(failure))
+            } else {
+                HostEffectInvocation::Gate(Err(failure))
+            }
+        }
+    }
+}
+
+async fn discard_if_prepared(state: &AppState, prepared: Option<PreparedNewSession>) {
+    let Some(prepared) = prepared else {
+        return;
+    };
+    let handler = Arc::clone(&state.effect_handler);
+    let _ = tokio::task::spawn_blocking(move || handler.discard_prepared(&prepared)).await;
+}
+
+fn plan_requires_external_execution(plan: &CardEffectExecutionPlan) -> bool {
+    !matches!(plan, CardEffectExecutionPlan::OpenProviderSettings { .. })
+}
+
+fn effect_plan_kind(plan: &CardEffectExecutionPlan) -> &'static str {
+    match plan {
+        CardEffectExecutionPlan::OpenProviderSettings { .. } => "open_provider_settings",
+        CardEffectExecutionPlan::RetryTurn { .. } => "retry_turn",
+        CardEffectExecutionPlan::UseOtherProvider { .. } => "use_other_provider",
+        CardEffectExecutionPlan::StartNewSession { .. } => "start_new_session",
+    }
+}
+
+async fn execute_post_commit_effect(state: &AppState, plan: &CardEffectExecutionPlan) {
+    let executor = Arc::clone(&state.effect_executor);
+    let plan_for_execution = plan.clone();
+    let result =
+        match tokio::task::spawn_blocking(move || executor.execute(&plan_for_execution)).await {
+            Ok(result) => result,
+            Err(_) => Err(HostEffectError::new("host effect executor unavailable")),
+        };
+    if let Err(error) = result {
+        let _ = state
+            .logger
+            .log_host_effect_error(effect_plan_kind(plan), error.message());
+    }
 }
 
 fn map_card_command_store_error(error: StoreError) -> (ErrorCode, String) {
@@ -1464,39 +1659,6 @@ async fn execute_mark_card_read(
         command_id,
         result: outcome.result,
     })
-}
-
-fn dispatch_host_effect(
-    handler: &dyn HostEffectHandler,
-    effect: &CardEffect,
-    context: &HostEffectContext,
-) -> Result<(), HostEffectError> {
-    match effect {
-        CardEffect::OpenProviderSettings(payload) => {
-            handler.open_provider_settings(payload, context)
-        }
-        CardEffect::RetryTurn(payload) => handler.retry_turn(payload, context),
-        CardEffect::UseOtherProvider(payload) => handler.use_other_provider(payload, context),
-        CardEffect::StartNewSession(payload) => handler.start_new_session(payload, context),
-    }
-}
-
-fn normalize_effect_error_message(message: &str) -> String {
-    const FALLBACK: &str = "effect failed";
-    if message.is_empty() {
-        return FALLBACK.to_string();
-    }
-    if message.len() <= CARD_EFFECT_ERROR_MAX_BYTES {
-        return message.to_string();
-    }
-    let mut end = CARD_EFFECT_ERROR_MAX_BYTES;
-    while end > 0 && !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    if end == 0 {
-        return FALLBACK.to_string();
-    }
-    message[..end].to_string()
 }
 
 fn publish_committed_events(
@@ -2050,18 +2212,27 @@ mod tests {
     use std::sync::Mutex;
     use tempfile::tempdir;
     use tessik_contract::{
-        ActorKind, CardActionAuthoring, CardAnswered, CardAnsweredPayload, CardAuthor,
-        CardAuthoring, CardEffectOpenProviderSettings, CardEffectRetryTurn,
-        CardEffectStartNewSession, CardEffectUseOtherProvider, CardRead, CardReplied,
-        CardRepliedWakePayload, CardStatus, CommandResult, CutoffKind, EVENT_CARD_ANSWERED,
-        EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_HUB_NAME_SET, EVENT_TURN_CUTOFF_DISMISSED,
-        EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, ProviderStatus, ProviderVerification,
-        SaveProviderKey, SessionKind, TurnCutoffStatus, WakeKind, WakePayload, WakeRecipient,
+        ActorKind, CARD_EFFECT_ERROR_MAX_BYTES, CardActionAuthoring, CardAnswered,
+        CardAnsweredPayload, CardAuthor, CardAuthoring, CardEffectFailure,
+        CardEffectOpenProviderSettings, CardEffectRetryTurn, CardEffectStartNewSession,
+        CardEffectSucceeded, CardEffectUseOtherProvider, CardRead, CardReplied,
+        CardRepliedWakePayload, CardResolutionResult, CardStatus, CommandResult, CutoffKind,
+        EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED,
+        EVENT_CARD_REVISED, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED, EVENT_SESSION_RENEWED,
+        EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED,
+        EventActor, EventPayload, ModelRole, Provider, ProviderStatus, ProviderVerification,
+        RoleAssignment, SaveProviderKey, SessionKind, ThinkingLevel, TurnCutoffStatus, WakeKind,
+        WakePayload, WakeRecipient,
     };
-    use tessik_core::{CardAuthorScope, CardIds, OpenSessionRecord};
+    use tessik_core::{
+        CardAuthorScope, CardEffectExecutionPlan, CardIds, CardRevisionChange, MemoryKeychain,
+        OpenSessionRecord, PreparedNewSession, SessionRecord, SessionRowStatus,
+    };
     use tessik_store::OpenTurnCutoffInput;
 
-    use crate::effects::UnavailableHostEffectHandler;
+    use crate::effects::{
+        HostEffectExecutor, UnavailableHostEffectExecutor, UnavailableHostEffectHandler,
+    };
 
     #[derive(Debug, Clone, PartialEq)]
     struct CapturedVerification {
@@ -2158,25 +2329,56 @@ mod tests {
         dir: &tempfile::TempDir,
         effect_handler: Arc<dyn HostEffectHandler>,
     ) -> (AppState, Store) {
+        test_state_with_components(
+            dir,
+            effect_handler,
+            Arc::new(UnavailableHostEffectExecutor),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        )
+    }
+
+    fn test_state_with_components(
+        dir: &tempfile::TempDir,
+        effect_handler: Arc<dyn HostEffectHandler>,
+        effect_executor: Arc<dyn HostEffectExecutor>,
+        keychain: Arc<dyn Keychain + Send + Sync>,
+    ) -> (AppState, Store) {
         let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        let state = test_state_from_store(
+            dir,
+            store.clone(),
+            effect_handler,
+            effect_executor,
+            keychain,
+        );
+        (state, store)
+    }
+
+    fn test_state_from_store(
+        dir: &tempfile::TempDir,
+        store: Store,
+        effect_handler: Arc<dyn HostEffectHandler>,
+        effect_executor: Arc<dyn HostEffectExecutor>,
+        keychain: Arc<dyn Keychain + Send + Sync>,
+    ) -> AppState {
         let logger = Arc::new(HubLogger::open(dir.path()).expect("open test logger"));
-        let state = AppState {
+        AppState {
             boot_hub_name: "Tessik".to_string(),
             token: "token".to_string(),
             dev_origin: None,
             expected_host: "127.0.0.1:0".to_string(),
             store: store.clone(),
-            artifacts: ArtifactStore::new(dir.path(), store.clone()),
+            artifacts: ArtifactStore::new(dir.path(), store),
             publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
             logger,
             effect_handler,
+            effect_executor,
             runtime: test_runtime(),
-            keychain: Arc::new(crate::keychain::OsKeychain::unavailable()),
+            keychain,
             provider_keys: Arc::new(ScriptedTransport::new()),
             session_roles: Arc::new(SessionRoleRegistry::new()),
             command_lock: Arc::new(tokio::sync::Mutex::new(())),
-        };
-        (state, store)
+        }
     }
 
     fn test_runtime() -> RuntimeState {
@@ -2257,6 +2459,117 @@ mod tests {
         }
     }
 
+    fn hash(ch: char) -> String {
+        std::iter::repeat_n(ch, 64).collect()
+    }
+
+    fn open_test_session(store: &Store, session_id: &str, session_dir: &str) -> SessionRecord {
+        store
+            .open_session(OpenSessionRecord {
+                id: session_id.to_string(),
+                kind: SessionKind::Mind,
+                drone_id: None,
+                session_dir: session_dir.to_string(),
+                native_session_file: format!("native-{session_id}.jsonl"),
+                stamp: hash('a'),
+                prompt_hash: hash('b'),
+                tools_hash: hash('c'),
+                cwd: "/work".to_string(),
+                created_at_ms: 1_700_000_000_000,
+            })
+            .expect("open test session")
+    }
+
+    fn open_recovery_cutoff_card(
+        store: &Store,
+        session: &SessionRecord,
+        cutoff_id: &str,
+        card_id: &str,
+        revision_id: &str,
+        action_id: &str,
+        effect: CardEffect,
+    ) -> TurnCutoff {
+        let authoring = CardAuthoring {
+            project_id: Some(entity(710)),
+            task_id: Some(entity(711)),
+            drone_id: None,
+            session_id: Some(session.id.clone()),
+            title: "Recover".to_string(),
+            body: "Choose how to continue.".to_string(),
+            actions: vec![
+                test_action(action_id, "Recover", true, Some(effect)),
+                test_action("decline", "Decline", false, None),
+            ],
+            evidence: None,
+        };
+        let input = OpenTurnCutoffInput {
+            session_id: session.id.clone(),
+            project_id: Some(entity(710)),
+            task_id: Some(entity(711)),
+            drone_id: None,
+            kind: CutoffKind::ContextOverflow,
+            stop_reason: "error".to_string(),
+            error_status: Some(400),
+            error_id: Some(0x0080_0000),
+            retryable: Some(false),
+            failed_message_id: Some("msg-user-failed".to_string()),
+            card_id: Some(card_id.to_string()),
+            created_at_ms: 1_700_000_001_000,
+        };
+        store
+            .open_turn_cutoff_with_card(
+                cutoff_id,
+                input,
+                &CardAuthorScope::Host,
+                &authoring,
+                CardIds {
+                    card_id: card_id.to_string(),
+                    revision_id: revision_id.to_string(),
+                },
+            )
+            .expect("open cutoff with recovery card")
+            .cutoff
+    }
+
+    fn prepared_new_session_for(
+        session: &SessionRecord,
+        new_id: &str,
+        created_at_ms: i64,
+    ) -> PreparedNewSession {
+        PreparedNewSession {
+            previous_session_id: session.id.clone(),
+            id: new_id.to_string(),
+            kind: session.kind,
+            session_dir: session.session_dir.clone(),
+            native_session_file: format!("native-{new_id}.jsonl"),
+            stamp: hash('d'),
+            prompt_hash: hash('e'),
+            tools_hash: hash('f'),
+            cwd: session.cwd.clone(),
+            created_at_ms,
+        }
+    }
+
+    fn zai_mind_assignment() -> RoleAssignment {
+        RoleAssignment {
+            provider: Provider::Zai,
+            model_id: "glm-5.3-flashx".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        }
+    }
+
+    fn event_types(store: &Store) -> Vec<String> {
+        store
+            .events(&EventsQuery {
+                limit: 100,
+                ..EventsQuery::default()
+            })
+            .expect("read events")
+            .into_iter()
+            .map(|event| event.event_type)
+            .collect()
+    }
+
     fn reply_command(command_id: &str, card_id: &str, body: &str) -> CommandRequest {
         CommandRequest {
             command_id: command_id.to_string(),
@@ -2294,9 +2607,16 @@ mod tests {
         StartNewSession,
     }
 
+    type HandlerHook = Box<dyn Fn() + Send + Sync>;
+    type ExecutorHook =
+        Box<dyn Fn(&CardEffectExecutionPlan) -> Result<(), HostEffectError> + Send + Sync>;
+
     struct RecordingHandler {
         calls: Mutex<Vec<(EffectCall, CardEffect, HostEffectContext)>>,
         failure: Option<String>,
+        prepared: Mutex<Option<PreparedNewSession>>,
+        start_new_session_hook: Mutex<Option<HandlerHook>>,
+        discard_calls: Mutex<Vec<PreparedNewSession>>,
     }
 
     impl RecordingHandler {
@@ -2304,18 +2624,42 @@ mod tests {
             Self {
                 calls: Mutex::new(Vec::new()),
                 failure: None,
+                prepared: Mutex::new(None),
+                start_new_session_hook: Mutex::new(None),
+                discard_calls: Mutex::new(Vec::new()),
             }
         }
 
         fn failing(message: &str) -> Self {
             Self {
-                calls: Mutex::new(Vec::new()),
                 failure: Some(message.to_string()),
+                ..Self::new()
             }
+        }
+
+        fn with_prepared(self, prepared: PreparedNewSession) -> Self {
+            self.set_prepared(prepared);
+            self
+        }
+
+        fn set_prepared(&self, prepared: PreparedNewSession) {
+            *self.prepared.lock().expect("lock prepared") = Some(prepared);
+        }
+
+        fn with_start_new_session_hook(self, hook: HandlerHook) -> Self {
+            *self.start_new_session_hook.lock().expect("lock start hook") = Some(hook);
+            self
         }
 
         fn calls(&self) -> Vec<(EffectCall, CardEffect, HostEffectContext)> {
             self.calls.lock().expect("lock calls").clone()
+        }
+
+        fn discard_calls(&self) -> Vec<PreparedNewSession> {
+            self.discard_calls
+                .lock()
+                .expect("lock discard calls")
+                .clone()
         }
 
         fn record(
@@ -2376,12 +2720,98 @@ mod tests {
             &self,
             effect: &CardEffectStartNewSession,
             context: &HostEffectContext,
-        ) -> Result<(), HostEffectError> {
+        ) -> Result<PreparedNewSession, HostEffectError> {
             self.record(
                 EffectCall::StartNewSession,
                 CardEffect::StartNewSession(effect.clone()),
                 context,
-            )
+            )?;
+            if let Some(hook) = self
+                .start_new_session_hook
+                .lock()
+                .expect("lock start hook")
+                .as_ref()
+            {
+                hook();
+            }
+            self.prepared
+                .lock()
+                .expect("lock prepared")
+                .clone()
+                .ok_or_else(|| HostEffectError::new("new session was not prepared"))
+        }
+
+        fn discard_prepared(&self, prepared: &PreparedNewSession) {
+            self.discard_calls
+                .lock()
+                .expect("lock discard calls")
+                .push(prepared.clone());
+        }
+    }
+
+    struct PanicKeychain;
+
+    impl Keychain for PanicKeychain {
+        fn store(&self, _account: &str, _secret: &Secret) -> Result<(), KeychainError> {
+            panic!("keychain must not be probed on replay");
+        }
+
+        fn load(&self, _account: &str) -> Result<Secret, KeychainError> {
+            panic!("keychain must not be probed on replay");
+        }
+
+        fn delete(&self, _account: &str) -> Result<(), KeychainError> {
+            panic!("keychain must not be probed on replay");
+        }
+    }
+
+    struct RecordingExecutor {
+        calls: Mutex<Vec<CardEffectExecutionPlan>>,
+        failure: Option<String>,
+        hook: Option<ExecutorHook>,
+    }
+
+    impl RecordingExecutor {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                failure: None,
+                hook: None,
+            }
+        }
+
+        fn failing(message: &str) -> Self {
+            Self {
+                failure: Some(message.to_string()),
+                ..Self::new()
+            }
+        }
+
+        fn with_hook(hook: ExecutorHook) -> Self {
+            Self {
+                hook: Some(hook),
+                ..Self::new()
+            }
+        }
+
+        fn calls(&self) -> Vec<CardEffectExecutionPlan> {
+            self.calls.lock().expect("lock executor calls").clone()
+        }
+    }
+
+    impl HostEffectExecutor for RecordingExecutor {
+        fn execute(&self, plan: &CardEffectExecutionPlan) -> Result<(), HostEffectError> {
+            self.calls
+                .lock()
+                .expect("lock executor calls")
+                .push(plan.clone());
+            if let Some(hook) = self.hook.as_ref() {
+                hook(plan)?;
+            }
+            match &self.failure {
+                Some(message) => Err(HostEffectError::new(message.clone())),
+                None => Ok(()),
+            }
         }
     }
 
@@ -2667,130 +3097,304 @@ mod tests {
     #[tokio::test]
     async fn answer_card_dispatches_host_effects_by_typed_variant() {
         let dir = tempdir().expect("create tempdir");
+        let memory_keychain = Arc::new(MemoryKeychain::new());
+        memory_keychain
+            .store("zai", &Secret::new("test-zai-key"))
+            .expect("seed zai key");
+        let keychain: Arc<dyn Keychain + Send + Sync> = memory_keychain;
         let handler = Arc::new(RecordingHandler::new());
-        let (state, store) = test_state_with_handler(&dir, handler.clone());
+        let executor = Arc::new(RecordingExecutor::new());
+        let (state, store) =
+            test_state_with_components(&dir, handler.clone(), executor.clone(), keychain);
 
         // Action ids deliberately name a different effect than the typed
         // payload they carry, proving dispatch uses the payload variant only.
-        let cases = [
-            (
+        let open_card_id = entity(230);
+        let open_revision_id = entity(231);
+        let open_effect = CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings {
+            provider: Provider::Deepseek,
+        });
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &open_card_id,
+            &open_revision_id,
+            vec![test_action(
                 "action-retry-turn",
-                CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings {
-                    provider: Provider::Deepseek,
-                }),
-                EffectCall::OpenProviderSettings,
-            ),
-            (
-                "action-open-provider-settings",
-                CardEffect::RetryTurn(CardEffectRetryTurn {
-                    cutoff_id: entity(900),
-                }),
-                EffectCall::RetryTurn,
-            ),
-            (
-                "action-start-new-session",
-                CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
-                    target_role: ModelRole::Drone,
-                    provider: Provider::Zai,
-                    cutoff_id: entity(901),
-                }),
-                EffectCall::UseOtherProvider,
-            ),
-            (
-                "action-use-other-provider",
-                CardEffect::StartNewSession(CardEffectStartNewSession {
-                    cutoff_id: entity(902),
-                }),
-                EffectCall::StartNewSession,
-            ),
-        ];
+                "Open settings",
+                true,
+                Some(open_effect.clone()),
+            )],
+            1_700_000_000_000,
+        );
 
-        for (index, (action_id, effect, _call)) in cases.iter().enumerate() {
-            let card_id = entity(200 + index as u128 * 2);
-            let revision_id = entity(201 + index as u128 * 2);
-            seed_card(
-                &store,
-                CardAuthorScope::Host,
-                &card_id,
-                &revision_id,
-                vec![test_action(action_id, "Choose", true, Some(effect.clone()))],
-                1_700_000_000_000 + index as i64 * 100,
-            );
-            let answers = vec![CardAnswer {
-                name: "q".to_string(),
-                value: format!("v{index}"),
-            }];
-            let response = execute_command(
-                &state,
-                answer_command(
-                    &format!("cmd-effect-{index}"),
-                    &card_id,
-                    action_id,
-                    Some(answers.clone()),
-                ),
-            )
-            .await
-            .expect("effect answer commits");
-            assert!(matches!(response.result, CommandResult::CardAnswered(_)));
-            let resolution = store
-                .card_resolution(&card_id)
-                .expect("read resolution")
-                .expect("resolution recorded");
-            assert_eq!(
-                resolution.result,
-                CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                    effect: effect.clone(),
-                })
-            );
-            let card = store
-                .card_by_id(&card_id)
-                .expect("read card")
-                .expect("card exists");
-            assert_eq!(card.status, tessik_contract::CardStatus::Answered);
-            assert!(store.wakes_for_card(&card_id).expect("wakes").is_empty());
-        }
+        let retry_session = open_test_session(&store, &entity(210), "session-dispatch-retry");
+        let retry_cutoff_id = entity(220);
+        let retry_card_id = entity(232);
+        let retry_revision_id = entity(233);
+        let retry_effect = CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: retry_cutoff_id.clone(),
+        });
+        let retry_cutoff = open_recovery_cutoff_card(
+            &store,
+            &retry_session,
+            &retry_cutoff_id,
+            &retry_card_id,
+            &retry_revision_id,
+            "action-open-provider-settings",
+            retry_effect.clone(),
+        );
+
+        let use_session = open_test_session(&store, &entity(211), "session-dispatch-use");
+        let use_cutoff_id = entity(221);
+        let use_card_id = entity(234);
+        let use_revision_id = entity(235);
+        let use_effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+            target_role: ModelRole::Drone,
+            provider: Provider::Zai,
+            cutoff_id: use_cutoff_id.clone(),
+        });
+        let use_cutoff = open_recovery_cutoff_card(
+            &store,
+            &use_session,
+            &use_cutoff_id,
+            &use_card_id,
+            &use_revision_id,
+            "action-start-new-session",
+            use_effect.clone(),
+        );
+
+        let start_session = open_test_session(&store, &entity(212), "session-dispatch-start");
+        let start_cutoff_id = entity(222);
+        let start_card_id = entity(236);
+        let start_revision_id = entity(237);
+        let start_effect = CardEffect::StartNewSession(CardEffectStartNewSession {
+            cutoff_id: start_cutoff_id.clone(),
+        });
+        let start_cutoff = open_recovery_cutoff_card(
+            &store,
+            &start_session,
+            &start_cutoff_id,
+            &start_card_id,
+            &start_revision_id,
+            "action-use-other-provider",
+            start_effect.clone(),
+        );
+        let new_session_id = entity(238);
+        let prepared = prepared_new_session_for(&start_session, &new_session_id, 1_700_000_002_000);
+        handler.set_prepared(prepared.clone());
+
+        let open_answers = vec![CardAnswer {
+            name: "q".to_string(),
+            value: "v0".to_string(),
+        }];
+        let response = execute_command(
+            &state,
+            answer_command(
+                "cmd-effect-0",
+                &open_card_id,
+                "action-retry-turn",
+                Some(open_answers.clone()),
+            ),
+        )
+        .await
+        .expect("open provider settings commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        assert_eq!(
+            store
+                .card_resolution(&open_card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: open_effect.clone()
+            })
+        );
+        assert!(executor.calls().is_empty());
+
+        let retry_answers = vec![CardAnswer {
+            name: "q".to_string(),
+            value: "v1".to_string(),
+        }];
+        execute_command(
+            &state,
+            answer_command(
+                "cmd-effect-1",
+                &retry_card_id,
+                "action-open-provider-settings",
+                Some(retry_answers.clone()),
+            ),
+        )
+        .await
+        .expect("retry turn commits");
+        assert_eq!(
+            store
+                .card_resolution(&retry_card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: retry_effect.clone()
+            })
+        );
+
+        let use_answers = vec![CardAnswer {
+            name: "q".to_string(),
+            value: "v2".to_string(),
+        }];
+        execute_command(
+            &state,
+            answer_command(
+                "cmd-effect-2",
+                &use_card_id,
+                "action-start-new-session",
+                Some(use_answers.clone()),
+            ),
+        )
+        .await
+        .expect("use other provider commits");
+        assert_eq!(
+            store
+                .card_resolution(&use_card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: use_effect.clone()
+            })
+        );
+
+        let start_answers = vec![CardAnswer {
+            name: "q".to_string(),
+            value: "v3".to_string(),
+        }];
+        execute_command(
+            &state,
+            answer_command(
+                "cmd-effect-3",
+                &start_card_id,
+                "action-use-other-provider",
+                Some(start_answers.clone()),
+            ),
+        )
+        .await
+        .expect("start new session commits");
+        assert_eq!(
+            store
+                .card_resolution(&start_card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: start_effect.clone()
+            })
+        );
 
         let calls = handler.calls();
-        assert_eq!(calls.len(), cases.len());
-        for (index, (action_id, effect, expected_call)) in cases.iter().enumerate() {
-            let card_id = entity(200 + index as u128 * 2);
-            let revision_id = entity(201 + index as u128 * 2);
-            assert_eq!(calls[index].0, *expected_call);
-            assert_eq!(calls[index].1, *effect);
-            assert_eq!(
-                calls[index].2,
-                HostEffectContext {
-                    card_id,
-                    revision_id,
-                    action_id: (*action_id).to_string(),
-                    answers: vec![CardAnswer {
-                        name: "q".to_string(),
-                        value: format!("v{index}"),
-                    }],
-                }
-            );
-        }
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    EffectCall::OpenProviderSettings,
+                    open_effect,
+                    HostEffectContext {
+                        card_id: open_card_id.clone(),
+                        revision_id: open_revision_id.clone(),
+                        action_id: "action-retry-turn".to_string(),
+                        answers: open_answers,
+                        cutoff: None,
+                        session: None,
+                    }
+                ),
+                (
+                    EffectCall::RetryTurn,
+                    retry_effect,
+                    HostEffectContext {
+                        card_id: retry_card_id.clone(),
+                        revision_id: retry_revision_id,
+                        action_id: "action-open-provider-settings".to_string(),
+                        answers: retry_answers,
+                        cutoff: Some(retry_cutoff),
+                        session: Some(retry_session.clone()),
+                    }
+                ),
+                (
+                    EffectCall::UseOtherProvider,
+                    use_effect,
+                    HostEffectContext {
+                        card_id: use_card_id.clone(),
+                        revision_id: use_revision_id,
+                        action_id: "action-start-new-session".to_string(),
+                        answers: use_answers,
+                        cutoff: Some(use_cutoff),
+                        session: Some(use_session.clone()),
+                    }
+                ),
+                (
+                    EffectCall::StartNewSession,
+                    start_effect,
+                    HostEffectContext {
+                        card_id: start_card_id.clone(),
+                        revision_id: start_revision_id,
+                        action_id: "action-use-other-provider".to_string(),
+                        answers: start_answers,
+                        cutoff: Some(start_cutoff),
+                        session: Some(start_session.clone()),
+                    }
+                ),
+            ]
+        );
+
+        assert_eq!(
+            executor.calls(),
+            vec![
+                CardEffectExecutionPlan::RetryTurn {
+                    session_id: retry_session.id.clone(),
+                },
+                CardEffectExecutionPlan::UseOtherProvider {
+                    session_id: use_session.id.clone(),
+                    role: ModelRole::Drone,
+                    assignment: zai_mind_assignment(),
+                },
+                CardEffectExecutionPlan::StartNewSession {
+                    previous_session_id: start_session.id.clone(),
+                    session_id: new_session_id,
+                    session_dir: start_session.session_dir.clone(),
+                },
+            ]
+        );
+        assert!(handler.discard_calls().is_empty());
     }
 
     #[tokio::test]
     async fn failing_host_effect_is_stored_once_and_replay_skips_handler() {
         let dir = tempdir().expect("create tempdir");
-        let handler = Arc::new(RecordingHandler::failing(""));
-        let (state, store) = test_state_with_handler(&dir, handler.clone());
+        let handler = Arc::new(RecordingHandler::failing("   "));
+        let executor = Arc::new(RecordingExecutor::new());
+        let (state, store) = test_state_with_components(
+            &dir,
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
         let mut receiver = state.publisher.subscribe();
 
+        let session = open_test_session(&store, &entity(302), "session-fail");
         let card_id = entity(300);
         let revision_id = entity(301);
+        let cutoff_id = entity(303);
         let effect = CardEffect::RetryTurn(CardEffectRetryTurn {
-            cutoff_id: entity(302),
+            cutoff_id: cutoff_id.clone(),
         });
-        seed_card(
+        let cutoff = open_recovery_cutoff_card(
             &store,
-            CardAuthorScope::Host,
+            &session,
+            &cutoff_id,
             &card_id,
             &revision_id,
-            vec![test_action("retry", "Retry", true, Some(effect.clone()))],
-            1_700_000_000_000,
+            "retry",
+            effect.clone(),
         );
 
         let response = execute_command(
@@ -2812,13 +3416,25 @@ mod tests {
             })
         );
         assert_eq!(handler.calls().len(), 1);
+        assert_eq!(handler.calls()[0].0, EffectCall::RetryTurn);
         assert_eq!(handler.calls()[0].1, effect);
+        assert_eq!(handler.calls()[0].2.cutoff, Some(cutoff));
+        assert_eq!(handler.calls()[0].2.session, Some(session));
+        assert!(executor.calls().is_empty());
         let event = receiver.try_recv().expect("card_answered published");
         assert_eq!(event.event_type, EVENT_CARD_ANSWERED);
         assert!(matches!(
             receiver.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
+        assert_eq!(
+            store
+                .get_turn_cutoff(&cutoff_id)
+                .expect("cutoff")
+                .expect("present")
+                .status,
+            TurnCutoffStatus::Open
+        );
 
         let replay = execute_command(
             &state,
@@ -2828,11 +3444,12 @@ mod tests {
         .expect("replay returns stored failure");
         assert_eq!(replay, response);
         assert_eq!(handler.calls().len(), 1);
+        assert!(executor.calls().is_empty());
         assert!(matches!(
             receiver.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
-        assert_eq!(store.snapshot().expect("snapshot").seq, 2);
+        assert_eq!(store.snapshot().expect("snapshot").seq, 3);
         let resolution = store
             .card_resolution(&card_id)
             .expect("read resolution")
@@ -2850,7 +3467,13 @@ mod tests {
     async fn open_provider_settings_leaves_cutoff_open() {
         let dir = tempdir().expect("create tempdir");
         let handler = Arc::new(RecordingHandler::new());
-        let (state, store) = test_state_with_handler(&dir, handler.clone());
+        let executor = Arc::new(RecordingExecutor::new());
+        let (state, store) = test_state_with_components(
+            &dir,
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
 
         let card_id = entity(320);
         let revision_id = entity(321);
@@ -2931,8 +3554,11 @@ mod tests {
                 revision_id: revision_id.clone(),
                 action_id: "open-settings".to_string(),
                 answers,
+                cutoff: None,
+                session: None,
             }
         );
+        assert!(executor.calls().is_empty());
 
         let resolution = store
             .card_resolution(&card_id)
@@ -2970,6 +3596,1050 @@ mod tests {
             }),
             "open_provider_settings must not resolve or dismiss a cutoff"
         );
+    }
+
+    #[tokio::test]
+    async fn retry_turn_commits_before_executor_and_replay_skips_handler_and_executor() {
+        let dir = tempdir().expect("create tempdir");
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        let session = open_test_session(&store, &entity(400), "session-retry-executor");
+        let cutoff_id = entity(401);
+        let card_id = entity(402);
+        let revision_id = entity(403);
+        let effect = CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: cutoff_id.clone(),
+        });
+        let cutoff = open_recovery_cutoff_card(
+            &store,
+            &session,
+            &cutoff_id,
+            &card_id,
+            &revision_id,
+            "recover",
+            effect.clone(),
+        );
+
+        type ObservedRetry = (Option<CardStatus>, Option<TurnCutoffStatus>, Vec<String>);
+        let observed = Arc::new(Mutex::new(None::<ObservedRetry>));
+        let hook_store = store.clone();
+        let hook_card = card_id.clone();
+        let hook_cutoff = cutoff_id.clone();
+        let hook_observed = Arc::clone(&observed);
+        let executor = Arc::new(RecordingExecutor::with_hook(Box::new(move |_plan| {
+            let card = hook_store
+                .card_by_id(&hook_card)
+                .expect("read card")
+                .expect("card present");
+            let cutoff = hook_store
+                .get_turn_cutoff(&hook_cutoff)
+                .expect("read cutoff")
+                .expect("cutoff present");
+            let events = hook_store
+                .events(&EventsQuery {
+                    limit: 100,
+                    ..EventsQuery::default()
+                })
+                .expect("read events")
+                .into_iter()
+                .map(|event| event.event_type)
+                .collect();
+            *hook_observed.lock().expect("lock observed") =
+                Some((Some(card.status), Some(cutoff.status), events));
+            Ok(())
+        })));
+        let handler = Arc::new(RecordingHandler::new());
+        let state = test_state_from_store(
+            &dir,
+            store.clone(),
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+        let mut receiver = state.publisher.subscribe();
+
+        let response = execute_command(
+            &state,
+            answer_command("cmd-retry-exec", &card_id, "recover", None),
+        )
+        .await
+        .expect("retry turn commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: effect.clone()
+            })
+        );
+        assert_eq!(
+            executor.calls(),
+            vec![CardEffectExecutionPlan::RetryTurn {
+                session_id: session.id.clone(),
+            }]
+        );
+        let observed = observed
+            .lock()
+            .expect("lock observed")
+            .clone()
+            .expect("executor observed committed state");
+        assert_eq!(observed.0, Some(CardStatus::Answered));
+        assert_eq!(observed.1, Some(TurnCutoffStatus::Resolved));
+        assert_eq!(
+            observed.2,
+            vec![
+                EVENT_CARD_CREATED.to_string(),
+                EVENT_TURN_CUTOFF_OPENED.to_string(),
+                EVENT_CARD_ANSWERED.to_string(),
+                EVENT_TURN_CUTOFF_RESOLVED.to_string(),
+            ]
+        );
+
+        let calls = handler.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, EffectCall::RetryTurn);
+        assert_eq!(calls[0].1, effect);
+        assert_eq!(calls[0].2.cutoff, Some(cutoff));
+        assert_eq!(calls[0].2.session, Some(session));
+
+        let published = drain_published_events(&mut receiver);
+        assert_eq!(
+            published
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            vec![EVENT_CARD_ANSWERED, EVENT_TURN_CUTOFF_RESOLVED]
+        );
+
+        let replay = execute_command(
+            &state,
+            answer_command("cmd-retry-exec", &card_id, "recover", None),
+        )
+        .await
+        .expect("replay returns stored result");
+        assert_eq!(replay, response);
+        assert_eq!(handler.calls().len(), 1);
+        assert_eq!(executor.calls().len(), 1);
+        assert!(drain_published_events(&mut receiver).is_empty());
+        assert_eq!(
+            event_types(&store),
+            vec![
+                EVENT_CARD_CREATED.to_string(),
+                EVENT_TURN_CUTOFF_OPENED.to_string(),
+                EVENT_CARD_ANSWERED.to_string(),
+                EVENT_TURN_CUTOFF_RESOLVED.to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn use_other_provider_configured_commits_override_cutoff_and_calls_executor() {
+        let dir = tempdir().expect("create tempdir");
+        let memory_keychain = Arc::new(MemoryKeychain::new());
+        memory_keychain
+            .store("zai", &Secret::new("test-zai-key"))
+            .expect("seed zai key");
+        let keychain: Arc<dyn Keychain + Send + Sync> = memory_keychain;
+        let handler = Arc::new(RecordingHandler::new());
+        let executor = Arc::new(RecordingExecutor::new());
+        let (state, store) =
+            test_state_with_components(&dir, handler.clone(), executor.clone(), keychain);
+
+        let session = open_test_session(&store, &entity(410), "session-switch-configured");
+        let cutoff_id = entity(411);
+        let card_id = entity(412);
+        let revision_id = entity(413);
+        let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+            target_role: ModelRole::Mind,
+            provider: Provider::Zai,
+            cutoff_id: cutoff_id.clone(),
+        });
+        let cutoff = open_recovery_cutoff_card(
+            &store,
+            &session,
+            &cutoff_id,
+            &card_id,
+            &revision_id,
+            "recover",
+            effect.clone(),
+        );
+
+        let response = execute_command(
+            &state,
+            answer_command("cmd-switch-configured", &card_id, "recover", None),
+        )
+        .await
+        .expect("provider switch commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: effect.clone()
+            })
+        );
+        let calls = handler.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, EffectCall::UseOtherProvider);
+        assert_eq!(calls[0].1, effect);
+        assert_eq!(calls[0].2.cutoff, Some(cutoff));
+        assert_eq!(calls[0].2.session, Some(session.clone()));
+
+        let assignment = zai_mind_assignment();
+        assert_eq!(
+            executor.calls(),
+            vec![CardEffectExecutionPlan::UseOtherProvider {
+                session_id: session.id.clone(),
+                role: ModelRole::Mind,
+                assignment: assignment.clone(),
+            }]
+        );
+        let snapshot = store.snapshot().expect("snapshot");
+        let roles = snapshot
+            .settings
+            .get("model_roles")
+            .expect("model role override written");
+        assert_eq!(
+            roles.get("mind"),
+            Some(&serde_json::to_value(&assignment).expect("assignment json"))
+        );
+        let stored_cutoff = store
+            .get_turn_cutoff(&cutoff_id)
+            .expect("cutoff")
+            .expect("present");
+        assert_eq!(stored_cutoff.status, TurnCutoffStatus::Resolved);
+        assert_eq!(
+            event_types(&store),
+            vec![
+                EVENT_CARD_CREATED.to_string(),
+                EVENT_TURN_CUTOFF_OPENED.to_string(),
+                EVENT_CARD_ANSWERED.to_string(),
+                EVENT_MODEL_ROLE_CHANGED.to_string(),
+                EVENT_TURN_CUTOFF_RESOLVED.to_string(),
+            ]
+        );
+
+        drop(state);
+        let replay_handler = Arc::new(RecordingHandler::new());
+        let replay_executor = Arc::new(RecordingExecutor::new());
+        let replay_state = test_state_from_store(
+            &dir,
+            store.clone(),
+            replay_handler.clone(),
+            replay_executor.clone(),
+            Arc::new(PanicKeychain),
+        );
+        let replay = execute_command(
+            &replay_state,
+            answer_command("cmd-switch-configured", &card_id, "recover", None),
+        )
+        .await
+        .expect("replay skips keychain probe and returns stored result");
+        assert_eq!(replay, response);
+        assert!(replay_handler.calls().is_empty());
+        assert!(replay_executor.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn use_other_provider_unconfigured_and_unavailable_keychain_record_effect_failed() {
+        let keychains: [(&str, Arc<dyn Keychain + Send + Sync>); 2] = [
+            ("unconfigured", Arc::new(MemoryKeychain::new())),
+            (
+                "unavailable",
+                Arc::new(crate::keychain::OsKeychain::unavailable()),
+            ),
+        ];
+        for (label, keychain) in keychains {
+            let dir = tempdir().expect("create tempdir");
+            let handler = Arc::new(RecordingHandler::new());
+            let executor = Arc::new(RecordingExecutor::new());
+            let (state, store) =
+                test_state_with_components(&dir, handler.clone(), executor.clone(), keychain);
+
+            let session = open_test_session(&store, &entity(420), "session-switch-failed");
+            let cutoff_id = entity(421);
+            let card_id = entity(422);
+            let revision_id = entity(423);
+            let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                target_role: ModelRole::Mind,
+                provider: Provider::Zai,
+                cutoff_id: cutoff_id.clone(),
+            });
+            let cutoff = open_recovery_cutoff_card(
+                &store,
+                &session,
+                &cutoff_id,
+                &card_id,
+                &revision_id,
+                "recover",
+                effect.clone(),
+            );
+
+            let response = execute_command(
+                &state,
+                answer_command(&format!("cmd-switch-{label}"), &card_id, "recover", None),
+            )
+            .await
+            .expect("failed effect still commits");
+            assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+            assert_eq!(
+                store
+                    .card_resolution(&card_id)
+                    .expect("resolution")
+                    .expect("present")
+                    .result,
+                CardResolutionResult::EffectFailed(CardEffectFailure {
+                    effect: effect.clone(),
+                    message: "provider is not configured".to_string(),
+                }),
+                "case {label}"
+            );
+            let calls = handler.calls();
+            assert_eq!(calls.len(), 1, "case {label}");
+            assert_eq!(calls[0].0, EffectCall::UseOtherProvider, "case {label}");
+            assert_eq!(calls[0].2.cutoff, Some(cutoff), "case {label}");
+            assert_eq!(calls[0].2.session, Some(session), "case {label}");
+            assert!(executor.calls().is_empty(), "case {label}");
+            assert!(
+                !store
+                    .snapshot()
+                    .expect("snapshot")
+                    .settings
+                    .contains_key("model_roles"),
+                "case {label}"
+            );
+            assert_eq!(
+                store
+                    .get_turn_cutoff(&cutoff_id)
+                    .expect("cutoff")
+                    .expect("present")
+                    .status,
+                TurnCutoffStatus::Open,
+                "case {label}"
+            );
+            assert_eq!(
+                event_types(&store),
+                vec![
+                    EVENT_CARD_CREATED.to_string(),
+                    EVENT_TURN_CUTOFF_OPENED.to_string(),
+                    EVENT_CARD_ANSWERED.to_string(),
+                ],
+                "case {label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn start_new_session_renews_session_dismisses_cutoff_and_calls_executor() {
+        let dir = tempdir().expect("create tempdir");
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        let session = open_test_session(&store, &entity(430), "session-renew");
+        let cutoff_id = entity(431);
+        let card_id = entity(432);
+        let revision_id = entity(433);
+        let new_session_id = entity(434);
+        let effect = CardEffect::StartNewSession(CardEffectStartNewSession {
+            cutoff_id: cutoff_id.clone(),
+        });
+        let cutoff = open_recovery_cutoff_card(
+            &store,
+            &session,
+            &cutoff_id,
+            &card_id,
+            &revision_id,
+            "start-new",
+            effect.clone(),
+        );
+        let prepared = prepared_new_session_for(&session, &new_session_id, 1_700_000_002_000);
+
+        type ObservedRenewal = (
+            Option<SessionRowStatus>,
+            Option<SessionRowStatus>,
+            Option<TurnCutoffStatus>,
+        );
+        let observed = Arc::new(Mutex::new(None::<ObservedRenewal>));
+        let hook_store = store.clone();
+        let hook_old = session.id.clone();
+        let hook_new = new_session_id.clone();
+        let hook_cutoff = cutoff_id.clone();
+        let hook_observed = Arc::clone(&observed);
+        let executor = Arc::new(RecordingExecutor::with_hook(Box::new(move |_plan| {
+            let old = hook_store
+                .get_session(&hook_old)
+                .expect("read old session")
+                .expect("old session present");
+            let new = hook_store
+                .get_session(&hook_new)
+                .expect("read new session")
+                .expect("new session present");
+            let cutoff = hook_store
+                .get_turn_cutoff(&hook_cutoff)
+                .expect("read cutoff")
+                .expect("cutoff present");
+            *hook_observed.lock().expect("lock observed") =
+                Some((Some(old.status), Some(new.status), Some(cutoff.status)));
+            Ok(())
+        })));
+        let handler = Arc::new(RecordingHandler::new().with_prepared(prepared.clone()));
+        let state = test_state_from_store(
+            &dir,
+            store.clone(),
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+        let mut receiver = state.publisher.subscribe();
+
+        let response = execute_command(
+            &state,
+            answer_command("cmd-start-new", &card_id, "start-new", None),
+        )
+        .await
+        .expect("start new session commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: effect.clone()
+            })
+        );
+        let calls = handler.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, EffectCall::StartNewSession);
+        assert_eq!(calls[0].1, effect);
+        assert_eq!(calls[0].2.cutoff, Some(cutoff));
+        assert_eq!(calls[0].2.session, Some(session.clone()));
+        assert!(handler.discard_calls().is_empty());
+
+        assert_eq!(
+            executor.calls(),
+            vec![CardEffectExecutionPlan::StartNewSession {
+                previous_session_id: session.id.clone(),
+                session_id: new_session_id.clone(),
+                session_dir: session.session_dir.clone(),
+            }]
+        );
+        let observed =
+            (*observed.lock().expect("lock observed")).expect("executor observed committed state");
+        assert_eq!(observed.0, Some(SessionRowStatus::Closed));
+        assert_eq!(observed.1, Some(SessionRowStatus::Open));
+        assert_eq!(observed.2, Some(TurnCutoffStatus::Dismissed));
+
+        let old_session = store
+            .get_session(&session.id)
+            .expect("old session")
+            .expect("present");
+        assert_eq!(old_session.status, SessionRowStatus::Closed);
+        assert!(old_session.closed_at_ms.is_some());
+        let new_session = store
+            .get_session(&new_session_id)
+            .expect("new session")
+            .expect("present");
+        assert_eq!(new_session.status, SessionRowStatus::Open);
+        assert_eq!(
+            new_session.native_session_file,
+            prepared.native_session_file
+        );
+        assert_eq!(new_session.session_dir, prepared.session_dir);
+        let stored_cutoff = store
+            .get_turn_cutoff(&cutoff_id)
+            .expect("cutoff")
+            .expect("present");
+        assert_eq!(stored_cutoff.status, TurnCutoffStatus::Dismissed);
+        assert!(stored_cutoff.resolved_at.is_some());
+
+        let events = event_types(&store);
+        assert_eq!(
+            events,
+            vec![
+                EVENT_CARD_CREATED.to_string(),
+                EVENT_TURN_CUTOFF_OPENED.to_string(),
+                EVENT_CARD_ANSWERED.to_string(),
+                EVENT_SESSION_RENEWED.to_string(),
+                EVENT_TURN_CUTOFF_DISMISSED.to_string(),
+            ]
+        );
+        let stored_events = store
+            .events(&EventsQuery {
+                limit: 100,
+                ..EventsQuery::default()
+            })
+            .expect("read events");
+        let renewed = stored_events
+            .iter()
+            .find(|event| event.event_type == EVENT_SESSION_RENEWED)
+            .expect("session_renewed event present");
+        assert_eq!(
+            renewed.payload.fields.get("previousSessionId"),
+            Some(&serde_json::json!(session.id))
+        );
+        assert_eq!(
+            renewed.payload.fields.get("sessionId"),
+            Some(&serde_json::json!(new_session_id))
+        );
+        assert_eq!(
+            renewed.payload.fields.get("reason"),
+            Some(&serde_json::json!("context_overflow"))
+        );
+        let published = drain_published_events(&mut receiver);
+        assert_eq!(
+            published
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                EVENT_CARD_ANSWERED,
+                EVENT_SESSION_RENEWED,
+                EVENT_TURN_CUTOFF_DISMISSED
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn start_new_session_handler_failure_records_effect_failed_atomically() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::failing("  host refused preparation  "));
+        let executor = Arc::new(RecordingExecutor::new());
+        let (state, store) = test_state_with_components(
+            &dir,
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+        let session = open_test_session(&store, &entity(440), "session-prepare-failed");
+        let cutoff_id = entity(441);
+        let card_id = entity(442);
+        let revision_id = entity(443);
+        let effect = CardEffect::StartNewSession(CardEffectStartNewSession {
+            cutoff_id: cutoff_id.clone(),
+        });
+        let cutoff = open_recovery_cutoff_card(
+            &store,
+            &session,
+            &cutoff_id,
+            &card_id,
+            &revision_id,
+            "start-new",
+            effect.clone(),
+        );
+
+        let response = execute_command(
+            &state,
+            answer_command("cmd-start-fail", &card_id, "start-new", None),
+        )
+        .await
+        .expect("failed effect still commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectFailed(CardEffectFailure {
+                effect: effect.clone(),
+                message: "host refused preparation".to_string(),
+            })
+        );
+        let calls = handler.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, EffectCall::StartNewSession);
+        assert_eq!(calls[0].2.cutoff, Some(cutoff));
+        assert_eq!(calls[0].2.session, Some(session.clone()));
+        assert!(handler.discard_calls().is_empty());
+        assert!(executor.calls().is_empty());
+        assert_eq!(
+            store
+                .get_turn_cutoff(&cutoff_id)
+                .expect("cutoff")
+                .expect("present")
+                .status,
+            TurnCutoffStatus::Open
+        );
+        assert_eq!(
+            store
+                .get_session(&session.id)
+                .expect("session")
+                .expect("present")
+                .status,
+            SessionRowStatus::Open
+        );
+        assert_eq!(store.snapshot().expect("snapshot").sessions.len(), 1);
+        assert_eq!(
+            event_types(&store),
+            vec![
+                EVENT_CARD_CREATED.to_string(),
+                EVENT_TURN_CUTOFF_OPENED.to_string(),
+                EVENT_CARD_ANSWERED.to_string(),
+            ]
+        );
+
+        let replay = execute_command(
+            &state,
+            answer_command("cmd-start-fail", &card_id, "start-new", None),
+        )
+        .await
+        .expect("replay returns stored failure");
+        assert_eq!(replay, response);
+        assert_eq!(handler.calls().len(), 1);
+        assert_eq!(event_types(&store).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn start_new_session_store_refusal_discards_prepared_and_writes_nothing() {
+        let dir = tempdir().expect("create tempdir");
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        let session = open_test_session(&store, &entity(450), "session-refused");
+        let cutoff_id = entity(451);
+        let card_id = entity(452);
+        let revision_id = entity(453);
+        let new_session_id = entity(454);
+        let effect = CardEffect::StartNewSession(CardEffectStartNewSession {
+            cutoff_id: cutoff_id.clone(),
+        });
+        open_recovery_cutoff_card(
+            &store,
+            &session,
+            &cutoff_id,
+            &card_id,
+            &revision_id,
+            "start-new",
+            effect,
+        );
+        let prepared = prepared_new_session_for(&session, &new_session_id, 1_700_000_002_000);
+
+        let hook_store = store.clone();
+        let hook_card = card_id.clone();
+        let handler = Arc::new(
+            RecordingHandler::new()
+                .with_prepared(prepared.clone())
+                .with_start_new_session_hook(Box::new(move || {
+                    hook_store
+                        .withdraw_card(&CardAuthorScope::Host, &hook_card, 1_700_000_003_000)
+                        .expect("withdraw card during preparation");
+                })),
+        );
+        let executor = Arc::new(RecordingExecutor::new());
+        let state = test_state_from_store(
+            &dir,
+            store.clone(),
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+
+        let command = answer_command("cmd-start-refused", &card_id, "start-new", None);
+        let command_hash = payload_hash(&command.command).expect("payload hash");
+        let error = execute_command(&state, command)
+            .await
+            .expect_err("withdrawn card refuses answer after preparation");
+        assert_eq!(error.0, ErrorCode::Conflict);
+        assert_eq!(error.1, "card is not open");
+        assert_eq!(handler.calls().len(), 1);
+        assert_eq!(handler.discard_calls(), vec![prepared]);
+        assert!(executor.calls().is_empty());
+        assert!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution lookup")
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .lookup_command_receipt("cmd-start-refused", &command_hash)
+                .expect("receipt lookup"),
+            None
+        );
+        assert_eq!(
+            store
+                .card_by_id(&card_id)
+                .expect("card")
+                .expect("present")
+                .status,
+            CardStatus::Withdrawn
+        );
+        assert!(
+            store
+                .get_session(&new_session_id)
+                .expect("new session lookup")
+                .is_none()
+        );
+        let events = event_types(&store);
+        assert!(!events.contains(&EVENT_CARD_ANSWERED.to_string()));
+        assert!(!events.contains(&EVENT_SESSION_RENEWED.to_string()));
+    }
+
+    #[tokio::test]
+    async fn start_new_session_effect_failed_after_preparation_discards_prepared() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::new());
+        let executor = Arc::new(RecordingExecutor::new());
+        let (state, store) = test_state_with_components(
+            &dir,
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+        let session = open_test_session(&store, &entity(450), "session-invalid-prepared");
+        let cutoff_id = entity(451);
+        let card_id = entity(452);
+        let revision_id = entity(453);
+        let new_session_id = entity(454);
+        let effect = CardEffect::StartNewSession(CardEffectStartNewSession {
+            cutoff_id: cutoff_id.clone(),
+        });
+        let cutoff = open_recovery_cutoff_card(
+            &store,
+            &session,
+            &cutoff_id,
+            &card_id,
+            &revision_id,
+            "start-new",
+            effect.clone(),
+        );
+        let mut prepared = prepared_new_session_for(&session, &new_session_id, 1_700_000_002_000);
+        prepared.session_dir = "other-session-dir".to_string();
+        handler.set_prepared(prepared.clone());
+
+        let response = execute_command(
+            &state,
+            answer_command("cmd-start-invalid-prepared", &card_id, "start-new", None),
+        )
+        .await
+        .expect("failed effect still commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectFailed(CardEffectFailure {
+                effect,
+                message: "renewal session directory must match previous session directory"
+                    .to_string(),
+            })
+        );
+        assert_eq!(handler.discard_calls(), vec![prepared]);
+        assert!(executor.calls().is_empty());
+        assert_eq!(
+            store
+                .get_turn_cutoff(&cutoff_id)
+                .expect("cutoff")
+                .expect("present"),
+            cutoff
+        );
+        assert!(
+            store
+                .get_session(&new_session_id)
+                .expect("session")
+                .is_none()
+        );
+        assert_eq!(
+            event_types(&store),
+            vec![
+                EVENT_CARD_CREATED.to_string(),
+                EVENT_TURN_CUTOFF_OPENED.to_string(),
+                EVENT_CARD_ANSWERED.to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn post_commit_executor_failure_logs_sanitized_and_restart_replay_executes_nothing() {
+        let dir = tempdir().expect("create tempdir");
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        let session = open_test_session(&store, &entity(460), "session-executor-failure");
+        let cutoff_id = entity(461);
+        let card_id = entity(462);
+        let revision_id = entity(463);
+        let effect = CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: cutoff_id.clone(),
+        });
+        open_recovery_cutoff_card(
+            &store,
+            &session,
+            &cutoff_id,
+            &card_id,
+            &revision_id,
+            "recover",
+            effect.clone(),
+        );
+        let handler = Arc::new(RecordingHandler::new());
+        let executor = Arc::new(RecordingExecutor::failing(
+            "  executor failed with secret-marker-123  ",
+        ));
+        let state = test_state_from_store(
+            &dir,
+            store.clone(),
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+        state
+            .logger
+            .register_secret(Secret::new("secret-marker-123"));
+        let mut receiver = state.publisher.subscribe();
+
+        let command = answer_command("cmd-executor-fail", &card_id, "recover", None);
+        let response = execute_command(&state, command.clone())
+            .await
+            .expect("executor failure does not fail committed command");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded { effect })
+        );
+        assert_eq!(
+            store
+                .get_turn_cutoff(&cutoff_id)
+                .expect("cutoff")
+                .expect("present")
+                .status,
+            TurnCutoffStatus::Resolved
+        );
+        assert_eq!(handler.calls().len(), 1);
+        assert_eq!(executor.calls().len(), 1);
+        let published = drain_published_events(&mut receiver);
+        assert_eq!(
+            published
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect::<Vec<_>>(),
+            vec![EVENT_CARD_ANSWERED, EVENT_TURN_CUTOFF_RESOLVED]
+        );
+
+        let log_text = std::fs::read_to_string(
+            dir.path()
+                .join("logs")
+                .join(crate::logging::ACTIVE_LOG_NAME),
+        )
+        .expect("read hub log");
+        let log_line = log_text
+            .lines()
+            .find(|line| line.contains("host_effect_error"))
+            .expect("host_effect_error log line");
+        assert!(log_line.contains("\"effect\":\"retry_turn\""), "{log_line}");
+        assert!(log_line.contains("executor failed with"), "{log_line}");
+        assert!(!log_line.contains("secret-marker-123"), "{log_line}");
+        assert!(log_line.contains("[redacted]"), "{log_line}");
+
+        let events_before_replay = event_types(&store);
+        let resolution_id = store
+            .card_resolution(&card_id)
+            .expect("resolution")
+            .expect("present")
+            .resolution_id;
+
+        drop(state);
+        let restart_handler = Arc::new(RecordingHandler::new());
+        let restart_executor = Arc::new(RecordingExecutor::new());
+        let restarted_state = test_state_from_store(
+            &dir,
+            store.clone(),
+            restart_handler.clone(),
+            restart_executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+        let replay = execute_command(&restarted_state, command)
+            .await
+            .expect("replay returns stored result after restart");
+        assert_eq!(replay, response);
+        assert!(restart_handler.calls().is_empty());
+        assert!(restart_executor.calls().is_empty());
+        assert_eq!(event_types(&store), events_before_replay);
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("present")
+                .resolution_id,
+            resolution_id
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_host_effect_handler_records_effect_failed_atomically() {
+        let dir = tempdir().expect("create tempdir");
+        let executor = Arc::new(RecordingExecutor::new());
+        let (state, store) = test_state_with_components(
+            &dir,
+            Arc::new(UnavailableHostEffectHandler),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+        let session = open_test_session(&store, &entity(470), "session-unavailable");
+        let cutoff_id = entity(471);
+        let card_id = entity(472);
+        let revision_id = entity(473);
+        let effect = CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: cutoff_id.clone(),
+        });
+        open_recovery_cutoff_card(
+            &store,
+            &session,
+            &cutoff_id,
+            &card_id,
+            &revision_id,
+            "recover",
+            effect.clone(),
+        );
+
+        let response = execute_command(
+            &state,
+            answer_command("cmd-unavailable", &card_id, "recover", None),
+        )
+        .await
+        .expect("failed effect still commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectFailed(CardEffectFailure {
+                effect,
+                message: "host effect handler unavailable".to_string(),
+            })
+        );
+        assert!(executor.calls().is_empty());
+        assert_eq!(
+            store
+                .get_turn_cutoff(&cutoff_id)
+                .expect("cutoff")
+                .expect("present")
+                .status,
+            TurnCutoffStatus::Open
+        );
+        assert_eq!(
+            event_types(&store),
+            vec![
+                EVENT_CARD_CREATED.to_string(),
+                EVENT_TURN_CUTOFF_OPENED.to_string(),
+                EVENT_CARD_ANSWERED.to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_card_refuses_stale_effect_revision_and_non_host_effect_cards() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::new());
+        let executor = Arc::new(RecordingExecutor::new());
+        let (state, store) = test_state_with_components(
+            &dir,
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+        let card_id = entity(480);
+        let revision_id = entity(481);
+        let new_revision_id = entity(482);
+        let effect = CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings {
+            provider: Provider::Deepseek,
+        });
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &card_id,
+            &revision_id,
+            vec![test_action(
+                "recover",
+                "Recover",
+                true,
+                Some(effect.clone()),
+            )],
+            1_700_000_000_000,
+        );
+        store
+            .revise_card(
+                &CardAuthorScope::Host,
+                &card_id,
+                &new_revision_id,
+                &CardRevisionChange {
+                    title: None,
+                    body: Some("Revised body".to_string()),
+                    actions: Some(vec![test_action("other", "Other", true, None)]),
+                    evidence: None,
+                },
+                1_700_000_001_000,
+            )
+            .expect("revise card");
+
+        let stale = execute_command(
+            &state,
+            answer_command("cmd-stale-revision", &card_id, "recover", None),
+        )
+        .await
+        .expect_err("stale revision action is refused");
+        assert_eq!(stale.0, ErrorCode::InvalidCommand);
+        assert_eq!(stale.1, "card action was not found on the current revision");
+        assert!(handler.calls().is_empty());
+        assert!(executor.calls().is_empty());
+        assert_eq!(
+            store
+                .card_by_id(&card_id)
+                .expect("card")
+                .expect("present")
+                .status,
+            CardStatus::Open
+        );
+        assert!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution lookup")
+                .is_none()
+        );
+        assert_eq!(
+            event_types(&store),
+            vec![
+                EVENT_CARD_CREATED.to_string(),
+                EVENT_CARD_REVISED.to_string(),
+            ]
+        );
+
+        let mind_authoring = CardAuthoring {
+            project_id: None,
+            task_id: None,
+            drone_id: None,
+            session_id: None,
+            title: "Non-host effect".to_string(),
+            body: "Must be refused".to_string(),
+            actions: vec![test_action("recover", "Recover", true, Some(effect))],
+            evidence: None,
+        };
+        let error = store
+            .emit_card(
+                &CardAuthorScope::Mind,
+                &mind_authoring,
+                CardIds {
+                    card_id: entity(483),
+                    revision_id: entity(484),
+                },
+                1_700_000_002_000,
+            )
+            .expect_err("non-host effect-bearing card is refused");
+        match error {
+            StoreError::InvalidInput(message) => assert_eq!(
+                message,
+                "only host-authored cards may declare action effects"
+            ),
+            other => panic!("unexpected store error {other:?}"),
+        }
     }
 
     #[test]
