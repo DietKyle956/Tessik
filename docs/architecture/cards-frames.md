@@ -88,17 +88,19 @@ linked open cut-off and resolves it with `turn_cutoff_resolved`;
 typed assignment to match that provider's default, re-pins the target role to
 the other provider's default model and thinking level, writes the sparse role
 override and `model_role_changed`, and resolves the cut-off;
-`start_new_session` requires prepared fresh Session generation facts, closes
-the previous Session and opens the new one with `session_renewed` reason
-`context_overflow`, and dismisses the linked cut-off;
-on success, `open_provider_settings` records `effect_succeeded` on the Card,
-leaves the cut-off open with no cut-off transition event, and performs no
+`start_new_session` requires fresh Session and native-file facts reserved
+without spawning an OMP child, closes the previous Session and opens the new
+one with `session_renewed` reason `context_overflow`, and dismisses the linked
+cut-off; on success, `open_provider_settings` records `effect_succeeded` on the
+Card, leaves the cut-off open with no cut-off transition event, and performs no
 post-commit external host work; the View or host chrome opens provider
 settings from the Card action. A failed effect precondition
 or host failure still commits the Card answer and stores `effect_failed`
 atomically while leaving current cut-offs, role overrides, and Sessions
-unchanged. External host work runs after commit and event publication, once
-per live commit, and is never replayed on receipt replay, conflict, reopen, or
+unchanged. External post-commit host work executes its committed plan once
+after commit; a publication failure still returns to the caller but does not
+suppress execution of the committed plan. Receipt replay returns the stored
+result and never re-executes the plan, including on conflict, reopen, or
 restart. Dismissals (`turn_cutoff_dismissed`) commit atomically when a Card
 linked to an open cut-off is withdrawn, when a revision supersedes a Card so
 no action still references the cut-off (`card_actions_reference_cutoff`),

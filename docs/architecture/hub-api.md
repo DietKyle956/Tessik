@@ -268,7 +268,7 @@ publish `turn_cutoff_opened` and then execute the planned action:
   `turn_cutoff_resolved`; `use_other_provider` also requires the other
   provider key to be configured, re-pins the target role to that provider's
   default model and thinking level, and emits `model_role_changed`.
-  `start_new_session` closes the old Session, opens the prepared generation
+  `start_new_session` closes the old Session, opens the reserved generation
   with `session_renewed` reason `context_overflow`, and dismisses the linked
   cut-off. `open_provider_settings` leaves the cut-off open. Card withdrawal
   or superseding revision whose actions no longer reference the cut-off,
@@ -482,15 +482,16 @@ current Card answer against the read pool outside the command lock. The Hub
 then runs the `HostEffectHandler` pre-commit gate and preparation seam outside
 the command lock; the handler performs no external side effects and supplies
 `CardEffectHostFacts`: whether the other provider key is configured and its
-typed default assignment for `use_other_provider`, prepared fresh Session
-facts and native file for `start_new_session`, or a sanitized host failure. A
-handler failure becomes `host_failure` and is stored as `effect_failed`
-atomically with the Card answer. `Store::answer_card` runs one writer
-transaction under the command lock that re-validates Card open status, current
-revision, host author scope, and the typed effect precondition against current
-Record facts and the supplied host facts, and commits the resolution result
-(`effect_succeeded` or `effect_failed`), the effect's state transition, events,
-Wake, and receipt together. A failed precondition stores `effect_failed`
+typed default assignment for `use_other_provider`, deterministic reserved
+fresh Session and new native-file facts for `start_new_session` (reserved
+without spawning, launching, or handshaking an OMP child), or a sanitized host
+failure. A handler failure becomes `host_failure` and is stored as
+`effect_failed` atomically with the Card answer. `Store::answer_card` runs one
+writer transaction under the command lock that re-validates Card open status,
+current revision, host author scope, and the typed effect precondition against
+current Record facts and the supplied host facts, and commits the resolution
+result (`effect_succeeded` or `effect_failed`), the effect's state transition,
+events, Wake, and receipt together. A failed precondition stores `effect_failed`
 atomically and leaves the cut-off, role override, and Session rows unchanged.
 The transaction's effect state changes are:
 
@@ -500,11 +501,14 @@ The transaction's effect state changes are:
   re-pins the target role to that provider's default model and thinking
   level, writes the sparse role override and quiet `model_role_changed` event,
   resolves the linked cut-off, and returns a post-commit role-apply plan.
-- `start_new_session`: consumes the prepared fresh Session facts and new
-  native session file, closes the old Session and opens the new generation
-  with `session_renewed` reason `context_overflow`, dismisses the linked
-  cut-off, and returns a post-commit activation plan. Uncommitted prepared
-  resources are cleaned up when the command conflicts, fails, or rolls back.
+- `start_new_session`: consumes the reserved fresh Session and new native-file
+  facts, closes the old Session and opens the new generation with
+  `session_renewed` reason `context_overflow`, dismisses the linked cut-off,
+  and returns a post-commit activation plan. Pre-commit reservation allocates
+  only those deterministic facts with no child spawn, RPC, or launch; the
+  post-commit activation launches and handshakes the fresh OMP child and
+  retries the retained failed turn. Uncommitted reserved resources are cleaned
+  up when the command conflicts, fails, or rolls back.
 - `open_provider_settings`: on success, records `effect_succeeded` on the Card
   and leaves the linked cut-off open with no cut-off transition event; it
   returns no post-commit external work for `HostEffectExecutor`. The View or
@@ -512,18 +516,21 @@ The transaction's effect state changes are:
 
 A failure message is normalized through `normalize_effect_error_message`: it
 is trimmed, falls back to `effect failed` when empty, and is bounded to
-`CARD_EFFECT_ERROR_MAX_BYTES` (1024 bytes) at a character boundary. After the
-transaction commits and its events publish under the command lock, the Hub
-runs the `HostEffectExecutor` post-commit external work for a live first
+`CARD_EFFECT_ERROR_MAX_BYTES` (1024 bytes) at a character boundary. Event
+publication runs under the command lock, but after the transaction commits the
+Hub runs the `HostEffectExecutor` post-commit external work for a live first
 commit whose effect succeeded (retry prompt, role respawn/apply, or
-new-session launch) exactly once; `open_provider_settings` performs no
-`HostEffectExecutor` work and the View or host chrome opens provider settings
-from the Card action. Receipt replay, conflict, reopen, and restart never
-replay that external work; an executor failure is logged sanitized without
-altering the stored result. The process wires `UnavailableHostEffectHandler`
-and `UnavailableHostEffectExecutor`, so every effect currently fails closed
-and stores `effect_failed` atomically with message
-`host effect handler unavailable`; in particular answering an
+new-session activation including OMP child launch/handshake and retained-turn
+retry) exactly once. A publication failure is still returned to the caller
+but does not suppress execution of that committed plan. `open_provider_settings`
+performs no `HostEffectExecutor` work and the View or host chrome opens
+provider settings from the Card action. Receipt replay returns the stored
+result and never re-executes the plan; conflict, reopen, and restart likewise
+never replay that external work. An executor failure is logged sanitized
+without altering the stored result. The process wires
+`UnavailableHostEffectHandler` and `UnavailableHostEffectExecutor`, so every
+effect currently fails closed and stores `effect_failed` atomically with
+message `host effect handler unavailable`; in particular answering an
 `open_provider_settings` recovery action leaves the cut-off open. Production
 host effect handler and executor wiring remains unavailable until Session
 runtime wiring, and verification-triggered retry remains future TES-84 work.

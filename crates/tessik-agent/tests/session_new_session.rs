@@ -297,6 +297,11 @@ mod unix {
         u32::try_from(observation["pid"].as_u64().expect("pid")).expect("pid u32")
     }
 
+    fn assert_observation_pid(session: &Session<'_>, expected_pid: u32, message: &str) {
+        let observation = read_observation(&observation_path(session));
+        assert_eq!(observation_pid(&observation), expected_pid, "{message}");
+    }
+
     fn native_dir_entries(session: &Session<'_>) -> Vec<String> {
         let dir = session.prepared().paths().native_session_dir.clone();
         let mut entries: Vec<String> = fs::read_dir(dir)
@@ -432,7 +437,8 @@ mod unix {
     }
 
     #[test]
-    fn preparing_new_session_spawns_fresh_child_without_store_mutation_and_discard_cleans_up() {
+    fn preparing_new_session_reserves_native_file_without_spawning_or_store_mutation_and_discard_cleans_up()
+     {
         let world = TestWorld::new();
         let tools = host_tools();
         let retained_text = "retry after context overflow";
@@ -464,6 +470,7 @@ mod unix {
         let old_native = world.tessik_home().join(&old_row.native_session_file);
         let events_before = world.event_count();
         let seq_before = world.store.snapshot().expect("snapshot").seq;
+        let history_before = world.read_history().len();
 
         world.write_scenario(&session, &json!({}));
         session.set_clock(Arc::new(FixedClock::new(prepared_ms)));
@@ -493,6 +500,7 @@ mod unix {
 
         assert_eq!(world.event_count(), events_before);
         assert_eq!(world.store.snapshot().expect("snapshot").seq, seq_before);
+        assert_eq!(world.read_history().len(), history_before);
         assert_eq!(world.session_count(), 1);
         assert_eq!(
             world
@@ -513,56 +521,37 @@ mod unix {
         );
 
         let new_native = world.tessik_home().join(&facts.native_session_file);
+        let reservation = fs::read_to_string(&new_native).expect("read native reservation");
         assert!(
-            new_native.is_file(),
-            "fresh child materializes a new native file"
+            reservation.contains(&facts.id),
+            "reservation must identify the prepared generation: {reservation:?}"
+        );
+        assert!(
+            !reservation.contains("\"type\":\"session\""),
+            "reservation must not be a valid native session header"
         );
         assert!(old_native.is_file());
         assert_eq!(
             native_dir_entries(&session),
             vec!["native-1.jsonl".to_string(), "native-2.jsonl".to_string()]
         );
-        let new_observation = read_observation(&observation_path(&session));
-        let new_pid = observation_pid(&new_observation);
-        assert_ne!(
-            new_pid, old_pid,
-            "preparation spawns a distinct fresh child"
+        assert_observation_pid(
+            &session,
+            old_pid,
+            "preparation must not spawn a child or overwrite the live observation",
         );
-        assert!(pid_alive(new_pid));
         assert!(
             pid_alive(old_pid),
             "the old child stays live until activation or discard"
         );
-        assert!(new_observation["flags"]["resume"].is_null());
-        assert_eq!(
-            new_observation["flags"]["sessionDir"].as_str(),
-            Some(
-                session
-                    .prepared()
-                    .paths()
-                    .native_session_dir
-                    .to_string_lossy()
-                    .as_ref()
-            )
-        );
-        let prompts = new_observation["lifecycle"]["controlCommands"]
-            .as_array()
-            .expect("controlCommands array")
-            .iter()
-            .filter(|command| command["type"] == "prompt")
-            .count();
-        assert_eq!(prompts, 0, "preparation must not prompt the new child");
         assert_eq!(session.session_id(), "sess-fresh-prepare");
+        assert!(session.is_spawned());
 
         prepared.discard().expect("discard prepared session");
 
         assert!(
-            !pid_alive(new_pid),
-            "discarding must dispose the prepared child"
-        );
-        assert!(
             !new_native.exists(),
-            "discarding must remove the uncommitted native session file"
+            "discarding must remove the uncommitted native session reservation"
         );
         assert!(old_native.is_file());
         assert_eq!(
@@ -572,6 +561,7 @@ mod unix {
         );
         assert_eq!(world.session_count(), 1);
         assert_eq!(world.event_count(), events_before);
+        assert_eq!(world.read_history().len(), history_before);
         assert_eq!(
             world
                 .store
@@ -582,11 +572,98 @@ mod unix {
         );
         assert_eq!(session.session_id(), "sess-fresh-prepare");
         assert!(session.is_spawned());
+        assert_observation_pid(&session, old_pid, "discard must not spawn a child");
         assert!(
             pid_alive(old_pid),
             "discarding must leave the old child untouched"
         );
 
+        let prepared_again = session
+            .prepare_new_session()
+            .expect("repeat preparation reserves the same deterministic path");
+        assert_eq!(
+            prepared_again.facts().native_session_file,
+            facts.native_session_file
+        );
+        assert!(new_native.is_file());
+        assert_eq!(native_dir_entries(&session).len(), 2);
+        prepared_again
+            .discard()
+            .expect("discard repeated reservation");
+        assert!(!new_native.exists());
+        assert_eq!(
+            native_dir_entries(&session),
+            vec!["native-1.jsonl".to_string()]
+        );
+        assert_eq!(world.read_history().len(), history_before);
+        assert!(pid_alive(old_pid));
+        stop_session(&mut session);
+    }
+
+    #[test]
+    fn dropping_unused_prepared_generation_removes_reservation_without_spawning_child() {
+        let world = TestWorld::new();
+        let mut session = world.open(
+            "sess-fresh-drop",
+            SessionProfile::mind(),
+            host_tools(),
+            PROMPT,
+            None,
+            None,
+        );
+        world.write_scenario(&session, &json!({}));
+        session.prompt("start").expect("initial prompt");
+        let old_pid = observation_pid(&read_observation(&observation_path(&session)));
+        let old_row = world
+            .store
+            .get_session("sess-fresh-drop")
+            .expect("read row")
+            .expect("old row");
+        let old_native = world.tessik_home().join(&old_row.native_session_file);
+        let events_before = world.event_count();
+        let history_before = world.read_history().len();
+
+        let prepared = session
+            .prepare_new_session()
+            .expect("prepare fresh session");
+        let facts = prepared.facts().clone();
+        let reserved_native = world.tessik_home().join(&facts.native_session_file);
+        assert!(reserved_native.is_file());
+        assert!(
+            fs::read_to_string(&reserved_native)
+                .expect("read reservation")
+                .contains(&facts.id)
+        );
+        assert_observation_pid(&session, old_pid, "preparation must not spawn a child");
+
+        drop(prepared);
+
+        assert!(
+            !reserved_native.exists(),
+            "dropping an unused generation must remove its reservation"
+        );
+        assert!(old_native.is_file());
+        assert_eq!(
+            native_dir_entries(&session),
+            vec!["native-1.jsonl".to_string()]
+        );
+        assert_observation_pid(&session, old_pid, "drop must not spawn a child");
+        assert!(
+            pid_alive(old_pid),
+            "drop must leave the old child untouched"
+        );
+        assert!(session.is_spawned());
+        assert_eq!(session.session_id(), "sess-fresh-drop");
+        assert_eq!(world.read_history().len(), history_before);
+        assert_eq!(world.event_count(), events_before);
+        assert_eq!(
+            world
+                .store
+                .get_session("sess-fresh-drop")
+                .expect("read row")
+                .expect("old row"),
+            old_row
+        );
         stop_session(&mut session);
     }
 
@@ -663,7 +740,21 @@ mod unix {
             .expect("prepare fresh session");
         let facts = prepared.facts().clone();
         let new_native = world.tessik_home().join(&facts.native_session_file);
-        assert!(new_native.is_file());
+        assert!(
+            fs::read_to_string(&new_native)
+                .expect("read reserved native path")
+                .contains(&facts.id),
+            "preparation must only reserve the planned native file"
+        );
+        assert_observation_pid(
+            &session,
+            old_pid,
+            "preparation must not spawn or handshake OMP",
+        );
+        assert_eq!(
+            native_dir_entries(&session),
+            vec!["native-1.jsonl".to_string(), "native-2.jsonl".to_string()]
+        );
 
         let renewal = tessik_core::RenewSessionRecord {
             previous_session_id: facts.previous_session_id.clone(),
@@ -699,6 +790,48 @@ mod unix {
         let new_pid = observation_pid(&new_observation);
         assert_ne!(new_pid, old_pid);
         assert!(pid_alive(new_pid));
+        assert!(new_observation["flags"]["resume"].is_null());
+        assert_eq!(
+            new_observation["flags"]["sessionDir"].as_str(),
+            Some(
+                session
+                    .prepared()
+                    .paths()
+                    .native_session_dir
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        let commands = new_observation["lifecycle"]["controlCommands"]
+            .as_array()
+            .expect("controlCommands array");
+        let handshake_types: Vec<&str> = commands
+            .iter()
+            .filter_map(|command| command["type"].as_str())
+            .filter(|command_type| *command_type != "prompt")
+            .collect();
+        assert_eq!(
+            handshake_types,
+            [
+                "negotiate_protocol",
+                "get_state",
+                "set_host_tools",
+                "get_state",
+            ],
+            "activation must perform exactly one open handshake"
+        );
+        let session_header: Value = serde_json::from_str(
+            fs::read_to_string(&new_native)
+                .expect("read materialized native file")
+                .trim(),
+        )
+        .expect("native header JSON");
+        assert_eq!(session_header["type"], "session");
+        assert_eq!(
+            native_dir_entries(&session),
+            vec!["native-1.jsonl".to_string(), "native-2.jsonl".to_string()],
+            "activation must materialize exactly the reserved native file"
+        );
 
         let old_row = world
             .store
@@ -775,10 +908,10 @@ mod unix {
     }
 
     #[test]
-    fn failed_preparation_disposes_child_and_removes_new_native_file() {
+    fn failed_activation_disposes_child_and_cleans_up_reserved_native_file() {
         let world = TestWorld::new();
         let mut session = world.open(
-            "sess-fresh-failed-prepare",
+            "sess-fresh-failed-activation",
             SessionProfile::mind(),
             host_tools(),
             PROMPT,
@@ -790,7 +923,7 @@ mod unix {
         let old_pid = observation_pid(&read_observation(&observation_path(&session)));
         let old_row = world
             .store
-            .get_session("sess-fresh-failed-prepare")
+            .get_session("sess-fresh-failed-activation")
             .expect("read row")
             .expect("old row");
         assert_eq!(
@@ -799,16 +932,38 @@ mod unix {
         );
 
         world.write_scenario(&session, &json!({"omitSessionFile": true}));
-        let error = session
+        let prepared = session
             .prepare_new_session()
-            .err()
-            .expect("missing sessionFile fails preparation");
+            .expect("preparation performs no OMP handshake and succeeds");
+        let facts = prepared.facts().clone();
+        let reserved_native = world.tessik_home().join(&facts.native_session_file);
+        assert!(
+            fs::read_to_string(&reserved_native)
+                .expect("read reservation")
+                .contains(&facts.id)
+        );
+        assert_observation_pid(&session, old_pid, "preparation must not spawn a child");
+        assert_eq!(
+            world
+                .store
+                .get_session("sess-fresh-failed-activation")
+                .expect("read row")
+                .expect("old row"),
+            old_row
+        );
+
+        let error = session
+            .activate_new_session(prepared)
+            .expect_err("missing sessionFile fails activation");
         assert!(matches!(
             error,
-            tessik_agent::launch::LaunchError::Rpc(
-                tessik_agent::rpc::error::RpcFailure::CapabilityMismatch {
-                    detail: tessik_agent::rpc::error::CapabilityMismatchDetail::InvalidSurface { .. },
-                }
+            tessik_agent::session::SessionCommandError::Launch(
+                tessik_agent::launch::LaunchError::Rpc(
+                    tessik_agent::rpc::error::RpcFailure::CapabilityMismatch {
+                        detail:
+                            tessik_agent::rpc::error::CapabilityMismatchDetail::InvalidSurface { .. },
+                    }
+                )
             )
         ));
         let failed_observation = read_observation(&observation_path(&session));
@@ -816,20 +971,105 @@ mod unix {
         assert_ne!(failed_pid, old_pid);
         assert!(
             !pid_alive(failed_pid),
-            "failed preparation must dispose the fresh child"
+            "failed activation must dispose the fresh child"
+        );
+        assert!(
+            !reserved_native.exists(),
+            "failed activation must remove the reservation/uncommitted native file"
         );
         assert_eq!(
             native_dir_entries(&session),
             vec!["native-1.jsonl".to_string()],
-            "failed preparation must remove the uncommitted native file"
+            "failed activation must leave no orphan native files"
         );
         assert!(pid_alive(old_pid));
         assert!(session.is_spawned());
-        assert_eq!(session.session_id(), "sess-fresh-failed-prepare");
+        assert_eq!(session.session_id(), "sess-fresh-failed-activation");
         assert_eq!(
             world
                 .store
-                .get_session("sess-fresh-failed-prepare")
+                .get_session("sess-fresh-failed-activation")
+                .expect("read row")
+                .expect("old row"),
+            old_row
+        );
+        assert_eq!(world.event_count(), 0);
+        assert_eq!(world.session_count(), 1);
+        stop_session(&mut session);
+    }
+
+    #[test]
+    fn activation_native_file_mismatch_fails_closed_and_cleans_new_child_and_file() {
+        let world = TestWorld::new();
+        let mut session = world.open(
+            "sess-fresh-native-mismatch",
+            SessionProfile::mind(),
+            host_tools(),
+            PROMPT,
+            None,
+            None,
+        );
+        world.write_scenario(&session, &json!({}));
+        session.prompt("start").expect("initial prompt");
+        let old_pid = observation_pid(&read_observation(&observation_path(&session)));
+        let old_row = world
+            .store
+            .get_session("sess-fresh-native-mismatch")
+            .expect("read row")
+            .expect("old row");
+        let old_native = world.tessik_home().join(&old_row.native_session_file);
+
+        let prepared = session
+            .prepare_new_session()
+            .expect("prepare fresh session");
+        let facts = prepared.facts().clone();
+        assert_eq!(
+            facts.native_session_file,
+            "sessions/sess-fresh-native-mismatch/omp/native-2.jsonl"
+        );
+        let reserved_native = world.tessik_home().join(&facts.native_session_file);
+        assert!(reserved_native.is_file());
+        assert_observation_pid(&session, old_pid, "preparation must not spawn a child");
+
+        // Make the create-new convention select native-1 instead of the
+        // reserved native-2 so activation observes a different reported path.
+        let renamed_old = session
+            .prepared()
+            .paths()
+            .native_session_dir
+            .join("previous-native.bak");
+        fs::rename(&old_native, &renamed_old).expect("move old native aside");
+
+        let error = session
+            .activate_new_session(prepared)
+            .expect_err("different assigned native filename must fail closed");
+        assert_eq!(
+            error,
+            tessik_agent::session::SessionCommandError::Launch(
+                tessik_agent::launch::LaunchError::NativeFileNotRenewed
+            )
+        );
+        let failed_observation = read_observation(&observation_path(&session));
+        let failed_pid = observation_pid(&failed_observation);
+        assert_ne!(failed_pid, old_pid);
+        assert!(
+            !pid_alive(failed_pid),
+            "mismatched activation must dispose the fresh child"
+        );
+        assert!(!reserved_native.exists());
+        assert_eq!(
+            native_dir_entries(&session),
+            vec!["previous-native.bak".to_string()],
+            "mismatched activation must remove only its newly created native file"
+        );
+        assert!(renamed_old.is_file());
+        assert!(pid_alive(old_pid));
+        assert!(session.is_spawned());
+        assert_eq!(session.session_id(), "sess-fresh-native-mismatch");
+        assert_eq!(
+            world
+                .store
+                .get_session("sess-fresh-native-mismatch")
                 .expect("read row")
                 .expect("old row"),
             old_row
@@ -869,6 +1109,7 @@ mod unix {
         );
         world.write_scenario(&session_b, &json!({}));
         session_b.prompt("start b").expect("prompt b");
+        let old_b_pid = observation_pid(&read_observation(&observation_path(&session_b)));
         let old_b_row = world
             .store
             .get_session("sess-mismatch-b")
@@ -882,8 +1123,16 @@ mod unix {
             .expect("prepare from session a");
         let facts = prepared.facts().clone();
         let new_a_native = world.tessik_home().join(&facts.native_session_file);
-        let new_pid = observation_pid(&read_observation(&observation_path(&session_a)));
-        assert!(new_a_native.is_file());
+        assert!(
+            fs::read_to_string(&new_a_native)
+                .expect("read reservation")
+                .contains(&facts.id)
+        );
+        assert_observation_pid(
+            &session_a,
+            old_a_pid,
+            "preparation must not spawn a child for session a",
+        );
 
         let error = session_b
             .activate_new_session(prepared)
@@ -894,14 +1143,16 @@ mod unix {
                 tessik_agent::launch::LaunchError::PreparedSessionMismatch
             )
         );
-        assert!(
-            !pid_alive(new_pid),
-            "mismatched activation must discard the prepared child"
-        );
         assert!(!new_a_native.exists());
         assert_eq!(
             native_dir_entries(&session_a),
             vec!["native-1.jsonl".to_string()]
+        );
+        assert_observation_pid(&session_a, old_a_pid, "refusal must not spawn in session a");
+        assert_observation_pid(
+            &session_b,
+            old_b_pid,
+            "mismatched activation must not spawn",
         );
         assert!(pid_alive(old_a_pid));
         assert_eq!(session_b.session_id(), "sess-mismatch-b");
