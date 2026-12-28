@@ -10,7 +10,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use tessik_contract::Provider;
+use tessik_contract::{CutoffKind, Provider};
 use tessik_core::keychain::Keychain;
 use tessik_core::{
     CutoffFields, ProviderKeyState, classify_pre_request_key_state, classify_turn_cutoff,
@@ -21,6 +21,14 @@ use tessik_store::{OpenTurnCutoffInput, Store, StoreError, StoredEvent, TurnCuto
 use crate::provider_status::{KeychainPresence, keychain_presence, project_provider_status};
 use crate::publisher::EventPublisher;
 use crate::server::event_from_stored;
+
+/// Intentional sentinel `stop_reason` for pre-request cut-offs.
+///
+/// A pre-request key check runs before any provider request, so no adapter
+/// `stopReason` exists. The contract and store schema require a non-null
+/// `stop_reason` string, so this empty string represents that absence; it is
+/// never a classified failed-turn stop reason.
+pub const PRE_REQUEST_STOP_REASON: &str = "";
 
 /// Input describing one failed turn to classify and record as a cut-off.
 ///
@@ -47,7 +55,10 @@ pub struct FailedTurnCutoffInput {
 ///
 /// The selected chat provider's key state is derived from the injected
 /// keychain seam and stored sanitized `provider_status` setting. A pre-request
-/// cut-off has no adapter stop reason, so its raw `stop_reason` is empty.
+/// cut-off never reached a provider request or adapter, so no raw adapter
+/// `stopReason` exists; the stored `stop_reason` uses the intentional
+/// [`PRE_REQUEST_STOP_REASON`] empty-string sentinel because the contract and
+/// schema require a non-null string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreRequestCutoffInput {
     pub session_id: String,
@@ -58,6 +69,44 @@ pub struct PreRequestCutoffInput {
     pub failed_message_id: Option<String>,
     pub provider: Provider,
     pub created_at_ms: i64,
+}
+
+/// Session, target, and attribution fields shared by both cut-off inputs
+/// when opening a durable cut-off.
+struct CutoffScope {
+    session_id: String,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    drone_id: Option<String>,
+    card_id: Option<String>,
+    failed_message_id: Option<String>,
+    created_at_ms: i64,
+}
+
+impl CutoffScope {
+    fn into_open_input(
+        self,
+        kind: CutoffKind,
+        stop_reason: String,
+        error_status: Option<u16>,
+        error_id: Option<u64>,
+        retryable: Option<bool>,
+    ) -> OpenTurnCutoffInput {
+        OpenTurnCutoffInput {
+            session_id: self.session_id,
+            project_id: self.project_id,
+            task_id: self.task_id,
+            drone_id: self.drone_id,
+            kind,
+            stop_reason,
+            error_status,
+            error_id,
+            retryable,
+            failed_message_id: self.failed_message_id,
+            card_id: self.card_id,
+            created_at_ms: self.created_at_ms,
+        }
+    }
 }
 
 /// Typed refusal or store failure from the Hub cut-off service.
@@ -160,29 +209,39 @@ impl TurnCutoffService {
         &self,
         input: FailedTurnCutoffInput,
     ) -> Result<Option<TurnCutoffOutcome>, TurnCutoffError> {
+        let FailedTurnCutoffInput {
+            session_id,
+            project_id,
+            task_id,
+            drone_id,
+            card_id,
+            stop_reason,
+            error_status,
+            error_id,
+            retryable,
+            failed_message_id,
+            key_state,
+            created_at_ms,
+        } = input;
         let fields = CutoffFields {
-            stop_reason: &input.stop_reason,
-            error_status: input.error_status,
-            error_id: input.error_id,
-            retryable: input.retryable,
+            stop_reason: &stop_reason,
+            error_status,
+            error_id,
+            retryable,
         };
-        let Some(kind) = classify_turn_cutoff(&fields, &input.key_state) else {
+        let Some(kind) = classify_turn_cutoff(&fields, &key_state) else {
             return Ok(None);
         };
-        let open_input = OpenTurnCutoffInput {
-            session_id: input.session_id,
-            project_id: input.project_id,
-            task_id: input.task_id,
-            drone_id: input.drone_id,
-            kind,
-            stop_reason: input.stop_reason,
-            error_status: input.error_status,
-            error_id: input.error_id,
-            retryable: input.retryable,
-            failed_message_id: input.failed_message_id,
-            card_id: input.card_id,
-            created_at_ms: input.created_at_ms,
-        };
+        let open_input = CutoffScope {
+            session_id,
+            project_id,
+            task_id,
+            drone_id,
+            card_id,
+            failed_message_id,
+            created_at_ms,
+        }
+        .into_open_input(kind, stop_reason, error_status, error_id, retryable);
         self.open_cutoff(open_input).await.map(Some)
     }
 
@@ -220,28 +279,38 @@ impl TurnCutoffService {
     /// request. A missing key or unavailable keychain opens an `auth_missing`
     /// cutoff; a stored verification rejection opens an `auth_rejected`
     /// cutoff. A usable key returns `Ok(None)` and writes nothing.
+    ///
+    /// A pre-request cut-off never reached a provider adapter, so it records
+    /// [`PRE_REQUEST_STOP_REASON`] as the intentional empty-string sentinel
+    /// required by the non-null contract and schema `stop_reason`.
     pub async fn check_pre_request(
         &self,
         input: PreRequestCutoffInput,
     ) -> Result<Option<TurnCutoffOutcome>, TurnCutoffError> {
-        let key_state = self.provider_key_state(input.provider).await?;
+        let PreRequestCutoffInput {
+            session_id,
+            project_id,
+            task_id,
+            drone_id,
+            card_id,
+            failed_message_id,
+            provider,
+            created_at_ms,
+        } = input;
+        let key_state = self.provider_key_state(provider).await?;
         let Some(kind) = classify_pre_request_key_state(&key_state) else {
             return Ok(None);
         };
-        let open_input = OpenTurnCutoffInput {
-            session_id: input.session_id,
-            project_id: input.project_id,
-            task_id: input.task_id,
-            drone_id: input.drone_id,
-            kind,
-            stop_reason: String::new(),
-            error_status: None,
-            error_id: None,
-            retryable: None,
-            failed_message_id: input.failed_message_id,
-            card_id: input.card_id,
-            created_at_ms: input.created_at_ms,
-        };
+        let open_input = CutoffScope {
+            session_id,
+            project_id,
+            task_id,
+            drone_id,
+            card_id,
+            failed_message_id,
+            created_at_ms,
+        }
+        .into_open_input(kind, PRE_REQUEST_STOP_REASON.to_string(), None, None, None);
         self.open_cutoff(open_input).await.map(Some)
     }
 

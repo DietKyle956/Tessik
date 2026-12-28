@@ -463,8 +463,10 @@ or publish. Before a provider request, `check_pre_request` uses the injected
 keychain presence and stored sanitized `provider_status` verification to open
 an `auth_missing` cut-off when the key is missing or the keychain is
 unavailable, an `auth_rejected` cut-off when stored verification is rejected,
-and no cut-off for a usable key. Key values never enter cut-off rows, events,
-errors, or snapshots.
+and no cut-off for a usable key. A pre-request cut-off never reached a
+provider adapter, so it stores the intentional empty-string sentinel
+`PRE_REQUEST_STOP_REASON` in the non-null `stopReason` field. Key values never
+enter cut-off rows, events, errors, or snapshots.
 
 Pause is derived only from the open `turn_cutoffs` row; a Session's stored
 status remains `open | closed`, other Sessions keep running, and the snapshot

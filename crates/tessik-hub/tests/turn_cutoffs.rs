@@ -18,7 +18,8 @@ use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{MemoryKeychain, OpenSessionRecord, ProviderKeyState, Secret, SessionRowStatus};
 use tessik_hub::artifacts::ArtifactStore;
 use tessik_hub::cutoffs::{
-    FailedTurnCutoffInput, PreRequestCutoffInput, TurnCutoffError, TurnCutoffService,
+    FailedTurnCutoffInput, PRE_REQUEST_STOP_REASON, PreRequestCutoffInput, TurnCutoffError,
+    TurnCutoffService,
 };
 use tessik_hub::effects::UnavailableHostEffectHandler;
 use tessik_hub::logging::HubLogger;
@@ -829,7 +830,7 @@ async fn pre_request_missing_key_and_unavailable_keychain_open_auth_missing() {
         .expect("pre-request check")
         .expect("auth missing cutoff");
     assert_eq!(outcome.cutoff.kind, CutoffKind::AuthMissing);
-    assert_eq!(outcome.cutoff.stop_reason, "");
+    assert_eq!(outcome.cutoff.stop_reason, PRE_REQUEST_STOP_REASON);
     assert_eq!(outcome.cutoff.error_status, None);
     assert_eq!(outcome.cutoff.error_id, None);
     assert_eq!(outcome.cutoff.retryable, None);
@@ -843,7 +844,10 @@ async fn pre_request_missing_key_and_unavailable_keychain_open_auth_missing() {
         published.payload.fields.get("kind"),
         Some(&json!("auth_missing"))
     );
-    assert_eq!(published.payload.fields.get("stopReason"), Some(&json!("")));
+    assert_eq!(
+        published.payload.fields.get("stopReason"),
+        Some(&json!(PRE_REQUEST_STOP_REASON))
+    );
     assert!(!published.payload.fields.contains_key("errorStatus"));
     assert!(!published.payload.fields.contains_key("errorId"));
     assert!(!published.payload.fields.contains_key("retryable"));

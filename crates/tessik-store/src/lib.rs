@@ -519,18 +519,43 @@ enum TurnCutoffTransition {
     Dismiss,
 }
 
-impl TurnCutoffTransition {
-    fn target_status(self) -> TurnCutoffStatus {
-        match self {
-            Self::Resolve => TurnCutoffStatus::Resolved,
-            Self::Dismiss => TurnCutoffStatus::Dismissed,
-        }
-    }
+struct TurnCutoffTransitionDetails {
+    target_status: TurnCutoffStatus,
+    event_type: &'static str,
+    payload: EventPayload,
+}
 
-    fn event_type(self) -> &'static str {
+impl TurnCutoffTransition {
+    fn details(self, cutoff_id: &str, current: &TurnCutoff) -> TurnCutoffTransitionDetails {
         match self {
-            Self::Resolve => EVENT_TURN_CUTOFF_RESOLVED,
-            Self::Dismiss => EVENT_TURN_CUTOFF_DISMISSED,
+            Self::Resolve => {
+                let target_status = TurnCutoffStatus::Resolved;
+                TurnCutoffTransitionDetails {
+                    target_status,
+                    event_type: EVENT_TURN_CUTOFF_RESOLVED,
+                    payload: EventPayload::from_turn_cutoff_resolved(&TurnCutoffResolvedPayload {
+                        cutoff_id: cutoff_id.to_string(),
+                        session_id: current.session_id.clone(),
+                        kind: current.kind,
+                        status: target_status,
+                    }),
+                }
+            }
+            Self::Dismiss => {
+                let target_status = TurnCutoffStatus::Dismissed;
+                TurnCutoffTransitionDetails {
+                    target_status,
+                    event_type: EVENT_TURN_CUTOFF_DISMISSED,
+                    payload: EventPayload::from_turn_cutoff_dismissed(
+                        &TurnCutoffDismissedPayload {
+                            cutoff_id: cutoff_id.to_string(),
+                            session_id: current.session_id.clone(),
+                            kind: current.kind,
+                            status: target_status,
+                        },
+                    ),
+                }
+            }
         }
     }
 }
@@ -1585,14 +1610,7 @@ impl Store {
         validate_turn_cutoff_reference("session id", session_id)?;
         let mut pooled = self.inner.read_pool.checkout()?;
         let conn = pooled.connection();
-        let sql = format!(
-            "SELECT {TURN_CUTOFF_SELECT_COLUMNS} FROM turn_cutoffs \
-             WHERE session_id = ?1 AND status = 'open'"
-        );
-        let raw = conn
-            .query_row(&sql, params![session_id], raw_turn_cutoff_from_row)
-            .optional()?;
-        raw.map(RawTurnCutoffRow::into_turn_cutoff).transpose()
+        query_turn_cutoff(conn, "session_id = ?1 AND status = 'open'", session_id)
     }
 
     /// Reads one turn cut-off row by id through the read-only pool.
@@ -1600,11 +1618,7 @@ impl Store {
         validate_turn_cutoff_reference("cutoff id", cutoff_id)?;
         let mut pooled = self.inner.read_pool.checkout()?;
         let conn = pooled.connection();
-        let sql = format!("SELECT {TURN_CUTOFF_SELECT_COLUMNS} FROM turn_cutoffs WHERE id = ?1");
-        let raw = conn
-            .query_row(&sql, params![cutoff_id], raw_turn_cutoff_from_row)
-            .optional()?;
-        raw.map(RawTurnCutoffRow::into_turn_cutoff).transpose()
+        query_turn_cutoff(conn, "id = ?1", cutoff_id)
     }
 
     /// Whether a Session is paused by an open turn cut-off row.
@@ -4184,9 +4198,20 @@ fn load_session_in_tx(
 
 const MAX_U53: u64 = (1u64 << 53) - 1;
 
-const TURN_CUTOFF_SELECT_COLUMNS: &str = "id, session_id, project_id, task_id, drone_id, \
-     kind, stop_reason, error_status, error_id, retryable, failed_message_id, card_id, \
-     status, created_at, resolved_at";
+const TURN_CUTOFF_SELECT_COLUMNS: &str = "id, session_id, project_id, task_id, drone_id, kind, \
+     stop_reason, error_status, error_id, retryable, failed_message_id, card_id, status, \
+     created_at, resolved_at";
+
+/// OMP error bitmask stored in `turn_cutoffs.error_id`. The contract exposes
+/// the U53 wire integer under the `Sequence` alias.
+type ErrorIdU53 = Sequence;
+
+fn prefixed_turn_cutoff_select_columns(alias: &str) -> String {
+    format!(
+        "{alias}.{}",
+        TURN_CUTOFF_SELECT_COLUMNS.replace(", ", &format!(", {alias}."))
+    )
+}
 
 fn validate_turn_cutoff_reference(label: &str, value: &str) -> Result<(), StoreError> {
     if value.is_empty() {
@@ -4253,14 +4278,14 @@ fn validate_stored_optional_turn_cutoff_reference(
     }
 }
 
-fn sequence_from_u53(value: u64) -> Result<Sequence, StoreError> {
-    if value > MAX_U53 {
-        return Err(StoreError::InvalidInput(
-            "turn cutoff error id exceeds U53 range".to_string(),
-        ));
-    }
-    Sequence::try_from(value)
+fn error_id_from_u64(value: u64) -> Result<ErrorIdU53, StoreError> {
+    ErrorIdU53::try_from(value)
         .map_err(|_| StoreError::InvalidInput("turn cutoff error id exceeds U53 range".to_string()))
+}
+
+fn stored_error_id_from_db(value: i64) -> Result<ErrorIdU53, StoreError> {
+    let value = u64::try_from(value).map_err(|_| StoreError::Corrupt)?;
+    ErrorIdU53::try_from(value).map_err(|_| StoreError::Corrupt)
 }
 
 struct RawTurnCutoffRow {
@@ -4281,27 +4306,36 @@ struct RawTurnCutoffRow {
     resolved_at_ms: Option<i64>,
 }
 
-fn raw_turn_cutoff_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTurnCutoffRow> {
-    Ok(RawTurnCutoffRow {
-        id: row.get(0)?,
-        session_id: row.get(1)?,
-        project_id: row.get(2)?,
-        task_id: row.get(3)?,
-        drone_id: row.get(4)?,
-        kind: row.get(5)?,
-        stop_reason: row.get(6)?,
-        error_status: row.get(7)?,
-        error_id: row.get(8)?,
-        retryable: row.get(9)?,
-        failed_message_id: row.get(10)?,
-        card_id: row.get(11)?,
-        status: row.get(12)?,
-        created_at_ms: row.get(13)?,
-        resolved_at_ms: row.get(14)?,
-    })
-}
-
 impl RawTurnCutoffRow {
+    fn from_row_after_id(
+        row: &rusqlite::Row<'_>,
+        id: String,
+        offset: usize,
+    ) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id,
+            session_id: row.get(offset)?,
+            project_id: row.get(offset + 1)?,
+            task_id: row.get(offset + 2)?,
+            drone_id: row.get(offset + 3)?,
+            kind: row.get(offset + 4)?,
+            stop_reason: row.get(offset + 5)?,
+            error_status: row.get(offset + 6)?,
+            error_id: row.get(offset + 7)?,
+            retryable: row.get(offset + 8)?,
+            failed_message_id: row.get(offset + 9)?,
+            card_id: row.get(offset + 10)?,
+            status: row.get(offset + 11)?,
+            created_at_ms: row.get(offset + 12)?,
+            resolved_at_ms: row.get(offset + 13)?,
+        })
+    }
+
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let id = row.get(0)?;
+        Self::from_row_after_id(row, id, 1)
+    }
+
     fn into_turn_cutoff(self) -> Result<TurnCutoff, StoreError> {
         validate_stored_turn_cutoff_reference(&self.id)?;
         validate_stored_turn_cutoff_reference(&self.session_id)?;
@@ -4316,16 +4350,7 @@ impl RawTurnCutoffRow {
             .error_status
             .map(|value| u16::try_from(value).map_err(|_| StoreError::Corrupt))
             .transpose()?;
-        let error_id = self
-            .error_id
-            .map(|value| {
-                let value = u64::try_from(value).map_err(|_| StoreError::Corrupt)?;
-                if value > MAX_U53 {
-                    return Err(StoreError::Corrupt);
-                }
-                Sequence::try_from(value).map_err(|_| StoreError::Corrupt)
-            })
-            .transpose()?;
+        let error_id = self.error_id.map(stored_error_id_from_db).transpose()?;
         let retryable = self
             .retryable
             .map(|value| match value {
@@ -4371,80 +4396,63 @@ impl RawTurnCutoffRow {
 struct RawSessionCutoffJoinRow {
     session_id: String,
     session_kind: String,
-    cutoff_id: Option<String>,
-    cutoff_session_id: Option<String>,
-    project_id: Option<String>,
-    task_id: Option<String>,
-    drone_id: Option<String>,
-    cutoff_kind: Option<String>,
-    stop_reason: Option<String>,
-    error_status: Option<i64>,
-    error_id: Option<i64>,
-    retryable: Option<i64>,
-    failed_message_id: Option<String>,
-    card_id: Option<String>,
-    cutoff_status: Option<String>,
-    created_at_ms: Option<i64>,
-    resolved_at_ms: Option<i64>,
+    cutoff: Option<RawTurnCutoffRow>,
 }
 
 fn raw_session_cutoff_join_from_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<RawSessionCutoffJoinRow> {
+    let session_id = row.get(0)?;
+    let session_kind = row.get(1)?;
+    let cutoff_id: Option<String> = row.get(2)?;
+    let cutoff = cutoff_id
+        .map(|id| RawTurnCutoffRow::from_row_after_id(row, id, 3))
+        .transpose()?;
     Ok(RawSessionCutoffJoinRow {
-        session_id: row.get(0)?,
-        session_kind: row.get(1)?,
-        cutoff_id: row.get(2)?,
-        cutoff_session_id: row.get(3)?,
-        project_id: row.get(4)?,
-        task_id: row.get(5)?,
-        drone_id: row.get(6)?,
-        cutoff_kind: row.get(7)?,
-        stop_reason: row.get(8)?,
-        error_status: row.get(9)?,
-        error_id: row.get(10)?,
-        retryable: row.get(11)?,
-        failed_message_id: row.get(12)?,
-        card_id: row.get(13)?,
-        cutoff_status: row.get(14)?,
-        created_at_ms: row.get(15)?,
-        resolved_at_ms: row.get(16)?,
+        session_id,
+        session_kind,
+        cutoff,
     })
 }
 
+fn query_turn_cutoff_row(
+    conn: &Connection,
+    filter: &str,
+    param: &str,
+) -> Result<Option<RawTurnCutoffRow>, StoreError> {
+    let sql = format!("SELECT {TURN_CUTOFF_SELECT_COLUMNS} FROM turn_cutoffs WHERE {filter}");
+    let mut stmt = conn.prepare(&sql)?;
+    Ok(stmt
+        .query_row(params![param], RawTurnCutoffRow::from_row)
+        .optional()?)
+}
+
+fn query_turn_cutoff(
+    conn: &Connection,
+    filter: &str,
+    param: &str,
+) -> Result<Option<TurnCutoff>, StoreError> {
+    query_turn_cutoff_row(conn, filter, param)?
+        .map(RawTurnCutoffRow::into_turn_cutoff)
+        .transpose()
+}
+
 fn query_session_snapshots(conn: &Connection) -> Result<Vec<SessionSnapshot>, StoreError> {
-    let mut stmt = conn.prepare(
-        "SELECT s.id, s.kind, c.id, c.session_id, c.project_id, c.task_id, c.drone_id, \
-         c.kind, c.stop_reason, c.error_status, c.error_id, c.retryable, c.failed_message_id, \
-         c.card_id, c.status, c.created_at, c.resolved_at \
+    let sql = format!(
+        "SELECT s.id, s.kind, {} \
          FROM sessions s \
          LEFT JOIN turn_cutoffs c ON c.session_id = s.id AND c.status = 'open' \
          ORDER BY s.created_at ASC, s.id ASC",
-    )?;
+        prefixed_turn_cutoff_select_columns("c")
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], raw_session_cutoff_join_from_row)?;
     let mut sessions = Vec::new();
     for row in rows {
         let row = row?;
         let kind = parse_session_kind(&row.session_kind).ok_or(StoreError::Corrupt)?;
-        let open_cutoff = match row.cutoff_id {
-            Some(cutoff_id) => {
-                let raw = RawTurnCutoffRow {
-                    id: cutoff_id,
-                    session_id: row.cutoff_session_id.ok_or(StoreError::Corrupt)?,
-                    project_id: row.project_id,
-                    task_id: row.task_id,
-                    drone_id: row.drone_id,
-                    kind: row.cutoff_kind.ok_or(StoreError::Corrupt)?,
-                    stop_reason: row.stop_reason.ok_or(StoreError::Corrupt)?,
-                    error_status: row.error_status,
-                    error_id: row.error_id,
-                    retryable: row.retryable,
-                    failed_message_id: row.failed_message_id,
-                    card_id: row.card_id,
-                    status: row.cutoff_status.ok_or(StoreError::Corrupt)?,
-                    created_at_ms: row.created_at_ms.ok_or(StoreError::Corrupt)?,
-                    resolved_at_ms: row.resolved_at_ms,
-                };
+        let open_cutoff = match row.cutoff {
+            Some(raw) => {
                 let cutoff = raw.into_turn_cutoff()?;
                 if cutoff.status != TurnCutoffStatus::Open || cutoff.session_id != row.session_id {
                     return Err(StoreError::Corrupt);
@@ -4468,11 +4476,10 @@ fn open_turn_cutoff_command(
     input: OpenTurnCutoffInput,
 ) -> Result<TurnCutoffOutcome, StoreError> {
     let created_at = format_timestamp_ms(input.created_at_ms)?;
-    let error_id = input.error_id.map(sequence_from_u53).transpose()?;
-    let error_id_db = input
-        .error_id
+    let error_id = input.error_id.map(error_id_from_u64).transpose()?;
+    let error_id_db = error_id
         .map(|value| {
-            i64::try_from(value).map_err(|_| {
+            i64::try_from(u64::from(value)).map_err(|_| {
                 StoreError::InvalidInput("turn cutoff error id exceeds U53 range".to_string())
             })
         })
@@ -4573,13 +4580,7 @@ fn transition_turn_cutoff_command(
 ) -> Result<TurnCutoffOutcome, StoreError> {
     let resolved_at = format_timestamp_ms(resolved_at_ms)?;
     let tx = conn.transaction()?;
-    let sql = format!("SELECT {TURN_CUTOFF_SELECT_COLUMNS} FROM turn_cutoffs WHERE id = ?1");
-    let raw = tx
-        .query_row(&sql, params![cutoff_id], raw_turn_cutoff_from_row)
-        .optional()?;
-    let Some(raw) = raw else {
-        return Err(StoreError::NotFound);
-    };
+    let raw = query_turn_cutoff_row(&tx, "id = ?1", cutoff_id)?.ok_or(StoreError::NotFound)?;
     let created_at_ms = raw.created_at_ms;
     let current = raw.into_turn_cutoff()?;
     if current.status != TurnCutoffStatus::Open {
@@ -4590,7 +4591,11 @@ fn transition_turn_cutoff_command(
             "turn cutoff resolved timestamp precedes creation".to_string(),
         ));
     }
-    let target_status = transition.target_status();
+    let TurnCutoffTransitionDetails {
+        target_status,
+        event_type,
+        payload,
+    } = transition.details(cutoff_id, &current);
     let updated = tx
         .execute(
             "UPDATE turn_cutoffs SET status = ?2, resolved_at = ?3 \
@@ -4611,25 +4616,6 @@ fn transition_turn_cutoff_command(
         card_id: current.card_id.clone(),
         session_id: Some(current.session_id.clone()),
     };
-    let payload = match transition {
-        TurnCutoffTransition::Resolve => {
-            EventPayload::from_turn_cutoff_resolved(&TurnCutoffResolvedPayload {
-                cutoff_id: cutoff_id.to_string(),
-                session_id: current.session_id.clone(),
-                kind: current.kind,
-                status: target_status,
-            })
-        }
-        TurnCutoffTransition::Dismiss => {
-            EventPayload::from_turn_cutoff_dismissed(&TurnCutoffDismissedPayload {
-                cutoff_id: cutoff_id.to_string(),
-                session_id: current.session_id.clone(),
-                kind: current.kind,
-                status: target_status,
-            })
-        }
-    };
-    let event_type = transition.event_type();
     let seq = insert_event_in_tx(&tx, event_type, &actor, &refs, &payload, resolved_at_ms)?;
     tx.commit()?;
     let cutoff = TurnCutoff {

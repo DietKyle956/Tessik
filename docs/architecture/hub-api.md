@@ -182,9 +182,11 @@ cut-offs in this spec.
   provider request. A missing key or unavailable keychain opens an
   `auth_missing` cut-off; a stored verification rejection opens an
   `auth_rejected` cut-off; a usable key returns `Ok(None)` with no write. The
-  pre-request cut-off carries no adapter failure fields and an empty
-  `stopReason`. `provider_key_state(provider)` exposes the same sanitized key
-  state for callers that need it, and `local_jev` is refused as
+  pre-request cut-off never reached a provider adapter, so it carries no
+  adapter failure fields; because the contract and schema require a non-null
+  `stopReason`, it records the intentional empty-string sentinel
+  `PRE_REQUEST_STOP_REASON`. `provider_key_state(provider)` exposes the same
+  sanitized key state for callers that need it, and `local_jev` is refused as
   `TurnCutoffError::UnsupportedProvider`.
 - `resolve_cutoff(cutoffId, resolvedAtMs)` and
   `dismiss_cutoff(cutoffId, resolvedAtMs)` atomically transition only an open
