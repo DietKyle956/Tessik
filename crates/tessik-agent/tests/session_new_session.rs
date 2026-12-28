@@ -11,7 +11,7 @@ mod unix {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use crate::common::NoopHandler;
     use serde_json::{Value, json};
@@ -288,20 +288,9 @@ mod unix {
     }
 
     fn read_observation(path: &Path) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(bytes) = fs::read(path)
-                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            {
-                return value;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "observation was not written: {}",
-                path.display()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let bytes = fs::read(path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        serde_json::from_slice(&bytes).expect("observation JSON")
     }
 
     fn observation_pid(observation: &Value) -> u32 {
@@ -348,19 +337,6 @@ mod unix {
         match kill(Pid::from_raw(pid as i32), None) {
             Ok(()) | Err(Errno::EPERM) => true,
             Err(_) => false,
-        }
-    }
-
-    fn wait_for_dead(pid: u32, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if !pid_alive(pid) {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -580,7 +556,10 @@ mod unix {
 
         prepared.discard().expect("discard prepared session");
 
-        assert!(wait_for_dead(new_pid, Duration::from_secs(5)));
+        assert!(
+            !pid_alive(new_pid),
+            "discarding must dispose the prepared child"
+        );
         assert!(
             !new_native.exists(),
             "discarding must remove the uncommitted native session file"
@@ -709,7 +688,10 @@ mod unix {
             .activate_new_session(prepared)
             .expect("activate prepared session");
 
-        assert!(wait_for_dead(old_pid, Duration::from_secs(5)));
+        assert!(
+            !pid_alive(old_pid),
+            "activation must dispose the previous child"
+        );
         assert_eq!(session.session_id(), facts.id);
         assert_eq!(session.session_dir(), "sess-fresh-activate");
         assert!(session.is_spawned());
@@ -833,7 +815,7 @@ mod unix {
         let failed_pid = observation_pid(&failed_observation);
         assert_ne!(failed_pid, old_pid);
         assert!(
-            wait_for_dead(failed_pid, Duration::from_secs(5)),
+            !pid_alive(failed_pid),
             "failed preparation must dispose the fresh child"
         );
         assert_eq!(
@@ -912,7 +894,10 @@ mod unix {
                 tessik_agent::launch::LaunchError::PreparedSessionMismatch
             )
         );
-        assert!(wait_for_dead(new_pid, Duration::from_secs(5)));
+        assert!(
+            !pid_alive(new_pid),
+            "mismatched activation must discard the prepared child"
+        );
         assert!(!new_a_native.exists());
         assert_eq!(
             native_dir_entries(&session_a),

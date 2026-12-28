@@ -16,6 +16,9 @@ use tessik_contract::{CardActionAuthoring, CardAuthoring};
 use tessik_core::{CardAuthorScope, CardIds};
 use tessik_store::Store;
 
+#[cfg(not(target_os = "linux"))]
+mod common;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const CLI_BIN: &str = env!("CARGO_BIN_EXE_tessik-cli");
@@ -138,9 +141,6 @@ impl FakeServer {
     {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake loopback server");
         let port = listener.local_addr().expect("server local addr").port();
-        listener
-            .set_nonblocking(true)
-            .expect("set fake listener nonblocking");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let handler: FakeHandler = Arc::new(handler);
@@ -149,23 +149,21 @@ impl FakeServer {
         let thread_shutdown = Arc::clone(&shutdown);
         let handle = thread::spawn(move || {
             while !thread_shutdown.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let Some(request) = read_recorded_request(&stream) else {
-                            continue;
-                        };
-                        let response = handler(&request);
-                        thread_requests
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner())
-                            .push(request);
-                        write_fake_response(stream, &response);
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                if thread_shutdown.load(Ordering::SeqCst) {
+                    break;
                 }
+                let Some(request) = read_recorded_request(&stream) else {
+                    continue;
+                };
+                let response = handler(&request);
+                thread_requests
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(request);
+                write_fake_response(stream, &response);
             }
         });
 
@@ -196,6 +194,8 @@ impl FakeServer {
 impl Drop for FakeServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -676,6 +676,126 @@ fn parse_hub_json(bytes: &[u8]) -> Option<(u16, String)> {
     Some((port, token))
 }
 
+fn read_pipe_into<R: Read>(pipe: Option<R>, mut out: Vec<u8>) -> Vec<u8> {
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut out);
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_hub_json(child: &mut Child, path: &Path) -> (u16, String) {
+    use std::os::fd::AsFd;
+
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+
+    let home = path.parent().expect("hub.json parent");
+    fs::create_dir_all(home).expect("create hub home");
+    let inotify = Inotify::init(InitFlags::empty()).expect("init hub.json watch");
+    inotify
+        .add_watch(home, AddWatchFlags::IN_CREATE | AddWatchFlags::IN_MOVED_TO)
+        .expect("watch hub.json directory");
+    let mut captured_stderr = Vec::new();
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        if let Ok(bytes) = fs::read(path)
+            && let Some(parsed) = parse_hub_json(&bytes)
+        {
+            return parsed;
+        }
+        if let Some(status) = child.try_wait().expect("poll hub process") {
+            let stderr = read_pipe_into(child.stderr.take(), captured_stderr);
+            let stdout = read_pipe(child.stdout.take());
+            panic!(
+                "hub exited before writing usable hub.json: {status}\nstderr: {}\nstdout: {}",
+                String::from_utf8_lossy(&stderr),
+                String::from_utf8_lossy(&stdout)
+            );
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr = read_pipe_into(child.stderr.take(), captured_stderr);
+            let stdout = read_pipe(child.stdout.take());
+            panic!(
+                "timed out waiting for hub.json\nstderr: {}\nstdout: {}",
+                String::from_utf8_lossy(&stderr),
+                String::from_utf8_lossy(&stdout)
+            );
+        }
+
+        let timeout_ms = u16::try_from(remaining.as_millis().clamp(1, u128::from(u16::MAX)))
+            .expect("poll timeout fits u16");
+        let (json_event, stderr_event) = {
+            let mut fds = Vec::with_capacity(2);
+            fds.push(PollFd::new(inotify.as_fd(), PollFlags::POLLIN));
+            if let Some(pipe) = child.stderr.as_ref() {
+                fds.push(PollFd::new(
+                    pipe.as_fd(),
+                    PollFlags::POLLIN | PollFlags::POLLHUP,
+                ));
+            }
+            let ready = poll(&mut fds, PollTimeout::from(timeout_ms)).expect("poll hub readiness");
+            if ready == 0 {
+                continue;
+            }
+            let json_event = fds[0]
+                .revents()
+                .is_some_and(|events| events.contains(PollFlags::POLLIN));
+            let stderr_event = fds.get(1).and_then(PollFd::revents).is_some_and(|events| {
+                events.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
+            });
+            (json_event, stderr_event)
+        };
+        if json_event {
+            let _ = inotify.read_events().expect("read hub.json watch events");
+        }
+        if stderr_event && let Some(pipe) = child.stderr.as_mut() {
+            let mut chunk = [0u8; 4096];
+            match pipe.read(&mut chunk) {
+                Ok(0) => child.stderr = None,
+                Ok(read) => captured_stderr.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => child.stderr = None,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_for_hub_json(child: &mut Child, path: &Path) -> (u16, String) {
+    common::wait_for_poll(STARTUP_TIMEOUT, || {
+        if let Ok(bytes) = fs::read(path)
+            && let Some(parsed) = parse_hub_json(&bytes)
+        {
+            return Some(parsed);
+        }
+        if let Some(status) = child.try_wait().expect("poll hub process") {
+            let stderr = read_pipe(child.stderr.take());
+            let stdout = read_pipe(child.stdout.take());
+            panic!(
+                "hub exited before writing usable hub.json: {status}\nstderr: {}\nstdout: {}",
+                String::from_utf8_lossy(&stderr),
+                String::from_utf8_lossy(&stdout)
+            );
+        }
+        None
+    })
+    .unwrap_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        let stderr = read_pipe(child.stderr.take());
+        let stdout = read_pipe(child.stdout.take());
+        panic!(
+            "timed out waiting for hub.json\nstderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&stderr),
+            String::from_utf8_lossy(&stdout)
+        )
+    })
+}
+
 fn spawn_hub(sandbox: &Sandbox) -> RealHub {
     let mut cmd = Command::new(hub_binary());
     for var in [
@@ -695,53 +815,10 @@ fn spawn_hub(sandbox: &Sandbox) -> RealHub {
     cmd.stderr(Stdio::piped());
 
     let mut child = cmd.spawn().expect("spawn tessik-hub");
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
     let hub_json_path = sandbox.home().join("hub.json");
-    let (port, token) = loop {
-        if let Ok(bytes) = fs::read(&hub_json_path)
-            && let Some(parsed) = parse_hub_json(&bytes)
-        {
-            break parsed;
-        }
-        if let Some(status) = child.try_wait().expect("poll hub process") {
-            let stderr = read_pipe(child.stderr.take());
-            let stdout = read_pipe(child.stdout.take());
-            panic!(
-                "hub exited before writing usable hub.json: {status}\nstderr: {}\nstdout: {}",
-                String::from_utf8_lossy(&stderr),
-                String::from_utf8_lossy(&stdout)
-            );
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("timed out waiting for hub.json");
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let serve_deadline = Instant::now() + STARTUP_TIMEOUT;
-    loop {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-            break;
-        }
-        if let Some(status) = child.try_wait().expect("poll hub process") {
-            let stderr = read_pipe(child.stderr.take());
-            let stdout = read_pipe(child.stdout.take());
-            panic!(
-                "hub exited before serving on port {port}: {status}\nstderr: {}\nstdout: {}",
-                String::from_utf8_lossy(&stderr),
-                String::from_utf8_lossy(&stdout)
-            );
-        }
-        if Instant::now() >= serve_deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("timed out waiting for hub to listen on port {port}");
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    let (port, token) = wait_for_hub_json(&mut child, &hub_json_path);
+    // hub.json is written after the loopback listener is bound, so the CLI's
+    // own connection/request waits for the serving task without an extra probe.
 
     RealHub {
         _process: HubProcess { child: Some(child) },

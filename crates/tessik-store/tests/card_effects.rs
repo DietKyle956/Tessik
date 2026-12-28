@@ -1333,6 +1333,42 @@ fn renewing_session_dismisses_its_open_cutoff_after_renewed_event() {
         tessik_core::SessionRowStatus::Closed
     );
     assert_eq!(outcome.current.status, tessik_core::SessionRowStatus::Open);
+    assert_eq!(outcome.committed_events.len(), 2);
+    assert_eq!(
+        outcome.committed_events[0].event_type,
+        EVENT_SESSION_RENEWED
+    );
+    assert_eq!(
+        outcome.committed_events[1].event_type,
+        EVENT_TURN_CUTOFF_DISMISSED
+    );
+    assert_eq!(outcome.committed_events[0].seq, 3);
+    assert_eq!(outcome.committed_events[1].seq, 4);
+    assert_eq!(outcome.committed_events[0].created_at_ms, CLOSED_AT_MS);
+    assert_eq!(outcome.committed_events[1].created_at_ms, CLOSED_AT_MS);
+    assert_eq!(
+        outcome.committed_events[0]
+            .payload
+            .fields
+            .get("previousSessionId"),
+        Some(&serde_json::json!(session_id))
+    );
+    assert_eq!(
+        outcome.committed_events[0].payload.fields.get("sessionId"),
+        Some(&serde_json::json!(new_session_id))
+    );
+    assert_eq!(
+        outcome.committed_events[1].payload.fields.get("cutoffId"),
+        Some(&serde_json::json!(cutoff_id))
+    );
+    assert_eq!(
+        outcome.committed_events[1].payload.fields.get("status"),
+        Some(&serde_json::json!("dismissed"))
+    );
+    assert_eq!(
+        outcome.committed_events[1].refs.session_id.as_deref(),
+        Some(session_id.as_str())
+    );
     let events = store.events(&events_query()).expect("events");
     assert_eq!(events.len(), 4);
     assert_eq!(events[0].event_type, EVENT_CARD_CREATED);
@@ -1350,6 +1386,72 @@ fn renewing_session_dismisses_its_open_cutoff_after_renewed_event() {
         .expect("present");
     assert_eq!(cutoff.status, TurnCutoffStatus::Dismissed);
     assert!(!store.session_is_paused(&session_id).expect("paused"));
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn renewal_dismissal_event_failure_rolls_back_renewal_and_cutoff() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = entity(175);
+    let cutoff_id = entity(954);
+    let card_ids = ids(73, 74);
+    setup_recovery_card(
+        &store,
+        &session_id,
+        "renew-rollback-session",
+        &cutoff_id,
+        &card_ids,
+        CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: cutoff_id.clone(),
+        }),
+        CUTOFF_CREATED_MS,
+    );
+    let admin = Connection::open(&db).expect("admin open");
+    admin
+        .execute_batch(
+            "CREATE TRIGGER fail_turn_cutoff_dismissed_event
+             BEFORE INSERT ON events
+             WHEN NEW.type = 'turn_cutoff_dismissed'
+             BEGIN SELECT RAISE(ABORT, 'dismissal event failure'); END;",
+        )
+        .expect("install failure trigger");
+
+    let new_session_id = entity(176);
+    let failed = store.renew_session(RenewSessionRecord {
+        previous_session_id: session_id.clone(),
+        id: new_session_id.clone(),
+        kind: SessionKind::Mind,
+        session_dir: "renew-rollback-session".to_string(),
+        native_session_file: "native-reloaded.jsonl".to_string(),
+        stamp: hash('1'),
+        prompt_hash: hash('2'),
+        tools_hash: hash('3'),
+        cwd: "/work".to_string(),
+        reason: SessionRenewedReason::PromptChanged,
+        resume_failure: None,
+        created_at_ms: CLOSED_AT_MS,
+    });
+    assert!(failed.is_err(), "dismissal event failure must fail renewal");
+
+    let previous = store
+        .get_session(&session_id)
+        .expect("session")
+        .expect("previous row");
+    assert_eq!(previous.status, tessik_core::SessionRowStatus::Open);
+    assert_eq!(previous.closed_at_ms, None);
+    assert_eq!(previous.updated_at_ms, SESSION_CREATED_MS);
+    assert_eq!(store.get_session(&new_session_id).expect("new"), None);
+    let cutoff = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("cutoff")
+        .expect("present");
+    assert_eq!(cutoff.status, TurnCutoffStatus::Open);
+    let events = store.events(&events_query()).expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event_type, EVENT_CARD_CREATED);
+    assert_eq!(events[1].event_type, EVENT_TURN_CUTOFF_OPENED);
     store.close_clean().expect("close clean");
 }
 

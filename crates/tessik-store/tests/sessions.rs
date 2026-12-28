@@ -403,6 +403,13 @@ fn renew_closes_previous_opens_new_and_writes_one_renewed_event() {
 
     let events = store.events(&query()).expect("events");
     assert_eq!(events.len(), 1);
+    assert_eq!(outcome.committed_events.len(), 1);
+    assert_eq!(outcome.committed_events[0].seq, events[0].seq);
+    assert_eq!(
+        outcome.committed_events[0].event_type,
+        EVENT_SESSION_RENEWED
+    );
+    assert_eq!(outcome.committed_events[0].payload, events[0].payload);
     let event = &events[0];
     assert_eq!(event.seq, 1);
     assert_eq!(event.event_type, EVENT_SESSION_RENEWED);

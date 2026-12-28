@@ -91,10 +91,10 @@ pub use model_roles::{
     validate_role_override, validate_role_override_role,
 };
 pub use session::{
-    OpenSessionRecord, RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError,
-    SessionRecord, SessionRowStatus, new_session_id, parse_session_kind,
-    validate_open_session_record, validate_renew_session_record, validate_session_dir,
-    validate_session_hash, validate_session_id, validate_session_record,
+    OpenSessionRecord, RenewSessionCommittedEvent, RenewSessionOutcome, RenewSessionRecord,
+    SessionLedger, SessionLedgerError, SessionRecord, SessionRowStatus, new_session_id,
+    parse_session_kind, validate_open_session_record, validate_renew_session_record,
+    validate_session_dir, validate_session_hash, validate_session_id, validate_session_record,
 };
 pub use session_roles::{
     RoleChangePlan, SessionTarget, SessionTargetError, plan_role_change, resolve_session_target,

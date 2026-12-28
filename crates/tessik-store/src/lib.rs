@@ -35,15 +35,16 @@ use tessik_core::{
     CardEffectExecutionPlan, CardEffectHostFacts, CardEffectPlanOutcome, CardIds, CardReplyView,
     CardResolutionError, CardRevisionChange, CardRevisionView, CardValidationError,
     CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord, PROVIDER_KEY_ACCOUNTS,
-    RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError, SessionRecord,
-    SessionRowStatus, build_new_session_renewal, card_actions_reference_cutoff,
-    card_effect_cutoff_id, emit_card as core_emit_card, new_card_message_id,
-    new_card_resolution_id, new_turn_cutoff_id, new_wake_id, normalize_effect_error_message,
-    parse_model_role_overrides, parse_session_kind, plan_card_answer, plan_card_author_reply,
-    plan_card_effect, plan_card_withdraw, provider_key_account, provider_status_for,
-    revise_card as core_revise_card, validate_artifact, validate_artifact_link,
-    validate_card_message_body, validate_open_session_record, validate_renew_session_record,
-    validate_resolution_result, validate_session_dir, validate_session_id, validate_session_record,
+    RenewSessionCommittedEvent, RenewSessionOutcome, RenewSessionRecord, SessionLedger,
+    SessionLedgerError, SessionRecord, SessionRowStatus, build_new_session_renewal,
+    card_actions_reference_cutoff, card_effect_cutoff_id, emit_card as core_emit_card,
+    new_card_message_id, new_card_resolution_id, new_turn_cutoff_id, new_wake_id,
+    normalize_effect_error_message, parse_model_role_overrides, parse_session_kind,
+    plan_card_answer, plan_card_author_reply, plan_card_effect, plan_card_withdraw,
+    provider_key_account, provider_status_for, revise_card as core_revise_card, validate_artifact,
+    validate_artifact_link, validate_card_message_body, validate_open_session_record,
+    validate_renew_session_record, validate_resolution_result, validate_session_dir,
+    validate_session_id, validate_session_record,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -1561,7 +1562,11 @@ impl Store {
     }
 
     /// Atomically closes the previous open Session, inserts the new open
-    /// Session, and records the durable `session_renewed` event.
+    /// Session, records the durable `session_renewed` event, and dismisses
+    /// any open turn cut-off for the previous Session.
+    ///
+    /// Returns every committed event in commit order for post-commit
+    /// publication.
     pub fn renew_session(
         &self,
         renewal: RenewSessionRecord,
@@ -5191,9 +5196,28 @@ fn renew_session_command(
     renewal: RenewSessionRecord,
 ) -> Result<RenewSessionOutcome, StoreError> {
     let tx = conn.transaction()?;
-    let (previous, current, _) = renew_session_in_tx(&tx, &renewal)?;
+    let (previous, current, stored_events) = renew_session_in_tx(&tx, &renewal)?;
     tx.commit()?;
-    Ok(RenewSessionOutcome { previous, current })
+    let committed_events = stored_events
+        .into_iter()
+        .map(renewal_committed_event)
+        .collect();
+    Ok(RenewSessionOutcome {
+        previous,
+        current,
+        committed_events,
+    })
+}
+
+fn renewal_committed_event(event: StoredEvent) -> RenewSessionCommittedEvent {
+    RenewSessionCommittedEvent {
+        seq: event.seq,
+        event_type: event.event_type,
+        actor: event.actor,
+        created_at_ms: event.created_at_ms,
+        refs: event.refs,
+        payload: event.payload,
+    }
 }
 
 fn mark_clean_shutdown(conn: &mut Connection) -> Result<(), StoreError> {

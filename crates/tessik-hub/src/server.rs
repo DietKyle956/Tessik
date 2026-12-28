@@ -96,6 +96,9 @@ pub(crate) struct AppState {
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Test-only seam that makes the next event publish attempt fail.
+    #[cfg(test)]
+    pub(crate) fail_next_publish: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Bind a loopback TCP listener on `127.0.0.1:<port>` and return it together
@@ -151,6 +154,8 @@ pub async fn serve(
         provider_keys: params.provider_keys,
         session_roles: params.session_roles,
         command_lock: Arc::new(tokio::sync::Mutex::new(())),
+        #[cfg(test)]
+        fail_next_publish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     state
         .logger
@@ -1358,14 +1363,16 @@ async fn execute_answer_card(
         match prepare_host_effect(state, effect, &context).await {
             HostEffectInvocation::Gate(Ok(())) => {}
             HostEffectInvocation::Gate(Err(error)) => {
-                host_facts.host_failure = Some(normalize_effect_error_message(error.message()));
+                host_facts.host_failure =
+                    Some(redacted_host_failure_message(state, error.message()));
             }
             HostEffectInvocation::Prepared(Ok(prepared)) => {
                 host_facts.prepared_new_session = Some(prepared.clone());
                 prepared_new_session = Some(prepared);
             }
             HostEffectInvocation::Prepared(Err(error)) => {
-                host_facts.host_failure = Some(normalize_effect_error_message(error.message()));
+                host_facts.host_failure =
+                    Some(redacted_host_failure_message(state, error.message()));
             }
         }
     }
@@ -1422,18 +1429,31 @@ async fn execute_answer_card(
         }
     };
 
+    // Every prepared generation is claimed by exactly one path: a committed
+    // execution plan hands it to the post-commit executor, while every other
+    // outcome discards it. Discard before surfacing a publish error so a
+    // no-plan publish failure never leaks a prepared resource.
     if !committed || effect_plan.is_none() {
         discard_if_prepared(state, prepared_new_session).await;
     }
-    publish_result?;
-
-    if let Some(plan) = effect_plan.as_ref()
+    // External host work runs once after a committed transaction even when
+    // event publication fails; the publish error is still returned afterward.
+    if committed
+        && let Some(plan) = effect_plan.as_ref()
         && plan_requires_external_execution(plan)
     {
         execute_post_commit_effect(state, plan).await;
     }
+    publish_result?;
 
     Ok(CommandResponse { command_id, result })
+}
+
+/// Redact a host handler failure message with the Hub logger redactor, then
+/// trim/cap it. Static safe messages pass through unchanged.
+fn redacted_host_failure_message(state: &AppState, message: &str) -> String {
+    let redacted = state.logger.redact_text(message);
+    normalize_effect_error_message(&redacted)
 }
 
 enum HostEffectInvocation {
@@ -1653,6 +1673,13 @@ fn publish_committed_events(
     state: &AppState,
     committed_events: Vec<StoredEvent>,
 ) -> Result<(), (ErrorCode, String)> {
+    #[cfg(test)]
+    if state
+        .fail_next_publish
+        .swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err((ErrorCode::Internal, "internal error".to_string()));
+    }
     let mut events = Vec::with_capacity(committed_events.len());
     for stored_event in committed_events {
         let event = event_from_stored(stored_event)
@@ -2366,6 +2393,7 @@ mod tests {
             provider_keys: Arc::new(ScriptedTransport::new()),
             session_roles: Arc::new(SessionRoleRegistry::new()),
             command_lock: Arc::new(tokio::sync::Mutex::new(())),
+            fail_next_publish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -4088,6 +4116,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_new_session_publish_failure_executes_plan_once_and_replay_does_not_replay() {
+        let dir = tempdir().expect("create tempdir");
+        let store = Store::open(&dir.path().join("hub.db")).expect("open store");
+        let session = open_test_session(&store, &entity(435), "session-renew-publish-fail");
+        let cutoff_id = entity(436);
+        let card_id = entity(437);
+        let revision_id = entity(438);
+        let new_session_id = entity(439);
+        let effect = CardEffect::StartNewSession(CardEffectStartNewSession {
+            cutoff_id: cutoff_id.clone(),
+        });
+        open_recovery_cutoff_card(
+            &store,
+            &session,
+            &cutoff_id,
+            &card_id,
+            &revision_id,
+            "start-new",
+            effect.clone(),
+        );
+        let prepared = prepared_new_session_for(&session, &new_session_id, 1_700_000_002_000);
+        let handler = Arc::new(RecordingHandler::new().with_prepared(prepared));
+        let executor = Arc::new(RecordingExecutor::new());
+        let state = test_state_from_store(
+            &dir,
+            store.clone(),
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+        let mut receiver = state.publisher.subscribe();
+        state
+            .fail_next_publish
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let command = answer_command("cmd-start-publish-fail", &card_id, "start-new", None);
+        let error = execute_command(&state, command.clone())
+            .await
+            .expect_err("publish failure surfaces after commit");
+        assert_eq!(error, (ErrorCode::Internal, "internal error".to_string()));
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: effect.clone(),
+            })
+        );
+        assert_eq!(handler.calls().len(), 1);
+        assert!(handler.discard_calls().is_empty());
+        assert_eq!(
+            executor.calls(),
+            vec![CardEffectExecutionPlan::StartNewSession {
+                previous_session_id: session.id.clone(),
+                session_id: new_session_id.clone(),
+                session_dir: session.session_dir.clone(),
+            }]
+        );
+        assert_eq!(
+            store
+                .get_session(&session.id)
+                .expect("old session")
+                .expect("present")
+                .status,
+            SessionRowStatus::Closed
+        );
+        assert_eq!(
+            store
+                .get_session(&new_session_id)
+                .expect("new session")
+                .expect("present")
+                .status,
+            SessionRowStatus::Open
+        );
+        assert_eq!(
+            store
+                .get_turn_cutoff(&cutoff_id)
+                .expect("cutoff")
+                .expect("present")
+                .status,
+            TurnCutoffStatus::Dismissed
+        );
+        let committed_events = event_types(&store);
+        assert_eq!(
+            committed_events,
+            vec![
+                EVENT_CARD_CREATED.to_string(),
+                EVENT_TURN_CUTOFF_OPENED.to_string(),
+                EVENT_CARD_ANSWERED.to_string(),
+                EVENT_SESSION_RENEWED.to_string(),
+                EVENT_TURN_CUTOFF_DISMISSED.to_string(),
+            ]
+        );
+        assert!(drain_published_events(&mut receiver).is_empty());
+
+        let replay = execute_command(&state, command)
+            .await
+            .expect("replay returns stored committed answer");
+        assert!(matches!(replay.result, CommandResult::CardAnswered(_)));
+        assert_eq!(handler.calls().len(), 1);
+        assert!(handler.discard_calls().is_empty());
+        assert_eq!(executor.calls().len(), 1);
+        assert_eq!(event_types(&store), committed_events);
+        assert!(drain_published_events(&mut receiver).is_empty());
+    }
+
+    #[tokio::test]
     async fn start_new_session_handler_failure_records_effect_failed_atomically() {
         let dir = tempdir().expect("create tempdir");
         let handler = Arc::new(RecordingHandler::failing("  host refused preparation  "));
@@ -4516,6 +4653,104 @@ mod tests {
                 EVENT_CARD_ANSWERED.to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn host_effect_handler_failure_redacts_secrets_patterns_and_paths() {
+        let dir = tempdir().expect("create tempdir");
+        let handler = Arc::new(RecordingHandler::failing(
+            "  handler failed reading /home/private/tessik/state.db with \
+             Authorization: Bearer bearer-handler-marker, api_key=api-handler-marker, \
+             sk-live-handler-marker-123 and loaded-handler-marker-456  ",
+        ));
+        let executor = Arc::new(RecordingExecutor::new());
+        let (state, store) = test_state_with_components(
+            &dir,
+            handler.clone(),
+            executor.clone(),
+            Arc::new(crate::keychain::OsKeychain::unavailable()),
+        );
+        state
+            .logger
+            .register_secret(Secret::new("loaded-handler-marker-456"));
+        let session = open_test_session(&store, &entity(474), "session-handler-redaction");
+        let cutoff_id = entity(475);
+        let card_id = entity(476);
+        let revision_id = entity(477);
+        let effect = CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: cutoff_id.clone(),
+        });
+        open_recovery_cutoff_card(
+            &store,
+            &session,
+            &cutoff_id,
+            &card_id,
+            &revision_id,
+            "recover",
+            effect,
+        );
+
+        let response = execute_command(
+            &state,
+            answer_command("cmd-handler-redaction", &card_id, "recover", None),
+        )
+        .await
+        .expect("failed effect still commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        let stored = store
+            .card_resolution(&card_id)
+            .expect("resolution")
+            .expect("present")
+            .result;
+        let CardResolutionResult::EffectFailed(failure) = stored else {
+            panic!("expected effect failed resolution, got {stored:?}");
+        };
+        let message = failure.message;
+        for marker in [
+            "/home/private/tessik/state.db",
+            "bearer-handler-marker",
+            "api-handler-marker",
+            "sk-live-handler-marker-123",
+            "loaded-handler-marker-456",
+        ] {
+            assert!(!message.contains(marker), "leaked {marker} in {message}");
+        }
+        assert!(
+            message.contains("handler failed reading [redacted]"),
+            "{message}"
+        );
+        assert!(message.contains("[redacted]"), "{message}");
+        assert!(executor.calls().is_empty());
+
+        let response_json = serde_json::to_string(&response).expect("serialize response");
+        let mut event_json = String::new();
+        for event in store
+            .events(&EventsQuery {
+                limit: 100,
+                ..EventsQuery::default()
+            })
+            .expect("read events")
+        {
+            let wire = event_from_stored(event).expect("event wire");
+            event_json.push_str(&serde_json::to_string(&wire).expect("serialize event"));
+        }
+        let log_text = std::fs::read_to_string(
+            dir.path()
+                .join("logs")
+                .join(crate::logging::ACTIVE_LOG_NAME),
+        )
+        .expect("read hub log");
+        for marker in [
+            "/home/private/tessik/state.db",
+            "bearer-handler-marker",
+            "api-handler-marker",
+            "sk-live-handler-marker-123",
+            "loaded-handler-marker-456",
+        ] {
+            assert!(!response_json.contains(marker), "response leaked {marker}");
+            assert!(!event_json.contains(marker), "events leaked {marker}");
+            assert!(!log_text.contains(marker), "log leaked {marker}");
+        }
     }
 
     #[tokio::test]
