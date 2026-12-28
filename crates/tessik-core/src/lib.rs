@@ -19,6 +19,7 @@ pub mod keychain;
 pub mod model_roles;
 pub mod provider_keys;
 pub mod redaction;
+pub mod retry;
 pub mod secret;
 mod session;
 pub mod session_roles;
@@ -34,6 +35,10 @@ pub use provider_keys::{
     verification_for_transport_failure,
 };
 pub use redaction::{REDACTED, Redactor, redact_and_cap, redact_patterns};
+pub use retry::{
+    NETWORK_TRANSIENT_RETRY_DELAY_MS, RecoveryPath, RetryPlan, RetryState, plan_retry,
+    recovery_path,
+};
 pub use secret::Secret;
 
 pub use artifact::{

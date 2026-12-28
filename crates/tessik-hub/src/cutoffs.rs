@@ -1,20 +1,31 @@
-//! Hub turn cut-off wiring seam (ADR 0005, TES-80).
+//! Hub turn cut-off wiring seam (ADR 0005, TES-80, TES-81).
 //!
-//! The future Session runtime calls [`TurnCutoffService`] when a turn fails
-//! or before any provider request is attempted. Classification stays pure in
-//! `tessik-core`; this module commits the durable `turn_cutoffs` row and its
-//! Activity-visible event through `tessik-store`, then publishes the committed
-//! events through the Hub [`EventPublisher`] while holding the shared command
-//! lock so live delivery remains ordered. Error prose is never accepted here.
+//! The future Session runtime calls [`TurnCutoffService`] when a turn fails,
+//! when a retrying or healing turn completes cleanly, or before any provider
+//! request is attempted. Classification and automatic retry policy stay pure
+//! in `tessik-core`; this module commits the durable `turn_cutoffs` row and
+//! its Activity-visible event through `tessik-store`, then publishes the
+//! committed events through the Hub [`EventPublisher`] while holding the
+//! shared command lock so live delivery remains ordered. Post-commit RPC work
+//! (retrying the retained turn or compacting context) runs only through the
+//! injected [`TurnRetryControl`], whose calls are command acknowledgments:
+//! turn outcomes arrive later through [`TurnCutoffService::record_retry_succeeded`]
+//! or a subsequent [`TurnCutoffService::record_failed_turn`]. Error prose is
+//! never accepted here.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tessik_contract::{CutoffKind, Provider};
+use tessik_contract::{CutoffKind, ModelRole, Provider};
 use tessik_core::keychain::Keychain;
 use tessik_core::{
-    CutoffFields, ProviderKeyState, classify_pre_request_key_state, classify_turn_cutoff,
-    provider_key_account,
+    CutoffFields, ProviderKeyState, RecoveryPath, RetryPlan, RetryState,
+    classify_pre_request_key_state, classify_turn_cutoff, plan_retry, provider_key_account,
+    recovery_path,
 };
 use tessik_store::{OpenTurnCutoffInput, Store, StoreError, StoredEvent, TurnCutoffOutcome};
 
@@ -30,13 +41,100 @@ use crate::server::event_from_stored;
 /// never a classified failed-turn stop reason.
 pub const PRE_REQUEST_STOP_REASON: &str = "";
 
+/// Injected time seam for automatic retry scheduling and resolution
+/// timestamps.
+pub trait TurnRetryClock: Send + Sync {
+    /// Current Unix time in milliseconds.
+    fn now_ms(&self) -> i64;
+
+    /// Wait until the clock reaches `at_ms`.
+    fn wait_until_ms(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+}
+
+fn system_now_ms() -> i64 {
+    let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    i64::try_from(nanos / 1_000_000).unwrap_or(i64::MAX)
+}
+
+struct SystemTurnRetryClock;
+
+impl TurnRetryClock for SystemTurnRetryClock {
+    fn now_ms(&self) -> i64 {
+        system_now_ms()
+    }
+
+    fn wait_until_ms(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        Box::pin(async move {
+            loop {
+                let now = system_now_ms();
+                if now >= at_ms {
+                    break;
+                }
+                let wait_ms = u64::try_from(at_ms.saturating_sub(now)).unwrap_or(u64::MAX);
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+        })
+    }
+}
+
+/// Typed command failure from post-commit retry or compact control work.
+///
+/// Control methods only acknowledge that a command was handed to the Session
+/// runtime; they never carry a turn outcome. Turn failures arrive later as
+/// typed [`FailedTurnCutoffInput`] values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnRetryControlError {
+    /// No retry or compact control is available for this Session runtime.
+    Unavailable,
+    /// The Session runtime could not accept the retry or compact command.
+    CommandFailed,
+}
+
+/// Post-commit RPC control seam for retrying a retained turn or running one
+/// OMP compact on a paused Session.
+///
+/// Both methods are command-triggering operations that return only a command
+/// acknowledgment or typed command error. They never report turn success or
+/// failure.
+pub trait TurnRetryControl: Send + Sync {
+    /// Ask the Session runtime to re-prompt the retained failed turn once
+    /// without duplicating its user message.
+    fn retry_last_turn(&self, session_id: &str) -> Result<(), TurnRetryControlError>;
+
+    /// Ask the Session runtime to run one OMP `compact` for the Session.
+    fn compact(&self, session_id: &str) -> Result<(), TurnRetryControlError>;
+}
+
+struct UnavailableTurnRetryControl;
+
+impl TurnRetryControl for UnavailableTurnRetryControl {
+    fn retry_last_turn(&self, _session_id: &str) -> Result<(), TurnRetryControlError> {
+        Err(TurnRetryControlError::Unavailable)
+    }
+
+    fn compact(&self, _session_id: &str) -> Result<(), TurnRetryControlError> {
+        Err(TurnRetryControlError::Unavailable)
+    }
+}
+
+/// Final typed cut-off kind and selected recovery path held in memory for a
+/// stopped cut-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnCutoffRecovery {
+    pub kind: CutoffKind,
+    pub path: RecoveryPath,
+}
+
 /// Input describing one failed turn to classify and record as a cut-off.
 ///
 /// The raw typed adapter fields mirror `SessionTurnFailed`, with the
 /// adapter-attributed persisted user message id as `failed_message_id`.
-/// Provider error prose is deliberately absent from this type.
+/// Provider error prose is deliberately absent from this type. `role` is the
+/// typed model role of the failed call; `ModelRole::SubMind` never opens a
+/// cut-off, pauses a Session, or retries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedTurnCutoffInput {
+    pub role: ModelRole,
     pub session_id: String,
     pub project_id: Option<String>,
     pub task_id: Option<String>,
@@ -167,6 +265,227 @@ fn map_store_error(error: StoreError) -> TurnCutoffError {
     }
 }
 
+/// In-memory retry phase for an open cut-off whose automatic recovery work is
+/// active (not persisted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryPhase {
+    /// The single delayed `network_transient` retry is scheduled.
+    ScheduledTransient,
+    /// The residual `context_overflow` compact-then-retry is in progress.
+    Compacting,
+    /// The retry command was acknowledged and the turn outcome is pending.
+    RetryInFlight,
+}
+
+struct SessionAttempt {
+    cutoff_id: String,
+    retry_state: RetryState,
+    phase: RetryPhase,
+}
+
+struct RetryRuntime {
+    sessions: Arc<Mutex<HashMap<String, SessionAttempt>>>,
+    recoveries: Arc<Mutex<HashMap<String, TurnCutoffRecovery>>>,
+    tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+}
+
+impl RetryRuntime {
+    fn new() -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            recoveries: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Drop for RetryRuntime {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for (_, handle) in tasks.drain() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+fn store_attempt(
+    sessions: &Mutex<HashMap<String, SessionAttempt>>,
+    session_id: &str,
+    cutoff_id: &str,
+    retry_state: RetryState,
+    phase: RetryPhase,
+) -> Result<(), TurnCutoffError> {
+    let mut sessions = sessions.lock().map_err(|_| TurnCutoffError::TaskFailed)?;
+    sessions.insert(
+        session_id.to_string(),
+        SessionAttempt {
+            cutoff_id: cutoff_id.to_string(),
+            retry_state,
+            phase,
+        },
+    );
+    Ok(())
+}
+
+fn existing_retry_state(
+    sessions: &Mutex<HashMap<String, SessionAttempt>>,
+    session_id: &str,
+) -> RetryState {
+    sessions
+        .lock()
+        .ok()
+        .and_then(|sessions| sessions.get(session_id).map(|attempt| attempt.retry_state))
+        .unwrap_or(RetryState {
+            automatic_retry_used: false,
+            overflow_compact_used: false,
+        })
+}
+
+fn active_attempt_cutoff(
+    sessions: &Mutex<HashMap<String, SessionAttempt>>,
+    session_id: &str,
+) -> Option<String> {
+    sessions.lock().ok().and_then(|sessions| {
+        sessions.get(session_id).and_then(|attempt| {
+            matches!(
+                attempt.phase,
+                RetryPhase::ScheduledTransient | RetryPhase::Compacting | RetryPhase::RetryInFlight
+            )
+            .then(|| attempt.cutoff_id.clone())
+        })
+    })
+}
+
+fn begin_scheduled_retry(
+    sessions: &Mutex<HashMap<String, SessionAttempt>>,
+    session_id: &str,
+    cutoff_id: &str,
+) -> bool {
+    let Ok(mut sessions) = sessions.lock() else {
+        return false;
+    };
+    let Some(attempt) = sessions.get_mut(session_id) else {
+        return false;
+    };
+    if attempt.cutoff_id != cutoff_id || attempt.phase != RetryPhase::ScheduledTransient {
+        return false;
+    }
+    attempt.phase = RetryPhase::RetryInFlight;
+    true
+}
+
+fn set_attempt_phase(
+    sessions: &Mutex<HashMap<String, SessionAttempt>>,
+    cutoff_id: &str,
+    phase: RetryPhase,
+) {
+    if let Ok(mut sessions) = sessions.lock() {
+        for attempt in sessions.values_mut() {
+            if attempt.cutoff_id == cutoff_id {
+                attempt.phase = phase;
+                break;
+            }
+        }
+    }
+}
+
+fn remove_attempt_for_cutoff(sessions: &Mutex<HashMap<String, SessionAttempt>>, cutoff_id: &str) {
+    if let Ok(mut sessions) = sessions.lock() {
+        sessions.retain(|_, attempt| attempt.cutoff_id != cutoff_id);
+    }
+}
+
+fn stop_attempt_for_command_error(
+    sessions: &Mutex<HashMap<String, SessionAttempt>>,
+    cutoff_id: &str,
+) -> bool {
+    let Ok(mut sessions) = sessions.lock() else {
+        return false;
+    };
+    let before = sessions.len();
+    sessions.retain(|_, attempt| attempt.cutoff_id != cutoff_id);
+    sessions.len() != before
+}
+
+fn store_recovery(
+    recoveries: &Mutex<HashMap<String, TurnCutoffRecovery>>,
+    cutoff_id: &str,
+    final_kind: CutoffKind,
+) {
+    let recovery = TurnCutoffRecovery {
+        kind: final_kind,
+        path: recovery_path(final_kind),
+    };
+    if let Ok(mut recoveries) = recoveries.lock() {
+        recoveries.insert(cutoff_id.to_string(), recovery);
+    }
+}
+
+fn cancel_scheduled_task(
+    tasks: &Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    cutoff_id: &str,
+) {
+    if let Ok(mut tasks) = tasks.lock()
+        && let Some(handle) = tasks.remove(cutoff_id)
+    {
+        handle.abort();
+    }
+}
+
+/// Recovery action selected by the pure core plan for a chat-role failure
+/// that will open a durable cut-off. `RetryPlan::SubMindNoRetry` is handled
+/// before cutoff creation and has no action here.
+enum RetryAction {
+    ScheduleTransientRetry { retry_at_ms: i64 },
+    CompactThenRetry,
+    StopForRecovery { kind: CutoffKind },
+}
+
+impl RetryAction {
+    fn from_plan(plan: RetryPlan) -> Option<Self> {
+        match plan {
+            RetryPlan::ScheduleTransientRetry { retry_at_ms } => {
+                Some(Self::ScheduleTransientRetry { retry_at_ms })
+            }
+            RetryPlan::CompactThenRetry => Some(Self::CompactThenRetry),
+            RetryPlan::StopForRecovery { kind } => Some(Self::StopForRecovery { kind }),
+            RetryPlan::SubMindNoRetry => None,
+        }
+    }
+}
+
+async fn commit_and_publish(
+    publisher: &EventPublisher,
+    command_lock: &tokio::sync::Mutex<()>,
+    operation: impl FnOnce() -> Result<TurnCutoffOutcome, StoreError> + Send + 'static,
+) -> Result<TurnCutoffOutcome, TurnCutoffError> {
+    let _guard = command_lock.lock().await;
+    let outcome = tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|_| TurnCutoffError::TaskFailed)?
+        .map_err(map_store_error)?;
+    publish_committed_events(publisher, &outcome.committed_events)?;
+    Ok(outcome)
+}
+
+fn publish_committed_events(
+    publisher: &EventPublisher,
+    committed_events: &[StoredEvent],
+) -> Result<(), TurnCutoffError> {
+    let mut events = Vec::with_capacity(committed_events.len());
+    for stored_event in committed_events {
+        events.push(
+            event_from_stored(stored_event.clone())
+                .map_err(|()| TurnCutoffError::EventConversion)?,
+        );
+    }
+    for event in events {
+        publisher.publish(event);
+    }
+    Ok(())
+}
+
 /// Public Hub seam that records, resolves, and dismisses durable turn
 /// cut-offs and publishes their committed events.
 #[derive(Clone)]
@@ -175,6 +494,9 @@ pub struct TurnCutoffService {
     publisher: EventPublisher,
     keychain: Option<Arc<dyn Keychain + Send + Sync>>,
     command_lock: Arc<tokio::sync::Mutex<()>>,
+    retry_clock: Arc<dyn TurnRetryClock>,
+    retry_control: Arc<dyn TurnRetryControl>,
+    retry: Arc<RetryRuntime>,
 }
 
 impl TurnCutoffService {
@@ -190,6 +512,9 @@ impl TurnCutoffService {
             publisher,
             keychain,
             command_lock: Arc::new(tokio::sync::Mutex::new(())),
+            retry_clock: Arc::new(SystemTurnRetryClock),
+            retry_control: Arc::new(UnavailableTurnRetryControl),
+            retry: Arc::new(RetryRuntime::new()),
         }
     }
 
@@ -200,16 +525,48 @@ impl TurnCutoffService {
         self
     }
 
+    /// Inject the time seam used for retry scheduling and resolution
+    /// timestamps.
+    pub fn with_retry_clock(mut self, clock: Arc<dyn TurnRetryClock>) -> Self {
+        self.retry_clock = clock;
+        self
+    }
+
+    /// Inject the post-commit RPC control used for retrying a retained turn
+    /// and running one OMP compact.
+    pub fn with_retry_control(mut self, control: Arc<dyn TurnRetryControl>) -> Self {
+        self.retry_control = control;
+        self
+    }
+
+    /// In-memory final typed kind and recovery path for a cut-off that
+    /// stopped after automatic retry or compact, if one was recorded.
+    pub fn recovery_for(&self, cutoff_id: &str) -> Option<TurnCutoffRecovery> {
+        self.retry
+            .recoveries
+            .lock()
+            .ok()
+            .and_then(|recoveries| recoveries.get(cutoff_id).copied())
+    }
+
     /// Classify one failed turn and open a durable cut-off when classified.
     ///
     /// `stopReason: aborted` and `stopReason: length` are not cut-offs and
-    /// return `Ok(None)` with no write or publish. Duplicate opens return
-    /// [`TurnCutoffError::Conflict`] with no write or publish.
+    /// return `Ok(None)` with no write or publish. A failed `ModelRole::SubMind`
+    /// call likewise returns `Ok(None)` with no write, pause, retry schedule,
+    /// or control call. When the Session already has an open cut-off whose
+    /// automatic retry or compact recovery is active, a new failed turn is
+    /// treated as that retry failing: the existing cut-off stays open, its
+    /// recovery is recorded from the new final typed kind, and no second
+    /// cut-off, event, schedule, or control call is produced. Otherwise a
+    /// duplicate open on the same Session returns [`TurnCutoffError::Conflict`]
+    /// with no write or publish.
     pub async fn record_failed_turn(
         &self,
         input: FailedTurnCutoffInput,
     ) -> Result<Option<TurnCutoffOutcome>, TurnCutoffError> {
         let FailedTurnCutoffInput {
+            role,
             session_id,
             project_id,
             task_id,
@@ -232,6 +589,25 @@ impl TurnCutoffService {
         let Some(kind) = classify_turn_cutoff(&fields, &key_state) else {
             return Ok(None);
         };
+        let existing_state = existing_retry_state(&self.retry.sessions, &session_id);
+        let plan = plan_retry(kind, role, existing_state, self.retry_clock.now_ms());
+        let Some(action) = RetryAction::from_plan(plan) else {
+            return Ok(None);
+        };
+        if let Some(cutoff_id) = active_attempt_cutoff(&self.retry.sessions, &session_id) {
+            cancel_scheduled_task(&self.retry.tasks, &cutoff_id);
+            remove_attempt_for_cutoff(&self.retry.sessions, &cutoff_id);
+            store_recovery(&self.retry.recoveries, &cutoff_id, kind);
+            let store = self.store.clone();
+            let existing = tokio::task::spawn_blocking(move || store.get_turn_cutoff(&cutoff_id))
+                .await
+                .map_err(|_| TurnCutoffError::TaskFailed)?
+                .map_err(map_store_error)?;
+            return Ok(existing.map(|cutoff| TurnCutoffOutcome {
+                cutoff,
+                committed_events: Vec::new(),
+            }));
+        }
         let open_input = CutoffScope {
             session_id,
             project_id,
@@ -242,7 +618,39 @@ impl TurnCutoffService {
             created_at_ms,
         }
         .into_open_input(kind, stop_reason, error_status, error_id, retryable);
-        self.open_cutoff(open_input).await.map(Some)
+        let store = self.store.clone();
+        let opened = commit_and_publish(&self.publisher, &self.command_lock, move || {
+            store.open_turn_cutoff(open_input)
+        })
+        .await?;
+        self.apply_retry_action(&opened, action, existing_state)?;
+        Ok(Some(opened))
+    }
+
+    /// Resolve the Session's open cut-off when a retrying or healing turn
+    /// completes cleanly.
+    ///
+    /// Resolves the cut-off with the injected clock's current time, publishes
+    /// the committed `turn_cutoff_resolved` event, and clears the in-memory
+    /// retry state. Returns `Ok(None)` when the Session has no open cut-off in
+    /// an automatic retry or recovery state.
+    pub async fn record_retry_succeeded(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<TurnCutoffOutcome>, TurnCutoffError> {
+        let Some(cutoff_id) = active_attempt_cutoff(&self.retry.sessions, session_id) else {
+            return Ok(None);
+        };
+        cancel_scheduled_task(&self.retry.tasks, &cutoff_id);
+        remove_attempt_for_cutoff(&self.retry.sessions, &cutoff_id);
+        let resolved_at_ms = self.retry_clock.now_ms();
+        let store = self.store.clone();
+        let cutoff_id_for_commit = cutoff_id;
+        let outcome = commit_and_publish(&self.publisher, &self.command_lock, move || {
+            store.resolve_turn_cutoff(&cutoff_id_for_commit, resolved_at_ms)
+        })
+        .await?;
+        Ok(Some(outcome))
     }
 
     /// Derive the sanitized key state for one selected chat provider from the
@@ -311,7 +719,12 @@ impl TurnCutoffService {
             created_at_ms,
         }
         .into_open_input(kind, PRE_REQUEST_STOP_REASON.to_string(), None, None, None);
-        self.open_cutoff(open_input).await.map(Some)
+        let store = self.store.clone();
+        let outcome = commit_and_publish(&self.publisher, &self.command_lock, move || {
+            store.open_turn_cutoff(open_input)
+        })
+        .await?;
+        Ok(Some(outcome))
     }
 
     /// Resolve one open cut-off, clearing Session pause and publishing the
@@ -321,10 +734,15 @@ impl TurnCutoffService {
         cutoff_id: &str,
         resolved_at_ms: i64,
     ) -> Result<TurnCutoffOutcome, TurnCutoffError> {
+        cancel_scheduled_task(&self.retry.tasks, cutoff_id);
         let cutoff_id = cutoff_id.to_string();
         let store = self.store.clone();
-        self.commit_transition(move || store.resolve_turn_cutoff(&cutoff_id, resolved_at_ms))
-            .await
+        let outcome = commit_and_publish(&self.publisher, &self.command_lock, move || {
+            store.resolve_turn_cutoff(&cutoff_id, resolved_at_ms)
+        })
+        .await?;
+        remove_attempt_for_cutoff(&self.retry.sessions, &outcome.cutoff.id);
+        Ok(outcome)
     }
 
     /// Dismiss one open cut-off without retrying, clearing Session pause and
@@ -334,53 +752,107 @@ impl TurnCutoffService {
         cutoff_id: &str,
         resolved_at_ms: i64,
     ) -> Result<TurnCutoffOutcome, TurnCutoffError> {
+        cancel_scheduled_task(&self.retry.tasks, cutoff_id);
         let cutoff_id = cutoff_id.to_string();
         let store = self.store.clone();
-        self.commit_transition(move || store.dismiss_turn_cutoff(&cutoff_id, resolved_at_ms))
-            .await
-    }
-
-    async fn open_cutoff(
-        &self,
-        input: OpenTurnCutoffInput,
-    ) -> Result<TurnCutoffOutcome, TurnCutoffError> {
-        let _guard = self.command_lock.lock().await;
-        let store = self.store.clone();
-        let outcome = tokio::task::spawn_blocking(move || store.open_turn_cutoff(input))
-            .await
-            .map_err(|_| TurnCutoffError::TaskFailed)?
-            .map_err(map_store_error)?;
-        self.publish_committed_events(&outcome.committed_events)?;
+        let outcome = commit_and_publish(&self.publisher, &self.command_lock, move || {
+            store.dismiss_turn_cutoff(&cutoff_id, resolved_at_ms)
+        })
+        .await?;
+        remove_attempt_for_cutoff(&self.retry.sessions, &outcome.cutoff.id);
         Ok(outcome)
     }
 
-    async fn commit_transition(
+    fn apply_retry_action(
         &self,
-        operation: impl FnOnce() -> Result<TurnCutoffOutcome, StoreError> + Send + 'static,
-    ) -> Result<TurnCutoffOutcome, TurnCutoffError> {
-        let _guard = self.command_lock.lock().await;
-        let outcome = tokio::task::spawn_blocking(operation)
-            .await
-            .map_err(|_| TurnCutoffError::TaskFailed)?
-            .map_err(map_store_error)?;
-        self.publish_committed_events(&outcome.committed_events)?;
-        Ok(outcome)
-    }
-
-    fn publish_committed_events(
-        &self,
-        committed_events: &[StoredEvent],
+        opened: &TurnCutoffOutcome,
+        action: RetryAction,
+        existing_state: RetryState,
     ) -> Result<(), TurnCutoffError> {
-        let mut events = Vec::with_capacity(committed_events.len());
-        for stored_event in committed_events {
-            events.push(
-                event_from_stored(stored_event.clone())
-                    .map_err(|()| TurnCutoffError::EventConversion)?,
-            );
-        }
-        for event in events {
-            self.publisher.publish(event);
+        let cutoff = &opened.cutoff;
+        let session_id = cutoff.session_id.clone();
+        let cutoff_id = cutoff.id.clone();
+        match action {
+            RetryAction::ScheduleTransientRetry { retry_at_ms } => {
+                let next_state = RetryState {
+                    automatic_retry_used: true,
+                    overflow_compact_used: existing_state.overflow_compact_used,
+                };
+                store_attempt(
+                    &self.retry.sessions,
+                    &session_id,
+                    &cutoff_id,
+                    next_state,
+                    RetryPhase::ScheduledTransient,
+                )?;
+                self.schedule_transient_retry(session_id, cutoff_id, retry_at_ms, cutoff.kind);
+            }
+            RetryAction::CompactThenRetry => {
+                let next_state = RetryState {
+                    automatic_retry_used: existing_state.automatic_retry_used,
+                    overflow_compact_used: true,
+                };
+                store_attempt(
+                    &self.retry.sessions,
+                    &session_id,
+                    &cutoff_id,
+                    next_state,
+                    RetryPhase::Compacting,
+                )?;
+                self.run_context_overflow_recovery(&session_id, &cutoff_id, cutoff.kind);
+            }
+            RetryAction::StopForRecovery { kind } => {
+                store_recovery(&self.retry.recoveries, &cutoff_id, kind);
+            }
         }
         Ok(())
+    }
+
+    fn schedule_transient_retry(
+        &self,
+        session_id: String,
+        cutoff_id: String,
+        retry_at_ms: i64,
+        initial_kind: CutoffKind,
+    ) {
+        let clock = Arc::clone(&self.retry_clock);
+        let wait = clock.wait_until_ms(retry_at_ms);
+        let control = Arc::clone(&self.retry_control);
+        let sessions = Arc::clone(&self.retry.sessions);
+        let recoveries = Arc::clone(&self.retry.recoveries);
+        let task_cutoff_id = cutoff_id.clone();
+        let task = tokio::spawn(async move {
+            wait.await;
+            if !begin_scheduled_retry(&sessions, &session_id, &cutoff_id) {
+                return;
+            }
+            if control.retry_last_turn(&session_id).is_err()
+                && stop_attempt_for_command_error(&sessions, &cutoff_id)
+            {
+                store_recovery(&recoveries, &cutoff_id, initial_kind);
+            }
+        });
+        if let Ok(mut tasks) = self.retry.tasks.lock() {
+            tasks.insert(task_cutoff_id, task);
+        }
+    }
+
+    fn run_context_overflow_recovery(
+        &self,
+        session_id: &str,
+        cutoff_id: &str,
+        initial_kind: CutoffKind,
+    ) {
+        if self.retry_control.compact(session_id).is_err() {
+            remove_attempt_for_cutoff(&self.retry.sessions, cutoff_id);
+            store_recovery(&self.retry.recoveries, cutoff_id, initial_kind);
+            return;
+        }
+        if self.retry_control.retry_last_turn(session_id).is_err() {
+            remove_attempt_for_cutoff(&self.retry.sessions, cutoff_id);
+            store_recovery(&self.retry.recoveries, cutoff_id, initial_kind);
+            return;
+        }
+        set_attempt_phase(&self.retry.sessions, cutoff_id, RetryPhase::RetryInFlight);
     }
 }
