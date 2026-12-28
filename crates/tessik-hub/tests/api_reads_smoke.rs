@@ -18,10 +18,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
     ActorKind, Card, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring, CardCheck,
-    CardCheckAuthoring, CardCreatedPayload, CardEffect, CardEvidence, CardEvidenceAuthoring,
-    CardEvidenceSnapshot, CardPicture, CardPictureAuthoring, CardPictures, CardPicturesAuthoring,
-    CardRevision, CardSnapshot, CardStatus, CheckStatus, EVENT_CARD_CREATED, ErrorCode,
-    ErrorEnvelope, Event, EventActor, EventPayload, EventRefs, EventsResponse,
+    CardCheckAuthoring, CardCreatedPayload, CardEffect, CardEffectRetryTurn, CardEvidence,
+    CardEvidenceAuthoring, CardEvidenceSnapshot, CardPicture, CardPictureAuthoring, CardPictures,
+    CardPicturesAuthoring, CardRevision, CardSnapshot, CardStatus, CheckStatus, EVENT_CARD_CREATED,
+    ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs, EventsResponse,
     ModelRoleAssignments, ModelRoleOverrides, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider,
     ProviderStatus, ProviderVerification, RoleAssignment, Sequence, Settings, Snapshot,
     ThinkingLevel,
@@ -768,6 +768,12 @@ fn sha256_hex(text: &str) -> String {
     encoded
 }
 
+fn retry_turn_effect() -> CardEffect {
+    CardEffect::RetryTurn(CardEffectRetryTurn {
+        cutoff_id: entity(900),
+    })
+}
+
 fn decision_action_authoring(
     id: &str,
     label: &str,
@@ -965,7 +971,7 @@ fn seed_cards(sandbox: &Sandbox) -> SeededCards {
                 Some(true),
                 Some(false),
                 Some(false),
-                Some(CardEffect::RetryTurn),
+                Some(retry_turn_effect()),
             ),
             decision_action_authoring(
                 "decline",
@@ -1015,7 +1021,7 @@ fn seed_cards(sandbox: &Sandbox) -> SeededCards {
             default: Some(true),
             danger: Some(false),
             declines: Some(false),
-            effect: Some(CardEffect::RetryTurn),
+            effect: Some(retry_turn_effect()),
         },
         CardAction {
             id: "decline".to_string(),

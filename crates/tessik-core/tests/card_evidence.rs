@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use tessik_contract::{
     CARD_CHECKS_MAX, CARD_EVIDENCE_TEXT_MAX_BYTES, CARD_PICTURES_MAX, CardAction,
     CardActionAuthoring, CardAuthor, CardAuthoring, CardCheck, CardCheckAuthoring, CardEffect,
-    CardEvidence, CardEvidenceAuthoring, CardPicture, CardPictureAuthoring, CardPictures,
-    CardPicturesAuthoring, CardStatus, CheckFact, CheckSource, CheckStatus,
+    CardEffectRetryTurn, CardEvidence, CardEvidenceAuthoring, CardPicture, CardPictureAuthoring,
+    CardPictures, CardPicturesAuthoring, CardStatus, CheckFact, CheckSource, CheckStatus,
 };
 use tessik_core::{
     CardAuthorScope, CardIds, CardRevisionChange, CardRevisionView, CardValidationError, emit_card,
@@ -22,7 +22,14 @@ const ARTIFACT_BEFORE: &str = "0190d8f0-0000-7000-8000-000000000201";
 const ARTIFACT_AFTER: &str = "0190d8f0-0000-7000-8000-000000000202";
 const ARTIFACT_LOG: &str = "0190d8f0-0000-7000-8000-000000000203";
 const FACT_ID: &str = "0190d8f0-0000-7000-8000-000000000301";
+const CUTOFF_ID: &str = "0190d8f0-0000-7000-8000-000000000901";
 const CREATED_AT_MS: i64 = 1_790_000_000_000;
+
+fn retry_turn() -> CardEffect {
+    CardEffect::RetryTurn(CardEffectRetryTurn {
+        cutoff_id: CUTOFF_ID.to_string(),
+    })
+}
 
 fn ids() -> CardIds {
     CardIds {
@@ -670,7 +677,7 @@ fn revision_replaces_or_retains_evidence_and_refuses_invalid_evidence_atomically
         title: Some("New".to_string()),
         body: None,
         actions: Some(vec![CardActionAuthoring {
-            effect: Some(CardEffect::RetryTurn),
+            effect: Some(retry_turn()),
             ..CardActionAuthoring {
                 id: "retry".to_string(),
                 label: "Retry".to_string(),

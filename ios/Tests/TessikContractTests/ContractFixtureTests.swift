@@ -896,7 +896,8 @@ final class ContractFixtureTests: XCTestCase {
             XCTFail("expected effect_succeeded result")
             return
         }
-        if case .retryTurn = payload.effect {
+        if case .retryTurn(let effect) = payload.effect {
+            XCTAssertEqual(effect.cutoffId, "0190d8f0-0000-7000-8000-000000000901")
         } else {
             XCTFail("expected retry_turn effect")
         }
@@ -914,7 +915,10 @@ final class ContractFixtureTests: XCTestCase {
             XCTFail("expected effect_failed result")
             return
         }
-        if case .useOtherProvider = payload.effect {
+        if case .useOtherProvider(let effect) = payload.effect {
+            XCTAssertEqual(effect.targetRole, .drone)
+            XCTAssertEqual(effect.provider, .zai)
+            XCTAssertEqual(effect.cutoffId, "0190d8f0-0000-7000-8000-000000000901")
         } else {
             XCTFail("expected use_other_provider effect")
         }
@@ -1632,6 +1636,9 @@ final class ContractFixtureTests: XCTestCase {
             content["futureContentField"] = true
             var effect = try XCTUnwrap(content["effect"] as? [String: Any])
             effect["futureEffectField"] = "ignored"
+            var effectContent = try XCTUnwrap(effect["content"] as? [String: Any])
+            effectContent["futureEffectContentField"] = "ignored"
+            effect["content"] = effectContent
             content["effect"] = effect
             result["content"] = content
             root["result"] = result
@@ -1645,6 +1652,12 @@ final class ContractFixtureTests: XCTestCase {
             var result = try XCTUnwrap(root["result"] as? [String: Any])
             var content = try XCTUnwrap(result["content"] as? [String: Any])
             content["futureContentField"] = true
+            var effect = try XCTUnwrap(content["effect"] as? [String: Any])
+            effect["futureEffectField"] = "ignored"
+            var effectContent = try XCTUnwrap(effect["content"] as? [String: Any])
+            effectContent["futureEffectContentField"] = "ignored"
+            effect["content"] = effectContent
+            content["effect"] = effect
             result["content"] = content
             root["result"] = result
         }
@@ -1768,10 +1781,11 @@ final class ContractFixtureTests: XCTestCase {
         )
 
         let succeeded = try decodeCardResolutionResult(
-            #"{"type":"effect_succeeded","content":{"effect":{"type":"retry_turn"}}}"#
+            #"{"content":{"effect":{"content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"},"type":"retry_turn"}},"type":"effect_succeeded"}"#
         )
         if case .effectSucceeded(let payload) = succeeded {
-            if case .retryTurn = payload.effect {
+            if case .retryTurn(let effect) = payload.effect {
+                XCTAssertEqual(effect.cutoffId, "0190d8f0-0000-7000-8000-000000000901")
             } else {
                 XCTFail("expected retry_turn effect")
             }
@@ -1780,6 +1794,10 @@ final class ContractFixtureTests: XCTestCase {
         }
         let succeededEncoded = try encodeCardResolutionResultJSON(succeeded)
         XCTAssertEqual(
+            succeededEncoded,
+            #"{"content":{"effect":{"content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"},"type":"retry_turn"}},"type":"effect_succeeded"}"# + "\n"
+        )
+        XCTAssertEqual(
             try encodeCardResolutionResultJSON(
                 try decodeCardResolutionResult(succeededEncoded)
             ),
@@ -1787,10 +1805,13 @@ final class ContractFixtureTests: XCTestCase {
         )
 
         let failed = try decodeCardResolutionResult(
-            #"{"type":"effect_failed","content":{"effect":{"type":"use_other_provider"},"message":"provider is not configured"}}"#
+            #"{"content":{"effect":{"content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901","provider":"zai","targetRole":"drone"},"type":"use_other_provider"},"message":"provider is not configured"},"type":"effect_failed"}"#
         )
         if case .effectFailed(let payload) = failed {
-            if case .useOtherProvider = payload.effect {
+            if case .useOtherProvider(let effect) = payload.effect {
+                XCTAssertEqual(effect.targetRole, .drone)
+                XCTAssertEqual(effect.provider, .zai)
+                XCTAssertEqual(effect.cutoffId, "0190d8f0-0000-7000-8000-000000000901")
             } else {
                 XCTFail("expected use_other_provider effect")
             }
@@ -1800,6 +1821,10 @@ final class ContractFixtureTests: XCTestCase {
         }
         let failedEncoded = try encodeCardResolutionResultJSON(failed)
         XCTAssertEqual(
+            failedEncoded,
+            #"{"content":{"effect":{"content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901","provider":"zai","targetRole":"drone"},"type":"use_other_provider"},"message":"provider is not configured"},"type":"effect_failed"}"# + "\n"
+        )
+        XCTAssertEqual(
             try encodeCardResolutionResultJSON(
                 try decodeCardResolutionResult(failedEncoded)
             ),
@@ -1808,6 +1833,11 @@ final class ContractFixtureTests: XCTestCase {
 
         XCTAssertThrowsError(try decodeCardResolutionResult(#"{"type":"future_result"}"#))
         XCTAssertThrowsError(try decodeCardResolutionResult(#"{"type":"effect_succeeded"}"#))
+        XCTAssertThrowsError(
+            try decodeCardResolutionResult(
+                #"{"type":"effect_succeeded","content":{"effect":{"type":"retry_turn"}}}"#
+            )
+        )
         XCTAssertThrowsError(try decodeCardResolutionResult("{}"))
     }
 
@@ -1941,25 +1971,81 @@ final class ContractFixtureTests: XCTestCase {
     }
 
     func testCardEffectWireValues() throws {
-        let cases: [(wire: String, matches: (CardEffect) -> Bool)] = [
-            ("open_provider_settings", { if case .openProviderSettings = $0 { return true }; return false }),
-            ("retry_turn", { if case .retryTurn = $0 { return true }; return false }),
-            ("use_other_provider", { if case .useOtherProvider = $0 { return true }; return false }),
-            ("start_new_session", { if case .startNewSession = $0 { return true }; return false }),
-        ]
+        let cutoffId = "0190d8f0-0000-7000-8000-000000000901"
 
-        for testCase in cases {
-            let effect = try decodeCardEffect(#"{"type":"\#(testCase.wire)"}"#)
-            XCTAssertTrue(testCase.matches(effect), "wrong CardEffect case for \(testCase.wire)")
-            XCTAssertEqual(
-                try encodeCardEffectJSON(effect),
-                #"{"type":"\#(testCase.wire)"}"# + "\n"
-            )
+        let open = try decodeCardEffect(
+            #"{"content":{"provider":"deepseek"},"type":"open_provider_settings"}"#
+        )
+        guard case .openProviderSettings(let openPayload) = open else {
+            XCTFail("expected open_provider_settings effect")
+            return
         }
+        XCTAssertEqual(openPayload.provider, .deepseek)
+        XCTAssertEqual(
+            try encodeCardEffectJSON(open),
+            #"{"content":{"provider":"deepseek"},"type":"open_provider_settings"}"# + "\n"
+        )
+
+        let retry = try decodeCardEffect(
+            #"{"content":{"cutoffId":"\#(cutoffId)"},"type":"retry_turn"}"#
+        )
+        guard case .retryTurn(let retryPayload) = retry else {
+            XCTFail("expected retry_turn effect")
+            return
+        }
+        XCTAssertEqual(retryPayload.cutoffId, cutoffId)
+        XCTAssertEqual(
+            try encodeCardEffectJSON(retry),
+            #"{"content":{"cutoffId":"\#(cutoffId)"},"type":"retry_turn"}"# + "\n"
+        )
+
+        let useOther = try decodeCardEffect(
+            #"{"content":{"cutoffId":"\#(cutoffId)","provider":"zai","targetRole":"drone"},"type":"use_other_provider"}"#
+        )
+        guard case .useOtherProvider(let useOtherPayload) = useOther else {
+            XCTFail("expected use_other_provider effect")
+            return
+        }
+        XCTAssertEqual(useOtherPayload.targetRole, .drone)
+        XCTAssertEqual(useOtherPayload.provider, .zai)
+        XCTAssertEqual(useOtherPayload.cutoffId, cutoffId)
+        XCTAssertEqual(
+            try encodeCardEffectJSON(useOther),
+            #"{"content":{"cutoffId":"\#(cutoffId)","provider":"zai","targetRole":"drone"},"type":"use_other_provider"}"# + "\n"
+        )
+
+        let startNew = try decodeCardEffect(
+            #"{"content":{"cutoffId":"\#(cutoffId)"},"type":"start_new_session"}"#
+        )
+        guard case .startNewSession(let startNewPayload) = startNew else {
+            XCTFail("expected start_new_session effect")
+            return
+        }
+        XCTAssertEqual(startNewPayload.cutoffId, cutoffId)
+        XCTAssertEqual(
+            try encodeCardEffectJSON(startNew),
+            #"{"content":{"cutoffId":"\#(cutoffId)"},"type":"start_new_session"}"# + "\n"
+        )
 
         XCTAssertThrowsError(try decodeCardEffect(#"{"type":"future_effect"}"#))
+        XCTAssertThrowsError(try decodeCardEffect(#"{"content":{},"type":"future_effect"}"#))
         XCTAssertThrowsError(try decodeCardEffect("{}"))
         XCTAssertThrowsError(try decodeCardEffect(#"{"type":1}"#))
+        XCTAssertThrowsError(try decodeCardEffect(#"{"type":"open_provider_settings"}"#))
+        XCTAssertThrowsError(try decodeCardEffect(#"{"content":{},"type":"open_provider_settings"}"#))
+        XCTAssertThrowsError(
+            try decodeCardEffect(
+                #"{"content":{"provider":"bogus"},"type":"open_provider_settings"}"#
+            )
+        )
+        XCTAssertThrowsError(try decodeCardEffect(#"{"type":"retry_turn"}"#))
+        XCTAssertThrowsError(try decodeCardEffect(#"{"content":{},"type":"retry_turn"}"#))
+        XCTAssertThrowsError(
+            try decodeCardEffect(
+                #"{"content":{"provider":"zai","targetRole":"drone"},"type":"use_other_provider"}"#
+            )
+        )
+        XCTAssertThrowsError(try decodeCardEffect(#"{"content":{},"type":"start_new_session"}"#))
     }
 
     func testCardEffectUnknownTagRejected() {
@@ -2018,7 +2104,8 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertNil(effectAction.`default`)
         XCTAssertEqual(effectAction.danger, false)
         XCTAssertEqual(effectAction.declines, false)
-        if case .some(.retryTurn) = effectAction.effect {
+        if case .some(.retryTurn(let effect)) = effectAction.effect {
+            XCTAssertEqual(effect.cutoffId, "0190d8f0-0000-7000-8000-000000000901")
         } else {
             XCTFail("expected retry_turn effect")
         }
@@ -2136,7 +2223,8 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertEqual(action.`default`, true)
         XCTAssertEqual(action.danger, false)
         XCTAssertEqual(action.declines, false)
-        if case .some(.openProviderSettings) = action.effect {
+        if case .some(.openProviderSettings(let effect)) = action.effect {
+            XCTAssertEqual(effect.provider, .deepseek)
         } else {
             XCTFail("expected open_provider_settings effect")
         }
@@ -2148,7 +2236,8 @@ final class ContractFixtureTests: XCTestCase {
         let fixtureText = try loadFixture("card_effect.json")
         let effect = try decodeCardEffect(fixtureText)
 
-        if case .retryTurn = effect {
+        if case .retryTurn(let payload) = effect {
+            XCTAssertEqual(payload.cutoffId, "0190d8f0-0000-7000-8000-000000000901")
         } else {
             XCTFail("expected retry_turn effect")
         }
@@ -2418,6 +2507,9 @@ final class ContractFixtureTests: XCTestCase {
             root["futureActionFlag"] = "ignored"
             var effect = try XCTUnwrap(root["effect"] as? [String: Any])
             effect["futureEffectField"] = 1
+            var effectContent = try XCTUnwrap(effect["content"] as? [String: Any])
+            effectContent["futureContentField"] = "ignored"
+            effect["content"] = effectContent
             root["effect"] = effect
         }
 
@@ -2427,6 +2519,9 @@ final class ContractFixtureTests: XCTestCase {
             encode: { try encodeCardEffectJSON($0) }
         ) { root in
             root["futureEffectField"] = ["ignored": true]
+            var content = try XCTUnwrap(root["content"] as? [String: Any])
+            content["futureContentField"] = "ignored"
+            root["content"] = content
         }
 
         try assertUnknownFieldsIgnored(

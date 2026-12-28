@@ -3,9 +3,9 @@ use tempfile::tempdir;
 use tessik_contract::{
     ActorKind, CardActionAuthoring, CardAnswer, CardAnswered, CardAnsweredPayload,
     CardAnsweredWakePayload, CardAuthor, CardAuthoring, CardEffect, CardEffectFailure,
-    CardEffectSucceeded, CardResolution, CardResolutionResult, CardStatus, CommandResult,
-    EVENT_CARD_ANSWERED, EventActor, EventPayload, EventRefs, Wake, WakeKind, WakePayload,
-    WakeRecipient, WakeStatus,
+    CardEffectRetryTurn, CardEffectSucceeded, CardResolution, CardResolutionResult, CardStatus,
+    CommandResult, EVENT_CARD_ANSWERED, EventActor, EventPayload, EventRefs, Wake, WakeKind,
+    WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{CardActionSource, CardAuthorScope, CardIds, CardResolutionError};
 use tessik_store::{
@@ -15,6 +15,12 @@ use tessik_store::{
 
 fn entity(n: u128) -> String {
     format!("018f0000-0000-7000-8000-{n:012x}")
+}
+
+fn retry_turn_effect() -> CardEffect {
+    CardEffect::RetryTurn(CardEffectRetryTurn {
+        cutoff_id: entity(900),
+    })
 }
 
 fn ids(card: u128, revision: u128) -> CardIds {
@@ -57,7 +63,7 @@ fn host_effect_authoring(title: &str) -> CardAuthoring {
                 Some(true),
                 None,
                 None,
-                Some(CardEffect::RetryTurn),
+                Some(retry_turn_effect()),
             ),
             action(
                 "decline",
@@ -188,7 +194,7 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
             assert_eq!(plan.revision_id, card_ids.revision_id);
             assert_eq!(plan.action_id, "retry");
             assert!(plan.answers.is_empty());
-            assert_eq!(plan.effect, Some(CardEffect::RetryTurn));
+            assert_eq!(plan.effect, Some(retry_turn_effect()));
             assert_eq!(plan.author, CardAuthor::Host);
         }
         other => panic!("unexpected preparation: {other:?}"),
@@ -202,7 +208,7 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
             "retry",
             Vec::new(),
             CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: CardEffect::RetryTurn,
+                effect: retry_turn_effect(),
             }),
             answered_at,
         ))
@@ -278,7 +284,7 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
         action_id: "retry".to_string(),
         answers: Vec::new(),
         result: CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-            effect: CardEffect::RetryTurn,
+            effect: retry_turn_effect(),
         }),
         created_at: "1970-01-01T00:00:02.000Z".to_string(),
     };
@@ -309,7 +315,7 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
             "retry",
             Vec::new(),
             CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: CardEffect::RetryTurn,
+                effect: retry_turn_effect(),
             }),
             5_000,
         ))
@@ -712,14 +718,23 @@ fn answer_refusals_write_nothing() {
         )
         .expect("withdraw card");
     let agent_effect_card = entity(58);
+    let agent_effect_actions = serde_json::to_string(&serde_json::json!([{
+        "id": "retry",
+        "label": "Retry",
+        "default": true,
+        "effect": {
+            "type": "retry_turn",
+            "content": {"cutoffId": entity(900)},
+        },
+    }]))
+    .expect("serialize agent effect actions");
     admin
         .execute(
             "INSERT INTO cards (id, project_id, task_id, drone_id, session_id, author, title, \
              status, current_revision_id, actions_json, read_at, answered_at, withdrawn_at, \
              created_at, updated_at) VALUES (?1, NULL, NULL, NULL, NULL, 'mind', 'Agent effect', \
-             'open', ?2, '[{\"id\":\"retry\",\"label\":\"Retry\",\"default\":true, \
-             \"effect\":{\"type\":\"retry_turn\"}}]', NULL, NULL, NULL, 1000, 1000)",
-            params![agent_effect_card, entity(59)],
+             'open', ?2, ?3, NULL, NULL, NULL, 1000, 1000)",
+            params![agent_effect_card, entity(59), agent_effect_actions],
         )
         .expect("insert agent effect card");
     drop(admin);
@@ -849,7 +864,7 @@ fn answer_refusals_write_nothing() {
         "retry",
         Vec::new(),
         CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-            effect: CardEffect::RetryTurn,
+            effect: retry_turn_effect(),
         }),
         2_003,
     );
@@ -890,7 +905,7 @@ fn answer_refusals_write_nothing() {
             "approve",
             Vec::new(),
             CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: CardEffect::RetryTurn,
+                effect: retry_turn_effect(),
             }),
             2_005,
         ),
@@ -920,7 +935,7 @@ fn answer_refusals_write_nothing() {
             "retry",
             Vec::new(),
             CardResolutionResult::EffectFailed(CardEffectFailure {
-                effect: CardEffect::RetryTurn,
+                effect: retry_turn_effect(),
                 message: String::new(),
             }),
             2_007,
@@ -940,7 +955,7 @@ fn answer_refusals_write_nothing() {
             "retry",
             Vec::new(),
             CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: CardEffect::RetryTurn,
+                effect: retry_turn_effect(),
             }),
             2_008,
         ),
@@ -1071,7 +1086,7 @@ fn failed_effect_result_is_stored_once_immutable_and_replay_returns_no_new_resul
         .expect("emit host card");
 
     let failure = CardResolutionResult::EffectFailed(CardEffectFailure {
-        effect: CardEffect::RetryTurn,
+        effect: retry_turn_effect(),
         message: "provider is not configured".to_string(),
     });
     let outcome = store
@@ -1111,7 +1126,7 @@ fn failed_effect_result_is_stored_once_immutable_and_replay_returns_no_new_resul
             "retry",
             Vec::new(),
             CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: CardEffect::RetryTurn,
+                effect: retry_turn_effect(),
             }),
             9_999,
         ))

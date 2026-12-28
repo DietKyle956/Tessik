@@ -553,7 +553,11 @@ const FIXTURES: readonly FixtureCase[] = [
       addUnknownField(root);
       const result = objectAt(root, "result");
       addUnknownField(result);
-      addUnknownField(objectAt(result, "content"));
+      const content = objectAt(result, "content");
+      addUnknownField(content);
+      const effect = objectAt(content, "effect");
+      addUnknownField(effect);
+      addUnknownField(objectAt(effect, "content"));
     },
   ),
   defineFixture(
@@ -567,7 +571,9 @@ const FIXTURES: readonly FixtureCase[] = [
       addUnknownField(result);
       const content = objectAt(result, "content");
       addUnknownField(content);
-      addUnknownField(objectAt(content, "effect"));
+      const effect = objectAt(content, "effect");
+      addUnknownField(effect);
+      addUnknownField(objectAt(effect, "content"));
     },
   ),
   defineFixture(
@@ -606,7 +612,9 @@ const FIXTURES: readonly FixtureCase[] = [
     encodeCardAction,
     (root) => {
       addUnknownField(root);
-      addUnknownField(objectAt(root, "effect"));
+      const effect = objectAt(root, "effect");
+      addUnknownField(effect);
+      addUnknownField(objectAt(effect, "content"));
     },
   ),
   defineFixture(
@@ -616,6 +624,7 @@ const FIXTURES: readonly FixtureCase[] = [
     encodeCardEffect,
     (root) => {
       addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
     },
   ),
   defineFixture(
@@ -690,7 +699,11 @@ const FIXTURES: readonly FixtureCase[] = [
     encodeCard,
     (root) => {
       addUnknownField(root);
-      addUnknownField(firstItemAt(root, "actions"));
+      const action = firstItemAt(root, "actions");
+      addUnknownField(action);
+      const effect = objectAt(action, "effect");
+      addUnknownField(effect);
+      addUnknownField(objectAt(effect, "content"));
       const evidence = objectAt(root, "evidence");
       addUnknownField(evidence);
       const pictures = objectAt(evidence, "pictures");
@@ -2218,26 +2231,92 @@ describe("card contract coverage", () => {
     expect(() => decodeCheckSource(null)).toThrow();
   });
 
-  test("CardEffect encodes and decodes all four wire tags", () => {
-    const tags = [
-      "open_provider_settings",
-      "retry_turn",
-      "use_other_provider",
-      "start_new_session",
+  test("CardEffect encodes and decodes all four payload variants", () => {
+    const cutoffId = "0190d8f0-0000-7000-8000-000000000901";
+    const cases = [
+      {
+        input: {
+          type: "open_provider_settings",
+          content: { provider: "deepseek" },
+        },
+        wire:
+          '{"content":{"provider":"deepseek"},"type":"open_provider_settings"}\n',
+      },
+      {
+        input: { type: "retry_turn", content: { cutoffId } },
+        wire: `{"content":{"cutoffId":"${cutoffId}"},"type":"retry_turn"}\n`,
+      },
+      {
+        input: {
+          type: "use_other_provider",
+          content: {
+            targetRole: "drone",
+            provider: "zai",
+            cutoffId,
+          },
+        },
+        wire: `{"content":{"cutoffId":"${cutoffId}","provider":"zai","targetRole":"drone"},"type":"use_other_provider"}\n`,
+      },
+      {
+        input: { type: "start_new_session", content: { cutoffId } },
+        wire: `{"content":{"cutoffId":"${cutoffId}"},"type":"start_new_session"}\n`,
+      },
     ] as const;
-    for (const tag of tags) {
-      const decoded = decodeCardEffect({ type: tag });
-      expect(decoded).toEqual({ type: tag });
-      expect(encodeCardEffect(decoded)).toBe(
-        `${JSON.stringify({ type: tag })}\n`,
-      );
+    for (const testCase of cases) {
+      const decoded = decodeCardEffect(testCase.input);
+      expect(decoded).toEqual(testCase.input);
+      expect(encodeCardEffect(decoded)).toBe(testCase.wire);
+      expect(decodeCardEffect(testCase.wire)).toEqual(testCase.input);
     }
   });
 
-  test("CardEffect rejects unknown tags", () => {
+  test("CardEffect rejects unknown tags and missing payload fields", () => {
     expect(() => decodeCardEffect({ type: "future_effect" })).toThrow();
+    expect(() =>
+      decodeCardEffect({ type: "future_effect", content: {} }),
+    ).toThrow();
     expect(() => decodeCardEffect({})).toThrow();
     expect(() => decodeCardEffect({ type: 1 })).toThrow();
+    expect(() =>
+      decodeCardEffect({ type: "open_provider_settings" }),
+    ).toThrow();
+    expect(() =>
+      decodeCardEffect({ type: "open_provider_settings", content: {} }),
+    ).toThrow();
+    expect(() =>
+      decodeCardEffect({
+        type: "open_provider_settings",
+        content: { provider: "bogus" },
+      }),
+    ).toThrow();
+    expect(() => decodeCardEffect({ type: "retry_turn" })).toThrow();
+    expect(() =>
+      decodeCardEffect({ type: "retry_turn", content: {} }),
+    ).toThrow();
+    expect(() =>
+      decodeCardEffect({
+        type: "use_other_provider",
+        content: { targetRole: "drone", provider: "zai" },
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeCardEffect({ type: "start_new_session", content: {} }),
+    ).toThrow();
+  });
+
+  test("CardEffect ignores unknown fields on wire objects and content", () => {
+    const decoded = decodeCardEffect({
+      type: "retry_turn",
+      content: {
+        cutoffId: "0190d8f0-0000-7000-8000-000000000901",
+        futureContentField: { ignored: true },
+      },
+      futureEffectField: { ignored: true },
+    });
+    expect(decoded).toEqual({
+      type: "retry_turn",
+      content: { cutoffId: "0190d8f0-0000-7000-8000-000000000901" },
+    });
   });
 
   test("card fixtures derive decision and note without a kind field", async () => {
@@ -2523,16 +2602,21 @@ describe("card answer, resolution, and wake contract coverage", () => {
       reply,
     );
 
+    const cutoffId = "0190d8f0-0000-7000-8000-000000000901";
     const succeeded = decodeCardResolutionResult({
       type: "effect_succeeded",
-      content: { effect: { type: "retry_turn" } },
+      content: {
+        effect: { type: "retry_turn", content: { cutoffId } },
+      },
     });
     expect(succeeded).toEqual({
       type: "effect_succeeded",
-      content: { effect: { type: "retry_turn" } },
+      content: {
+        effect: { type: "retry_turn", content: { cutoffId } },
+      },
     });
     expect(encodeCardResolutionResult(succeeded)).toBe(
-      '{"content":{"effect":{"type":"retry_turn"}},"type":"effect_succeeded"}\n',
+      `{"content":{"effect":{"content":{"cutoffId":"${cutoffId}"},"type":"retry_turn"}},"type":"effect_succeeded"}\n`,
     );
     expect(decodeCardResolutionResult(encodeCardResolutionResult(succeeded))).toEqual(
       succeeded,
@@ -2541,19 +2625,25 @@ describe("card answer, resolution, and wake contract coverage", () => {
     const failed = decodeCardResolutionResult({
       type: "effect_failed",
       content: {
-        effect: { type: "use_other_provider" },
+        effect: {
+          type: "use_other_provider",
+          content: { targetRole: "drone", provider: "zai", cutoffId },
+        },
         message: "provider is not configured",
       },
     });
     expect(failed).toEqual({
       type: "effect_failed",
       content: {
-        effect: { type: "use_other_provider" },
+        effect: {
+          type: "use_other_provider",
+          content: { targetRole: "drone", provider: "zai", cutoffId },
+        },
         message: "provider is not configured",
       },
     });
     expect(encodeCardResolutionResult(failed)).toBe(
-      '{"content":{"effect":{"type":"use_other_provider"},"message":"provider is not configured"},"type":"effect_failed"}\n',
+      `{"content":{"effect":{"content":{"cutoffId":"${cutoffId}","provider":"zai","targetRole":"drone"},"type":"use_other_provider"},"message":"provider is not configured"},"type":"effect_failed"}\n`,
     );
 
     expect(() =>
@@ -2563,6 +2653,12 @@ describe("card answer, resolution, and wake contract coverage", () => {
     expect(() => decodeCardResolutionResult({})).toThrow();
     expect(() =>
       decodeCardResolutionResult({ type: "effect_succeeded" }),
+    ).toThrow();
+    expect(() =>
+      decodeCardResolutionResult({
+        type: "effect_succeeded",
+        content: { effect: { type: "retry_turn" } },
+      }),
     ).toThrow();
   });
 

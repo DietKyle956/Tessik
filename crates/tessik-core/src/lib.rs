@@ -18,6 +18,7 @@ mod host_tool;
 pub mod keychain;
 pub mod model_roles;
 pub mod provider_keys;
+pub mod recovery_card;
 pub mod redaction;
 pub mod retry;
 pub mod secret;
@@ -33,6 +34,9 @@ pub use provider_keys::{
     VerificationTransportFailure, provider_key_account, provider_status_for, validate_provider_key,
     validate_verification_url, verification_for_result, verification_for_status,
     verification_for_transport_failure,
+};
+pub use recovery_card::{
+    RecoveryCardInput, other_chat_provider, provider_display_name, recovery_card_authoring,
 };
 pub use redaction::{REDACTED, Redactor, redact_and_cap, redact_patterns};
 pub use retry::{

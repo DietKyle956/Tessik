@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use tessik_contract::{
     ActorKind, CARD_ACTION_LABEL_MAX_CHARS, CARD_ACTIONS_MAX, CARD_BODY_MAX_BYTES,
     CARD_TITLE_MAX_CHARS, Card, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring,
-    CardCreatedPayload, CardEffect, CardStatus, EventActor, EventRefs, Sequence,
+    CardCreatedPayload, CardEffect, CardEffectOpenProviderSettings, CardEffectRetryTurn,
+    CardEffectStartNewSession, CardEffectUseOtherProvider, CardStatus, EventActor, EventRefs,
+    ModelRole, Provider, Sequence,
 };
 use tessik_core::{
     CardAuthorScope, CardIds, CardValidationError, emit_card, emit_card_from_json,
@@ -19,7 +21,18 @@ const DRONE_ID: &str = "0190d8f0-0000-7000-8000-000000000005";
 const SESSION_ID: &str = "0190d8f0-0000-7000-8000-000000000002";
 const CARD_ID: &str = "0190d8f0-0000-7000-8000-000000000101";
 const REVISION_ID: &str = "0190d8f0-0000-7000-8000-000000000102";
+const CUTOFF_ID: &str = "0190d8f0-0000-7000-8000-000000000901";
 const CREATED_AT_MS: i64 = 1_790_000_000_000;
+
+fn retry_turn() -> CardEffect {
+    CardEffect::RetryTurn(CardEffectRetryTurn {
+        cutoff_id: CUTOFF_ID.to_string(),
+    })
+}
+
+fn open_settings(provider: Provider) -> CardEffect {
+    CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings { provider })
+}
 
 const SHA256_HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const SHA256_EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -82,7 +95,7 @@ fn host_decision_card_emits_stamped_card_revision_and_event_facts() {
                 default: None,
                 danger: Some(false),
                 declines: Some(false),
-                effect: Some(CardEffect::RetryTurn),
+                effect: Some(retry_turn()),
             },
             CardActionAuthoring {
                 id: "action_wait".to_string(),
@@ -119,7 +132,7 @@ fn host_decision_card_emits_stamped_card_revision_and_event_facts() {
                 default: None,
                 danger: Some(false),
                 declines: Some(false),
-                effect: Some(CardEffect::RetryTurn),
+                effect: Some(retry_turn()),
             },
             CardAction {
                 id: "action_wait".to_string(),
@@ -251,7 +264,7 @@ fn drone_card_requires_and_stamps_matching_task_and_drone_scope() {
 #[test]
 fn valid_authoring_json_parses_and_emits() {
     let json = format!(
-        r#"{{"projectId":"{PROJECT_ID}","taskId":"{TASK_ID}","droneId":null,"sessionId":"{SESSION_ID}","title":"Check","body":"<p>Body</p>","actions":[{{"id":"action_open","label":"Open Settings","default":true,"danger":false,"declines":false,"effect":{{"type":"open_provider_settings"}}}}]}}"#
+        r#"{{"projectId":"{PROJECT_ID}","taskId":"{TASK_ID}","droneId":null,"sessionId":"{SESSION_ID}","title":"Check","body":"<p>Body</p>","actions":[{{"id":"action_open","label":"Open Settings","default":true,"danger":false,"declines":false,"effect":{{"type":"open_provider_settings","content":{{"provider":"deepseek"}}}}}}]}}"#
     );
     let authoring = parse_card_authoring_json(&json).expect("valid authoring must parse");
     assert_eq!(authoring.project_id.as_deref(), Some(PROJECT_ID));
@@ -261,7 +274,7 @@ fn valid_authoring_json_parses_and_emits() {
     assert_eq!(authoring.actions.len(), 1);
     assert_eq!(
         authoring.actions[0].effect,
-        Some(CardEffect::OpenProviderSettings)
+        Some(open_settings(Provider::Deepseek))
     );
 
     let emitted = emit_card(&CardAuthorScope::Host, &authoring, ids(), CREATED_AT_MS)
@@ -280,18 +293,40 @@ fn valid_authoring_json_parses_and_emits() {
 #[test]
 fn all_four_effect_kinds_parse_and_emit_for_host() {
     let effects = [
-        ("open_provider_settings", CardEffect::OpenProviderSettings),
-        ("retry_turn", CardEffect::RetryTurn),
-        ("use_other_provider", CardEffect::UseOtherProvider),
-        ("start_new_session", CardEffect::StartNewSession),
+        (
+            "open_provider_settings",
+            r#"{"provider":"deepseek"}"#.to_string(),
+            open_settings(Provider::Deepseek),
+        ),
+        (
+            "retry_turn",
+            format!(r#"{{"cutoffId":"{CUTOFF_ID}"}}"#),
+            retry_turn(),
+        ),
+        (
+            "use_other_provider",
+            format!(r#"{{"targetRole":"drone","provider":"zai","cutoffId":"{CUTOFF_ID}"}}"#),
+            CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                target_role: ModelRole::Drone,
+                provider: Provider::Zai,
+                cutoff_id: CUTOFF_ID.to_string(),
+            }),
+        ),
+        (
+            "start_new_session",
+            format!(r#"{{"cutoffId":"{CUTOFF_ID}"}}"#),
+            CardEffect::StartNewSession(CardEffectStartNewSession {
+                cutoff_id: CUTOFF_ID.to_string(),
+            }),
+        ),
     ];
-    for (wire, effect) in effects {
+    for (wire, content, effect) in effects {
         let json = format!(
-            r#"{{"title":"T","body":"B","actions":[{{"id":"a","label":"A","default":true,"effect":{{"type":"{wire}"}}}}]}}"#
+            r#"{{"title":"T","body":"B","actions":[{{"id":"a","label":"A","default":true,"effect":{{"type":"{wire}","content":{content}}}}}]}}"#
         );
         let authoring = parse_card_authoring_json(&json)
             .unwrap_or_else(|error| panic!("effect {wire} must parse: {error}"));
-        assert_eq!(authoring.actions[0].effect, Some(effect));
+        assert_eq!(authoring.actions[0].effect, Some(effect.clone()));
         let emitted = emit_card(&CardAuthorScope::Host, &authoring, ids(), CREATED_AT_MS)
             .unwrap_or_else(|error| panic!("effect {wire} must emit: {error}"));
         assert_eq!(emitted.card.actions[0].effect, Some(effect));
@@ -528,7 +563,6 @@ fn strict_parse_refuses_unknown_fields_missing_fields_and_wrong_types() {
 
     for json in [
         r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"urgent":true}]}"#,
-        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"retry_turn","content":{}}}]}"#,
     ] {
         assert_eq!(
             parse_card_authoring_json(json),
@@ -539,7 +573,7 @@ fn strict_parse_refuses_unknown_fields_missing_fields_and_wrong_types() {
 
     assert_eq!(
         parse_card_authoring_json(
-            r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"future_effect"}}]}"#
+            r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"future_effect","content":{}}}]}"#
         ),
         Err(CardValidationError::UnknownEffectKind)
     );
@@ -567,6 +601,7 @@ fn strict_parse_refuses_unknown_fields_missing_fields_and_wrong_types() {
         r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":"yes"}]}"#,
         r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","effect":"nope"}]}"#,
         r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","effect":{"type":1}}]}"#,
+        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","effect":{"type":"retry_turn","content":"nope"}}]}"#,
     ] {
         assert_eq!(
             parse_card_authoring_json(json),
@@ -580,6 +615,105 @@ fn strict_parse_refuses_unknown_fields_missing_fields_and_wrong_types() {
     )
     .expect("explicit null effect is treated as absent");
     assert_eq!(null_effect.actions[0].effect, None);
+}
+
+#[test]
+fn strict_parse_requires_exact_effect_wire_shape_and_payload_fields() {
+    let parse_effect = |effect: &str| {
+        parse_card_authoring_json(&format!(
+            r#"{{"title":"T","body":"B","actions":[{{"id":"a","label":"A","default":true,"effect":{effect}}}]}}"#
+        ))
+    };
+
+    let cases = [
+        (
+            r#"{"type":"open_provider_settings","content":{"provider":"deepseek"}}"#.to_string(),
+            open_settings(Provider::Deepseek),
+        ),
+        (
+            format!(r#"{{"type":"retry_turn","content":{{"cutoffId":"{CUTOFF_ID}"}}}}"#),
+            retry_turn(),
+        ),
+        (
+            format!(
+                r#"{{"type":"use_other_provider","content":{{"targetRole":"drone","provider":"zai","cutoffId":"{CUTOFF_ID}"}}}}"#
+            ),
+            CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                target_role: ModelRole::Drone,
+                provider: Provider::Zai,
+                cutoff_id: CUTOFF_ID.to_string(),
+            }),
+        ),
+        (
+            format!(r#"{{"type":"start_new_session","content":{{"cutoffId":"{CUTOFF_ID}"}}}}"#),
+            CardEffect::StartNewSession(CardEffectStartNewSession {
+                cutoff_id: CUTOFF_ID.to_string(),
+            }),
+        ),
+    ];
+    for (effect_json, expected) in cases {
+        let parsed = parse_effect(&effect_json)
+            .unwrap_or_else(|error| panic!("effect {effect_json} must parse: {error}"));
+        assert_eq!(parsed.actions[0].effect, Some(expected));
+    }
+
+    assert_eq!(
+        parse_effect(r#"{"type":"future_effect","content":{}}"#),
+        Err(CardValidationError::UnknownEffectKind)
+    );
+    for json in [
+        r#"{"content":{"provider":"deepseek"}}"#,
+        r#"{"type":"open_provider_settings"}"#,
+        r#"{"type":"retry_turn"}"#,
+        r#"{"type":"use_other_provider"}"#,
+        r#"{"type":"start_new_session"}"#,
+        r#"{"type":"open_provider_settings","content":{}}"#,
+        r#"{"type":"retry_turn","content":{}}"#,
+        r#"{"type":"start_new_session","content":{}}"#,
+        r#"{"type":"use_other_provider","content":{"provider":"zai","cutoffId":"id"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"drone","cutoffId":"id"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"drone","provider":"zai"}}"#,
+    ] {
+        assert_eq!(
+            parse_effect(json),
+            Err(CardValidationError::MissingAuthoringField),
+            "effect: {json}"
+        );
+    }
+
+    for json in [
+        r#"{"type":"retry_turn","content":{"cutoffId":"id"},"future":1}"#,
+        r#"{"type":"retry_turn","content":{"cutoffId":"id","extra":1}}"#,
+        r#"{"type":"open_provider_settings","content":{"provider":"deepseek","extra":1}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"drone","provider":"zai","cutoffId":"id","extra":1}}"#,
+        r#"{"type":"start_new_session","content":{"cutoffId":"id","extra":1}}"#,
+    ] {
+        assert_eq!(
+            parse_effect(json),
+            Err(CardValidationError::UnknownAuthoringField),
+            "effect: {json}"
+        );
+    }
+
+    for json in [
+        r#"{"type":"retry_turn","content":null}"#,
+        r#"{"type":"retry_turn","content":[]}"#,
+        r#"{"type":"retry_turn","content":{"cutoffId":7}}"#,
+        r#"{"type":"open_provider_settings","content":{"provider":7}}"#,
+        r#"{"type":"open_provider_settings","content":{"provider":"local"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":7,"provider":"zai","cutoffId":"id"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"unknown","provider":"zai","cutoffId":"id"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"drone","provider":7,"cutoffId":"id"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"drone","provider":"unknown","cutoffId":"id"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"drone","provider":"zai","cutoffId":7}}"#,
+        r#"{"type":"start_new_session","content":{"cutoffId":7}}"#,
+    ] {
+        assert_eq!(
+            parse_effect(json),
+            Err(CardValidationError::MalformedAuthoring),
+            "effect: {json}"
+        );
+    }
 }
 
 #[test]
@@ -702,7 +836,7 @@ fn frame_action_ids_excludes_effect_bearing_actions_and_preserves_order() {
             default: Some(true),
             danger: Some(false),
             declines: None,
-            effect: Some(CardEffect::RetryTurn),
+            effect: Some(retry_turn()),
         },
         CardAction {
             id: "choose".to_string(),
@@ -718,7 +852,7 @@ fn frame_action_ids_excludes_effect_bearing_actions_and_preserves_order() {
             default: None,
             danger: None,
             declines: None,
-            effect: Some(CardEffect::OpenProviderSettings),
+            effect: Some(open_settings(Provider::Zai)),
         },
     ];
     assert_eq!(
@@ -816,7 +950,7 @@ fn action_ids_defaults_and_effect_author_gates_are_enforced() {
 
     let mut with_effect = minimal_authoring("T", "B");
     with_effect.actions = vec![CardActionAuthoring {
-        effect: Some(CardEffect::RetryTurn),
+        effect: Some(retry_turn()),
         ..action("retry", "Try again", Some(true))
     }];
     assert_eq!(

@@ -26,24 +26,25 @@ use tessik_contract::{
     CARD_PICTURES_MAX, CARD_QUESTIONS_MAX, CARD_TITLE_MAX_CHARS, Card, CardAction,
     CardActionAuthoring, CardAnswer, CardAnswered, CardAnsweredEvent, CardAnsweredPayload,
     CardAnsweredWakePayload, CardAuthor, CardAuthoring, CardCheck, CardCreatedEvent, CardEffect,
-    CardEffectFailure, CardEffectSucceeded, CardEvidence, CardEvidenceAuthoring,
-    CardEvidenceSnapshot, CardMessage, CardMessagesResponse, CardPicture, CardPictures, CardRead,
-    CardReadEvent, CardReadPayload, CardReplied, CardRepliedEvent, CardRepliedPayload,
-    CardRepliedWakePayload, CardResolution, CardResolutionResult, CardRevisedEvent,
-    CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn, CardWithdrawnEvent,
-    CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus, ClearRoleOverride, ClientFrame,
-    ClientFrameKind, Command, CommandRequest, CommandResponse, CommandResult, CutoffKind,
-    EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED,
-    EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED,
-    EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED, EVENT_TURN_CUTOFF_DISMISSED,
-    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, ErrorBody, ErrorCode, ErrorEnvelope,
-    ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs, EventsResponse,
-    FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC, FRAME_CSP_FORM_ACTION,
-    FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN, FRAME_PARENT_FRAME_SRC,
-    FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX, HelloFrame, HubNameSet,
-    HubNameSetEvent, MarkCardRead, MetaResponse, ModelRole, ModelRoleAssignments,
-    ModelRoleChangedEvent, ModelRoleChangedPayload, ModelRoleOverrides, NoticeLevel,
-    PROTOCOL_VERSION, Provider, ProviderStatus, ProviderStatusChangedEvent,
+    CardEffectFailure, CardEffectOpenProviderSettings, CardEffectRetryTurn,
+    CardEffectStartNewSession, CardEffectSucceeded, CardEffectUseOtherProvider, CardEvidence,
+    CardEvidenceAuthoring, CardEvidenceSnapshot, CardMessage, CardMessagesResponse, CardPicture,
+    CardPictures, CardRead, CardReadEvent, CardReadPayload, CardReplied, CardRepliedEvent,
+    CardRepliedPayload, CardRepliedWakePayload, CardResolution, CardResolutionResult,
+    CardRevisedEvent, CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn,
+    CardWithdrawnEvent, CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus,
+    ClearRoleOverride, ClientFrame, ClientFrameKind, Command, CommandRequest, CommandResponse,
+    CommandResult, CutoffKind, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ,
+    EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
+    EVENT_MODEL_ROLE_CHANGED, EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED,
+    EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, ErrorBody,
+    ErrorCode, ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs,
+    EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC,
+    FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN,
+    FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX,
+    HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead, MetaResponse, ModelRole,
+    ModelRoleAssignments, ModelRoleChangedEvent, ModelRoleChangedPayload, ModelRoleOverrides,
+    NoticeLevel, PROTOCOL_VERSION, Provider, ProviderStatus, ProviderStatusChangedEvent,
     ProviderStatusChangedPayload, ProviderVerification, RemoveProviderKey, ReplyToCard,
     ResyncReason, ResyncRequiredFrame, RoleAssignment, RoleOverrideCleared, RoleOverrideSet,
     SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
@@ -1801,6 +1802,32 @@ fn protocol_major_parsing_and_compatibility_match_documented_values() {
     assert!(!protocol_major_matches("2.0.0"));
 }
 
+fn open_provider_settings_effect() -> CardEffect {
+    CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings {
+        provider: Provider::Deepseek,
+    })
+}
+
+fn retry_turn_effect() -> CardEffect {
+    CardEffect::RetryTurn(CardEffectRetryTurn {
+        cutoff_id: CUTOFF_ID.to_string(),
+    })
+}
+
+fn use_other_provider_effect() -> CardEffect {
+    CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+        target_role: ModelRole::Drone,
+        provider: Provider::Zai,
+        cutoff_id: CUTOFF_ID.to_string(),
+    })
+}
+
+fn start_new_session_effect() -> CardEffect {
+    CardEffect::StartNewSession(CardEffectStartNewSession {
+        cutoff_id: CUTOFF_ID.to_string(),
+    })
+}
+
 #[test]
 fn card_fixture_round_trips_and_matches_literals() {
     let card: Card = assert_canonical_round_trip("card.json");
@@ -1839,7 +1866,7 @@ fn card_fixture_round_trips_and_matches_literals() {
     assert_eq!(effect_action.default, None);
     assert_eq!(effect_action.danger, Some(false));
     assert_eq!(effect_action.declines, Some(false));
-    assert_eq!(effect_action.effect, Some(CardEffect::RetryTurn));
+    assert_eq!(effect_action.effect, Some(retry_turn_effect()));
 
     let reply_action = &card.actions[1];
     assert_eq!(reply_action.id, "action_wait");
@@ -1925,16 +1952,16 @@ fn card_action_fixture_round_trips_and_matches_literals() {
     assert_eq!(action.default, Some(true));
     assert_eq!(action.danger, Some(false));
     assert_eq!(action.declines, Some(false));
-    assert_eq!(action.effect, Some(CardEffect::OpenProviderSettings));
+    assert_eq!(action.effect, Some(open_provider_settings_effect()));
 }
 
 #[test]
 fn card_effect_fixture_round_trips_and_matches_literals() {
     let effect: CardEffect = assert_canonical_round_trip("card_effect.json");
-    assert_eq!(effect, CardEffect::RetryTurn);
+    assert_eq!(effect, retry_turn_effect());
     assert_eq!(
         serde_json::to_string(&effect).expect("effect must encode"),
-        r#"{"type":"retry_turn"}"#
+        r#"{"type":"retry_turn","content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#
     );
 }
 
@@ -2033,6 +2060,7 @@ fn card_with_evidence_fixture_round_trips_and_matches_literals() {
     assert_eq!(card.id, "0190d8f0-0000-7000-8000-000000000101");
     assert_eq!(card.evidence, Some(evidence));
     assert_eq!(card.actions.len(), 2);
+    assert_eq!(card.actions[0].effect, Some(retry_turn_effect()));
 }
 
 #[test]
@@ -2285,6 +2313,7 @@ fn card_wire_types_tolerate_unknown_fields_on_decode() {
     mutated["futureCardField"] = serde_json::json!({"nested": true});
     mutated["actions"][0]["futureActionField"] = serde_json::json!(true);
     mutated["actions"][0]["effect"]["futureEffectField"] = serde_json::json!("ignored");
+    mutated["actions"][0]["effect"]["content"]["futureContentField"] = serde_json::json!("ignored");
     let card: Card = serde_json::from_value(mutated).expect("unknown card fields must be ignored");
     assert_eq!(
         card,
@@ -2301,14 +2330,16 @@ fn card_wire_types_tolerate_unknown_fields_on_decode() {
         decode_fixture::<CardRevision>("card_revision.json")
     );
 
-    let effect: CardEffect =
-        serde_json::from_str(r#"{"type":"retry_turn","futureEffectField":{"ignored":true}}"#)
-            .expect("unknown effect fields must be ignored");
-    assert_eq!(effect, CardEffect::RetryTurn);
+    let effect: CardEffect = serde_json::from_str(
+        r#"{"type":"retry_turn","content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901","futureContentField":{"ignored":true}},"futureEffectField":{"ignored":true}}"#,
+    )
+    .expect("unknown effect fields must be ignored");
+    assert_eq!(effect, retry_turn_effect());
 
     let mut action_value = fixture_value("card_action.json");
     action_value["futureActionFlag"] = serde_json::json!("ignored");
     action_value["effect"]["futureEffectField"] = serde_json::json!(1);
+    action_value["effect"]["content"]["futureContentField"] = serde_json::json!(2);
     let action: CardAction =
         serde_json::from_value(action_value).expect("unknown action fields must be ignored");
     assert_eq!(action, decode_fixture::<CardAction>("card_action.json"));
@@ -2402,19 +2433,41 @@ fn card_author_and_status_wire_strings_match_documented_values() {
 
 #[test]
 fn card_effect_variants_map_between_variant_and_wire_object() {
-    let effects = [
-        (CardEffect::OpenProviderSettings, "open_provider_settings"),
-        (CardEffect::RetryTurn, "retry_turn"),
-        (CardEffect::UseOtherProvider, "use_other_provider"),
-        (CardEffect::StartNewSession, "start_new_session"),
+    let cases = [
+        (
+            open_provider_settings_effect(),
+            r#"{"content":{"provider":"deepseek"},"type":"open_provider_settings"}"#,
+            r#"{"type":"open_provider_settings","content":{"provider":"deepseek"}}"#,
+        ),
+        (
+            retry_turn_effect(),
+            r#"{"content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"},"type":"retry_turn"}"#,
+            r#"{"type":"retry_turn","content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
+        ),
+        (
+            use_other_provider_effect(),
+            r#"{"content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901","provider":"zai","targetRole":"drone"},"type":"use_other_provider"}"#,
+            r#"{"type":"use_other_provider","content":{"targetRole":"drone","provider":"zai","cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
+        ),
+        (
+            start_new_session_effect(),
+            r#"{"content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"},"type":"start_new_session"}"#,
+            r#"{"type":"start_new_session","content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
+        ),
     ];
-    for (effect, wire) in effects {
-        let value = serde_json::to_value(effect).expect("effect must serialize");
-        assert_eq!(value, serde_json::json!({ "type": wire }));
-        let encoded = serde_json::to_string(&effect).expect("effect must encode");
-        assert_eq!(encoded, format!(r#"{{"type":"{wire}"}}"#));
-        let decoded: CardEffect = serde_json::from_value(value).expect("effect must deserialize");
+    for (effect, fixture_wire, serde_wire) in cases {
+        let decoded: CardEffect = serde_json::from_str(fixture_wire)
+            .unwrap_or_else(|error| panic!("effect must decode: {fixture_wire}: {error}"));
         assert_eq!(decoded, effect);
+        let encoded = serde_json::to_string(&effect).expect("effect must encode");
+        assert_eq!(encoded, serde_wire);
+        let decoded_from_serde: CardEffect =
+            serde_json::from_str(&encoded).expect("effect must decode");
+        assert_eq!(decoded_from_serde, effect);
+        let value = serde_json::to_value(&effect).expect("effect must serialize");
+        let expected: serde_json::Value =
+            serde_json::from_str(fixture_wire).expect("fixture wire is valid JSON");
+        assert_eq!(value, expected);
     }
 
     for invalid in [
@@ -2423,6 +2476,17 @@ fn card_effect_variants_map_between_variant_and_wire_object() {
         r#"{"type":1}"#,
         r#"{}"#,
         r#"{"content":{}}"#,
+        r#"{"type":"retry_turn"}"#,
+        r#"{"type":"retry_turn","content":{}}"#,
+        r#"{"type":"open_provider_settings"}"#,
+        r#"{"type":"open_provider_settings","content":{}}"#,
+        r#"{"type":"open_provider_settings","content":{"provider":"bogus"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"drone","provider":"zai"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"drone","cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
+        r#"{"type":"use_other_provider","content":{"provider":"zai","cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"citizen","provider":"zai","cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
+        r#"{"type":"start_new_session"}"#,
+        r#"{"type":"start_new_session","content":{}}"#,
     ] {
         assert!(
             serde_json::from_str::<CardEffect>(invalid).is_err(),
@@ -2547,7 +2611,7 @@ fn protocol_version_is_unchanged_and_independent_of_limits() {
 
 #[test]
 fn card_authoring_accepts_adr_0007_shape_and_refuses_unknown_fields() {
-    let valid = r#"{"projectId":"0190d8f0-0000-7000-8000-000000000003","taskId":"0190d8f0-0000-7000-8000-000000000004","droneId":null,"sessionId":"0190d8f0-0000-7000-8000-000000000002","title":"Check","body":"<p>Body</p>","actions":[{"id":"action_open","label":"Open Settings","default":true,"danger":false,"declines":false,"effect":{"type":"open_provider_settings"}}]}"#;
+    let valid = r#"{"projectId":"0190d8f0-0000-7000-8000-000000000003","taskId":"0190d8f0-0000-7000-8000-000000000004","droneId":null,"sessionId":"0190d8f0-0000-7000-8000-000000000002","title":"Check","body":"<p>Body</p>","actions":[{"id":"action_open","label":"Open Settings","default":true,"danger":false,"declines":false,"effect":{"content":{"provider":"deepseek"},"type":"open_provider_settings"}}]}"#;
     let authoring: CardAuthoring =
         serde_json::from_str(valid).expect("ADR 0007 emit_card shape must parse");
     assert_eq!(
@@ -2572,7 +2636,7 @@ fn card_authoring_accepts_adr_0007_shape_and_refuses_unknown_fields() {
     assert_eq!(action.default, Some(true));
     assert_eq!(action.danger, Some(false));
     assert_eq!(action.declines, Some(false));
-    assert_eq!(action.effect, Some(CardEffect::OpenProviderSettings));
+    assert_eq!(action.effect, Some(open_provider_settings_effect()));
 
     let minimal: CardAuthoring = serde_json::from_str(r#"{"title":"Note","body":"Text"}"#)
         .expect("actions must default to empty list");
@@ -2592,6 +2656,11 @@ fn card_authoring_accepts_adr_0007_shape_and_refuses_unknown_fields() {
         r#"{"title":"T","body":"B","futureField":1}"#,
         r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"urgent":true}]}"#,
         r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"future_effect"}}]}"#,
+        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"retry_turn"}}]}"#,
+        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"retry_turn","content":{}}}]}"#,
+        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"content":{"provider":"bogus"},"type":"open_provider_settings"}}]}"#,
+        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"content":{"provider":"zai","targetRole":"drone"},"type":"use_other_provider"}}]}"#,
+        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"content":{},"type":"start_new_session"}}]}"#,
         r#"{"body":"B"}"#,
         r#"{"title":"T"}"#,
         r#"{"title":"T","body":"B","actions":"nope"}"#,
@@ -2756,11 +2825,12 @@ fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
                 );
             }
             "card_agent_effect.json" => {
-                assert!(
+                assert_eq!(
                     authoring
                         .actions
-                        .iter()
-                        .any(|action| action.effect.is_some())
+                        .first()
+                        .and_then(|action| action.effect.as_ref()),
+                    Some(&retry_turn_effect())
                 );
             }
             "card_invalid_drone_scope.json" => {
@@ -4973,12 +5043,12 @@ fn card_resolution_effect_succeeded_fixture_round_trips() {
     assert_eq!(
         resolution.result,
         CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-            effect: CardEffect::RetryTurn,
+            effect: retry_turn_effect(),
         })
     );
     assert_eq!(
         serde_json::to_string(&resolution.result).expect("result must encode"),
-        r#"{"type":"effect_succeeded","content":{"effect":{"type":"retry_turn"}}}"#
+        r#"{"type":"effect_succeeded","content":{"effect":{"type":"retry_turn","content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}}}"#
     );
 }
 
@@ -4991,13 +5061,13 @@ fn card_resolution_effect_failed_fixture_round_trips() {
     assert_eq!(
         resolution.result,
         CardResolutionResult::EffectFailed(CardEffectFailure {
-            effect: CardEffect::UseOtherProvider,
+            effect: use_other_provider_effect(),
             message: "provider is not configured".to_string(),
         })
     );
     assert_eq!(
         serde_json::to_string(&resolution.result).expect("result must encode"),
-        r#"{"type":"effect_failed","content":{"effect":{"type":"use_other_provider"},"message":"provider is not configured"}}"#
+        r#"{"type":"effect_failed","content":{"effect":{"type":"use_other_provider","content":{"targetRole":"drone","provider":"zai","cutoffId":"0190d8f0-0000-7000-8000-000000000901"}},"message":"provider is not configured"}}"#
     );
 }
 
@@ -5126,6 +5196,8 @@ fn card_answer_wire_types_tolerate_unknown_fields_on_decode() {
     succeeded_value["result"]["content"]["futureContentField"] = serde_json::json!(true);
     succeeded_value["result"]["content"]["effect"]["futureEffectField"] =
         serde_json::json!("ignored");
+    succeeded_value["result"]["content"]["effect"]["content"]["futureEffectContentField"] =
+        serde_json::json!("ignored");
     let succeeded: CardResolution = serde_json::from_value(succeeded_value)
         .expect("unknown succeeded resolution fields must be ignored");
     assert_eq!(
@@ -5135,6 +5207,8 @@ fn card_answer_wire_types_tolerate_unknown_fields_on_decode() {
 
     let mut failed_value = fixture_value("card_resolution_effect_failed.json");
     failed_value["result"]["content"]["futureContentField"] = serde_json::json!(true);
+    failed_value["result"]["content"]["effect"]["content"]["futureEffectContentField"] =
+        serde_json::json!("ignored");
     let failed: CardResolution = serde_json::from_value(failed_value)
         .expect("unknown failed resolution fields must be ignored");
     assert_eq!(
@@ -5175,16 +5249,16 @@ fn card_resolution_result_wire_values_match_documented_tags() {
         ),
         (
             CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
-                effect: CardEffect::RetryTurn,
+                effect: retry_turn_effect(),
             }),
-            r#"{"type":"effect_succeeded","content":{"effect":{"type":"retry_turn"}}}"#,
+            r#"{"type":"effect_succeeded","content":{"effect":{"type":"retry_turn","content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}}}"#,
         ),
         (
             CardResolutionResult::EffectFailed(CardEffectFailure {
-                effect: CardEffect::UseOtherProvider,
+                effect: use_other_provider_effect(),
                 message: "provider is not configured".to_string(),
             }),
-            r#"{"type":"effect_failed","content":{"effect":{"type":"use_other_provider"},"message":"provider is not configured"}}"#,
+            r#"{"type":"effect_failed","content":{"effect":{"type":"use_other_provider","content":{"targetRole":"drone","provider":"zai","cutoffId":"0190d8f0-0000-7000-8000-000000000901"}},"message":"provider is not configured"}}"#,
         ),
     ];
     for (result, wire) in cases {
@@ -5199,7 +5273,8 @@ fn card_resolution_result_wire_values_match_documented_tags() {
     for invalid in [
         r#"{"type":"future_result"}"#,
         r#"{"type":"effect_succeeded"}"#,
-        r#"{"type":"effect_failed","content":{"effect":{"type":"retry_turn"}}}"#,
+        r#"{"type":"effect_succeeded","content":{"effect":{"type":"retry_turn"}}}"#,
+        r#"{"type":"effect_failed","content":{"effect":{"type":"retry_turn"},"message":"failed"}}"#,
         r#"{"type":1}"#,
         r#"{}"#,
     ] {
