@@ -274,7 +274,18 @@ publish `turn_cutoff_opened` and then execute the planned action:
   or superseding revision whose actions no longer reference the cut-off,
   Session renewal (`renew_session`) closing the previous Session row without
   retry, and `start_new_session` commit `turn_cutoff_dismissed` atomically.
-  Verification-triggered retry remains future TES-84 work.
+- Provider key verification drives auth cut-off recovery. Saving or
+  verifying a provider key that completes `verified` retries one open
+  `auth_missing` or `auth_rejected` paused turn for that provider once and
+  resolves the linked cut-off with `turn_cutoff_resolved`. A `rejected`
+  result performs no retry: it feeds the classifier as `auth_rejected` and
+  updates the matching open auth cut-off to kind `auth_rejected` with the
+  matching Card wording, revising the open recovery Card or emitting a new
+  host Card via `card_created` when the prior Card was answered. An
+  `unverified` result records the sanitized status only and never retries.
+  Verification and key removal never modify `model_roles` or switch
+  provider, and a replayed save or verify command id returns its stored
+  receipt without retrying again.
 - `recovery_for(cutoffId)` exposes the in-memory final typed kind and selected
   `tessik-core` recovery path for a cut-off that stopped after automatic
   recovery work; it is ephemeral, lost on restart, and not persisted.
@@ -430,6 +441,20 @@ without writing settings or an event. When present, the loaded key is
 registered with the logger, verified through the same request and transport,
 and its `{verification, checkedAt}` setting, event, and receipt commit
 together with the completion timestamp.
+
+The verification result drives auth cut-off recovery: saving or verifying a
+key that completes `verified` retries the paused turn behind one open
+`auth_missing` or `auth_rejected` cut-off for that provider once and resolves
+the linked cut-off with `turn_cutoff_resolved`. A `rejected` result does not
+retry: it feeds the cut-off classifier as `auth_rejected` and updates the
+matching open auth cut-off to kind `auth_rejected`, revising the open recovery
+Card with the matching wording or emitting a new host Card via `card_created`
+when the prior Card was answered. An `unverified` result does not retry.
+Verification and key removal never modify `model_roles` or switch provider,
+and a replayed save or verify command id returns its stored receipt without
+retrying again. Key removal affects future spawns, respawns, and turns only:
+a running OMP child keeps its injected provider key environment until
+disposal.
 `remove_provider_key` pre-checks the receipt and deletes the keychain entry
 before committing `{verification: "unverified"}` with no `checkedAt`, the
 `provider_status_changed` event, and the receipt; a missing key (`NotFound`) is
@@ -533,7 +558,9 @@ effect currently fails closed and stores `effect_failed` atomically with
 message `host effect handler unavailable`; in particular answering an
 `open_provider_settings` recovery action leaves the cut-off open. Production
 host effect handler and executor wiring remains unavailable until Session
-runtime wiring, and verification-triggered retry remains future TES-84 work.
+runtime wiring. Verification-triggered auth cut-off recovery runs through the
+provider key command path described under [Turn cut-offs](#turn-cut-offs),
+not through Card effect execution.
 
 ### Artifacts over HTTP
 

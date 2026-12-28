@@ -532,8 +532,22 @@ sanitized without altering the stored result. Card-driven
 dismissal commits `turn_cutoff_dismissed` atomically when the linked Card is
 withdrawn or superseded by a revision whose actions no longer reference the
 cut-off, when the owning Session is renewed (closing the previous Session row
-without retry), and as part of `start_new_session`. Verification-triggered
-retry remains future TES-84 work.
+without retry), and as part of `start_new_session`. Provider key verification
+drives auth cut-off recovery outside Card answers: saving or verifying a
+provider key that completes `verified` retries the paused turn behind one open
+`auth_missing` or `auth_rejected` cut-off for that provider once and resolves
+the linked cut-off with `turn_cutoff_resolved`, resending the retained failed
+turn without appending a duplicate `user_message`. A `rejected` result does
+not retry: it feeds the classifier as `auth_rejected` and updates the matching
+open auth cut-off to kind `auth_rejected`, revising the open recovery Card
+with the matching wording or emitting a new host Card via `card_created` when
+the prior Card was answered. An `unverified` result does not retry.
+Verification and key removal never modify `model_roles` or switch provider,
+and a replayed save or verify command id returns its stored receipt without
+retrying again. Key removal affects future spawns, respawns, and turns only:
+a running OMP child keeps its injected provider key environment until
+disposal. Verification itself performs no network call when the keychain has
+no stored key; it returns the sanitized unconfigured status instead.
 
 Before a provider request, `check_pre_request` uses the injected
 keychain presence and stored sanitized `provider_status` verification to open

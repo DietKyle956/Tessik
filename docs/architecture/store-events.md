@@ -57,7 +57,7 @@ changed at runtime.
    `clean_shutdown` marker, reporting whether the marker was present.
 5. The read pool and writer thread start.
 
-`SUPPORTED_SCHEMA_VERSION` is 8. A clean shutdown is recorded by
+`SUPPORTED_SCHEMA_VERSION` is 9. A clean shutdown is recorded by
 `close_clean`, which marks `clean_shutdown` in `meta`, stops the writer thread,
 and closes the read pool; repeated calls succeed. Dropping the last store
 handle sends a shutdown command to the writer.
@@ -77,6 +77,7 @@ registered by version:
 | 6 | `0006_card_threads_read_state.sql` | `card_messages`, message immutability, monotonic `read_at` |
 | 7 | `0007_sessions.sql` | `sessions` ledger and one-open-per-directory index |
 | 8 | `0008_turn_cutoffs.sql` | `turn_cutoffs` ledger and one-open-per-Session index |
+| 9 | `0009_turn_cutoff_context.sql` | nullable `turn_cutoffs.role`/`provider` context columns |
 
 Schema conventions are implemented in SQL: TEXT ids and statuses with `CHECK`
 constraints, UTC epoch millisecond timestamps, JSON TEXT validated with
@@ -332,14 +333,20 @@ transcripts, token deltas, and native OMP files stay outside `hub.db`.
 ## Turn cut-offs
 
 The `turn_cutoffs` table stores one durable row per provider cut-off: `id`
-(UUIDv7), `session_id`, nullable `project_id`/`task_id`/`drone_id`, `kind`
+(UUIDv7), `session_id`, nullable `project_id`/`task_id`/`drone_id`, nullable
+store-only `role` and `provider` context columns added by migration
+`0009_turn_cutoff_context.sql` (CHECK-constrained to the contract labels;
+rows opened before that migration keep NULL), `kind`
 (`auth_missing`, `auth_rejected`, `rate_limited`, `context_overflow`,
 `network_transient`, or `unknown`), raw `stop_reason`, nullable
 `error_status` (u16 range), nullable `error_id` (U53 range), nullable
 `retryable` (stored as 0/1), nullable `failed_message_id`, nullable `card_id`,
 `status` (`open`, `resolved`, or `dismissed`), `created_at`, and nullable
 `resolved_at`. The id columns are plain text references matching `events` and
-`cards`, not foreign keys. `failed_message_id` points at the user message in
+`cards`, not foreign keys. `role` and `provider` record which model role and
+provider the cut-off was opened for so key-verification recovery can match a
+cut-off to its provider without re-deriving it; they never change the wire
+`TurnCutoff` contract. `failed_message_id` points at the user message in
 the normalized transcript and never duplicates its body; the store has no
 transcript table or transcript mutation path.
 
@@ -351,7 +358,12 @@ change: every Session continues to store only `open` or `closed`, and other
 Sessions are unaffected by one Session's cut-off. `Store::open_turn_cutoff`
 generates the UUIDv7 id and atomically inserts the row plus the
 Activity-visible `turn_cutoff_opened` event; a duplicate open attempt for the
-same Session returns `Conflict` and writes or emits nothing.
+same Session returns `Conflict` and writes or emits nothing. Its
+`OpenTurnCutoffInput` carries nullable store-only `role`/`provider` values
+recorded on the row; they never appear on the wire or in events.
+`Store::list_open_turn_cutoffs` reads every open row through the pool for
+key-verification matching.
+
 `Store::resolve_turn_cutoff` and `Store::dismiss_turn_cutoff` atomically
 transition only an open row, set `resolved_at`, and append the matching
 Activity-visible event; repeated or invalid transitions are refused without
@@ -368,6 +380,23 @@ when the linked Card is withdrawn, when a revision supersedes the Card so no
 action still references the cut-off, when the owning Session is renewed
 (closing the previous Session row without retry), and as part of a
 `start_new_session` Card answer.
+
+A rejected provider key verification calls `Store::record_auth_rejection`:
+one atomic writer transaction against the matching open auth cut-off that
+flips `kind` to `auth_rejected`, revises the linked Card with the ADR 0005
+`auth_rejected` wording and appends the durable `card_revised` event when the
+Card is still open, or emits a new host Card and appends `card_created` when
+the prior Card was answered, relinking `turn_cutoffs.card_id`. The input
+carries the cut-off id, timestamp, and either the open-Card revision or the
+new-Card authoring; only `card_revised`/`card_created` events are emitted and
+the committed outcome returns the updated cut-off with its events. The update
+refuses without writing when no matching open auth cut-off exists. A
+`verified` result instead resolves the matching open `auth_missing` or
+`auth_rejected` cut-off with `turn_cutoff_resolved` so the paused turn retries
+once; `unverified` writes nothing beyond the sanitized status setting
+committed by the provider key command itself. Receipt replay of a save or
+verify command returns the stored result and never repeats the retry or the
+rejection update.
 
 ## Retention and cleanup
 
