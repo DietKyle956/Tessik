@@ -19,12 +19,16 @@ use tessik_contract::{
     ActorKind, CardAction, CardAnswer, CardAnswered, CardAnsweredPayload, CardAnsweredWakePayload,
     CardAuthor, CardAuthoring, CardEvidence, CardRead, CardReplied, CardRepliedWakePayload,
     CardResolution, CardResolutionResult, CardRevisedPayload, CardStatus, CardWithdrawn,
-    CardWithdrawnPayload, CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ,
-    EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
-    EVENT_MODEL_ROLE_CHANGED, EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED, EventActor,
-    EventPayload, EventRefs, HubNameSet, ModelRole, ModelRoleChangedPayload, Provider,
-    ProviderStatusChangedPayload, ProviderVerification, RoleAssignment, RoleOverrideCleared,
-    RoleOverrideSet, SessionRenewedPayload, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
+    CardWithdrawnPayload, CommandResult, CutoffKind, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED,
+    EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN,
+    EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED, EVENT_PROVIDER_STATUS_CHANGED,
+    EVENT_SESSION_RENEWED, EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED,
+    EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs, HubNameSet, ModelRole,
+    ModelRoleChangedPayload, Provider, ProviderStatusChangedPayload, ProviderVerification,
+    RoleAssignment, RoleOverrideCleared, RoleOverrideSet, Sequence, SessionRenewedPayload,
+    SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload, TurnCutoffOpenedPayload,
+    TurnCutoffResolvedPayload, TurnCutoffStatus, Wake, WakeKind, WakePayload, WakeRecipient,
+    WakeStatus,
 };
 use tessik_core::{
     Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
@@ -32,12 +36,12 @@ use tessik_core::{
     CardValidationError, CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord,
     PROVIDER_KEY_ACCOUNTS, RenewSessionOutcome, RenewSessionRecord, SessionLedger,
     SessionLedgerError, SessionRecord, SessionRowStatus, emit_card as core_emit_card,
-    new_card_message_id, new_card_resolution_id, new_wake_id, parse_model_role_overrides,
-    parse_session_kind, plan_card_answer, plan_card_author_reply, plan_card_withdraw,
-    provider_key_account, provider_status_for, revise_card as core_revise_card, validate_artifact,
-    validate_artifact_link, validate_card_message_body, validate_open_session_record,
-    validate_renew_session_record, validate_resolution_result, validate_session_dir,
-    validate_session_id, validate_session_record,
+    new_card_message_id, new_card_resolution_id, new_turn_cutoff_id, new_wake_id,
+    parse_model_role_overrides, parse_session_kind, plan_card_answer, plan_card_author_reply,
+    plan_card_withdraw, provider_key_account, provider_status_for, revise_card as core_revise_card,
+    validate_artifact, validate_artifact_link, validate_card_message_body,
+    validate_open_session_record, validate_renew_session_record, validate_resolution_result,
+    validate_session_dir, validate_session_id, validate_session_record,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -50,7 +54,7 @@ pub const META_RECORD_ID: &str = "record_id";
 pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
 
 /// Latest schema version understood by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 7;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 8;
 
 /// Settings key holding sanitized provider verification status.
 const PROVIDER_STATUS_SETTING_KEY: &str = "provider_status";
@@ -91,6 +95,10 @@ const MIGRATIONS: &[Migration] = &[
         version: 7,
         sql: include_str!("../migrations/0007_sessions.sql"),
     },
+    Migration {
+        version: 8,
+        sql: include_str!("../migrations/0008_turn_cutoffs.sql"),
+    },
 ];
 
 /// Fixed UTC millisecond format for contract timestamp fields.
@@ -121,6 +129,7 @@ pub struct SnapshotData {
     pub seq: u64,
     pub settings: BTreeMap<String, serde_json::Value>,
     pub cards: Vec<StoredCard>,
+    pub sessions: Vec<SessionSnapshot>,
 }
 
 /// Event to append to the durable log.
@@ -211,6 +220,35 @@ pub struct AnswerCardInput {
     pub source: CardActionSource,
     pub result: CardResolutionResult,
     pub created_at_ms: i64,
+}
+
+/// Validated input for opening one durable turn cut-off.
+///
+/// The store generates the UUIDv7 cut-off id and never classifies failures;
+/// callers pass the already classified kind plus the raw typed adapter
+/// fields. `failed_message_id` references the normalized transcript user
+/// message and never carries its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTurnCutoffInput {
+    pub session_id: String,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub drone_id: Option<String>,
+    pub kind: CutoffKind,
+    pub stop_reason: String,
+    pub error_status: Option<u16>,
+    pub error_id: Option<u64>,
+    pub retryable: Option<bool>,
+    pub failed_message_id: Option<String>,
+    pub card_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Result of committing one turn cut-off state change with its durable event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnCutoffOutcome {
+    pub cutoff: TurnCutoff,
+    pub committed_events: Vec<StoredEvent>,
 }
 
 /// Result of preparing an `answer_card` command against the read-only pool.
@@ -475,6 +513,28 @@ fn session_ledger_error(error: StoreError) -> SessionLedgerError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnCutoffTransition {
+    Resolve,
+    Dismiss,
+}
+
+impl TurnCutoffTransition {
+    fn target_status(self) -> TurnCutoffStatus {
+        match self {
+            Self::Resolve => TurnCutoffStatus::Resolved,
+            Self::Dismiss => TurnCutoffStatus::Dismissed,
+        }
+    }
+
+    fn event_type(self) -> &'static str {
+        match self {
+            Self::Resolve => EVENT_TURN_CUTOFF_RESOLVED,
+            Self::Dismiss => EVENT_TURN_CUTOFF_DISMISSED,
+        }
+    }
+}
+
 enum WriterCommand {
     Append {
         event: NewEvent,
@@ -558,6 +618,16 @@ enum WriterCommand {
     OpenSession {
         record: OpenSessionRecord,
         reply: Sender<Result<SessionRecord, StoreError>>,
+    },
+    OpenTurnCutoff {
+        input: OpenTurnCutoffInput,
+        reply: Sender<Result<TurnCutoffOutcome, StoreError>>,
+    },
+    TransitionTurnCutoff {
+        cutoff_id: String,
+        transition: TurnCutoffTransition,
+        resolved_at_ms: i64,
+        reply: Sender<Result<TurnCutoffOutcome, StoreError>>,
     },
     RenewSession {
         renewal: RenewSessionRecord,
@@ -644,6 +714,7 @@ impl Store {
             }
         }
         let cards = query_cards(&tx)?;
+        let sessions = query_session_snapshots(&tx)?;
         tx.commit()?;
 
         Ok(SnapshotData {
@@ -651,6 +722,7 @@ impl Store {
             seq,
             settings,
             cards,
+            sessions,
         })
     }
 
@@ -1445,6 +1517,102 @@ impl Store {
     ) -> Result<RenewSessionOutcome, StoreError> {
         validate_renew_session_record(&renewal).map_err(StoreError::Session)?;
         self.roundtrip_writer(|reply| WriterCommand::RenewSession { renewal, reply })
+    }
+
+    /// Atomically inserts one open turn cut-off row and its Activity-visible
+    /// `turn_cutoff_opened` event through the writer thread.
+    ///
+    /// A duplicate open cut-off for the same Session is refused with
+    /// [`StoreError::Conflict`] and writes or emits nothing. The affected
+    /// Session row is never mutated; pause derives from the open row.
+    pub fn open_turn_cutoff(
+        &self,
+        input: OpenTurnCutoffInput,
+    ) -> Result<TurnCutoffOutcome, StoreError> {
+        validate_open_turn_cutoff_input(&input)?;
+        self.roundtrip_writer(|reply| WriterCommand::OpenTurnCutoff { input, reply })
+    }
+
+    /// Atomically transitions an open turn cut-off to `resolved`, sets
+    /// `resolved_at`, and emits the Activity-visible `turn_cutoff_resolved`
+    /// event. Only an open row may transition; repeated or invalid transitions
+    /// are refused without emitting an event.
+    pub fn resolve_turn_cutoff(
+        &self,
+        cutoff_id: &str,
+        resolved_at_ms: i64,
+    ) -> Result<TurnCutoffOutcome, StoreError> {
+        self.transition_turn_cutoff(cutoff_id, TurnCutoffTransition::Resolve, resolved_at_ms)
+    }
+
+    /// Atomically transitions an open turn cut-off to `dismissed`, sets
+    /// `resolved_at`, and emits the Activity-visible `turn_cutoff_dismissed`
+    /// event. Only an open row may transition; repeated or invalid transitions
+    /// are refused without emitting an event.
+    pub fn dismiss_turn_cutoff(
+        &self,
+        cutoff_id: &str,
+        resolved_at_ms: i64,
+    ) -> Result<TurnCutoffOutcome, StoreError> {
+        self.transition_turn_cutoff(cutoff_id, TurnCutoffTransition::Dismiss, resolved_at_ms)
+    }
+
+    fn transition_turn_cutoff(
+        &self,
+        cutoff_id: &str,
+        transition: TurnCutoffTransition,
+        resolved_at_ms: i64,
+    ) -> Result<TurnCutoffOutcome, StoreError> {
+        validate_turn_cutoff_reference("cutoff id", cutoff_id)?;
+        if resolved_at_ms < 0 {
+            return Err(StoreError::InvalidInput(
+                "turn cutoff resolved timestamp must not be negative".to_string(),
+            ));
+        }
+        format_timestamp_ms(resolved_at_ms).map_err(|_| {
+            StoreError::InvalidInput("turn cutoff resolved timestamp is out of range".to_string())
+        })?;
+        self.roundtrip_writer(|reply| WriterCommand::TransitionTurnCutoff {
+            cutoff_id: cutoff_id.to_string(),
+            transition,
+            resolved_at_ms,
+            reply,
+        })
+    }
+
+    /// Reads the open turn cut-off for a Session through the read-only pool.
+    pub fn get_open_turn_cutoff(&self, session_id: &str) -> Result<Option<TurnCutoff>, StoreError> {
+        validate_turn_cutoff_reference("session id", session_id)?;
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let sql = format!(
+            "SELECT {TURN_CUTOFF_SELECT_COLUMNS} FROM turn_cutoffs \
+             WHERE session_id = ?1 AND status = 'open'"
+        );
+        let raw = conn
+            .query_row(&sql, params![session_id], raw_turn_cutoff_from_row)
+            .optional()?;
+        raw.map(RawTurnCutoffRow::into_turn_cutoff).transpose()
+    }
+
+    /// Reads one turn cut-off row by id through the read-only pool.
+    pub fn get_turn_cutoff(&self, cutoff_id: &str) -> Result<Option<TurnCutoff>, StoreError> {
+        validate_turn_cutoff_reference("cutoff id", cutoff_id)?;
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        let sql = format!("SELECT {TURN_CUTOFF_SELECT_COLUMNS} FROM turn_cutoffs WHERE id = ?1");
+        let raw = conn
+            .query_row(&sql, params![cutoff_id], raw_turn_cutoff_from_row)
+            .optional()?;
+        raw.map(RawTurnCutoffRow::into_turn_cutoff).transpose()
+    }
+
+    /// Whether a Session is paused by an open turn cut-off row.
+    ///
+    /// Pause derives strictly from the open `turn_cutoffs` row; Session status
+    /// remains `open` or `closed`.
+    pub fn session_is_paused(&self, session_id: &str) -> Result<bool, StoreError> {
+        Ok(self.get_open_turn_cutoff(session_id)?.is_some())
     }
 
     fn roundtrip_writer<T>(
@@ -2411,6 +2579,22 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
             }
             Ok(WriterCommand::OpenSession { record, reply }) => {
                 let _ = reply.send(open_session_command(&mut conn, record));
+            }
+            Ok(WriterCommand::OpenTurnCutoff { input, reply }) => {
+                let _ = reply.send(open_turn_cutoff_command(&mut conn, input));
+            }
+            Ok(WriterCommand::TransitionTurnCutoff {
+                cutoff_id,
+                transition,
+                resolved_at_ms,
+                reply,
+            }) => {
+                let _ = reply.send(transition_turn_cutoff_command(
+                    &mut conn,
+                    &cutoff_id,
+                    transition,
+                    resolved_at_ms,
+                ));
             }
             Ok(WriterCommand::RenewSession { renewal, reply }) => {
                 let _ = reply.send(renew_session_command(&mut conn, renewal));
@@ -3996,6 +4180,475 @@ fn load_session_in_tx(
         Some(raw) => raw.into_record(),
         None => Err(StoreError::NotFound),
     }
+}
+
+const MAX_U53: u64 = (1u64 << 53) - 1;
+
+const TURN_CUTOFF_SELECT_COLUMNS: &str = "id, session_id, project_id, task_id, drone_id, \
+     kind, stop_reason, error_status, error_id, retryable, failed_message_id, card_id, \
+     status, created_at, resolved_at";
+
+fn validate_turn_cutoff_reference(label: &str, value: &str) -> Result<(), StoreError> {
+    if value.is_empty() {
+        return Err(StoreError::InvalidInput(format!(
+            "{label} must not be empty"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(StoreError::InvalidInput(format!(
+            "{label} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_optional_turn_cutoff_reference(
+    label: &str,
+    value: &Option<String>,
+) -> Result<(), StoreError> {
+    match value {
+        Some(value) => validate_turn_cutoff_reference(label, value),
+        None => Ok(()),
+    }
+}
+
+fn validate_open_turn_cutoff_input(input: &OpenTurnCutoffInput) -> Result<(), StoreError> {
+    validate_turn_cutoff_reference("session id", &input.session_id)?;
+    validate_optional_turn_cutoff_reference("project id", &input.project_id)?;
+    validate_optional_turn_cutoff_reference("task id", &input.task_id)?;
+    validate_optional_turn_cutoff_reference("drone id", &input.drone_id)?;
+    validate_optional_turn_cutoff_reference("failed message id", &input.failed_message_id)?;
+    validate_optional_turn_cutoff_reference("card id", &input.card_id)?;
+    if input.created_at_ms < 0 {
+        return Err(StoreError::InvalidInput(
+            "turn cutoff timestamp must not be negative".to_string(),
+        ));
+    }
+    format_timestamp_ms(input.created_at_ms).map_err(|_| {
+        StoreError::InvalidInput("turn cutoff timestamp is out of range".to_string())
+    })?;
+    if let Some(error_id) = input.error_id
+        && error_id > MAX_U53
+    {
+        return Err(StoreError::InvalidInput(
+            "turn cutoff error id exceeds U53 range".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_stored_turn_cutoff_reference(value: &str) -> Result<(), StoreError> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(())
+}
+
+fn validate_stored_optional_turn_cutoff_reference(
+    value: &Option<String>,
+) -> Result<(), StoreError> {
+    match value {
+        Some(value) => validate_stored_turn_cutoff_reference(value),
+        None => Ok(()),
+    }
+}
+
+fn sequence_from_u53(value: u64) -> Result<Sequence, StoreError> {
+    if value > MAX_U53 {
+        return Err(StoreError::InvalidInput(
+            "turn cutoff error id exceeds U53 range".to_string(),
+        ));
+    }
+    Sequence::try_from(value)
+        .map_err(|_| StoreError::InvalidInput("turn cutoff error id exceeds U53 range".to_string()))
+}
+
+struct RawTurnCutoffRow {
+    id: String,
+    session_id: String,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    drone_id: Option<String>,
+    kind: String,
+    stop_reason: String,
+    error_status: Option<i64>,
+    error_id: Option<i64>,
+    retryable: Option<i64>,
+    failed_message_id: Option<String>,
+    card_id: Option<String>,
+    status: String,
+    created_at_ms: i64,
+    resolved_at_ms: Option<i64>,
+}
+
+fn raw_turn_cutoff_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTurnCutoffRow> {
+    Ok(RawTurnCutoffRow {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        project_id: row.get(2)?,
+        task_id: row.get(3)?,
+        drone_id: row.get(4)?,
+        kind: row.get(5)?,
+        stop_reason: row.get(6)?,
+        error_status: row.get(7)?,
+        error_id: row.get(8)?,
+        retryable: row.get(9)?,
+        failed_message_id: row.get(10)?,
+        card_id: row.get(11)?,
+        status: row.get(12)?,
+        created_at_ms: row.get(13)?,
+        resolved_at_ms: row.get(14)?,
+    })
+}
+
+impl RawTurnCutoffRow {
+    fn into_turn_cutoff(self) -> Result<TurnCutoff, StoreError> {
+        validate_stored_turn_cutoff_reference(&self.id)?;
+        validate_stored_turn_cutoff_reference(&self.session_id)?;
+        validate_stored_optional_turn_cutoff_reference(&self.project_id)?;
+        validate_stored_optional_turn_cutoff_reference(&self.task_id)?;
+        validate_stored_optional_turn_cutoff_reference(&self.drone_id)?;
+        validate_stored_optional_turn_cutoff_reference(&self.failed_message_id)?;
+        validate_stored_optional_turn_cutoff_reference(&self.card_id)?;
+        let kind = CutoffKind::parse(&self.kind).ok_or(StoreError::Corrupt)?;
+        let status = TurnCutoffStatus::parse(&self.status).ok_or(StoreError::Corrupt)?;
+        let error_status = self
+            .error_status
+            .map(|value| u16::try_from(value).map_err(|_| StoreError::Corrupt))
+            .transpose()?;
+        let error_id = self
+            .error_id
+            .map(|value| {
+                let value = u64::try_from(value).map_err(|_| StoreError::Corrupt)?;
+                if value > MAX_U53 {
+                    return Err(StoreError::Corrupt);
+                }
+                Sequence::try_from(value).map_err(|_| StoreError::Corrupt)
+            })
+            .transpose()?;
+        let retryable = self
+            .retryable
+            .map(|value| match value {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(StoreError::Corrupt),
+            })
+            .transpose()?;
+        if self.created_at_ms < 0 {
+            return Err(StoreError::Corrupt);
+        }
+        match (status, self.resolved_at_ms) {
+            (TurnCutoffStatus::Open, None) => {}
+            (TurnCutoffStatus::Open, Some(_)) => return Err(StoreError::Corrupt),
+            (TurnCutoffStatus::Resolved | TurnCutoffStatus::Dismissed, Some(resolved_at_ms))
+                if resolved_at_ms >= self.created_at_ms => {}
+            (TurnCutoffStatus::Resolved | TurnCutoffStatus::Dismissed, _) => {
+                return Err(StoreError::Corrupt);
+            }
+        }
+        let created_at = format_timestamp_ms(self.created_at_ms)?;
+        let resolved_at = self.resolved_at_ms.map(format_timestamp_ms).transpose()?;
+        Ok(TurnCutoff {
+            id: self.id,
+            session_id: self.session_id,
+            project_id: self.project_id,
+            task_id: self.task_id,
+            drone_id: self.drone_id,
+            kind,
+            stop_reason: self.stop_reason,
+            error_status,
+            error_id,
+            retryable,
+            failed_message_id: self.failed_message_id,
+            card_id: self.card_id,
+            status,
+            created_at,
+            resolved_at,
+        })
+    }
+}
+
+struct RawSessionCutoffJoinRow {
+    session_id: String,
+    session_kind: String,
+    cutoff_id: Option<String>,
+    cutoff_session_id: Option<String>,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    drone_id: Option<String>,
+    cutoff_kind: Option<String>,
+    stop_reason: Option<String>,
+    error_status: Option<i64>,
+    error_id: Option<i64>,
+    retryable: Option<i64>,
+    failed_message_id: Option<String>,
+    card_id: Option<String>,
+    cutoff_status: Option<String>,
+    created_at_ms: Option<i64>,
+    resolved_at_ms: Option<i64>,
+}
+
+fn raw_session_cutoff_join_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<RawSessionCutoffJoinRow> {
+    Ok(RawSessionCutoffJoinRow {
+        session_id: row.get(0)?,
+        session_kind: row.get(1)?,
+        cutoff_id: row.get(2)?,
+        cutoff_session_id: row.get(3)?,
+        project_id: row.get(4)?,
+        task_id: row.get(5)?,
+        drone_id: row.get(6)?,
+        cutoff_kind: row.get(7)?,
+        stop_reason: row.get(8)?,
+        error_status: row.get(9)?,
+        error_id: row.get(10)?,
+        retryable: row.get(11)?,
+        failed_message_id: row.get(12)?,
+        card_id: row.get(13)?,
+        cutoff_status: row.get(14)?,
+        created_at_ms: row.get(15)?,
+        resolved_at_ms: row.get(16)?,
+    })
+}
+
+fn query_session_snapshots(conn: &Connection) -> Result<Vec<SessionSnapshot>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.kind, c.id, c.session_id, c.project_id, c.task_id, c.drone_id, \
+         c.kind, c.stop_reason, c.error_status, c.error_id, c.retryable, c.failed_message_id, \
+         c.card_id, c.status, c.created_at, c.resolved_at \
+         FROM sessions s \
+         LEFT JOIN turn_cutoffs c ON c.session_id = s.id AND c.status = 'open' \
+         ORDER BY s.created_at ASC, s.id ASC",
+    )?;
+    let rows = stmt.query_map([], raw_session_cutoff_join_from_row)?;
+    let mut sessions = Vec::new();
+    for row in rows {
+        let row = row?;
+        let kind = parse_session_kind(&row.session_kind).ok_or(StoreError::Corrupt)?;
+        let open_cutoff = match row.cutoff_id {
+            Some(cutoff_id) => {
+                let raw = RawTurnCutoffRow {
+                    id: cutoff_id,
+                    session_id: row.cutoff_session_id.ok_or(StoreError::Corrupt)?,
+                    project_id: row.project_id,
+                    task_id: row.task_id,
+                    drone_id: row.drone_id,
+                    kind: row.cutoff_kind.ok_or(StoreError::Corrupt)?,
+                    stop_reason: row.stop_reason.ok_or(StoreError::Corrupt)?,
+                    error_status: row.error_status,
+                    error_id: row.error_id,
+                    retryable: row.retryable,
+                    failed_message_id: row.failed_message_id,
+                    card_id: row.card_id,
+                    status: row.cutoff_status.ok_or(StoreError::Corrupt)?,
+                    created_at_ms: row.created_at_ms.ok_or(StoreError::Corrupt)?,
+                    resolved_at_ms: row.resolved_at_ms,
+                };
+                let cutoff = raw.into_turn_cutoff()?;
+                if cutoff.status != TurnCutoffStatus::Open || cutoff.session_id != row.session_id {
+                    return Err(StoreError::Corrupt);
+                }
+                Some(cutoff)
+            }
+            None => None,
+        };
+        sessions.push(SessionSnapshot {
+            id: row.session_id,
+            kind,
+            paused: open_cutoff.is_some(),
+            open_cutoff,
+        });
+    }
+    Ok(sessions)
+}
+
+fn open_turn_cutoff_command(
+    conn: &mut Connection,
+    input: OpenTurnCutoffInput,
+) -> Result<TurnCutoffOutcome, StoreError> {
+    let created_at = format_timestamp_ms(input.created_at_ms)?;
+    let error_id = input.error_id.map(sequence_from_u53).transpose()?;
+    let error_id_db = input
+        .error_id
+        .map(|value| {
+            i64::try_from(value).map_err(|_| {
+                StoreError::InvalidInput("turn cutoff error id exceeds U53 range".to_string())
+            })
+        })
+        .transpose()?;
+    let tx = conn.transaction()?;
+    let id = new_turn_cutoff_id();
+    let retryable_db = input.retryable.map(i64::from);
+    tx.execute(
+        "INSERT INTO turn_cutoffs (id, session_id, project_id, task_id, drone_id, kind, \
+         stop_reason, error_status, error_id, retryable, failed_message_id, card_id, status, \
+         created_at, resolved_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open', ?13, NULL)",
+        params![
+            id,
+            input.session_id,
+            input.project_id,
+            input.task_id,
+            input.drone_id,
+            input.kind.as_str(),
+            input.stop_reason,
+            input.error_status,
+            error_id_db,
+            retryable_db,
+            input.failed_message_id,
+            input.card_id,
+            input.created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    let actor = EventActor {
+        kind: ActorKind::Host,
+    };
+    let refs = EventRefs {
+        project_id: input.project_id.clone(),
+        task_id: input.task_id.clone(),
+        drone_id: input.drone_id.clone(),
+        card_id: input.card_id.clone(),
+        session_id: Some(input.session_id.clone()),
+    };
+    let opened = TurnCutoffOpenedPayload {
+        cutoff_id: id.clone(),
+        session_id: input.session_id.clone(),
+        kind: input.kind,
+        status: TurnCutoffStatus::Open,
+        stop_reason: input.stop_reason.clone(),
+        error_status: input.error_status,
+        error_id,
+        retryable: input.retryable,
+        failed_message_id: input.failed_message_id.clone(),
+        card_id: input.card_id.clone(),
+    };
+    let payload = EventPayload::from_turn_cutoff_opened(&opened);
+    let seq = insert_event_in_tx(
+        &tx,
+        EVENT_TURN_CUTOFF_OPENED,
+        &actor,
+        &refs,
+        &payload,
+        input.created_at_ms,
+    )?;
+    tx.commit()?;
+    let cutoff = TurnCutoff {
+        id,
+        session_id: input.session_id,
+        project_id: input.project_id,
+        task_id: input.task_id,
+        drone_id: input.drone_id,
+        kind: input.kind,
+        stop_reason: input.stop_reason,
+        error_status: input.error_status,
+        error_id,
+        retryable: input.retryable,
+        failed_message_id: input.failed_message_id,
+        card_id: input.card_id,
+        status: TurnCutoffStatus::Open,
+        created_at,
+        resolved_at: None,
+    };
+    let event = StoredEvent {
+        seq,
+        event_type: EVENT_TURN_CUTOFF_OPENED.to_string(),
+        actor,
+        created_at_ms: input.created_at_ms,
+        refs,
+        payload,
+    };
+    Ok(TurnCutoffOutcome {
+        cutoff,
+        committed_events: vec![event],
+    })
+}
+
+fn transition_turn_cutoff_command(
+    conn: &mut Connection,
+    cutoff_id: &str,
+    transition: TurnCutoffTransition,
+    resolved_at_ms: i64,
+) -> Result<TurnCutoffOutcome, StoreError> {
+    let resolved_at = format_timestamp_ms(resolved_at_ms)?;
+    let tx = conn.transaction()?;
+    let sql = format!("SELECT {TURN_CUTOFF_SELECT_COLUMNS} FROM turn_cutoffs WHERE id = ?1");
+    let raw = tx
+        .query_row(&sql, params![cutoff_id], raw_turn_cutoff_from_row)
+        .optional()?;
+    let Some(raw) = raw else {
+        return Err(StoreError::NotFound);
+    };
+    let created_at_ms = raw.created_at_ms;
+    let current = raw.into_turn_cutoff()?;
+    if current.status != TurnCutoffStatus::Open {
+        return Err(StoreError::Conflict);
+    }
+    if resolved_at_ms < created_at_ms {
+        return Err(StoreError::InvalidInput(
+            "turn cutoff resolved timestamp precedes creation".to_string(),
+        ));
+    }
+    let target_status = transition.target_status();
+    let updated = tx
+        .execute(
+            "UPDATE turn_cutoffs SET status = ?2, resolved_at = ?3 \
+             WHERE id = ?1 AND status = 'open'",
+            params![cutoff_id, target_status.as_str(), resolved_at_ms],
+        )
+        .map_err(constraint_write_error)?;
+    if updated != 1 {
+        return Err(StoreError::Conflict);
+    }
+    let actor = EventActor {
+        kind: ActorKind::Host,
+    };
+    let refs = EventRefs {
+        project_id: current.project_id.clone(),
+        task_id: current.task_id.clone(),
+        drone_id: current.drone_id.clone(),
+        card_id: current.card_id.clone(),
+        session_id: Some(current.session_id.clone()),
+    };
+    let payload = match transition {
+        TurnCutoffTransition::Resolve => {
+            EventPayload::from_turn_cutoff_resolved(&TurnCutoffResolvedPayload {
+                cutoff_id: cutoff_id.to_string(),
+                session_id: current.session_id.clone(),
+                kind: current.kind,
+                status: target_status,
+            })
+        }
+        TurnCutoffTransition::Dismiss => {
+            EventPayload::from_turn_cutoff_dismissed(&TurnCutoffDismissedPayload {
+                cutoff_id: cutoff_id.to_string(),
+                session_id: current.session_id.clone(),
+                kind: current.kind,
+                status: target_status,
+            })
+        }
+    };
+    let event_type = transition.event_type();
+    let seq = insert_event_in_tx(&tx, event_type, &actor, &refs, &payload, resolved_at_ms)?;
+    tx.commit()?;
+    let cutoff = TurnCutoff {
+        status: target_status,
+        resolved_at: Some(resolved_at),
+        ..current
+    };
+    let event = StoredEvent {
+        seq,
+        event_type: event_type.to_string(),
+        actor,
+        created_at_ms: resolved_at_ms,
+        refs,
+        payload,
+    };
+    Ok(TurnCutoffOutcome {
+        cutoff,
+        committed_events: vec![event],
+    })
 }
 
 struct NewSessionRow<'a> {

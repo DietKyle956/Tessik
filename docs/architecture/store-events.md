@@ -57,7 +57,7 @@ changed at runtime.
    `clean_shutdown` marker, reporting whether the marker was present.
 5. The read pool and writer thread start.
 
-`SUPPORTED_SCHEMA_VERSION` is 7. A clean shutdown is recorded by
+`SUPPORTED_SCHEMA_VERSION` is 8. A clean shutdown is recorded by
 `close_clean`, which marks `clean_shutdown` in `meta`, stops the writer thread,
 and closes the read pool; repeated calls succeed. Dropping the last store
 handle sends a shutdown command to the writer.
@@ -76,6 +76,7 @@ registered by version:
 | 5 | `0005_card_evidence.sql` | `cards.evidence_json` and updated terminal freeze |
 | 6 | `0006_card_threads_read_state.sql` | `card_messages`, message immutability, monotonic `read_at` |
 | 7 | `0007_sessions.sql` | `sessions` ledger and one-open-per-directory index |
+| 8 | `0008_turn_cutoffs.sql` | `turn_cutoffs` ledger and one-open-per-Session index |
 
 Schema conventions are implemented in SQL: TEXT ids and statuses with `CHECK`
 constraints, UTC epoch millisecond timestamps, JSON TEXT validated with
@@ -152,9 +153,13 @@ result with no events or writes.
 
 `Store::snapshot` performs one read transaction and returns the `record_id`,
 the current maximum event `seq` (zero when no events exist), all `settings`
-as parsed JSON keyed by key, and all current Cards without bodies. The Hub
-serializes this snapshot as the protocol snapshot; it never rebuilds state
-from events.
+as parsed JSON keyed by key, all current Cards without bodies, and the Session
+projection. Each Session projection entry carries the Session `id`, `kind`,
+derived `paused`, and `openCutoff` from the left join of `sessions` with its
+open `turn_cutoffs` row (`paused` is true exactly when an open row exists, and
+`openCutoff` is that typed row). Session rows are ordered by creation time and
+id; no Session rows yields an empty list. The Hub serializes this snapshot as
+the protocol snapshot; it never rebuilds state from events.
 
 ## Durable events
 
@@ -175,13 +180,20 @@ prompts, transcripts, artifact bytes, and secrets never enter the events
 table. The wire `Event` envelope in `tessik-contract` carries `seq`, `type`,
 `actor`, `createdAt`, `refs`, and a flat payload object. The contract
 declares the Activity-visible subset once; it contains `card_created`,
-`card_answered`, and `card_withdrawn`. The durable `model_role_changed` event
-is quiet: it is written to `events` but is not Activity-visible. Its flat
-payload carries `role`, plus `provider`, `modelId`, and `thinkingLevel` for a
-set override; a clear override carries only `role`. The durable
-`provider_status_changed` event is also quiet and carries only `provider`,
-`configured`, and `verification`. Both events use the Host actor with empty
-entity refs.
+`card_answered`, `card_withdrawn`, `turn_cutoff_opened`,
+`turn_cutoff_resolved`, and `turn_cutoff_dismissed`. The durable
+`turn_cutoff_opened` event carries compact typed fields only: `cutoffId`,
+`sessionId`, `kind`, `status`, `stopReason`, and optional `errorStatus`,
+`errorId`, `retryable`, `failedMessageId`, and `cardId`. The resolved and
+dismissed events carry `cutoffId`, `sessionId`, `kind`, and `status`. Provider
+error prose, prompts, and transcript bodies never enter cutoff events, and
+the events reuse the cutoff's nullable scope references. The durable
+`model_role_changed` event is quiet: it is written to `events` but is not
+Activity-visible. Its flat payload carries `role`, plus `provider`, `modelId`,
+and `thinkingLevel` for a set override; a clear override carries only `role`.
+The durable `provider_status_changed` event is also quiet and carries only
+`provider`, `configured`, and `verification`. Both events use the Host actor
+with empty entity refs.
 
 `Store::events` reads events in ascending `seq` order with optional
 `after_seq`, `before_seq`, and reference filters and a limit. The Hub's
@@ -280,6 +292,37 @@ new open row, and appends a durable `session_renewed` event carrying the
 previous and new session ids, the renewal reason, and an optional typed resume
 failure. Session rows store compact metadata and hashes only; system prompts,
 transcripts, token deltas, and native OMP files stay outside `hub.db`.
+
+## Turn cut-offs
+
+The `turn_cutoffs` table stores one durable row per provider cut-off: `id`
+(UUIDv7), `session_id`, nullable `project_id`/`task_id`/`drone_id`, `kind`
+(`auth_missing`, `auth_rejected`, `rate_limited`, `context_overflow`,
+`network_transient`, or `unknown`), raw `stop_reason`, nullable
+`error_status` (u16 range), nullable `error_id` (U53 range), nullable
+`retryable` (stored as 0/1), nullable `failed_message_id`, nullable `card_id`,
+`status` (`open`, `resolved`, or `dismissed`), `created_at`, and nullable
+`resolved_at`. The id columns are plain text references matching `events` and
+`cards`, not foreign keys. `failed_message_id` points at the user message in
+the normalized transcript and never duplicates its body; the store has no
+transcript table or transcript mutation path.
+
+A partial unique index allows at most one `open` row per Session. `status`
+and `resolved_at` are consistent by SQL check: open rows have no
+`resolved_at`; resolved and dismissed rows have `resolved_at >= created_at`.
+Pause is derived from the presence of an open row, never from a Session status
+change: every Session continues to store only `open` or `closed`, and other
+Sessions are unaffected by one Session's cut-off. `Store::open_turn_cutoff`
+generates the UUIDv7 id and atomically inserts the row plus the
+Activity-visible `turn_cutoff_opened` event; a duplicate open attempt for the
+same Session returns `Conflict` and writes or emits nothing.
+`Store::resolve_turn_cutoff` and `Store::dismiss_turn_cutoff` atomically
+transition only an open row, set `resolved_at`, and append the matching
+Activity-visible event; repeated or invalid transitions are refused without
+an event. `Store::get_turn_cutoff`, `get_open_turn_cutoff`, and
+`session_is_paused` read through the pool, and malformed stored values map to
+`Corrupt`. The failed turn and its transcript remain untouched for a later
+single retry or dismissal.
 
 ## Retention and cleanup
 

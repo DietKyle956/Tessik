@@ -90,7 +90,7 @@ fn migration_v7_creates_sessions_table_constraints_and_indexes() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("user version");
     assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 7);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 8);
 
     let mut stmt = conn
         .prepare("PRAGMA table_info(sessions)")
