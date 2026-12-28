@@ -8,8 +8,6 @@ use tessik_core::keychain::Keychain;
 use tessik_core::secret::Secret;
 use tessik_hub::artifacts::ArtifactStore;
 use tessik_hub::config;
-#[cfg(debug_assertions)]
-use tessik_hub::effects::{HarnessHostEffectExecutor, HarnessHostEffectHandler};
 use tessik_hub::effects::{
     HostEffectExecutor, HostEffectHandler, UnavailableHostEffectExecutor,
     UnavailableHostEffectHandler,
@@ -95,7 +93,8 @@ async fn run_locked(
     let provider_keys = Arc::new(HttpsVerificationTransport::new());
 
     let gc_task = spawn_periodic_gc(artifacts.clone());
-    let (effect_handler, effect_executor) = host_effect_seams();
+    let effect_handler: Arc<dyn HostEffectHandler> = Arc::new(UnavailableHostEffectHandler);
+    let effect_executor: Arc<dyn HostEffectExecutor> = Arc::new(UnavailableHostEffectExecutor);
     let result = server::serve(
         listener,
         server::ServeParams {
@@ -130,20 +129,6 @@ async fn run_locked(
         }
         Err(err) => Err(err),
     }
-}
-
-fn host_effect_seams() -> (Arc<dyn HostEffectHandler>, Arc<dyn HostEffectExecutor>) {
-    #[cfg(debug_assertions)]
-    if std::env::var_os("TESSIK_TEST_HOST_EFFECTS_SUCCEED").is_some() {
-        return (
-            Arc::new(HarnessHostEffectHandler),
-            Arc::new(HarnessHostEffectExecutor),
-        );
-    }
-    (
-        Arc::new(UnavailableHostEffectHandler),
-        Arc::new(UnavailableHostEffectExecutor),
-    )
 }
 
 /// Initialize the keychain seam for provider presence projection.

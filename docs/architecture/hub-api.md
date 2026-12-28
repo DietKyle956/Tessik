@@ -271,9 +271,10 @@ publish `turn_cutoff_opened` and then execute the planned action:
   `start_new_session` closes the old Session, opens the prepared generation
   with `session_renewed` reason `context_overflow`, and dismisses the linked
   cut-off. `open_provider_settings` leaves the cut-off open. Card withdrawal
-  or superseding revision, Session renew, and explicit `Store::close_session`
-  commit `turn_cutoff_dismissed` atomically. Verification-triggered retry
-  remains future TES-84 work.
+  or superseding revision whose actions no longer reference the cut-off,
+  Session renewal (`renew_session`) closing the previous Session row without
+  retry, and `start_new_session` commit `turn_cutoff_dismissed` atomically.
+  Verification-triggered retry remains future TES-84 work.
 - `recovery_for(cutoffId)` exposes the in-memory final typed kind and selected
   `tessik-core` recovery path for a cut-off that stopped after automatic
   recovery work; it is ephemeral, lost on restart, and not persisted.
@@ -504,23 +505,28 @@ The transaction's effect state changes are:
   with `session_renewed` reason `context_overflow`, dismisses the linked
   cut-off, and returns a post-commit activation plan. Uncommitted prepared
   resources are cleaned up when the command conflicts, fails, or rolls back.
-- `open_provider_settings`: opens provider settings post-commit and leaves the
-  cut-off open.
+- `open_provider_settings`: on success, records `effect_succeeded` on the Card
+  and leaves the linked cut-off open with no cut-off transition event; it
+  returns no post-commit external work for `HostEffectExecutor`. The View or
+  host chrome opens provider settings from the Card action.
 
 A failure message is normalized through `normalize_effect_error_message`: it
 is trimmed, falls back to `effect failed` when empty, and is bounded to
 `CARD_EFFECT_ERROR_MAX_BYTES` (1024 bytes) at a character boundary. After the
 transaction commits and its events publish under the command lock, the Hub
 runs the `HostEffectExecutor` post-commit external work for a live first
-commit whose effect succeeded (retry prompt, role respawn/apply, new-session
-launch, or provider-settings opener) exactly once. Receipt replay, conflict,
-reopen, and restart never replay that external work; an executor failure is
-logged sanitized without altering the stored result. The process wires
-`UnavailableHostEffectHandler`, so every effect currently stores a failure
-with message `host effect handler unavailable`; in particular answering an
+commit whose effect succeeded (retry prompt, role respawn/apply, or
+new-session launch) exactly once; `open_provider_settings` performs no
+`HostEffectExecutor` work and the View or host chrome opens provider settings
+from the Card action. Receipt replay, conflict, reopen, and restart never
+replay that external work; an executor failure is logged sanitized without
+altering the stored result. The process wires `UnavailableHostEffectHandler`
+and `UnavailableHostEffectExecutor`, so every effect currently fails closed
+and stores `effect_failed` atomically with message
+`host effect handler unavailable`; in particular answering an
 `open_provider_settings` recovery action leaves the cut-off open. Production
-host effect handler and executor wiring remains unavailable, and
-verification-triggered retry remains future TES-84 work.
+host effect handler and executor wiring remains unavailable until Session
+runtime wiring, and verification-triggered retry remains future TES-84 work.
 
 ### Artifacts over HTTP
 

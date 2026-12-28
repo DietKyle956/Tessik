@@ -55,17 +55,17 @@ pub use card::{
     CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope, CardIds, CardReplyView,
     CardResolutionError, CardRevisionChange, CardRevisionPlan, CardRevisionView,
     CardValidationError, CardWithdrawView, EmittedCard, NewCard, NewCardRevision,
-    card_actions_reference_cutoff, emit_card, emit_card_from_json, frame_action_ids,
-    is_card_unread, new_card_id, new_card_ids, new_card_message_id, new_card_resolution_id,
-    new_card_revision_id, new_wake_id, parse_card_authoring_json, plan_card_answer,
-    plan_card_author_reply, plan_card_withdraw, project_check_facts, revise_card,
+    card_actions_reference_cutoff, card_effect_cutoff_id, emit_card, emit_card_from_json,
+    frame_action_ids, is_card_unread, new_card_id, new_card_ids, new_card_message_id,
+    new_card_resolution_id, new_card_revision_id, new_wake_id, parse_card_authoring_json,
+    plan_card_answer, plan_card_author_reply, plan_card_withdraw, project_check_facts, revise_card,
     validate_card_answers, validate_card_evidence, validate_card_message_body, validate_check_fact,
     validate_resolution_result,
 };
 pub use card_body::{CardBodyAnalysis, card_body_script_hashes, validate_card_body};
 pub use card_effect::{
     CardEffectExecutionPlan, CardEffectHostFacts, CardEffectPlanOutcome, PreparedNewSession,
-    normalize_effect_error_message, plan_card_effect,
+    build_new_session_renewal, normalize_effect_error_message, plan_card_effect,
 };
 pub use cutoff::{
     CutoffFields, OMP_ERROR_AUTH_FAILED, OMP_ERROR_CLASS, OMP_ERROR_CONTEXT_OVERFLOW,

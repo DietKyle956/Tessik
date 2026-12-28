@@ -513,18 +513,22 @@ action id.
   the retained failed turn once through the existing duplicate-`user_message`
   suppression. Uncommitted prepared resources are discarded on conflict,
   failed commit, or rollback.
-- `open_provider_settings` leaves the cut-off open.
+- `open_provider_settings` on success records `effect_succeeded` on the Card,
+  leaves the linked cut-off open with no cut-off transition event, and
+  performs no post-commit external work; the View or host chrome opens
+  provider settings from the Card action.
 
-Post-commit external work (retry prompt, role respawn/apply, new-session
-activation and retained-turn retry, and provider-settings opener) runs exactly
-once after commit and publication. It is not replayed on receipt replay,
-conflict, reopen, or restart; an executor failure is logged sanitized without
-altering the stored result. Card-driven dismissal commits
-`turn_cutoff_dismissed` atomically when the linked Card is withdrawn or
-superseded by a revision whose actions no longer reference the cut-off, when
-the owning Session is renewed or closed without retry through
-`Store::close_session`, and as part of `start_new_session`. Verification-
-triggered retry remains future TES-84 work.
+Post-commit external work (retry prompt, role respawn/apply, and new-session
+activation and retained-turn retry) runs exactly once after commit and
+publication; `open_provider_settings` performs no post-commit external work
+and the View or host chrome opens provider settings from the Card action. It
+is not replayed on receipt replay, conflict, reopen, or restart; an executor
+failure is logged sanitized without altering the stored result. Card-driven
+dismissal commits `turn_cutoff_dismissed` atomically when the linked Card is
+withdrawn or superseded by a revision whose actions no longer reference the
+cut-off, when the owning Session is renewed (closing the previous Session row
+without retry), and as part of `start_new_session`. Verification-triggered
+retry remains future TES-84 work.
 
 Before a provider request, `check_pre_request` uses the injected
 keychain presence and stored sanitized `provider_status` verification to open

@@ -17,18 +17,18 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use tessik_contract::{
     ActorKind, CardAction, CardAnswer, CardAnswered, CardAnsweredPayload, CardAnsweredWakePayload,
-    CardAuthor, CardAuthoring, CardEffect, CardEffectFailure, CardEffectSucceeded, CardEvidence,
-    CardRead, CardReplied, CardRepliedWakePayload, CardResolution, CardResolutionResult,
-    CardRevisedPayload, CardStatus, CardWithdrawn, CardWithdrawnPayload, CommandResult, CutoffKind,
+    CardAuthor, CardAuthoring, CardEffectFailure, CardEffectSucceeded, CardEvidence, CardRead,
+    CardReplied, CardRepliedWakePayload, CardResolution, CardResolutionResult, CardRevisedPayload,
+    CardStatus, CardWithdrawn, CardWithdrawnPayload, CommandResult, CutoffKind,
     EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED,
     EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED,
     EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED, EVENT_TURN_CUTOFF_DISMISSED,
     EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs,
     HubNameSet, ModelRole, ModelRoleChangedPayload, Provider, ProviderStatusChangedPayload,
     ProviderVerification, RoleAssignment, RoleOverrideCleared, RoleOverrideSet, Sequence,
-    SessionRenewedPayload, SessionRenewedReason, SessionSnapshot, TurnCutoff,
-    TurnCutoffDismissedPayload, TurnCutoffOpenedPayload, TurnCutoffResolvedPayload,
-    TurnCutoffStatus, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
+    SessionRenewedPayload, SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload,
+    TurnCutoffOpenedPayload, TurnCutoffResolvedPayload, TurnCutoffStatus, Wake, WakeKind,
+    WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{
     Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
@@ -36,14 +36,14 @@ use tessik_core::{
     CardResolutionError, CardRevisionChange, CardRevisionView, CardValidationError,
     CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord, PROVIDER_KEY_ACCOUNTS,
     RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError, SessionRecord,
-    SessionRowStatus, card_actions_reference_cutoff, emit_card as core_emit_card,
-    new_card_message_id, new_card_resolution_id, new_turn_cutoff_id, new_wake_id,
-    normalize_effect_error_message, parse_model_role_overrides, parse_session_kind,
-    plan_card_answer, plan_card_author_reply, plan_card_effect, plan_card_withdraw,
-    provider_key_account, provider_status_for, revise_card as core_revise_card, validate_artifact,
-    validate_artifact_link, validate_card_message_body, validate_open_session_record,
-    validate_renew_session_record, validate_resolution_result, validate_session_dir,
-    validate_session_id, validate_session_record,
+    SessionRowStatus, build_new_session_renewal, card_actions_reference_cutoff,
+    card_effect_cutoff_id, emit_card as core_emit_card, new_card_message_id,
+    new_card_resolution_id, new_turn_cutoff_id, new_wake_id, normalize_effect_error_message,
+    parse_model_role_overrides, parse_session_kind, plan_card_answer, plan_card_author_reply,
+    plan_card_effect, plan_card_withdraw, provider_key_account, provider_status_for,
+    revise_card as core_revise_card, validate_artifact, validate_artifact_link,
+    validate_card_message_body, validate_open_session_record, validate_renew_session_record,
+    validate_resolution_result, validate_session_dir, validate_session_id, validate_session_record,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -234,13 +234,6 @@ pub struct CardAnswerOutcome {
     pub effect_plan: Option<CardEffectExecutionPlan>,
     /// Whether this call committed new state rather than replaying a receipt.
     pub committed: bool,
-}
-
-/// Result of explicitly closing one Session generation.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionCloseOutcome {
-    pub session: SessionRecord,
-    pub committed_events: Vec<StoredEvent>,
 }
 
 /// Validated input for opening one durable turn cut-off.
@@ -689,11 +682,6 @@ enum WriterCommand {
     RenewSession {
         renewal: RenewSessionRecord,
         reply: Sender<Result<RenewSessionOutcome, StoreError>>,
-    },
-    CloseSession {
-        session_id: String,
-        closed_at_ms: i64,
-        reply: Sender<Result<SessionCloseOutcome, StoreError>>,
     },
     Close {
         reply: Sender<Result<(), StoreError>>,
@@ -1580,27 +1568,6 @@ impl Store {
     ) -> Result<RenewSessionOutcome, StoreError> {
         validate_renew_session_record(&renewal).map_err(StoreError::Session)?;
         self.roundtrip_writer(|reply| WriterCommand::RenewSession { renewal, reply })
-    }
-
-    /// Atomically closes one open Session row and dismisses any open turn
-    /// cut-off for that Session, recording `turn_cutoff_dismissed` when one
-    /// was dismissed.
-    pub fn close_session(
-        &self,
-        session_id: &str,
-        closed_at_ms: i64,
-    ) -> Result<SessionCloseOutcome, StoreError> {
-        validate_session_id(session_id).map_err(StoreError::Session)?;
-        if closed_at_ms < 0 {
-            return Err(StoreError::Session(SessionLedgerError::InvalidTimestamp));
-        }
-        format_timestamp_ms(closed_at_ms)
-            .map_err(|_| StoreError::Session(SessionLedgerError::InvalidTimestamp))?;
-        self.roundtrip_writer(|reply| WriterCommand::CloseSession {
-            session_id: session_id.to_string(),
-            closed_at_ms,
-            reply,
-        })
     }
 
     /// Atomically inserts one open turn cut-off row and its Activity-visible
@@ -2754,13 +2721,6 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
             Ok(WriterCommand::RenewSession { renewal, reply }) => {
                 let _ = reply.send(renew_session_command(&mut conn, renewal));
             }
-            Ok(WriterCommand::CloseSession {
-                session_id,
-                closed_at_ms,
-                reply,
-            }) => {
-                let _ = reply.send(close_session_command(&mut conn, &session_id, closed_at_ms));
-            }
             Ok(WriterCommand::Close { reply }) => {
                 let result = mark_clean_shutdown(&mut conn);
                 break Some((reply, result));
@@ -2998,15 +2958,6 @@ fn emit_card_command(
     })
 }
 
-fn card_effect_cutoff_id(effect: &CardEffect) -> Option<&str> {
-    match effect {
-        CardEffect::RetryTurn(payload) => Some(&payload.cutoff_id),
-        CardEffect::UseOtherProvider(payload) => Some(&payload.cutoff_id),
-        CardEffect::StartNewSession(payload) => Some(&payload.cutoff_id),
-        CardEffect::OpenProviderSettings(_) => None,
-    }
-}
-
 fn answer_card_command(
     conn: &mut Connection,
     input: AnswerCardInput,
@@ -3240,20 +3191,7 @@ fn answer_card_command(
                     .prepared_new_session
                     .as_ref()
                     .ok_or(StoreError::Corrupt)?;
-                let renewal = RenewSessionRecord {
-                    previous_session_id: prepared.previous_session_id.clone(),
-                    id: prepared.id.clone(),
-                    kind: prepared.kind,
-                    session_dir: prepared.session_dir.clone(),
-                    native_session_file: prepared.native_session_file.clone(),
-                    stamp: prepared.stamp.clone(),
-                    prompt_hash: prepared.prompt_hash.clone(),
-                    tools_hash: prepared.tools_hash.clone(),
-                    cwd: prepared.cwd.clone(),
-                    reason: SessionRenewedReason::ContextOverflow,
-                    resume_failure: None,
-                    created_at_ms: prepared.created_at_ms,
-                };
+                let renewal = build_new_session_renewal(prepared).map_err(StoreError::Session)?;
                 let (_, _, events) = renew_session_in_tx(&tx, &renewal)?;
                 committed_events.extend(events);
             }
@@ -5256,55 +5194,6 @@ fn renew_session_command(
     let (previous, current, _) = renew_session_in_tx(&tx, &renewal)?;
     tx.commit()?;
     Ok(RenewSessionOutcome { previous, current })
-}
-
-fn close_session_command(
-    conn: &mut Connection,
-    session_id: &str,
-    closed_at_ms: i64,
-) -> Result<SessionCloseOutcome, StoreError> {
-    let tx = conn.transaction()?;
-    let previous = load_session_in_tx(&tx, session_id)?;
-    if previous.status != SessionRowStatus::Open {
-        return Err(StoreError::Session(SessionLedgerError::PreviousNotOpen));
-    }
-    if closed_at_ms < previous.created_at_ms {
-        return Err(StoreError::Session(SessionLedgerError::InvalidTimestamp));
-    }
-    let updated = tx
-        .execute(
-            "UPDATE sessions SET status = 'closed', updated_at = ?2, closed_at = ?3 \
-             WHERE id = ?1 AND status = 'open'",
-            params![previous.id, closed_at_ms, closed_at_ms],
-        )
-        .map_err(constraint_write_error)?;
-    if updated != 1 {
-        return Err(StoreError::Session(SessionLedgerError::PreviousNotOpen));
-    }
-    let mut committed_events = Vec::new();
-    if let Some((cutoff, created_at_ms)) =
-        query_turn_cutoff_with_created_at(&tx, "session_id = ?1 AND status = 'open'", session_id)?
-    {
-        let (_, dismissed_event) = transition_turn_cutoff_in_tx(
-            &tx,
-            &cutoff,
-            created_at_ms,
-            TurnCutoffTransition::Dismiss,
-            closed_at_ms,
-        )?;
-        committed_events.push(dismissed_event);
-    }
-    tx.commit()?;
-    let session = SessionRecord {
-        status: SessionRowStatus::Closed,
-        updated_at_ms: closed_at_ms,
-        closed_at_ms: Some(closed_at_ms),
-        ..previous
-    };
-    Ok(SessionCloseOutcome {
-        session,
-        committed_events,
-    })
 }
 
 fn mark_clean_shutdown(conn: &mut Connection) -> Result<(), StoreError> {

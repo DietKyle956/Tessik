@@ -14,8 +14,7 @@ use tessik_core::{
     CardRevisionChange, OpenSessionRecord, PreparedNewSession, RenewSessionRecord,
 };
 use tessik_store::{
-    AnswerCardInput, EventsQuery, OpenTurnCutoffInput, SessionCloseOutcome, Store, StoreError,
-    WithdrawCardInput,
+    AnswerCardInput, EventsQuery, OpenTurnCutoffInput, Store, StoreError, WithdrawCardInput,
 };
 
 const SESSION_CREATED_MS: i64 = 1_700_000_000_000;
@@ -1351,95 +1350,6 @@ fn renewing_session_dismisses_its_open_cutoff_after_renewed_event() {
         .expect("present");
     assert_eq!(cutoff.status, TurnCutoffStatus::Dismissed);
     assert!(!store.session_is_paused(&session_id).expect("paused"));
-    store.close_clean().expect("close clean");
-}
-
-#[test]
-fn close_session_closes_row_and_dismisses_open_cutoff_atomically() {
-    let dir = tempdir().expect("tempdir");
-    let db = dir.path().join("hub.db");
-    let store = Store::open(&db).expect("open store");
-    let session_id = entity(183);
-    let cutoff_id = entity(954);
-    let card_ids = ids(81, 82);
-    setup_recovery_card(
-        &store,
-        &session_id,
-        "close-session",
-        &cutoff_id,
-        &card_ids,
-        CardEffect::RetryTurn(CardEffectRetryTurn {
-            cutoff_id: cutoff_id.clone(),
-        }),
-        CUTOFF_CREATED_MS,
-    );
-
-    let outcome: SessionCloseOutcome = store
-        .close_session(&session_id, CLOSED_AT_MS)
-        .expect("close session");
-    assert_eq!(
-        outcome.session.status,
-        tessik_core::SessionRowStatus::Closed
-    );
-    assert_eq!(outcome.session.closed_at_ms, Some(CLOSED_AT_MS));
-    assert_eq!(outcome.session.updated_at_ms, CLOSED_AT_MS);
-    assert_eq!(outcome.committed_events.len(), 1);
-    assert_eq!(
-        outcome.committed_events[0].event_type,
-        EVENT_TURN_CUTOFF_DISMISSED
-    );
-    assert_eq!(outcome.committed_events[0].created_at_ms, CLOSED_AT_MS);
-    assert_eq!(
-        store
-            .get_session(&session_id)
-            .expect("session")
-            .expect("row"),
-        outcome.session
-    );
-    let cutoff = store
-        .get_turn_cutoff(&cutoff_id)
-        .expect("cutoff")
-        .expect("present");
-    assert_eq!(cutoff.status, TurnCutoffStatus::Dismissed);
-    assert_eq!(
-        cutoff.resolved_at.as_deref(),
-        Some("2023-11-14T22:13:25.000Z")
-    );
-    assert!(
-        store
-            .card_by_id(&card_ids.card_id)
-            .expect("card")
-            .expect("present")
-            .status
-            == CardStatus::Open
-    );
-
-    // Closing a Session without an open cutoff commits no events.
-    let plain_session_id = entity(184);
-    open_session(&store, &plain_session_id, "plain-close-session");
-    let plain = store
-        .close_session(&plain_session_id, CLOSED_AT_MS + 10)
-        .expect("close plain session");
-    assert_eq!(plain.session.closed_at_ms, Some(CLOSED_AT_MS + 10));
-    assert!(plain.committed_events.is_empty());
-
-    // Missing and already closed Sessions are refused.
-    assert!(matches!(
-        store.close_session(&entity(999), CLOSED_AT_MS),
-        Err(StoreError::NotFound)
-    ));
-    assert!(matches!(
-        store.close_session(&session_id, CLOSED_AT_MS + 20),
-        Err(StoreError::Session(
-            tessik_core::SessionLedgerError::PreviousNotOpen
-        ))
-    ));
-    assert!(matches!(
-        store.close_session("", CLOSED_AT_MS),
-        Err(StoreError::Session(
-            tessik_core::SessionLedgerError::InvalidId
-        ))
-    ));
     store.close_clean().expect("close clean");
 }
 

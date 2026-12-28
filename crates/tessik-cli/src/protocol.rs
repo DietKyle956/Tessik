@@ -5,7 +5,12 @@
 //! attaching the bearer token, then decode the authenticated response.
 
 use serde::de::DeserializeOwned;
-use tessik_contract::{CommandResponse, MetaResponse, Snapshot, protocol_major_matches};
+use tessik_contract::{
+    Command, CommandRequest, CommandResponse, CommandResult, MetaResponse, Snapshot,
+    protocol_major_matches,
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::discovery::{self, HubConfig};
 use crate::error::{self, CliError};
@@ -58,6 +63,32 @@ impl HubSession {
         )?;
         decode_success(&response)
     }
+}
+
+/// Post one `CommandRequest` with a fresh UUIDv7 command id and map the
+/// expected result variant out of the response.
+///
+/// The `/api/meta` protocol gate always runs before the request is posted.
+/// A mismatched response command id or missing expected variant is reported
+/// as [`CliError::InvalidResponse`].
+pub(crate) fn send_command<T>(
+    command: Command,
+    extract: impl FnOnce(CommandResult) -> Option<T>,
+) -> Result<T, CliError> {
+    let session = HubSession::connect()?;
+
+    let command_id = Uuid::now_v7().to_string();
+    let request = CommandRequest {
+        command_id: command_id.clone(),
+        command,
+    };
+    let body = Zeroizing::new(serde_json::to_vec(&request).map_err(|_| CliError::InvalidResponse)?);
+
+    let decoded = session.post_command(&body)?;
+    if decoded.command_id != command_id {
+        return Err(CliError::InvalidResponse);
+    }
+    extract(decoded.result).ok_or(CliError::InvalidResponse)
 }
 
 pub(crate) fn decode_success<T: DeserializeOwned>(

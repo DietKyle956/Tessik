@@ -56,16 +56,16 @@ Implemented behavior, scoped by component:
 - **Store** - `tessik-store` implements the SQLite Record, single writer thread
   with read-only pool, embedded forward-only migrations, commit-then-emit
   transactions, command receipts, settings, Events, Cards, wakes, Sessions, and
-  Artifact metadata, including atomic Card answer/effect transactions,
-  Card-driven and Session-driven cut-off dismissal, and explicit Session close
-  (ADR 0002, 0003).
+  Artifact metadata, including atomic Card answer/effect transactions and
+  Card-driven and Session-driven cut-off dismissal (ADR 0002, 0003).
 - **Hub** - `tessik-hub` implements the foreground lifecycle, home and lock
   handling, strict configuration, bootstrap token and `hub.json` discovery,
   structured redacted logging, the loopback HTTP and WebSocket server, Card and
   Artifact reads, the `CardFrameRegistry` per-Card frame listener seam, Artifact
   storage and garbage collection, the keychain backend, the pre-commit
-  `HostEffectHandler` gate and post-commit `HostEffectExecutor` seam with
-  unavailable production wiring, cut-off recovery Card emission, and the cached
+  `HostEffectHandler` gate and post-commit `HostEffectExecutor` seam wired
+  fail-closed to `UnavailableHostEffectHandler` and
+  `UnavailableHostEffectExecutor`, cut-off recovery Card emission, and the cached
   OMP startup capability probe (ADR 0001, 0004, 0005, 0006, 0009, 0011).
 - **Agent runtime** - `tessik-agent` implements pinned OMP binary resolution
   and verification, launch preparation and environment sanitization, strict

@@ -19,7 +19,6 @@ use tessik_core::{CardEffectExecutionPlan, PreparedNewSession, SessionRecord};
 pub struct HostEffectContext {
     pub card_id: String,
     pub revision_id: String,
-    pub action_id: String,
     pub answers: Vec<CardAnswer>,
     pub cutoff: Option<TurnCutoff>,
     pub session: Option<SessionRecord>,
@@ -131,60 +130,5 @@ pub struct UnavailableHostEffectExecutor;
 impl HostEffectExecutor for UnavailableHostEffectExecutor {
     fn execute(&self, _plan: &CardEffectExecutionPlan) -> Result<(), HostEffectError> {
         Err(HostEffectError::new("host effect handler unavailable"))
-    }
-}
-
-/// Debug-build-only success seam selected by the card harness so successful
-/// effect answers can be exercised against the real binary.
-#[cfg(debug_assertions)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HarnessHostEffectHandler;
-
-#[cfg(debug_assertions)]
-impl HostEffectHandler for HarnessHostEffectHandler {
-    fn open_provider_settings(
-        &self,
-        _effect: &CardEffectOpenProviderSettings,
-        _context: &HostEffectContext,
-    ) -> Result<(), HostEffectError> {
-        Ok(())
-    }
-
-    fn retry_turn(
-        &self,
-        _effect: &CardEffectRetryTurn,
-        _context: &HostEffectContext,
-    ) -> Result<(), HostEffectError> {
-        Ok(())
-    }
-
-    fn use_other_provider(
-        &self,
-        _effect: &CardEffectUseOtherProvider,
-        _context: &HostEffectContext,
-    ) -> Result<(), HostEffectError> {
-        Ok(())
-    }
-
-    fn start_new_session(
-        &self,
-        _effect: &CardEffectStartNewSession,
-        _context: &HostEffectContext,
-    ) -> Result<PreparedNewSession, HostEffectError> {
-        Err(HostEffectError::new(
-            "harness effect handler does not prepare sessions",
-        ))
-    }
-}
-
-/// Debug-build-only post-commit executor matching [`HarnessHostEffectHandler`].
-#[cfg(debug_assertions)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HarnessHostEffectExecutor;
-
-#[cfg(debug_assertions)]
-impl HostEffectExecutor for HarnessHostEffectExecutor {
-    fn execute(&self, _plan: &CardEffectExecutionPlan) -> Result<(), HostEffectError> {
-        Ok(())
     }
 }

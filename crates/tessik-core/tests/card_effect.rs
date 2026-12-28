@@ -5,8 +5,8 @@ use tessik_contract::{
 };
 use tessik_core::{
     CardEffectExecutionPlan, CardEffectHostFacts, CardEffectPlanOutcome, PreparedNewSession,
-    SessionRecord, SessionRowStatus, card_actions_reference_cutoff, normalize_effect_error_message,
-    plan_card_effect,
+    SessionRecord, SessionRowStatus, build_new_session_renewal, card_actions_reference_cutoff,
+    card_effect_cutoff_id, normalize_effect_error_message, plan_card_effect,
 };
 
 const CARD_ID: &str = "0190d8f0-0000-7000-8000-000000000101";
@@ -903,4 +903,38 @@ fn card_actions_reference_cutoff_matches_typed_effect_payloads() {
     }
     assert!(!card_actions_reference_cutoff(&unreferenced, CUTOFF_ID));
     assert!(!card_actions_reference_cutoff(&[], CUTOFF_ID));
+}
+
+#[test]
+fn card_effect_cutoff_id_extracts_typed_effect_cutoff() {
+    assert_eq!(
+        card_effect_cutoff_id(&retry_turn(CUTOFF_ID)),
+        Some(CUTOFF_ID)
+    );
+    assert_eq!(
+        card_effect_cutoff_id(&use_other_provider(ModelRole::Drone, Provider::Zai)),
+        Some(CUTOFF_ID)
+    );
+    assert_eq!(card_effect_cutoff_id(&start_new_session()), Some(CUTOFF_ID));
+    assert_eq!(
+        card_effect_cutoff_id(&open_settings(Provider::Deepseek)),
+        None
+    );
+}
+
+#[test]
+fn build_new_session_renewal_constructs_and_validates_renewal() {
+    let renewal = build_new_session_renewal(&prepared_new_session()).expect("valid renewal");
+    assert_eq!(renewal.previous_session_id, SESSION_ID);
+    assert_eq!(renewal.id, NEW_SESSION_ID);
+    assert_eq!(renewal.kind, SessionKind::Mind);
+    assert_eq!(renewal.session_dir, SESSION_DIR);
+    assert_eq!(renewal.created_at_ms, 2000);
+
+    let mut invalid = prepared_new_session();
+    invalid.id = SESSION_ID.to_string();
+    assert_eq!(
+        build_new_session_renewal(&invalid),
+        Err(tessik_core::SessionLedgerError::SessionIdUnchanged)
+    );
 }

@@ -992,12 +992,21 @@ fn validate_action(
     Ok(())
 }
 
+/// Return the cutoff id referenced by a typed [`CardEffect`], when present.
+///
+/// Only `OpenProviderSettings` carries no cutoff id.
+pub fn card_effect_cutoff_id(effect: &CardEffect) -> Option<&str> {
+    match effect {
+        CardEffect::OpenProviderSettings(_) => None,
+        CardEffect::RetryTurn(payload) => Some(&payload.cutoff_id),
+        CardEffect::UseOtherProvider(payload) => Some(&payload.cutoff_id),
+        CardEffect::StartNewSession(payload) => Some(&payload.cutoff_id),
+    }
+}
+
 fn validate_card_effect(effect: &CardEffect) -> Result<(), CardValidationError> {
-    let cutoff_id = match effect {
-        CardEffect::OpenProviderSettings(_) => return Ok(()),
-        CardEffect::RetryTurn(payload) => &payload.cutoff_id,
-        CardEffect::UseOtherProvider(payload) => &payload.cutoff_id,
-        CardEffect::StartNewSession(payload) => &payload.cutoff_id,
+    let Some(cutoff_id) = card_effect_cutoff_id(effect) else {
+        return Ok(());
     };
     if !is_valid_entity_id(cutoff_id) {
         return Err(CardValidationError::InvalidEffectCutoffId);
@@ -1199,11 +1208,12 @@ pub fn frame_action_ids(actions: &[CardAction]) -> Vec<String> {
 /// Used for Card-driven dismissal of superseded cut-off Cards; dispatch
 /// checks the typed effect payloads, never action ids.
 pub fn card_actions_reference_cutoff(actions: &[CardAction], cutoff_id: &str) -> bool {
-    actions.iter().any(|action| match &action.effect {
-        Some(CardEffect::RetryTurn(payload)) => payload.cutoff_id == cutoff_id,
-        Some(CardEffect::UseOtherProvider(payload)) => payload.cutoff_id == cutoff_id,
-        Some(CardEffect::StartNewSession(payload)) => payload.cutoff_id == cutoff_id,
-        Some(CardEffect::OpenProviderSettings(_)) | None => false,
+    actions.iter().any(|action| {
+        action
+            .effect
+            .as_ref()
+            .and_then(card_effect_cutoff_id)
+            .is_some_and(|referenced| referenced == cutoff_id)
     })
 }
 

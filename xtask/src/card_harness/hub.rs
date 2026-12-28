@@ -212,7 +212,6 @@ impl Sandbox {
             "TESSIK_DEV_ORIGIN",
             "TESSIK_TEST_ARTIFACT_GC_PERIOD_MS",
             "TESSIK_TEST_WS_PING_INTERVAL_MS",
-            "TESSIK_TEST_HOST_EFFECTS_SUCCEED",
             "XDG_DATA_HOME",
             "LOCALAPPDATA",
         ] {
@@ -221,7 +220,6 @@ impl Sandbox {
         cmd.env_remove("TESSIK_HOME");
         cmd.env("TESSIK_HOME", &self.home);
         cmd.env("HOME", &self.fake_home);
-        cmd.env("TESSIK_TEST_HOST_EFFECTS_SUCCEED", "1");
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());

@@ -122,11 +122,13 @@ transitions are `turn_cutoff_resolved` for `retry_turn`; the sparse
 `model_roles` setting, `model_role_changed`, and `turn_cutoff_resolved` for
 `use_other_provider`; and the closed old Session row, new open Session row,
 `session_renewed` with reason `context_overflow`, and `turn_cutoff_dismissed`
-for `start_new_session`. `open_provider_settings` leaves the linked cut-off
-open and adds no cut-off event. A failed precondition or host failure commits
-the Card answer with a stored `effect_failed` result and leaves cut-off, role,
-and Session rows unchanged. Receipt replay returns the stored result with no
-events, writes, or post-commit effect plan; a different payload conflicts.
+for `start_new_session`. On success, `open_provider_settings` records
+`effect_succeeded`, leaves the linked cut-off open and adds no cut-off event,
+and performs no post-commit external host work. A failed precondition or host
+failure commits the Card answer with a stored `effect_failed` result and
+leaves cut-off, role, and Session rows unchanged. Receipt replay returns the
+stored result with no events, writes, or post-commit effect plan; a different
+payload conflicts.
 Post-commit external effect work is not stored in the Record and is never
 replayed on receipt replay, conflict, reopen, or restart.
 
@@ -322,14 +324,10 @@ failure. The renewal reason set includes `context_overflow` for a Citizen
 `start_new_session` Card effect. Renewing a Session also dismisses any open
 turn cut-off for the previous Session with `turn_cutoff_dismissed` in the
 same transaction, after the `session_renewed` event.
-`Store::close_session` executes one writer transaction that closes one open
-Session row with `closed_at`, sets `updated_at`, and dismisses any open turn
-cut-off for that Session with `turn_cutoff_dismissed`; a missing Session
-returns `NotFound`, an already closed or missing open row returns
-`PreviousNotOpen`, and a close time before creation is refused as
-`InvalidTimestamp`. Session rows store compact metadata and hashes only;
-system prompts, transcripts, token deltas, and native OMP files stay outside
-`hub.db`.
+Session rows close only through renewal (`renew_session`, including the
+`start_new_session` Card effect); no standalone Session close API exists.
+Session rows store compact metadata and hashes only; system prompts,
+transcripts, token deltas, and native OMP files stay outside `hub.db`.
 
 ## Turn cut-offs
 
@@ -367,8 +365,8 @@ lifecycle write. `retry_turn` and `use_other_provider` Card answers resolve the
 linked cut-off with `turn_cutoff_resolved`; `open_provider_settings` leaves it
 open. Dismissal with `turn_cutoff_dismissed` commits in the same transaction
 when the linked Card is withdrawn, when a revision supersedes the Card so no
-action still references the cut-off, when the owning Session is renewed or
-closed without retry through `Store::close_session`, and as part of a
+action still references the cut-off, when the owning Session is renewed
+(closing the previous Session row without retry), and as part of a
 `start_new_session` Card answer.
 
 ## Retention and cleanup

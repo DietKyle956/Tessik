@@ -38,10 +38,10 @@ use tessik_core::{
     Artifact, CardActionSource, CardEffectExecutionPlan, CardEffectHostFacts,
     DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT, MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT,
     MAX_HTTP_BODY_BYTES, PreparedNewSession, Secret, SessionRecord, SessionTarget,
-    VerificationRequest, VerificationTransportFailure, default_role_assignment,
-    normalize_effect_error_message, parse_model_role_overrides, provider_key_account,
-    repin_role_assignment, resolve_model_roles, validate_command_id, validate_hub_name,
-    validate_provider_key, validate_role_override, validate_role_override_role,
+    VerificationRequest, VerificationTransportFailure, card_effect_cutoff_id,
+    default_role_assignment, normalize_effect_error_message, parse_model_role_overrides,
+    provider_key_account, repin_role_assignment, resolve_model_roles, validate_command_id,
+    validate_hub_name, validate_provider_key, validate_role_override, validate_role_override_role,
     verification_for_result,
 };
 use tessik_store::{
@@ -754,109 +754,107 @@ async fn execute_command(
         }
     }
 
-    // Provider key commands perform keychain and network work outside the
-    // global command lock; only their store commit and event publish take it.
-    if matches!(
-        &request.command,
-        Command::SaveProviderKey(_) | Command::RemoveProviderKey(_) | Command::VerifyProviderKey(_)
-    ) {
-        let payload_hash = payload_hash(&request.command)
-            .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
-        return match request.command {
-            Command::SaveProviderKey(mut payload) => {
-                let provider = payload.provider;
-                let key = std::mem::take(&mut payload.key);
-                let secret = Secret::new(key);
-                drop(payload);
-                execute_save_provider_key(state, command_id, payload_hash, provider, secret).await
-            }
-            Command::RemoveProviderKey(RemoveProviderKey { provider }) => {
-                execute_remove_provider_key(state, command_id, payload_hash, provider).await
-            }
-            Command::VerifyProviderKey(VerifyProviderKey { provider }) => {
-                execute_verify_provider_key(state, command_id, payload_hash, provider).await
-            }
-            _ => Err((ErrorCode::Internal, "internal error".to_string())),
-        };
-    }
-
-    // Answer-card preparation probes the keychain and prepares host effects
-    // outside the global command lock; only the atomic store commit and event
-    // publish take it.
-    if matches!(&request.command, Command::AnswerCard(_)) {
-        let payload_hash = payload_hash(&request.command)
-            .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
-        return match request.command {
-            Command::AnswerCard(AnswerCard {
-                card_id,
-                action_id,
-                answers,
-            }) => {
-                execute_answer_card(
-                    state,
-                    command_id,
-                    payload_hash,
-                    card_id,
-                    action_id,
-                    answers.unwrap_or_default(),
-                )
-                .await
-            }
-            _ => Err((ErrorCode::Internal, "internal error".to_string())),
-        };
-    }
-
-    // Held across commit and publication so concurrent commands broadcast in
-    // ascending sequence order, keeping WebSocket live handoff gap-free.
-    let _command_guard = state.command_lock.lock().await;
     let payload_hash = payload_hash(&request.command)
         .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
-    let created_at_ms =
-        current_epoch_ms().ok_or((ErrorCode::Internal, "internal error".to_string()))?;
 
     match request.command {
-        Command::SetHubName(HubNameSet { hub_name }) => {
-            execute_set_hub_name(state, command_id, payload_hash, hub_name, created_at_ms).await
+        // Provider key commands perform keychain and network work outside the
+        // global command lock; only their store commit and event publish take it.
+        Command::SaveProviderKey(mut payload) => {
+            let provider = payload.provider;
+            let key = std::mem::take(&mut payload.key);
+            let secret = Secret::new(key);
+            drop(payload);
+            execute_save_provider_key(state, command_id, payload_hash, provider, secret).await
         }
-        Command::SetRoleOverride(_) => {
-            let (role, assignment) = validated_role_override
-                .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
-            execute_set_role_override(
-                state,
-                command_id,
-                payload_hash,
-                role,
-                assignment,
-                created_at_ms,
-            )
-            .await
+        Command::RemoveProviderKey(RemoveProviderKey { provider }) => {
+            execute_remove_provider_key(state, command_id, payload_hash, provider).await
         }
-        Command::ClearRoleOverride(_) => {
-            let role =
-                validated_clear_role.ok_or((ErrorCode::Internal, "internal error".to_string()))?;
-            execute_clear_role_override(state, command_id, payload_hash, role, created_at_ms).await
+        Command::VerifyProviderKey(VerifyProviderKey { provider }) => {
+            execute_verify_provider_key(state, command_id, payload_hash, provider).await
         }
-        Command::WithdrawCard(WithdrawCard { card_id }) => {
-            execute_withdraw_card(state, command_id, payload_hash, card_id, created_at_ms).await
-        }
-        Command::ReplyToCard(ReplyToCard { card_id, body }) => {
-            execute_reply_to_card(
+        // Answer-card preparation probes the keychain and prepares host effects
+        // outside the global command lock; only the atomic store commit and event
+        // publish take it.
+        Command::AnswerCard(AnswerCard {
+            card_id,
+            action_id,
+            answers,
+        }) => {
+            execute_answer_card(
                 state,
                 command_id,
                 payload_hash,
                 card_id,
-                body,
-                created_at_ms,
+                action_id,
+                answers.unwrap_or_default(),
             )
             .await
         }
-        Command::MarkCardRead(MarkCardRead { card_id }) => {
-            execute_mark_card_read(state, command_id, payload_hash, card_id, created_at_ms).await
+        command => {
+            // Held across commit and publication so concurrent commands broadcast in
+            // ascending sequence order, keeping WebSocket live handoff gap-free.
+            let _command_guard = state.command_lock.lock().await;
+            let created_at_ms =
+                current_epoch_ms().ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+
+            match command {
+                Command::SetHubName(HubNameSet { hub_name }) => {
+                    execute_set_hub_name(state, command_id, payload_hash, hub_name, created_at_ms)
+                        .await
+                }
+                Command::SetRoleOverride(_) => {
+                    let (role, assignment) = validated_role_override
+                        .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+                    execute_set_role_override(
+                        state,
+                        command_id,
+                        payload_hash,
+                        role,
+                        assignment,
+                        created_at_ms,
+                    )
+                    .await
+                }
+                Command::ClearRoleOverride(_) => {
+                    let role = validated_clear_role
+                        .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+                    execute_clear_role_override(
+                        state,
+                        command_id,
+                        payload_hash,
+                        role,
+                        created_at_ms,
+                    )
+                    .await
+                }
+                Command::WithdrawCard(WithdrawCard { card_id }) => {
+                    execute_withdraw_card(state, command_id, payload_hash, card_id, created_at_ms)
+                        .await
+                }
+                Command::ReplyToCard(ReplyToCard { card_id, body }) => {
+                    execute_reply_to_card(
+                        state,
+                        command_id,
+                        payload_hash,
+                        card_id,
+                        body,
+                        created_at_ms,
+                    )
+                    .await
+                }
+                Command::MarkCardRead(MarkCardRead { card_id }) => {
+                    execute_mark_card_read(state, command_id, payload_hash, card_id, created_at_ms)
+                        .await
+                }
+                Command::AnswerCard(_)
+                | Command::SaveProviderKey(_)
+                | Command::RemoveProviderKey(_)
+                | Command::VerifyProviderKey(_) => {
+                    Err((ErrorCode::Internal, "internal error".to_string()))
+                }
+            }
         }
-        Command::AnswerCard(_)
-        | Command::SaveProviderKey(_)
-        | Command::RemoveProviderKey(_)
-        | Command::VerifyProviderKey(_) => Err((ErrorCode::Internal, "internal error".to_string())),
     }
 }
 
@@ -1336,14 +1334,13 @@ async fn execute_answer_card(
     let mut host_facts = CardEffectHostFacts::default();
     let mut prepared_new_session: Option<PreparedNewSession> = None;
     if let Some(effect) = &plan.effect {
-        let (cutoff, session) = match effect_cutoff_id(effect) {
+        let (cutoff, session) = match card_effect_cutoff_id(effect) {
             Some(cutoff_id) => load_effect_cutoff_and_session(state, cutoff_id).await?,
             None => (None, None),
         };
         let context = HostEffectContext {
             card_id: plan.card_id.clone(),
             revision_id: plan.revision_id.clone(),
-            action_id: plan.action_id.clone(),
             answers: plan.answers.clone(),
             cutoff,
             session,
@@ -1442,15 +1439,6 @@ async fn execute_answer_card(
 enum HostEffectInvocation {
     Gate(Result<(), HostEffectError>),
     Prepared(Result<PreparedNewSession, HostEffectError>),
-}
-
-fn effect_cutoff_id(effect: &CardEffect) -> Option<&str> {
-    match effect {
-        CardEffect::OpenProviderSettings(_) => None,
-        CardEffect::RetryTurn(payload) => Some(&payload.cutoff_id),
-        CardEffect::UseOtherProvider(payload) => Some(&payload.cutoff_id),
-        CardEffect::StartNewSession(payload) => Some(&payload.cutoff_id),
-    }
 }
 
 async fn load_effect_cutoff_and_session(
@@ -3301,7 +3289,6 @@ mod tests {
                     HostEffectContext {
                         card_id: open_card_id.clone(),
                         revision_id: open_revision_id.clone(),
-                        action_id: "action-retry-turn".to_string(),
                         answers: open_answers,
                         cutoff: None,
                         session: None,
@@ -3313,7 +3300,6 @@ mod tests {
                     HostEffectContext {
                         card_id: retry_card_id.clone(),
                         revision_id: retry_revision_id,
-                        action_id: "action-open-provider-settings".to_string(),
                         answers: retry_answers,
                         cutoff: Some(retry_cutoff),
                         session: Some(retry_session.clone()),
@@ -3325,7 +3311,6 @@ mod tests {
                     HostEffectContext {
                         card_id: use_card_id.clone(),
                         revision_id: use_revision_id,
-                        action_id: "action-start-new-session".to_string(),
                         answers: use_answers,
                         cutoff: Some(use_cutoff),
                         session: Some(use_session.clone()),
@@ -3337,7 +3322,6 @@ mod tests {
                     HostEffectContext {
                         card_id: start_card_id.clone(),
                         revision_id: start_revision_id,
-                        action_id: "action-use-other-provider".to_string(),
                         answers: start_answers,
                         cutoff: Some(start_cutoff),
                         session: Some(start_session.clone()),
@@ -3552,7 +3536,6 @@ mod tests {
             HostEffectContext {
                 card_id: card_id.clone(),
                 revision_id: revision_id.clone(),
-                action_id: "open-settings".to_string(),
                 answers,
                 cutoff: None,
                 session: None,

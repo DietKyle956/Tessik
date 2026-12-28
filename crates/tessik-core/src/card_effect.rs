@@ -15,7 +15,7 @@ use crate::session::{
     validate_renew_session_record,
 };
 
-pub use crate::card::card_actions_reference_cutoff;
+pub use crate::card::{card_actions_reference_cutoff, card_effect_cutoff_id};
 
 /// Prepared fresh Session generation facts for `start_new_session`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,33 @@ pub struct PreparedNewSession {
     pub tools_hash: String,
     pub cwd: String,
     pub created_at_ms: i64,
+}
+
+/// Build and validate the Session renewal record for a prepared fresh
+/// generation.
+///
+/// Both the Card effect gate and the store's atomic `start_new_session`
+/// transaction use this constructor so validation and construction cannot
+/// drift.
+pub fn build_new_session_renewal(
+    prepared: &PreparedNewSession,
+) -> Result<RenewSessionRecord, SessionLedgerError> {
+    let renewal = RenewSessionRecord {
+        previous_session_id: prepared.previous_session_id.clone(),
+        id: prepared.id.clone(),
+        kind: prepared.kind,
+        session_dir: prepared.session_dir.clone(),
+        native_session_file: prepared.native_session_file.clone(),
+        stamp: prepared.stamp.clone(),
+        prompt_hash: prepared.prompt_hash.clone(),
+        tools_hash: prepared.tools_hash.clone(),
+        cwd: prepared.cwd.clone(),
+        reason: SessionRenewedReason::ContextOverflow,
+        resume_failure: None,
+        created_at_ms: prepared.created_at_ms,
+    };
+    validate_renew_session_record(&renewal)?;
+    Ok(renewal)
 }
 
 /// Host-owned facts consumed by the Card effect gate.
@@ -251,21 +278,7 @@ pub fn plan_card_effect(
             if prepared.previous_session_id != cutoff.session_id {
                 return failed("new session does not replace the cutoff session");
             }
-            let renewal = RenewSessionRecord {
-                previous_session_id: prepared.previous_session_id.clone(),
-                id: prepared.id.clone(),
-                kind: prepared.kind,
-                session_dir: prepared.session_dir.clone(),
-                native_session_file: prepared.native_session_file.clone(),
-                stamp: prepared.stamp.clone(),
-                prompt_hash: prepared.prompt_hash.clone(),
-                tools_hash: prepared.tools_hash.clone(),
-                cwd: prepared.cwd.clone(),
-                reason: SessionRenewedReason::ContextOverflow,
-                resume_failure: None,
-                created_at_ms: prepared.created_at_ms,
-            };
-            if let Err(error) = validate_renew_session_record(&renewal) {
+            if let Err(error) = build_new_session_renewal(prepared) {
                 return failed(error.message());
             }
             if prepared.kind != session.kind {

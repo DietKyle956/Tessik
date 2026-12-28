@@ -91,7 +91,10 @@ override and `model_role_changed`, and resolves the cut-off;
 `start_new_session` requires prepared fresh Session generation facts, closes
 the previous Session and opens the new one with `session_renewed` reason
 `context_overflow`, and dismisses the linked cut-off;
-`open_provider_settings` leaves the cut-off open. A failed effect precondition
+on success, `open_provider_settings` records `effect_succeeded` on the Card,
+leaves the cut-off open with no cut-off transition event, and performs no
+post-commit external host work; the View or host chrome opens provider
+settings from the Card action. A failed effect precondition
 or host failure still commits the Card answer and stores `effect_failed`
 atomically while leaving current cut-offs, role overrides, and Sessions
 unchanged. External host work runs after commit and event publication, once
@@ -99,8 +102,8 @@ per live commit, and is never replayed on receipt replay, conflict, reopen, or
 restart. Dismissals (`turn_cutoff_dismissed`) commit atomically when a Card
 linked to an open cut-off is withdrawn, when a revision supersedes a Card so
 no action still references the cut-off (`card_actions_reference_cutoff`),
-when the owning Session is renewed or closed without retry through
-`Store::close_session`, and as part of `start_new_session`. Verification-
+when the owning Session is renewed (closing the previous Session row without
+retry), and as part of `start_new_session`. Verification-
 triggered retry remains future TES-84 work.
 
 ### Evidence
@@ -167,9 +170,9 @@ cut-off, role, or Session mutation. The first resolution wins: repeating the
 same command id returns the stored result with no events, effect
 re-execution, or external work, and a different later answer against an
 answered or withdrawn Card is refused as a conflict. Pre-commit host
-effect handling, post-commit external execution, and
-`UnavailableHostEffectHandler` failure behavior are owned by
-[Hub API](hub-api.md#commands-and-receipts).
+effect handling, post-commit external execution, and the fail-closed
+`UnavailableHostEffectHandler` / `UnavailableHostEffectExecutor` wiring are
+owned by [Hub API](hub-api.md#commands-and-receipts).
 
 A Card thread holds immutable messages (`card_messages`). Replies never
 resolve or answer a Card, may be appended to open, answered, or withdrawn
