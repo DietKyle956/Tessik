@@ -1149,9 +1149,10 @@ async fn execute_set_role_override(
         _ => return Err((ErrorCode::Internal, "internal error".to_string())),
     };
 
+    let changed = !outcome.committed_events.is_empty();
     publish_committed_events(state, outcome.committed_events)?;
 
-    if let Some(target) = target {
+    if changed && let Some(target) = target {
         notify_role_changed(
             Arc::clone(&state.logger),
             Arc::clone(&state.session_roles),
@@ -1195,9 +1196,10 @@ async fn execute_clear_role_override(
         _ => return Err((ErrorCode::Internal, "internal error".to_string())),
     };
 
+    let changed = !outcome.committed_events.is_empty();
     publish_committed_events(state, outcome.committed_events)?;
 
-    if let Some(target) = target {
+    if changed && let Some(target) = target {
         notify_role_changed(
             Arc::clone(&state.logger),
             Arc::clone(&state.session_roles),

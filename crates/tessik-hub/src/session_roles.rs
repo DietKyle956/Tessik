@@ -44,15 +44,6 @@ impl SessionRoleRegistryError {
             Self::SubMindHasNoSession => "sub_mind has no Session",
         }
     }
-
-    /// Stable machine-readable error code.
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::InvalidSessionKey => "invalid_session_key",
-            Self::DuplicateSession => "duplicate_session",
-            Self::SubMindHasNoSession => "sub_mind_has_no_session",
-        }
-    }
 }
 
 impl std::fmt::Display for SessionRoleRegistryError {
@@ -324,7 +315,8 @@ impl SessionRoleRegistry {
             }
             if entry.version != version {
                 // A newer role change or apply mutated this entry while idle
-                // state was being checked; never overwrite its pending state.
+                // state was being checked. Retain this requested target if it
+                // still differs from the effective target; never lose it.
                 let outcome = stale_outcome(entry, desired);
                 return Some(RoleChangeResult {
                     session_key: session_key.to_string(),
@@ -362,38 +354,28 @@ impl SessionRoleRegistry {
     ) -> RoleChangeOutcome {
         let mut inner = self.lock();
         let Some(entry) = inner.entries.get_mut(session_key) else {
-            return outcome_from_result(result);
+            return map_result_outcome(&result);
         };
         if entry.generation != generation {
-            return outcome_from_result(result);
+            return map_result_outcome(&result);
         }
         entry.applying_target = None;
         entry.version = entry.version.wrapping_add(1);
         let has_newer_pending = entry.pending.is_some();
+        let outcome = map_result_outcome(&result);
         match result {
-            Ok(SessionTargetOutcome::Unchanged) => RoleChangeOutcome::Unchanged,
-            Ok(SessionTargetOutcome::Applied) => {
+            Ok(SessionTargetOutcome::Unchanged) => {}
+            Ok(SessionTargetOutcome::Applied | SessionTargetOutcome::Respawned) => {
                 entry.current = target.clone();
-                RoleChangeOutcome::Applied
             }
-            Ok(SessionTargetOutcome::Respawned) => {
-                entry.current = target.clone();
-                RoleChangeOutcome::Respawned
-            }
-            Err(RoleApplyError::AuthMissing { provider }) => {
+            Err(RoleApplyError::AuthMissing { .. } | RoleApplyError::Busy) => {
                 if !has_newer_pending {
                     entry.pending = Some(target.clone());
                 }
-                RoleChangeOutcome::AuthMissing { provider }
             }
-            Err(RoleApplyError::Busy) => {
-                if !has_newer_pending {
-                    entry.pending = Some(target.clone());
-                }
-                RoleChangeOutcome::Deferred
-            }
-            Err(RoleApplyError::Unavailable) => RoleChangeOutcome::Failed,
+            Err(RoleApplyError::Unavailable) => {}
         }
+        outcome
     }
 }
 
@@ -434,28 +416,32 @@ fn advance_entry(entry: &mut Entry, desired: SessionTarget, idle: Option<bool>) 
     }
 }
 
-fn stale_outcome(entry: &Entry, desired: &SessionTarget) -> RoleChangeOutcome {
-    let effective = entry.applying_target.as_ref().unwrap_or(&entry.current);
-    if entry.applying_target.is_none()
-        && matches!(
-            plan_role_change(effective, desired),
-            RoleChangePlan::NoChange
-        )
-    {
+fn stale_outcome(entry: &mut Entry, desired: &SessionTarget) -> RoleChangeOutcome {
+    let effective = entry
+        .pending
+        .as_ref()
+        .or(entry.applying_target.as_ref())
+        .unwrap_or(&entry.current);
+    if matches!(
+        plan_role_change(effective, desired),
+        RoleChangePlan::NoChange
+    ) {
         RoleChangeOutcome::Unchanged
     } else {
+        entry.pending = Some(desired.clone());
+        entry.version = entry.version.wrapping_add(1);
         RoleChangeOutcome::Deferred
     }
 }
 
-fn outcome_from_result(result: Result<SessionTargetOutcome, RoleApplyError>) -> RoleChangeOutcome {
+fn map_result_outcome(result: &Result<SessionTargetOutcome, RoleApplyError>) -> RoleChangeOutcome {
     match result {
         Ok(SessionTargetOutcome::Unchanged) => RoleChangeOutcome::Unchanged,
         Ok(SessionTargetOutcome::Applied) => RoleChangeOutcome::Applied,
         Ok(SessionTargetOutcome::Respawned) => RoleChangeOutcome::Respawned,
-        Err(RoleApplyError::AuthMissing { provider }) => {
-            RoleChangeOutcome::AuthMissing { provider }
-        }
+        Err(RoleApplyError::AuthMissing { provider }) => RoleChangeOutcome::AuthMissing {
+            provider: *provider,
+        },
         Err(RoleApplyError::Busy) => RoleChangeOutcome::Deferred,
         Err(RoleApplyError::Unavailable) => RoleChangeOutcome::Failed,
     }

@@ -674,6 +674,146 @@ fn control_unchanged_outcome_does_not_mutate_current_target() {
     assert_eq!(control.applies().len(), 1);
 }
 
+struct GateControl {
+    idle_calls: Mutex<usize>,
+    apply_calls: Mutex<usize>,
+    applies: Mutex<Vec<SessionTarget>>,
+    idle_started_tx: mpsc::Sender<()>,
+    idle_release_rx: Mutex<mpsc::Receiver<()>>,
+    apply_started_tx: mpsc::Sender<()>,
+    apply_release_rx: Mutex<mpsc::Receiver<()>>,
+}
+
+impl SessionRoleControl for GateControl {
+    fn is_idle(&self) -> bool {
+        let call = {
+            let mut calls = self.idle_calls.lock().expect("lock idle calls");
+            let call = *calls;
+            *calls += 1;
+            call
+        };
+        if call == 0 {
+            false
+        } else if call == 1 {
+            let _ = self.idle_started_tx.send(());
+            let receiver = self.idle_release_rx.lock().expect("lock idle release rx");
+            let _ = receiver.recv();
+            true
+        } else {
+            true
+        }
+    }
+
+    fn apply_role_target(
+        &self,
+        target: &SessionTarget,
+    ) -> Result<SessionTargetOutcome, RoleApplyError> {
+        let call = {
+            let mut calls = self.apply_calls.lock().expect("lock apply calls");
+            let call = *calls;
+            *calls += 1;
+            call
+        };
+        self.applies
+            .lock()
+            .expect("lock applies")
+            .push(target.clone());
+        if call == 0 {
+            let _ = self.apply_started_tx.send(());
+            let receiver = self.apply_release_rx.lock().expect("lock apply release rx");
+            let _ = receiver.recv();
+        }
+        Ok(SessionTargetOutcome::Applied)
+    }
+}
+
+#[test]
+fn stale_idle_check_retains_concurrent_role_change_and_applies_it_later() {
+    let (idle_started_tx, idle_started_rx) = mpsc::channel();
+    let (idle_release_tx, idle_release_rx) = mpsc::channel();
+    let (apply_started_tx, apply_started_rx) = mpsc::channel();
+    let (apply_release_tx, apply_release_rx) = mpsc::channel();
+    let control = Arc::new(GateControl {
+        idle_calls: Mutex::new(0),
+        apply_calls: Mutex::new(0),
+        applies: Mutex::new(Vec::new()),
+        idle_started_tx,
+        idle_release_rx: Mutex::new(idle_release_rx),
+        apply_started_tx,
+        apply_release_rx: Mutex::new(apply_release_rx),
+    });
+    let registry = Arc::new(SessionRoleRegistry::new());
+    let target_a = mind_default();
+    let target_c = target(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::Low);
+    let target_b = target(
+        Provider::Deepseek,
+        "deepseek-v4-flash",
+        ThinkingLevel::Medium,
+    );
+    registry
+        .register(
+            SessionRegistration {
+                session_key: "stale".to_string(),
+                role: ModelRole::Mind,
+                target: target_a,
+            },
+            control.clone(),
+        )
+        .expect("register stale session");
+
+    // First idle check reports busy so C is retained as pending.
+    let deferred_c = registry.on_role_changed(ModelRole::Mind, &target_c);
+    assert_eq!(deferred_c.len(), 1);
+    assert_eq!(deferred_c[0].outcome, RoleChangeOutcome::Deferred);
+    assert!(control.applies.lock().expect("lock applies").is_empty());
+
+    // B starts its role change and blocks inside the idle check.
+    let b_registry = Arc::clone(&registry);
+    let b_target = target_b.clone();
+    let b_handle =
+        std::thread::spawn(move || b_registry.on_role_changed(ModelRole::Mind, &b_target));
+    idle_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("B idle check started");
+
+    // The idle boundary starts applying C and blocks inside apply.
+    let c_registry = Arc::clone(&registry);
+    let c_handle = std::thread::spawn(move || c_registry.on_session_idle("stale"));
+    apply_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("C apply started");
+
+    // B reloads the bumped version during its idle check and must retain B.
+    idle_release_tx.send(()).expect("release B idle check");
+    let b_result = b_handle.join().expect("join B role change");
+    assert_eq!(b_result.len(), 1);
+    assert_eq!(b_result[0].outcome, RoleChangeOutcome::Deferred);
+    assert_eq!(control.applies.lock().expect("lock applies").len(), 1);
+
+    apply_release_tx.send(()).expect("release C apply");
+    let c_result = c_handle
+        .join()
+        .expect("join C idle apply")
+        .expect("C idle result");
+    assert_eq!(c_result.outcome, RoleChangeOutcome::Applied);
+    assert_eq!(
+        *control.applies.lock().expect("lock applies"),
+        vec![target_c.clone()]
+    );
+
+    let idle = registry
+        .on_session_idle("stale")
+        .expect("pending B applied after C");
+    assert_eq!(idle.outcome, RoleChangeOutcome::Applied);
+    assert_eq!(
+        *control.applies.lock().expect("lock applies"),
+        vec![target_c, target_b.clone()]
+    );
+    assert!(registry.on_session_idle("stale").is_none());
+    let repeat = registry.on_role_changed(ModelRole::Mind, &target_b);
+    assert_eq!(repeat[0].outcome, RoleChangeOutcome::Unchanged);
+}
+
 // --- In-process Hub command wiring tests ---
 
 struct TestServer {
@@ -1076,6 +1216,185 @@ async fn busy_session_defers_command_until_idle_boundary() {
         )]
     );
     assert!(registry.on_session_idle("mind-session").is_none());
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replayed_set_override_while_busy_does_not_clear_newer_pending_target() {
+    let directory = TempDir::new().expect("tempdir");
+    let registry = Arc::new(SessionRoleRegistry::new());
+    let control = FakeControl::new();
+    control.set_idle(false);
+    let target_a = target(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::Low);
+    let target_b = target(
+        Provider::Deepseek,
+        "deepseek-v4-flash",
+        ThinkingLevel::Medium,
+    );
+    register(
+        &registry,
+        "mind-session",
+        ModelRole::Mind,
+        target_a.clone(),
+        control.clone(),
+    );
+
+    let (server, store) = start_hub(&directory, Arc::clone(&registry)).await;
+
+    let set_a = SetRoleOverride {
+        role: "mind".to_string(),
+        provider: "deepseek".to_string(),
+        model_id: Some("deepseek-v4-flash".to_string()),
+        thinking_level: Some("low".to_string()),
+    };
+    let first_response = post_command(
+        server.port,
+        "cmd-replay-set",
+        Command::SetRoleOverride(set_a.clone()),
+    );
+    assert_eq!(
+        first_response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&first_response.body)
+    );
+    let first_json: Value =
+        serde_json::from_slice(&first_response.body).expect("first response JSON");
+
+    let second_response = post_command(
+        server.port,
+        "cmd-newer-set",
+        Command::SetRoleOverride(SetRoleOverride {
+            role: "mind".to_string(),
+            provider: "deepseek".to_string(),
+            model_id: Some("deepseek-v4-flash".to_string()),
+            thinking_level: Some("medium".to_string()),
+        }),
+    );
+    assert_eq!(
+        second_response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&second_response.body)
+    );
+    assert!(control.applies().is_empty());
+    assert_eq!(event_types(&store).len(), 2);
+    assert_eq!(role_change_logs(&directory).len(), 2);
+
+    let replay_response = post_command(
+        server.port,
+        "cmd-replay-set",
+        Command::SetRoleOverride(set_a),
+    );
+    assert_eq!(
+        replay_response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&replay_response.body)
+    );
+    let replay_json: Value =
+        serde_json::from_slice(&replay_response.body).expect("replay response JSON");
+    assert_eq!(replay_json, first_json);
+    assert_eq!(event_types(&store).len(), 2);
+    assert_eq!(role_change_logs(&directory).len(), 2);
+    assert!(control.applies().is_empty());
+
+    let snapshot = get_json(server.port, "/api/snapshot");
+    assert_eq!(
+        snapshot["settings"]["modelRoleOverrides"]["mind"]["thinkingLevel"],
+        json!("medium")
+    );
+
+    control.set_idle(true);
+    let idle = registry
+        .on_session_idle("mind-session")
+        .expect("newer pending target survives replay");
+    assert_eq!(idle.outcome, RoleChangeOutcome::Applied);
+    assert_eq!(control.applies(), vec![target_b]);
+    assert!(registry.on_session_idle("mind-session").is_none());
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replayed_clear_does_not_push_default_after_newer_set() {
+    let directory = TempDir::new().expect("tempdir");
+    let registry = Arc::new(SessionRoleRegistry::new());
+    let control = FakeControl::new();
+    register(
+        &registry,
+        "mind-session",
+        ModelRole::Mind,
+        mind_default(),
+        control.clone(),
+    );
+
+    let (server, store) = start_hub(&directory, Arc::clone(&registry)).await;
+
+    let target_b = target(Provider::Deepseek, "deepseek-v4-flash", ThinkingLevel::Low);
+    let set_b = SetRoleOverride {
+        role: "mind".to_string(),
+        provider: "deepseek".to_string(),
+        model_id: Some("deepseek-v4-flash".to_string()),
+        thinking_level: Some("low".to_string()),
+    };
+
+    let set_response = post_command(
+        server.port,
+        "cmd-set-b",
+        Command::SetRoleOverride(set_b.clone()),
+    );
+    assert_eq!(set_response.status, 200);
+    let clear_response = post_command(
+        server.port,
+        "cmd-clear-mind",
+        Command::ClearRoleOverride(ClearRoleOverride {
+            role: "mind".to_string(),
+        }),
+    );
+    assert_eq!(clear_response.status, 200);
+    let clear_json: Value =
+        serde_json::from_slice(&clear_response.body).expect("clear response JSON");
+    let set_again_response =
+        post_command(server.port, "cmd-set-b-2", Command::SetRoleOverride(set_b));
+    assert_eq!(set_again_response.status, 200);
+
+    assert_eq!(
+        control.applies(),
+        vec![target_b.clone(), mind_default(), target_b.clone()]
+    );
+    assert_eq!(event_types(&store).len(), 3);
+    assert_eq!(role_change_logs(&directory).len(), 3);
+
+    let replay_response = post_command(
+        server.port,
+        "cmd-clear-mind",
+        Command::ClearRoleOverride(ClearRoleOverride {
+            role: "mind".to_string(),
+        }),
+    );
+    assert_eq!(
+        replay_response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&replay_response.body)
+    );
+    let replay_json: Value =
+        serde_json::from_slice(&replay_response.body).expect("replay clear JSON");
+    assert_eq!(replay_json["result"], clear_json["result"]);
+    assert_eq!(control.applies().len(), 3);
+    assert_eq!(event_types(&store).len(), 3);
+    assert_eq!(role_change_logs(&directory).len(), 3);
+
+    let snapshot = get_json(server.port, "/api/snapshot");
+    assert_eq!(
+        snapshot["settings"]["modelRoleOverrides"]["mind"]["thinkingLevel"],
+        json!("low")
+    );
+    let repeat = registry.on_role_changed(ModelRole::Mind, &target_b);
+    assert_eq!(repeat[0].outcome, RoleChangeOutcome::Unchanged);
+    assert_eq!(control.applies().len(), 3);
 
     server.stop().await;
 }
