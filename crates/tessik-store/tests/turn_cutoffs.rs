@@ -2,17 +2,22 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 use tempfile::tempdir;
 use tessik_contract::{
-    ActorKind, CardActionAuthoring, CardAuthor, CardAuthoring, CardEffect, CardEffectRetryTurn,
-    CutoffKind, EVENT_CARD_CREATED, EVENT_CARD_WITHDRAWN, EVENT_TURN_CUTOFF_DISMISSED,
-    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs,
-    ModelRole, Provider, Sequence, SessionKind, SessionSnapshot, TurnCutoff,
-    TurnCutoffDismissedPayload, TurnCutoffOpenedPayload, TurnCutoffResolvedPayload,
+    ActorKind, CardActionAuthoring, CardAuthor, CardAuthoring, CardEffect,
+    CardEffectOpenProviderSettings, CardEffectRetryTurn, CardRevisedPayload, CardStatus,
+    CutoffKind, EVENT_CARD_CREATED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN,
+    EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, EventActor,
+    EventPayload, EventRefs, ModelRole, Provider, Sequence, SessionKind, SessionSnapshot,
+    TurnCutoff, TurnCutoffDismissedPayload, TurnCutoffOpenedPayload, TurnCutoffResolvedPayload,
     TurnCutoffStatus,
 };
 use tessik_core::{
-    CardAuthorScope, CardIds, OpenSessionRecord, new_session_id, new_turn_cutoff_id,
+    CardActionSource, CardAuthorScope, CardEffectHostFacts, CardIds, CardRevisionChange,
+    OpenSessionRecord, new_session_id, new_turn_cutoff_id,
 };
-use tessik_store::{EventsQuery, OpenTurnCutoffInput, SUPPORTED_SCHEMA_VERSION, Store, StoreError};
+use tessik_store::{
+    AnswerCardInput, AuthRejectionCardChange, AuthRejectionInput, EventsQuery, OpenTurnCutoffInput,
+    SUPPORTED_SCHEMA_VERSION, Store, StoreError,
+};
 
 const CREATED_AT_MS: i64 = 1_700_000_000_000;
 const CREATED_AT_RFC3339: &str = "2023-11-14T22:13:20.000Z";
@@ -2185,5 +2190,801 @@ fn open_turn_cutoff_refuses_non_chat_provider_context_without_writing() {
     );
     assert!(store.events(&events_query()).expect("events").is_empty());
     assert!(!store.session_is_paused(&session_id).expect("paused check"));
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn record_auth_rejection_revises_linked_open_card_and_reclassifies_cutoff() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "revise-session");
+
+    let cutoff_id = new_turn_cutoff_id();
+    let card_ids = CardIds {
+        card_id: entity(941),
+        revision_id: entity(942),
+    };
+    let mut input = full_input(&session_id);
+    input.kind = CutoffKind::AuthMissing;
+    input.card_id = Some(card_ids.card_id.clone());
+    input.role = Some(ModelRole::Drone);
+    input.provider = Some(Provider::Deepseek);
+    let add_key_authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: "Add your DeepSeek key".to_string(),
+        body: "Tessik can't use DeepSeek because no API key is saved. Add one in Settings; the unfinished turn will run again once the key is verified.".to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    };
+    let opened = store
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &add_key_authoring,
+            card_ids.clone(),
+        )
+        .expect("open cutoff with card");
+    assert_eq!(opened.cutoff.kind, CutoffKind::AuthMissing);
+
+    let rejected_revision_id = entity(943);
+    let rejected_body = "DeepSeek did not accept the saved API key. Replace it in Settings; the unfinished turn will run again once the key is verified.";
+    let outcome = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: cutoff_id.clone(),
+            created_at_ms: RESOLVED_AT_MS,
+            card: AuthRejectionCardChange::ReviseOpenCard {
+                revision_id: rejected_revision_id.clone(),
+                change: CardRevisionChange {
+                    title: Some("Your DeepSeek key was rejected".to_string()),
+                    body: Some(rejected_body.to_string()),
+                    actions: Some(vec![CardActionAuthoring {
+                        id: "replace_key".to_string(),
+                        label: "Replace key".to_string(),
+                        default: Some(true),
+                        danger: None,
+                        declines: None,
+                        effect: Some(CardEffect::OpenProviderSettings(
+                            CardEffectOpenProviderSettings {
+                                provider: Provider::Deepseek,
+                            },
+                        )),
+                    }]),
+                    evidence: None,
+                },
+            },
+        })
+        .expect("record auth rejection");
+
+    // The cut-off is reclassified in place: still open, same card link, context kept.
+    assert_eq!(outcome.cutoff.id, cutoff_id);
+    assert_eq!(outcome.cutoff.kind, CutoffKind::AuthRejected);
+    assert_eq!(outcome.cutoff.status, TurnCutoffStatus::Open);
+    assert_eq!(
+        outcome.cutoff.card_id.as_deref(),
+        Some(card_ids.card_id.as_str())
+    );
+    assert_eq!(outcome.cutoff.created_at, CREATED_AT_RFC3339);
+    assert_eq!(outcome.cutoff.resolved_at, None);
+    let listed = store.list_open_turn_cutoffs().expect("list open cutoffs");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].role, Some(ModelRole::Drone));
+    assert_eq!(listed[0].provider, Some(Provider::Deepseek));
+
+    // Exactly one committed event: the card_revised event carrying the caller content.
+    assert_eq!(outcome.committed_events.len(), 1);
+    let event = &outcome.committed_events[0];
+    assert_eq!(event.event_type, EVENT_CARD_REVISED);
+    assert_eq!(event.seq, 3);
+    assert_eq!(event.created_at_ms, RESOLVED_AT_MS);
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(
+        event.refs.card_id.as_deref(),
+        Some(card_ids.card_id.as_str())
+    );
+    assert_eq!(
+        event.payload,
+        EventPayload::from_card_revised(&CardRevisedPayload {
+            card_id: card_ids.card_id.clone(),
+            revision_id: rejected_revision_id.clone(),
+            title: "Your DeepSeek key was rejected".to_string(),
+            status: CardStatus::Open,
+        })
+    );
+
+    // The linked Card keeps its id and gains an immutable revision with the
+    // caller's auth_rejected wording; the prior revision is untouched.
+    let card = store
+        .card_by_id(&card_ids.card_id)
+        .expect("card lookup")
+        .expect("revised card");
+    assert_eq!(card.title, "Your DeepSeek key was rejected");
+    assert_eq!(card.current_revision_id, rejected_revision_id);
+    assert_eq!(card.status, CardStatus::Open);
+    assert_eq!(card.updated_at_ms, RESOLVED_AT_MS);
+    let revised = store
+        .card_revision(&card_ids.card_id, &rejected_revision_id)
+        .expect("revision lookup")
+        .expect("revised revision");
+    assert_eq!(revised.revision_number, 2);
+    assert_eq!(revised.body, rejected_body);
+    let original = store
+        .card_revision(&card_ids.card_id, &card_ids.revision_id)
+        .expect("original revision lookup")
+        .expect("original revision intact");
+    assert_eq!(original.revision_number, 1);
+    assert_eq!(
+        original.body,
+        "Tessik can't use DeepSeek because no API key is saved. Add one in Settings; the unfinished turn will run again once the key is verified."
+    );
+
+    // The Session stays paused and the durable log holds the three events in order.
+    assert!(store.session_is_paused(&session_id).expect("paused"));
+    let events = store.events(&events_query()).expect("events");
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2], *event);
+
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(&db).expect("direct open");
+    let row: (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT kind, role, provider FROM turn_cutoffs WHERE id = ?1",
+            params![cutoff_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("cutoff row");
+    assert_eq!(
+        row,
+        (
+            "auth_rejected".to_string(),
+            Some("drone".to_string()),
+            Some("deepseek".to_string())
+        )
+    );
+}
+
+#[test]
+fn record_auth_rejection_replaces_answered_card_relinks_and_answer_resolves_cutoff() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "replace-answer-session");
+
+    // Open an auth_missing cut-off linked to a host Card whose only action opens
+    // provider settings; answering it freezes the Card but leaves the cut-off open.
+    let cutoff_id = new_turn_cutoff_id();
+    let old_ids = CardIds {
+        card_id: entity(951),
+        revision_id: entity(952),
+    };
+    let old_body = "Tessik can't use DeepSeek because no API key is saved. Add one in Settings.";
+    let mut input = full_input(&session_id);
+    input.kind = CutoffKind::AuthMissing;
+    input.card_id = Some(old_ids.card_id.clone());
+    let add_key_authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: "Add your DeepSeek key".to_string(),
+        body: old_body.to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    };
+    store
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &add_key_authoring,
+            old_ids.clone(),
+        )
+        .expect("open cutoff with card");
+
+    let answered_at_ms = CREATED_AT_MS + 100;
+    store
+        .answer_card(AnswerCardInput {
+            command_id: "cmd-open-settings".to_string(),
+            payload_hash: "hash-open-settings".to_string(),
+            card_id: old_ids.card_id.clone(),
+            action_id: "open_settings".to_string(),
+            answers: Vec::new(),
+            source: CardActionSource::HostChrome,
+            host_facts: CardEffectHostFacts::default(),
+            created_at_ms: answered_at_ms,
+        })
+        .expect("answer old card");
+    let old_card_before = store
+        .card_by_id(&old_ids.card_id)
+        .expect("card lookup")
+        .expect("old card");
+    assert_eq!(old_card_before.status, CardStatus::Answered);
+
+    // A rejected verification authors a replacement host Card carrying the
+    // auth_rejected wording and a retry action referencing the cut-off.
+    let new_ids = CardIds {
+        card_id: entity(953),
+        revision_id: entity(954),
+    };
+    let rejected_title = "Your DeepSeek key was rejected";
+    let rejected_body = "DeepSeek did not accept the saved API key. Replace it in Settings; the unfinished turn will run again once the key is verified.";
+    let replacement_authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: rejected_title.to_string(),
+        body: rejected_body.to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "action_retry".to_string(),
+            label: "Try again".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::RetryTurn(CardEffectRetryTurn {
+                cutoff_id: cutoff_id.clone(),
+            })),
+        }],
+        evidence: None,
+    };
+    let rejection_at_ms = CREATED_AT_MS + 200;
+    let outcome = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: cutoff_id.clone(),
+            created_at_ms: rejection_at_ms,
+            card: AuthRejectionCardChange::AuthorReplacementCard {
+                authoring: replacement_authoring,
+                ids: new_ids.clone(),
+            },
+        })
+        .expect("record auth rejection replacement");
+
+    // The cut-off is reclassified and relinked to the new Card, still open.
+    assert_eq!(outcome.cutoff.id, cutoff_id);
+    assert_eq!(outcome.cutoff.kind, CutoffKind::AuthRejected);
+    assert_eq!(outcome.cutoff.status, TurnCutoffStatus::Open);
+    assert_eq!(outcome.cutoff.created_at, CREATED_AT_RFC3339);
+    assert_eq!(outcome.cutoff.resolved_at, None);
+    assert_eq!(
+        outcome.cutoff.card_id.as_deref(),
+        Some(new_ids.card_id.as_str())
+    );
+    assert_eq!(outcome.card.id, new_ids.card_id);
+    assert_eq!(outcome.card.author, CardAuthor::Host);
+    assert_eq!(outcome.card.title, rejected_title);
+    assert_eq!(outcome.card.status, CardStatus::Open);
+    assert_eq!(outcome.revision.body, rejected_body);
+    assert_eq!(outcome.committed_events.len(), 1);
+    assert_eq!(outcome.committed_events[0].event_type, EVENT_CARD_CREATED);
+    assert_eq!(outcome.committed_events[0].created_at_ms, rejection_at_ms);
+    assert_eq!(
+        outcome.committed_events[0].refs.card_id.as_deref(),
+        Some(new_ids.card_id.as_str())
+    );
+
+    // The old answered Card is untouched: same id, frozen content, original revision.
+    let old_card_after = store
+        .card_by_id(&old_ids.card_id)
+        .expect("card lookup")
+        .expect("old card intact");
+    assert_eq!(old_card_after.status, CardStatus::Answered);
+    assert_eq!(old_card_after.title, "Add your DeepSeek key");
+    assert_eq!(old_card_after.current_revision_id, old_ids.revision_id);
+    assert_eq!(old_card_after.answered_at_ms, Some(answered_at_ms));
+    let old_revision = store
+        .card_revision(&old_ids.card_id, &old_ids.revision_id)
+        .expect("revision lookup")
+        .expect("old revision");
+    assert_eq!(old_revision.body, old_body);
+
+    // The relinked replacement Card answers through the existing path and
+    // resolves the cut-off, resuming the Session.
+    let resolved = store
+        .answer_card(AnswerCardInput {
+            command_id: "cmd-retry".to_string(),
+            payload_hash: "hash-retry".to_string(),
+            card_id: new_ids.card_id.clone(),
+            action_id: "action_retry".to_string(),
+            answers: Vec::new(),
+            source: CardActionSource::HostChrome,
+            host_facts: CardEffectHostFacts::default(),
+            created_at_ms: RESOLVED_AT_MS,
+        })
+        .expect("answer replacement card");
+    assert_eq!(resolved.committed_events.len(), 2);
+    assert_eq!(
+        resolved.committed_events[1].event_type,
+        EVENT_TURN_CUTOFF_RESOLVED
+    );
+    let cutoff = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("cutoff lookup")
+        .expect("present");
+    assert_eq!(cutoff.status, TurnCutoffStatus::Resolved);
+    assert_eq!(cutoff.resolved_at.as_deref(), Some(RESOLVED_AT_RFC3339));
+    assert!(!store.session_is_paused(&session_id).expect("paused check"));
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn record_auth_rejection_repeated_rejections_revise_open_card_without_duplicates() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "repeat-session");
+
+    let cutoff_id = new_turn_cutoff_id();
+    let card_ids = CardIds {
+        card_id: entity(961),
+        revision_id: entity(962),
+    };
+    let mut input = full_input(&session_id);
+    input.kind = CutoffKind::AuthMissing;
+    input.card_id = Some(card_ids.card_id.clone());
+    let authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: "Add your DeepSeek key".to_string(),
+        body: "Tessik can't use DeepSeek because no API key is saved.".to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    };
+    store
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &authoring,
+            card_ids.clone(),
+        )
+        .expect("open cutoff with card");
+
+    let first = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: cutoff_id.clone(),
+            created_at_ms: CREATED_AT_MS + 100,
+            card: AuthRejectionCardChange::ReviseOpenCard {
+                revision_id: entity(963),
+                change: CardRevisionChange {
+                    title: Some("Your DeepSeek key was rejected".to_string()),
+                    body: Some("DeepSeek did not accept the saved API key.".to_string()),
+                    actions: None,
+                    evidence: None,
+                },
+            },
+        })
+        .expect("first rejection");
+    assert_eq!(first.cutoff.kind, CutoffKind::AuthRejected);
+    assert_eq!(first.card.id, card_ids.card_id);
+    assert_eq!(first.revision.revision_number, 2);
+    assert_eq!(first.committed_events.len(), 1);
+    assert_eq!(first.committed_events[0].event_type, EVENT_CARD_REVISED);
+
+    let second = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: cutoff_id.clone(),
+            created_at_ms: CREATED_AT_MS + 200,
+            card: AuthRejectionCardChange::ReviseOpenCard {
+                revision_id: entity(964),
+                change: CardRevisionChange {
+                    title: Some("Your DeepSeek key was rejected".to_string()),
+                    body: Some("DeepSeek still did not accept the saved API key.".to_string()),
+                    actions: None,
+                    evidence: None,
+                },
+            },
+        })
+        .expect("second rejection");
+    assert_eq!(second.card.id, card_ids.card_id);
+    assert_eq!(second.revision.revision_number, 3);
+    assert_eq!(second.committed_events[0].event_type, EVENT_CARD_REVISED);
+
+    // One Card carries both new revisions; the current revision is the latest.
+    let card = store
+        .card_by_id(&card_ids.card_id)
+        .expect("card lookup")
+        .expect("card");
+    assert_eq!(card.current_revision_id, entity(964));
+    assert_eq!(card.status, CardStatus::Open);
+    assert_eq!(store.snapshot().expect("snapshot").cards.len(), 1);
+    assert!(store.session_is_paused(&session_id).expect("paused"));
+
+    // Authoring a replacement over an already-open Card is refused so a repeated
+    // rejection can never emit a duplicate Card.
+    let dup_ids = CardIds {
+        card_id: entity(965),
+        revision_id: entity(966),
+    };
+    let dup_authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: "Duplicate".to_string(),
+        body: "Should never be authored.".to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    };
+    let events_before = store.events(&events_query()).expect("events").len();
+    let error = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: cutoff_id.clone(),
+            created_at_ms: CREATED_AT_MS + 300,
+            card: AuthRejectionCardChange::AuthorReplacementCard {
+                authoring: dup_authoring,
+                ids: dup_ids.clone(),
+            },
+        })
+        .expect_err("replacement over open card must be refused");
+    assert!(
+        matches!(error, StoreError::Conflict),
+        "unexpected: {error:?}"
+    );
+    assert_eq!(
+        store.card_by_id(&dup_ids.card_id).expect("card lookup"),
+        None
+    );
+    assert_eq!(
+        store.events(&events_query()).expect("events").len(),
+        events_before
+    );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn record_auth_rejection_refuses_invalid_cutoff_state_without_writing() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    fn revise(rev: u128) -> AuthRejectionCardChange {
+        AuthRejectionCardChange::ReviseOpenCard {
+            revision_id: entity(rev),
+            change: CardRevisionChange {
+                title: Some("Rejected key".to_string()),
+                body: Some("The saved key was rejected.".to_string()),
+                actions: None,
+                evidence: None,
+            },
+        }
+    }
+
+    // An unknown cut-off id refuses with no write.
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let error = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: new_turn_cutoff_id(),
+            created_at_ms: CREATED_AT_MS + 100,
+            card: revise(970),
+        })
+        .expect_err("unknown cutoff refused");
+    assert!(matches!(error, StoreError::NotFound), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+
+    // A resolved cut-off refuses with no write.
+    let resolved_session = new_session_id();
+    open_session(&store, &resolved_session, "resolved-dir");
+    let mut auth_input = full_input(&resolved_session);
+    auth_input.kind = CutoffKind::AuthMissing;
+    auth_input.card_id = None;
+    let opened = store
+        .open_turn_cutoff(auth_input)
+        .expect("open auth cutoff");
+    store
+        .resolve_turn_cutoff(&opened.cutoff.id, CREATED_AT_MS + 50)
+        .expect("resolve cutoff");
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let error = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: opened.cutoff.id.clone(),
+            created_at_ms: CREATED_AT_MS + 100,
+            card: revise(971),
+        })
+        .expect_err("resolved cutoff refused");
+    assert!(matches!(error, StoreError::Conflict), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+
+    // A non-auth kind refuses with no write and leaves the row unchanged.
+    let rate_session = new_session_id();
+    open_session(&store, &rate_session, "rate-dir");
+    let mut rate_input = full_input(&rate_session);
+    rate_input.card_id = None;
+    let rate_opened = store
+        .open_turn_cutoff(rate_input)
+        .expect("open rate cutoff");
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let error = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: rate_opened.cutoff.id.clone(),
+            created_at_ms: CREATED_AT_MS + 100,
+            card: revise(972),
+        })
+        .expect_err("non-auth kind refused");
+    assert!(matches!(error, StoreError::InvalidInput(_)), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+    let rate = store
+        .get_turn_cutoff(&rate_opened.cutoff.id)
+        .expect("lookup")
+        .expect("rate cutoff");
+    assert_eq!(rate.kind, CutoffKind::RateLimited);
+
+    // An auth cut-off with no linked Card refuses with no write.
+    let unlinked_session = new_session_id();
+    open_session(&store, &unlinked_session, "unlinked-dir");
+    let mut unlinked = full_input(&unlinked_session);
+    unlinked.kind = CutoffKind::AuthMissing;
+    unlinked.card_id = None;
+    let unlinked_opened = store
+        .open_turn_cutoff(unlinked)
+        .expect("open unlinked cutoff");
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let error = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: unlinked_opened.cutoff.id.clone(),
+            created_at_ms: CREATED_AT_MS + 100,
+            card: revise(973),
+        })
+        .expect_err("missing linked card refused");
+    assert!(matches!(error, StoreError::NotFound), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+
+    // An auth cut-off linked to a nonexistent Card refuses with no write.
+    let dangling_session = new_session_id();
+    open_session(&store, &dangling_session, "dangling-dir");
+    let mut dangling = full_input(&dangling_session);
+    dangling.kind = CutoffKind::AuthMissing;
+    dangling.card_id = Some(entity(974));
+    let dangling_opened = store
+        .open_turn_cutoff(dangling)
+        .expect("open dangling cutoff");
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let error = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: dangling_opened.cutoff.id.clone(),
+            created_at_ms: CREATED_AT_MS + 100,
+            card: revise(975),
+        })
+        .expect_err("dangling linked card refused");
+    assert!(matches!(error, StoreError::NotFound), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn record_auth_rejection_refuses_inconsistent_change_and_bad_inputs() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "inconsistent-session");
+
+    // ReviseOpenCard against a terminal (answered) Card refuses with no write.
+    let cutoff_id = new_turn_cutoff_id();
+    let card_ids = CardIds {
+        card_id: entity(981),
+        revision_id: entity(982),
+    };
+    let mut input = full_input(&session_id);
+    input.kind = CutoffKind::AuthMissing;
+    input.card_id = Some(card_ids.card_id.clone());
+    let authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: "Add your DeepSeek key".to_string(),
+        body: "Tessik can't use DeepSeek because no API key is saved.".to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    };
+    store
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &authoring,
+            card_ids.clone(),
+        )
+        .expect("open cutoff with card");
+    store
+        .answer_card(AnswerCardInput {
+            command_id: "cmd-open-settings".to_string(),
+            payload_hash: "hash-open-settings".to_string(),
+            card_id: card_ids.card_id.clone(),
+            action_id: "open_settings".to_string(),
+            answers: Vec::new(),
+            source: CardActionSource::HostChrome,
+            host_facts: CardEffectHostFacts::default(),
+            created_at_ms: CREATED_AT_MS + 100,
+        })
+        .expect("answer card");
+
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let cards_before = store.snapshot().expect("snapshot").cards.len();
+    let error = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: cutoff_id.clone(),
+            created_at_ms: CREATED_AT_MS + 200,
+            card: AuthRejectionCardChange::ReviseOpenCard {
+                revision_id: entity(983),
+                change: CardRevisionChange {
+                    title: Some("x".to_string()),
+                    body: Some("y".to_string()),
+                    actions: None,
+                    evidence: None,
+                },
+            },
+        })
+        .expect_err("revise terminal card refused");
+    assert!(matches!(error, StoreError::CardNotOpen), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+    assert_eq!(
+        store.snapshot().expect("snapshot").cards.len(),
+        cards_before
+    );
+    let cutoff = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff");
+    assert_eq!(cutoff.kind, CutoffKind::AuthMissing);
+
+    // Input validation refuses before any writer roundtrip; no cutoff required.
+    let negative = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: new_turn_cutoff_id(),
+            created_at_ms: -1,
+            card: AuthRejectionCardChange::ReviseOpenCard {
+                revision_id: entity(984),
+                change: CardRevisionChange {
+                    title: None,
+                    body: None,
+                    actions: None,
+                    evidence: None,
+                },
+            },
+        })
+        .expect_err("negative timestamp refused");
+    assert!(
+        matches!(negative, StoreError::InvalidInput(_)),
+        "{negative:?}"
+    );
+
+    let empty_cutoff = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: String::new(),
+            created_at_ms: CREATED_AT_MS,
+            card: AuthRejectionCardChange::ReviseOpenCard {
+                revision_id: entity(985),
+                change: CardRevisionChange {
+                    title: None,
+                    body: None,
+                    actions: None,
+                    evidence: None,
+                },
+            },
+        })
+        .expect_err("empty cutoff id refused");
+    assert!(
+        matches!(empty_cutoff, StoreError::InvalidInput(_)),
+        "{empty_cutoff:?}"
+    );
+
+    let empty_revision = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: new_turn_cutoff_id(),
+            created_at_ms: CREATED_AT_MS,
+            card: AuthRejectionCardChange::ReviseOpenCard {
+                revision_id: String::new(),
+                change: CardRevisionChange {
+                    title: None,
+                    body: None,
+                    actions: None,
+                    evidence: None,
+                },
+            },
+        })
+        .expect_err("empty revision id refused");
+    assert!(
+        matches!(empty_revision, StoreError::InvalidInput(_)),
+        "{empty_revision:?}"
+    );
+
+    let empty_card_id = store
+        .record_auth_rejection(AuthRejectionInput {
+            cutoff_id: new_turn_cutoff_id(),
+            created_at_ms: CREATED_AT_MS,
+            card: AuthRejectionCardChange::AuthorReplacementCard {
+                authoring: CardAuthoring {
+                    project_id: None,
+                    task_id: None,
+                    drone_id: None,
+                    session_id: Some(session_id.clone()),
+                    title: "Title".to_string(),
+                    body: "Body".to_string(),
+                    actions: Vec::new(),
+                    evidence: None,
+                },
+                ids: CardIds {
+                    card_id: String::new(),
+                    revision_id: entity(986),
+                },
+            },
+        })
+        .expect_err("empty replacement card id refused");
+    assert!(
+        matches!(empty_card_id, StoreError::InvalidInput(_)),
+        "{empty_card_id:?}"
+    );
+
     store.close_clean().expect("close clean");
 }

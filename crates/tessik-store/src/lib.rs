@@ -288,6 +288,54 @@ pub struct OpenTurnCutoff {
     pub provider: Option<Provider>,
 }
 
+/// Caller-supplied update to the linked recovery Card when recording one
+/// provider key verification rejection (ADR 0005). The store never authors
+/// wording; the caller supplies title, body, and actions. The transaction
+/// selects the applicable change from the linked Card's actual current status
+/// and refuses a mismatch: [`AuthRejectionCardChange::ReviseOpenCard`] applies
+/// while the Card is open, revising it in place under the same id, and
+/// [`AuthRejectionCardChange::AuthorReplacementCard`] applies once the Card is
+/// terminal, authoring a replacement host Card and relinking the cut-off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthRejectionCardChange {
+    /// Revise the linked open Card in place with a new immutable revision.
+    ReviseOpenCard {
+        revision_id: String,
+        change: CardRevisionChange,
+    },
+    /// Author a replacement host Card because the linked Card is terminal.
+    AuthorReplacementCard {
+        authoring: CardAuthoring,
+        ids: CardIds,
+    },
+}
+
+/// Validated input for recording one provider key verification rejection
+/// against an open auth cut-off (ADR 0005).
+///
+/// `created_at_ms` timestamps the Card revision or replacement; the cut-off
+/// stays open awaiting a verified key, so it is never used to resolve the
+/// cut-off. The cut-off kind flips to `auth_rejected` inside the transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthRejectionInput {
+    pub cutoff_id: String,
+    pub created_at_ms: i64,
+    pub card: AuthRejectionCardChange,
+}
+
+/// Result of recording one auth rejection: the updated cut-off (kind
+/// `auth_rejected`, still open), the resulting open Card and its current
+/// immutable revision, and the committed durable events in commit order. On
+/// the revise path `card.id` is the original Card; on the replacement path it
+/// is the newly authored Card the cut-off was relinked to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthRejectionOutcome {
+    pub cutoff: TurnCutoff,
+    pub card: StoredCard,
+    pub revision: StoredCardRevision,
+    pub committed_events: Vec<StoredEvent>,
+}
+
 /// Result of preparing an `answer_card` command against the read-only pool.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnswerCardPreparation {
@@ -701,6 +749,10 @@ enum WriterCommand {
         transition: TurnCutoffTransition,
         resolved_at_ms: i64,
         reply: Sender<Result<TurnCutoffOutcome, StoreError>>,
+    },
+    RecordAuthRejection {
+        input: AuthRejectionInput,
+        reply: Sender<Result<AuthRejectionOutcome, StoreError>>,
     },
     RenewSession {
         renewal: RenewSessionRecord,
@@ -1696,6 +1748,53 @@ impl Store {
         resolved_at_ms: i64,
     ) -> Result<TurnCutoffOutcome, StoreError> {
         self.transition_turn_cutoff(cutoff_id, TurnCutoffTransition::Dismiss, resolved_at_ms)
+    }
+
+    /// Record one provider key verification rejection against an open auth
+    /// cut-off (ADR 0005). One writer transaction flips the cut-off kind to
+    /// `auth_rejected` and ensures the linked recovery Card carries the
+    /// caller-supplied wording: revising the Card in place (`card_revised`) while
+    /// it is open, or authoring a replacement host Card and relinking the cut-off
+    /// (`card_created`) once it is terminal. The store authors no wording; the
+    /// caller supplies title, body, and actions through [`AuthRejectionCardChange`].
+    ///
+    /// Refuses with no write when the cut-off is unknown
+    /// ([`StoreError::NotFound`]), not open ([`StoreError::Conflict`]), not an auth
+    /// cut-off ([`StoreError::InvalidInput`]), has no resolvable linked Card
+    /// ([`StoreError::NotFound`]), or when the supplied Card change disagrees with
+    /// the linked Card's actual status ([`StoreError::CardNotOpen`] or
+    /// [`StoreError::Conflict`]). Emits only the one Card event and returns the
+    /// updated cut-off with its Card, revision, and ordered committed events.
+    pub fn record_auth_rejection(
+        &self,
+        input: AuthRejectionInput,
+    ) -> Result<AuthRejectionOutcome, StoreError> {
+        validate_turn_cutoff_reference("cutoff id", &input.cutoff_id)?;
+        if input.created_at_ms < 0 {
+            return Err(StoreError::InvalidInput(
+                "turn cutoff timestamp must not be negative".to_string(),
+            ));
+        }
+        format_timestamp_ms(input.created_at_ms).map_err(|_| {
+            StoreError::InvalidInput("turn cutoff timestamp is out of range".to_string())
+        })?;
+        match &input.card {
+            AuthRejectionCardChange::ReviseOpenCard { revision_id, .. } => {
+                if revision_id.is_empty() {
+                    return Err(StoreError::InvalidInput(
+                        "card revision id must not be empty".to_string(),
+                    ));
+                }
+            }
+            AuthRejectionCardChange::AuthorReplacementCard { ids, .. } => {
+                if ids.card_id.is_empty() || ids.revision_id.is_empty() {
+                    return Err(StoreError::InvalidInput(
+                        "replacement card ids must not be empty".to_string(),
+                    ));
+                }
+            }
+        }
+        self.roundtrip_writer(|reply| WriterCommand::RecordAuthRejection { input, reply })
     }
 
     fn transition_turn_cutoff(
@@ -2753,6 +2852,9 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
                     transition,
                     resolved_at_ms,
                 ));
+            }
+            Ok(WriterCommand::RecordAuthRejection { input, reply }) => {
+                let _ = reply.send(record_auth_rejection_command(&mut conn, input));
             }
             Ok(WriterCommand::RenewSession { renewal, reply }) => {
                 let _ = reply.send(renew_session_command(&mut conn, renewal));
@@ -5078,6 +5180,251 @@ fn transition_turn_cutoff_command(
         cutoff,
         committed_events: vec![event],
     })
+}
+
+/// Record one provider key verification rejection against an open auth cut-off
+/// in a single writer transaction (ADR 0005): flip the cut-off kind to
+/// `auth_rejected` and ensure the linked recovery Card carries the caller-supplied
+/// wording. While the linked Card is still open, revise it in place and commit
+/// `card_revised`; once it is terminal (answered or withdrawn), author a replacement
+/// host Card, relink the cut-off to it, and commit `card_created`. The actual
+/// linked-Card status selects the path inside the transaction; a change that
+/// disagrees with reality is refused with no write. Only the one Card event is
+/// emitted; the silent kind flip adds no cut-off event.
+fn record_auth_rejection_command(
+    conn: &mut Connection,
+    input: AuthRejectionInput,
+) -> Result<AuthRejectionOutcome, StoreError> {
+    let tx = conn.transaction()?;
+
+    // The cut-off must exist, still be open, and be an auth cut-off.
+    let raw =
+        query_turn_cutoff_row(&tx, "id = ?1", &input.cutoff_id)?.ok_or(StoreError::NotFound)?;
+    let current = raw.into_turn_cutoff()?;
+    if current.status != TurnCutoffStatus::Open {
+        return Err(StoreError::Conflict);
+    }
+    if !matches!(
+        current.kind,
+        CutoffKind::AuthMissing | CutoffKind::AuthRejected
+    ) {
+        return Err(StoreError::InvalidInput(
+            "turn cutoff kind is not an auth cut-off".to_string(),
+        ));
+    }
+
+    // Recovery rewords the linked Card or replaces it, so a resolvable linked
+    // Card must exist.
+    let linked_card_id = current.card_id.as_deref().ok_or(StoreError::NotFound)?;
+    let linked_card = load_card_in_tx(&tx, linked_card_id)?;
+    let linked_card_is_open = linked_card.status == CardStatus::Open;
+
+    // The actual linked-Card status selects the update; refuse mismatches so a
+    // repeated rejection never emits a duplicate Card over an open one.
+    let (card, revision, card_event) = match &input.card {
+        AuthRejectionCardChange::ReviseOpenCard {
+            revision_id,
+            change,
+        } => {
+            if !linked_card_is_open {
+                return Err(StoreError::CardNotOpen);
+            }
+            revise_open_card_content_in_tx(
+                &tx,
+                &CardAuthorScope::Host,
+                linked_card.id.as_str(),
+                revision_id.as_str(),
+                change,
+                input.created_at_ms,
+            )?
+        }
+        AuthRejectionCardChange::AuthorReplacementCard { authoring, ids } => {
+            if linked_card_is_open {
+                return Err(StoreError::Conflict);
+            }
+            let emitted = core_emit_card(
+                &CardAuthorScope::Host,
+                authoring,
+                ids.clone(),
+                input.created_at_ms,
+            )
+            .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
+            insert_emitted_card_in_tx(&tx, emitted)?
+        }
+    };
+
+    // Flip the kind silently and relink onto the replacement Card when one was
+    // authored. The open-status guard keeps the write race-safe.
+    let mut updated = current.clone();
+    updated.kind = CutoffKind::AuthRejected;
+    if matches!(
+        input.card,
+        AuthRejectionCardChange::AuthorReplacementCard { .. }
+    ) {
+        updated.card_id = Some(card.id.clone());
+    }
+    let updated_rows = tx
+        .execute(
+            "UPDATE turn_cutoffs SET kind = ?2, card_id = ?3 \
+             WHERE id = ?1 AND status = 'open'",
+            params![
+                input.cutoff_id,
+                CutoffKind::AuthRejected.as_str(),
+                updated.card_id
+            ],
+        )
+        .map_err(constraint_write_error)?;
+    if updated_rows != 1 {
+        return Err(StoreError::Conflict);
+    }
+
+    tx.commit()?;
+    Ok(AuthRejectionOutcome {
+        cutoff: updated,
+        card,
+        revision,
+        committed_events: vec![card_event],
+    })
+}
+
+/// Revise an open Card's content in place inside one transaction: append the
+/// immutable revision row, update the Card's current title, actions, and
+/// evidence, and commit the compact `card_revised` event. This mirrors the
+/// revision mechanics of [`revise_card_command`] without its superseded-cut-off
+/// dismissal, because auth-recovery rewording must keep the cut-off open. Returns
+/// the updated Card, its new revision, and the committed event.
+fn revise_open_card_content_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    author: &CardAuthorScope,
+    card_id: &str,
+    revision_id: &str,
+    change: &CardRevisionChange,
+    created_at_ms: i64,
+) -> Result<(StoredCard, StoredCardRevision, StoredEvent), StoreError> {
+    let raw = tx
+        .query_row(
+            "SELECT id, project_id, task_id, drone_id, session_id, author, title, status, \
+             current_revision_id, actions_json, evidence_json, read_at, answered_at, withdrawn_at, \
+             created_at, updated_at FROM cards WHERE id = ?1",
+            params![card_id],
+            raw_card_from_row,
+        )
+        .optional()?;
+    let mut card = match raw {
+        Some(raw) => raw.into_stored()?,
+        None => return Err(StoreError::NotFound),
+    };
+    let current_body: String = tx
+        .query_row(
+            "SELECT body FROM card_revisions WHERE card_id = ?1 AND revision_id = ?2",
+            params![card.id, card.current_revision_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::Corrupt)?;
+    let plan = core_revise_card(
+        CardRevisionView {
+            status: card.status,
+            author: card.author,
+            task_id: card.task_id.as_deref(),
+            drone_id: card.drone_id.as_deref(),
+            title: &card.title,
+            actions: &card.actions,
+            body: &current_body,
+            evidence: card.evidence.as_ref(),
+        },
+        author,
+        change,
+    )
+    .map_err(map_card_author_error)?;
+    let max_revision_number: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(revision_number), 0) FROM card_revisions WHERE card_id = ?1",
+        params![card.id],
+        |row| row.get(0),
+    )?;
+    let next_revision_number = max_revision_number.checked_add(1).ok_or_else(|| {
+        StoreError::InvalidInput("card revision number is out of range".to_string())
+    })?;
+    let revision_number = u64::try_from(next_revision_number).map_err(|_| {
+        StoreError::InvalidInput("card revision number is out of range".to_string())
+    })?;
+    let actions_json = serde_json::to_string(&plan.actions)
+        .map_err(|_| StoreError::InvalidInput("card actions are not serializable".to_string()))?;
+    let evidence_json = match &plan.evidence {
+        Some(evidence) => Some(serde_json::to_string(evidence).map_err(|_| {
+            StoreError::InvalidInput("card evidence is not serializable".to_string())
+        })?),
+        None => None,
+    };
+    tx.execute(
+        "INSERT INTO card_revisions (revision_id, card_id, body, sha256, revision_number, \
+         created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            revision_id,
+            card.id,
+            plan.body,
+            plan.sha256,
+            next_revision_number,
+            created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    let updated = tx
+        .execute(
+            "UPDATE cards SET title = ?1, actions_json = ?2, evidence_json = ?3, \
+             current_revision_id = ?4, updated_at = ?5 WHERE id = ?6 AND status = 'open'",
+            params![
+                plan.title,
+                actions_json,
+                evidence_json,
+                revision_id,
+                created_at_ms,
+                card.id,
+            ],
+        )
+        .map_err(constraint_write_error)?;
+    if updated != 1 {
+        return Err(StoreError::CardNotOpen);
+    }
+    let refs = card_event_refs(&card);
+    let actor = card_event_actor(card.author);
+    let payload = EventPayload::from_card_revised(&CardRevisedPayload {
+        card_id: card.id.clone(),
+        revision_id: revision_id.to_string(),
+        title: plan.title.clone(),
+        status: CardStatus::Open,
+    });
+    let seq = insert_event_in_tx(
+        tx,
+        EVENT_CARD_REVISED,
+        &actor,
+        &refs,
+        &payload,
+        created_at_ms,
+    )?;
+    let event = StoredEvent {
+        seq,
+        event_type: EVENT_CARD_REVISED.to_string(),
+        actor,
+        created_at_ms,
+        refs,
+        payload,
+    };
+    card.title = plan.title;
+    card.actions = plan.actions;
+    card.evidence = plan.evidence;
+    card.status = CardStatus::Open;
+    card.current_revision_id = revision_id.to_string();
+    card.updated_at_ms = created_at_ms;
+    let revision = StoredCardRevision {
+        revision_id: revision_id.to_string(),
+        card_id: card.id.clone(),
+        body: plan.body,
+        sha256: plan.sha256,
+        revision_number,
+        created_at_ms,
+    };
+    Ok((card, revision, event))
 }
 
 struct NewSessionRow<'a> {
