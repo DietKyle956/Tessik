@@ -195,6 +195,31 @@ cut-offs in this spec.
   Session pause. Repeated transitions return `TurnCutoffError::Conflict` with
   no write or publish.
 
+`with_retry_clock(Arc<dyn TurnRetryClock>)` and
+`with_retry_control(Arc<dyn TurnRetryControl>)` inject the automatic retry
+time and post-commit RPC seams; the defaults use the system clock and an
+unavailable control. No retry schedule is persisted. After a classified
+failure commits and publishes `turn_cutoff_opened`, `tessik-core`'s
+`plan_retry` runs with the injected clock's `now_ms`:
+
+- The first `network_transient` failure for a Session opens the cut-off,
+  schedules one in-memory retry at `now_ms + 2000`, and calls
+  `retry_last_turn(sessionId)` only after the delay. Success resolves the
+  cut-off with the injected clock time and publishes the committed
+  `turn_cutoff_resolved` event; failure keeps the cut-off open, classifies the
+  final failure from typed fields plus key state, and stops without a third
+  attempt. Dropping the service aborts scheduled retry tasks, and a fresh
+  service does not auto-retry an already-open cut-off.
+- Residual `context_overflow` runs one post-commit `compact(sessionId)` then
+  one `retry_last_turn(sessionId)` with no Card. Success resolves the cut-off;
+  compact failure, retry failure, or another overflow stops with the cut-off
+  open and no further compact or retry.
+- `auth_missing`, `auth_rejected`, `rate_limited`, and `unknown` failures
+  perform zero automatic retries.
+- `recovery_for(cutoffId)` exposes the in-memory final typed kind and selected
+  `tessik-core` recovery path for a cut-off that stopped after automatic
+  recovery work; it is lost on restart and not persisted.
+
 The failed turn, its transcript, and any stored key value are untouched by
 cut-off handling. Snapshots expose the derived pause and open cut-off details
 per Session as described in the Snapshot section so Mind and Drone consumers
