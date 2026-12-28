@@ -561,15 +561,12 @@ fn strict_parse_refuses_unknown_fields_missing_fields_and_wrong_types() {
         );
     }
 
-    for json in [
-        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"urgent":true}]}"#,
-    ] {
-        assert_eq!(
-            parse_card_authoring_json(json),
-            Err(CardValidationError::UnknownAuthoringField),
-            "json: {json}"
-        );
-    }
+    let json = r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"urgent":true}]}"#;
+    assert_eq!(
+        parse_card_authoring_json(json),
+        Err(CardValidationError::UnknownAuthoringField),
+        "json: {json}"
+    );
 
     assert_eq!(
         parse_card_authoring_json(

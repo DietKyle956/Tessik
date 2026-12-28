@@ -470,7 +470,20 @@ cut-off and publish no event. Any classified cut-off commits one durable
 message id and one Activity-visible `turn_cutoff_opened` event atomically
 through the store, then publishes the committed wire event after commit.
 Duplicate opens for the same Session are refused without a second row, event,
-or publish. Before a provider request, `check_pre_request` uses the injected
+or publish, except that a new failed turn while the open cut-off has an active
+automatic retry or compact recovery is treated as the retry failing, leaving
+the existing row open with no duplicate event. For each of the six cut-off
+kinds the service emits one host-authored recovery Card through the Card
+subsystem with the exact ADR 0005 wording, action labels, defaults, and typed
+recovery effects, scoped to the Session plus available Project, Task, and
+Drone references, and links its id in `turn_cutoffs.card_id`. Automatic retry
+and compact+retry run without a Card; `network_transient` and
+`context_overflow` Cards appear only after the residual failure. Answering an
+`open_provider_settings` recovery action leaves the cut-off open; atomic Card
+answer/effect execution, verification-triggered retry, role-override execution,
+and Card-driven dismissal remain future TES-83/TES-84 work.
+
+Before a provider request, `check_pre_request` uses the injected
 keychain presence and stored sanitized `provider_status` verification to open
 an `auth_missing` cut-off when the key is missing or the keychain is
 unavailable, an `auth_rejected` cut-off when stored verification is rejected,

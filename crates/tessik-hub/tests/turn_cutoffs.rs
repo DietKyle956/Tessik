@@ -15,15 +15,17 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
-    ACTIVITY_VISIBLE_EVENT_TYPES, CutoffKind, EVENT_TURN_CUTOFF_DISMISSED,
+    ACTIVITY_VISIBLE_EVENT_TYPES, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring,
+    CardEffect, CardEffectOpenProviderSettings, CardEffectRetryTurn, CardEffectStartNewSession,
+    CardEffectUseOtherProvider, CutoffKind, EVENT_CARD_CREATED, EVENT_TURN_CUTOFF_DISMISSED,
     EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, ModelRole, Provider,
     ProviderVerification, SessionKind, TurnCutoffStatus,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
-    MemoryKeychain, NETWORK_TRANSIENT_RETRY_DELAY_MS, OMP_ERROR_CONTEXT_OVERFLOW,
+    CardAuthorScope, MemoryKeychain, NETWORK_TRANSIENT_RETRY_DELAY_MS, OMP_ERROR_CONTEXT_OVERFLOW,
     OMP_ERROR_TRANSIENT, OpenSessionRecord, ProviderKeyState, RecoveryPath, Secret,
-    SessionRowStatus,
+    SessionRowStatus, new_card_ids, new_turn_cutoff_id,
 };
 use tessik_hub::artifacts::ArtifactStore;
 use tessik_hub::cutoffs::{
@@ -228,22 +230,51 @@ async fn snapshot_projects_session_pause_and_open_cutoff_without_mutating_status
     let transcript = b"{\"type\":\"user_message\",\"content\":{\"text\":\"keep me\"}}\n";
     std::fs::write(&transcript_path, transcript).expect("write transcript");
 
+    let cutoff_id = new_turn_cutoff_id();
+    let card_ids = new_card_ids();
+    let authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_a.clone()),
+        title: "DeepSeek is limiting requests".to_string(),
+        body: "The provider paused new work for now. You can try the turn again, or use z.AI \
+               for this role."
+            .to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "action_retry".to_string(),
+            label: "Try again".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::RetryTurn(CardEffectRetryTurn {
+                cutoff_id: cutoff_id.clone(),
+            })),
+        }],
+        evidence: None,
+    };
     let cutoff = store
-        .open_turn_cutoff(OpenTurnCutoffInput {
-            session_id: session_a.clone(),
-            project_id: Some(entity(101)),
-            task_id: Some(entity(102)),
-            drone_id: Some(entity(103)),
-            kind: tessik_contract::CutoffKind::RateLimited,
-            stop_reason: "error".to_string(),
-            error_status: Some(429),
-            error_id: Some(tessik_core::OMP_ERROR_USAGE_LIMIT),
-            retryable: Some(true),
-            failed_message_id: Some("msg-user-failed".to_string()),
-            card_id: Some(entity(104)),
-            created_at_ms: 1_700_000_000_000,
-        })
-        .expect("open cutoff");
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            OpenTurnCutoffInput {
+                session_id: session_a.clone(),
+                project_id: Some(entity(101)),
+                task_id: Some(entity(102)),
+                drone_id: Some(entity(103)),
+                kind: tessik_contract::CutoffKind::RateLimited,
+                stop_reason: "error".to_string(),
+                error_status: Some(429),
+                error_id: Some(tessik_core::OMP_ERROR_USAGE_LIMIT),
+                retryable: Some(true),
+                failed_message_id: Some("msg-user-failed".to_string()),
+                card_id: Some(card_ids.card_id.clone()),
+                created_at_ms: 1_700_000_000_000,
+            },
+            &CardAuthorScope::Host,
+            &authoring,
+            card_ids.clone(),
+        )
+        .expect("open cutoff with card");
 
     let server = start_hub(&home, store.clone()).await;
     let snapshot = get_json(server.port, "/api/snapshot");
@@ -266,7 +297,7 @@ async fn snapshot_projects_session_pause_and_open_cutoff_without_mutating_status
                     "errorId": 524288,
                     "retryable": true,
                     "failedMessageId": "msg-user-failed",
-                    "cardId": entity(104),
+                    "cardId": card_ids.card_id,
                     "status": "open",
                     "createdAt": "2023-11-14T22:13:20.000Z",
                     "resolvedAt": null,
@@ -280,6 +311,9 @@ async fn snapshot_projects_session_pause_and_open_cutoff_without_mutating_status
             }
         ])
     );
+    assert_eq!(snapshot["cards"][0]["id"], json!(card_ids.card_id));
+    assert_eq!(snapshot["cards"][0]["author"], json!("host"));
+    assert_eq!(snapshot["cards"][0]["sessionId"], json!(session_a));
 
     assert_eq!(
         store
@@ -304,15 +338,16 @@ async fn snapshot_projects_session_pause_and_open_cutoff_without_mutating_status
 
     let events = get_json(server.port, &format!("/api/events?sessionId={session_a}"));
     let events = events["events"].as_array().expect("events array");
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["type"], json!("turn_cutoff_opened"));
-    assert_eq!(events[0]["payload"]["cutoffId"], json!(cutoff.cutoff.id));
-    assert_eq!(events[0]["payload"]["kind"], json!("rate_limited"));
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["type"], json!("card_created"));
+    assert_eq!(events[1]["type"], json!("turn_cutoff_opened"));
+    assert_eq!(events[1]["payload"]["cutoffId"], json!(cutoff.cutoff.id));
+    assert_eq!(events[1]["payload"]["kind"], json!("rate_limited"));
     assert_eq!(
-        events[0]["payload"]["failedMessageId"],
+        events[1]["payload"]["failedMessageId"],
         json!("msg-user-failed")
     );
-    assert!(events[0]["payload"].get("errorMessage").is_none());
+    assert!(events[1]["payload"].get("errorMessage").is_none());
 
     server.stop().await;
 }
@@ -328,11 +363,12 @@ fn available_key_state() -> ProviderKeyState {
 fn failed_input(session_id: &str) -> FailedTurnCutoffInput {
     FailedTurnCutoffInput {
         role: ModelRole::Mind,
+        provider: Provider::Deepseek,
         session_id: session_id.to_string(),
         project_id: Some(entity(101)),
         task_id: Some(entity(102)),
         drone_id: Some(entity(103)),
-        card_id: Some(entity(104)),
+        card_id: None,
         stop_reason: "error".to_string(),
         error_status: Some(429),
         error_id: Some(tessik_core::OMP_ERROR_USAGE_LIMIT),
@@ -345,6 +381,7 @@ fn failed_input(session_id: &str) -> FailedTurnCutoffInput {
 
 fn pre_request_input(session_id: &str, provider: Provider) -> PreRequestCutoffInput {
     PreRequestCutoffInput {
+        role: ModelRole::Mind,
         session_id: session_id.to_string(),
         project_id: Some(entity(201)),
         task_id: None,
@@ -373,6 +410,179 @@ fn assert_no_publish(receiver: &mut tokio::sync::broadcast::Receiver<tessik_cont
         receiver.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
+}
+
+fn expected_action(id: &str, label: &str, default: Option<bool>, effect: CardEffect) -> CardAction {
+    CardAction {
+        id: id.to_string(),
+        label: label.to_string(),
+        default,
+        danger: None,
+        declines: None,
+        effect: Some(effect),
+    }
+}
+
+fn display_name(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Deepseek => "DeepSeek",
+        Provider::Zai => "z.AI",
+        Provider::LocalJev => "local JEV",
+    }
+}
+
+fn other_provider(provider: Provider) -> Option<Provider> {
+    match provider {
+        Provider::Deepseek => Some(Provider::Zai),
+        Provider::Zai => Some(Provider::Deepseek),
+        Provider::LocalJev => None,
+    }
+}
+
+fn expected_recovery_card(
+    kind: CutoffKind,
+    provider: Provider,
+    role: ModelRole,
+    other_provider_configured: bool,
+    cutoff_id: &str,
+) -> (String, String, Vec<CardAction>) {
+    let provider_name = display_name(provider);
+    let retry = || {
+        CardEffect::RetryTurn(CardEffectRetryTurn {
+            cutoff_id: cutoff_id.to_string(),
+        })
+    };
+    match kind {
+        CutoffKind::AuthMissing => (
+            format!("Add your {provider_name} key"),
+            format!(
+                "Tessik can't use {provider_name} because no API key is saved. Add one in \
+                 Settings; the unfinished turn will run again once the key is verified."
+            ),
+            vec![expected_action(
+                "action_open_settings",
+                "Open Settings",
+                Some(true),
+                CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings { provider }),
+            )],
+        ),
+        CutoffKind::AuthRejected => (
+            format!("Your {provider_name} key was rejected"),
+            format!(
+                "{provider_name} did not accept the saved API key. Replace it in Settings; the \
+                 unfinished turn will run again once the key is verified."
+            ),
+            vec![expected_action(
+                "action_open_settings",
+                "Replace key",
+                Some(true),
+                CardEffect::OpenProviderSettings(CardEffectOpenProviderSettings { provider }),
+            )],
+        ),
+        CutoffKind::RateLimited => {
+            let other = other_provider(provider);
+            let other_name = other.map(display_name).unwrap_or("another provider");
+            let mut actions = vec![expected_action(
+                "action_retry",
+                "Try again",
+                Some(true),
+                retry(),
+            )];
+            if other_provider_configured && let Some(other) = other {
+                actions.push(expected_action(
+                    "action_use_other_provider",
+                    &format!("Use {}", display_name(other)),
+                    None,
+                    CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                        target_role: role,
+                        provider: other,
+                        cutoff_id: cutoff_id.to_string(),
+                    }),
+                ));
+            }
+            (
+                format!("{provider_name} is limiting requests"),
+                format!(
+                    "The provider paused new work for now. You can try the turn again, or use \
+                     {other_name} for this role."
+                ),
+                actions,
+            )
+        }
+        CutoffKind::ContextOverflow => (
+            "This conversation is too long to continue".to_string(),
+            "Tessik could not fit the conversation into the model's context even after \
+             compacting it. Start a new conversation for this Task; the Task and its records stay."
+                .to_string(),
+            vec![expected_action(
+                "action_start_new_session",
+                "Start new conversation",
+                Some(true),
+                CardEffect::StartNewSession(CardEffectStartNewSession {
+                    cutoff_id: cutoff_id.to_string(),
+                }),
+            )],
+        ),
+        CutoffKind::NetworkTransient => (
+            format!("Could not reach {provider_name}"),
+            format!(
+                "The connection to {provider_name} failed twice. Try the turn again when you're \
+                 ready."
+            ),
+            vec![expected_action(
+                "action_retry",
+                "Try again",
+                Some(true),
+                retry(),
+            )],
+        ),
+        CutoffKind::Unknown => (
+            format!("{provider_name} could not finish this turn"),
+            "The provider returned an error Tessik does not recognize. Try the turn again, or \
+             check Activity for details."
+                .to_string(),
+            vec![expected_action(
+                "action_retry",
+                "Try again",
+                Some(true),
+                retry(),
+            )],
+        ),
+    }
+}
+
+fn assert_recovery_card(
+    store: &Store,
+    cutoff: &tessik_contract::TurnCutoff,
+    kind: CutoffKind,
+    provider: Provider,
+    role: ModelRole,
+    other_provider_configured: bool,
+    created_at_ms: i64,
+) -> String {
+    let card_id = cutoff.card_id.clone().expect("cutoff linked card id");
+    let card = store
+        .card_by_id(&card_id)
+        .expect("card lookup")
+        .expect("card row");
+    assert_eq!(card.author, CardAuthor::Host);
+    assert_eq!(card.project_id, cutoff.project_id);
+    assert_eq!(card.task_id, cutoff.task_id);
+    assert_eq!(card.drone_id, cutoff.drone_id);
+    assert_eq!(card.session_id, Some(cutoff.session_id.clone()));
+    assert_eq!(card.created_at_ms, created_at_ms);
+    assert_eq!(card.updated_at_ms, created_at_ms);
+    assert_eq!(card.status, tessik_contract::CardStatus::Open);
+    let revision = store
+        .card_revision(&card.id, &card.current_revision_id)
+        .expect("revision lookup")
+        .expect("revision row");
+    let (title, body, actions) =
+        expected_recovery_card(kind, provider, role, other_provider_configured, &cutoff.id);
+    assert_eq!(card.title, title);
+    assert_eq!(revision.body, body);
+    assert_eq!(card.actions, actions);
+    card_id
 }
 
 struct UnavailableKeychain;
@@ -438,16 +648,34 @@ async fn failed_turn_opens_cutoff_publishes_after_commit_and_keeps_transcript() 
         Some("msg-user-failed")
     );
     assert_eq!(outcome.cutoff.status, TurnCutoffStatus::Open);
-    assert_eq!(outcome.committed_events.len(), 1);
+    let card_id = outcome
+        .cutoff
+        .card_id
+        .clone()
+        .expect("cutoff links emitted card");
+    assert_eq!(outcome.committed_events.len(), 2);
+    assert_eq!(outcome.committed_events[0].event_type, EVENT_CARD_CREATED);
+    assert_eq!(outcome.committed_events[0].seq, 1);
     assert_eq!(
-        outcome.committed_events[0].event_type,
+        outcome.committed_events[1].event_type,
         EVENT_TURN_CUTOFF_OPENED
     );
-    assert_eq!(outcome.committed_events[0].seq, 1);
+    assert_eq!(outcome.committed_events[1].seq, 2);
 
+    let published_card = subscriber.try_recv().expect("published card event");
+    assert_eq!(published_card.event_type, EVENT_CARD_CREATED);
+    assert_eq!(u64::from(published_card.seq), 1);
+    assert_eq!(
+        published_card.refs.card_id.as_deref(),
+        Some(card_id.as_str())
+    );
+    assert_eq!(
+        published_card.refs.session_id.as_deref(),
+        Some(session_a.as_str())
+    );
     let published = subscriber.try_recv().expect("published opened event");
     assert_eq!(published.event_type, EVENT_TURN_CUTOFF_OPENED);
-    assert_eq!(u64::from(published.seq), 1);
+    assert_eq!(u64::from(published.seq), 2);
     assert_eq!(
         published.refs.session_id.as_deref(),
         Some(session_a.as_str())
@@ -464,13 +692,14 @@ async fn failed_turn_opens_cutoff_publishes_after_commit_and_keeps_transcript() 
         published.refs.drone_id.as_deref(),
         Some(entity(103).as_str())
     );
-    assert_eq!(
-        published.refs.card_id.as_deref(),
-        Some(entity(104).as_str())
-    );
+    assert_eq!(published.refs.card_id.as_deref(), Some(card_id.as_str()));
     assert_eq!(
         published.payload.fields.get("cutoffId"),
         Some(&json!(outcome.cutoff.id))
+    );
+    assert_eq!(
+        published.payload.fields.get("cardId"),
+        Some(&json!(card_id))
     );
     assert_eq!(
         published.payload.fields.get("kind"),
@@ -497,8 +726,19 @@ async fn failed_turn_opens_cutoff_publishes_after_commit_and_keeps_transcript() 
         Some(&json!(true))
     );
     assert!(!published.payload.fields.contains_key("errorMessage"));
+    assert!(ACTIVITY_VISIBLE_EVENT_TYPES.contains(&published_card.event_type.as_str()));
     assert!(ACTIVITY_VISIBLE_EVENT_TYPES.contains(&published.event_type.as_str()));
     assert_no_publish(&mut subscriber);
+
+    assert_recovery_card(
+        &store,
+        &outcome.cutoff,
+        CutoffKind::RateLimited,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
+    );
 
     assert_eq!(
         store.get_open_turn_cutoff(&session_a).expect("open lookup"),
@@ -506,7 +746,8 @@ async fn failed_turn_opens_cutoff_publishes_after_commit_and_keeps_transcript() 
     );
     assert!(!store.session_is_paused(&session_b).expect("session b"));
     let snapshot = store.snapshot().expect("snapshot");
-    assert_eq!(snapshot.seq, 1);
+    assert_eq!(snapshot.seq, 2);
+    assert_eq!(snapshot.cards.len(), 1);
     assert_eq!(snapshot.sessions.len(), 2);
     assert!(snapshot.sessions[0].paused);
     assert!(!snapshot.sessions[1].paused);
@@ -516,7 +757,10 @@ async fn failed_turn_opens_cutoff_publishes_after_commit_and_keeps_transcript() 
     );
     assert_eq!(
         event_types(&store),
-        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+        vec![
+            EVENT_CARD_CREATED.to_string(),
+            EVENT_TURN_CUTOFF_OPENED.to_string()
+        ]
     );
 }
 
@@ -590,7 +834,10 @@ async fn failed_turn_classification_uses_only_typed_fields_and_keeps_failed_mess
         outcome.cutoff.failed_message_id.as_deref(),
         Some("msg-typed-user")
     );
+    let card_event = subscriber.try_recv().expect("published card event");
+    assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
     let published = subscriber.try_recv().expect("published unknown event");
+    assert_eq!(published.event_type, EVENT_TURN_CUTOFF_OPENED);
     assert_eq!(
         published.payload.fields.get("kind"),
         Some(&json!("unknown"))
@@ -600,6 +847,15 @@ async fn failed_turn_classification_uses_only_typed_fields_and_keeps_failed_mess
         Some(&json!("msg-typed-user"))
     );
     assert!(!published.payload.fields.contains_key("errorMessage"));
+    assert_recovery_card(
+        &store,
+        &outcome.cutoff,
+        CutoffKind::Unknown,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
+    );
 
     let mut missing = failed_input(&session_missing);
     missing.key_state = ProviderKeyState {
@@ -614,6 +870,23 @@ async fn failed_turn_classification_uses_only_typed_fields_and_keeps_failed_mess
         .expect("auth missing cutoff");
     assert_eq!(outcome.cutoff.kind, CutoffKind::AuthMissing);
     assert_eq!(outcome.cutoff.error_status, Some(429));
+    let card_event = subscriber.try_recv().expect("published card event");
+    assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
+    let published = subscriber.try_recv().expect("published auth missing event");
+    assert_eq!(published.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(
+        published.payload.fields.get("kind"),
+        Some(&json!("auth_missing"))
+    );
+    assert_recovery_card(
+        &store,
+        &outcome.cutoff,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -636,7 +909,9 @@ async fn duplicate_open_conflict_publishes_nothing_and_keeps_one_row() {
         .await
         .expect("record")
         .expect("first cutoff");
-    let first_published = subscriber.try_recv().expect("first published");
+    let first_card_event = subscriber.try_recv().expect("first card published");
+    assert_eq!(first_card_event.event_type, EVENT_CARD_CREATED);
+    let first_published = subscriber.try_recv().expect("first opened published");
     assert_eq!(first_published.event_type, EVENT_TURN_CUTOFF_OPENED);
 
     let mut duplicate = failed_input(&session);
@@ -659,9 +934,14 @@ async fn duplicate_open_conflict_publishes_nothing_and_keeps_one_row() {
     );
     assert_eq!(
         event_types(&store),
-        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+        vec![
+            EVENT_CARD_CREATED.to_string(),
+            EVENT_TURN_CUTOFF_OPENED.to_string()
+        ]
     );
-    assert_eq!(store.snapshot().expect("snapshot").seq, 1);
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 2);
+    assert_eq!(snapshot.cards.len(), 1, "no orphan Card on conflict");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -792,13 +1072,17 @@ async fn resolve_and_dismiss_clear_pause_publish_events_and_refuse_repeats() {
     assert_eq!(
         event_types(&store),
         vec![
+            EVENT_CARD_CREATED.to_string(),
             EVENT_TURN_CUTOFF_OPENED.to_string(),
+            EVENT_CARD_CREATED.to_string(),
             EVENT_TURN_CUTOFF_OPENED.to_string(),
             EVENT_TURN_CUTOFF_RESOLVED.to_string(),
             EVENT_TURN_CUTOFF_DISMISSED.to_string(),
         ]
     );
-    assert_eq!(store.snapshot().expect("snapshot").seq, 4);
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, 6);
+    assert_eq!(snapshot.cards.len(), 2);
 
     server.stop().await;
 }
@@ -849,6 +1133,8 @@ async fn pre_request_missing_key_and_unavailable_keychain_open_auth_missing() {
         outcome.cutoff.failed_message_id.as_deref(),
         Some("msg-pre-request")
     );
+    let card_event = subscriber.try_recv().expect("published card event");
+    assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
     let published = subscriber.try_recv().expect("published auth_missing");
     assert_eq!(published.event_type, EVENT_TURN_CUTOFF_OPENED);
     assert_eq!(
@@ -859,10 +1145,23 @@ async fn pre_request_missing_key_and_unavailable_keychain_open_auth_missing() {
         published.payload.fields.get("stopReason"),
         Some(&json!(PRE_REQUEST_STOP_REASON))
     );
+    assert_eq!(
+        published.refs.card_id,
+        Some(outcome.cutoff.card_id.clone().expect("linked card"))
+    );
     assert!(!published.payload.fields.contains_key("errorStatus"));
     assert!(!published.payload.fields.contains_key("errorId"));
     assert!(!published.payload.fields.contains_key("retryable"));
     assert!(store.session_is_paused(&session_missing).expect("paused"));
+    assert_recovery_card(
+        &store,
+        &outcome.cutoff,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
+    );
 
     let unavailable_keychain: Arc<dyn Keychain + Send + Sync> = Arc::new(UnavailableKeychain);
     let unavailable_service =
@@ -877,6 +1176,23 @@ async fn pre_request_missing_key_and_unavailable_keychain_open_auth_missing() {
         store
             .session_is_paused(&session_unavailable)
             .expect("paused")
+    );
+    let unavailable_card = subscriber
+        .try_recv()
+        .expect("published unavailable card event");
+    assert_eq!(unavailable_card.event_type, EVENT_CARD_CREATED);
+    let unavailable_opened = subscriber
+        .try_recv()
+        .expect("published unavailable opened event");
+    assert_eq!(unavailable_opened.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_recovery_card(
+        &store,
+        &outcome.cutoff,
+        CutoffKind::AuthMissing,
+        Provider::Zai,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
     );
 
     let error = service
@@ -939,7 +1255,10 @@ async fn pre_request_rejected_verification_opens_auth_rejected_without_leaking_k
         .expect("pre-request check")
         .expect("auth rejected cutoff");
     assert_eq!(outcome.cutoff.kind, CutoffKind::AuthRejected);
+    let card_event = subscriber.try_recv().expect("published card event");
+    assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
     let published = subscriber.try_recv().expect("published auth_rejected");
+    assert_eq!(published.event_type, EVENT_TURN_CUTOFF_OPENED);
     assert_eq!(
         published.payload.fields.get("kind"),
         Some(&json!("auth_rejected"))
@@ -947,11 +1266,37 @@ async fn pre_request_rejected_verification_opens_auth_rejected_without_leaking_k
     let serialized = serde_json::to_string(&published).expect("serialize event");
     assert!(!serialized.contains(secret.expose_secret()));
     assert!(store.session_is_paused(&session_rejected).expect("paused"));
+    assert_recovery_card(
+        &store,
+        &outcome.cutoff,
+        CutoffKind::AuthRejected,
+        Provider::Zai,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
+    );
 
     let snapshot = store.snapshot().expect("snapshot");
     let serialized_snapshot = serde_json::to_string(&(snapshot.settings, snapshot.sessions))
         .expect("serialize snapshot projection");
     assert!(!serialized_snapshot.contains(secret.expose_secret()));
+    let card = store
+        .card_by_id(
+            outcome
+                .cutoff
+                .card_id
+                .as_deref()
+                .expect("cutoff linked card"),
+        )
+        .expect("card lookup")
+        .expect("card row");
+    let revision = store
+        .card_revision(&card.id, &card.current_revision_id)
+        .expect("revision lookup")
+        .expect("revision row");
+    let serialized_card =
+        serde_json::to_string(&(card.title, card.actions, revision.body)).expect("serialize card");
+    assert!(!serialized_card.contains(secret.expose_secret()));
 
     keychain.delete("zai").expect("delete zai key");
     let mut absent_input = pre_request_input(&session_absent, Provider::Zai);
@@ -962,6 +1307,19 @@ async fn pre_request_rejected_verification_opens_auth_rejected_without_leaking_k
         .expect("pre-request check")
         .expect("auth missing cutoff");
     assert_eq!(outcome.cutoff.kind, CutoffKind::AuthMissing);
+    let card_event = subscriber.try_recv().expect("published card event");
+    assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
+    let opened = subscriber.try_recv().expect("published auth_missing");
+    assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_recovery_card(
+        &store,
+        &outcome.cutoff,
+        CutoffKind::AuthMissing,
+        Provider::Zai,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_100,
+    );
 }
 
 struct ManualClock {
@@ -1230,6 +1588,8 @@ async fn first_transient_failure_retries_once_after_injected_delay_and_resolves_
         .expect("cutoff opened");
     let cutoff_id = outcome.cutoff.id.clone();
     assert_eq!(outcome.cutoff.kind, CutoffKind::NetworkTransient);
+    assert_eq!(outcome.cutoff.card_id, None);
+    assert!(store.snapshot().expect("snapshot").cards.is_empty());
     let opened = subscriber.try_recv().expect("opened event published");
     assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
 
@@ -1265,6 +1625,7 @@ async fn first_transient_failure_retries_once_after_injected_delay_and_resolves_
         cutoff_id
     );
     assert!(store.session_is_paused(&session_a).expect("still paused"));
+    assert!(store.snapshot().expect("snapshot").cards.is_empty());
     assert_eq!(
         event_types(&store),
         vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
@@ -1356,6 +1717,8 @@ async fn second_transient_failure_stops_without_third_attempt() {
         .expect("record failed turn")
         .expect("cutoff opened");
     let cutoff_id = outcome.cutoff.id.clone();
+    assert_eq!(outcome.cutoff.card_id, None);
+    assert!(store.snapshot().expect("snapshot").cards.is_empty());
     let opened = subscriber.try_recv().expect("opened event published");
     assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
     with_timeout(clock.wait_for_waiter(), "scheduled transient retry wait").await;
@@ -1372,6 +1735,8 @@ async fn second_transient_failure_stops_without_third_attempt() {
             .id,
         cutoff_id
     );
+    assert!(store.snapshot().expect("snapshot").cards.is_empty());
+    assert_no_publish(&mut subscriber);
 
     let second = service
         .record_failed_turn(transient_input(&session))
@@ -1380,7 +1745,11 @@ async fn second_transient_failure_stops_without_third_attempt() {
         .expect("existing cutoff returned");
     assert_eq!(second.cutoff.id, cutoff_id);
     assert_eq!(second.cutoff.status, TurnCutoffStatus::Open);
-    assert!(second.committed_events.is_empty());
+    assert_eq!(second.committed_events.len(), 1);
+    assert_eq!(second.committed_events[0].event_type, EVENT_CARD_CREATED);
+    let published_card = subscriber.try_recv().expect("card event published");
+    assert_eq!(published_card.event_type, EVENT_CARD_CREATED);
+    assert_eq!(published_card.refs.card_id, second.cutoff.card_id.clone());
 
     assert_eq!(control.calls(), vec![format!("retry:{session}")]);
     assert_eq!(
@@ -1397,10 +1766,24 @@ async fn second_transient_failure_stops_without_third_attempt() {
     assert_eq!(open.id, cutoff_id);
     assert_eq!(open.status, TurnCutoffStatus::Open);
     assert_eq!(open.resolved_at, None);
+    assert_eq!(open.card_id, second.cutoff.card_id);
+    let card_id = assert_recovery_card(
+        &store,
+        &second.cutoff,
+        CutoffKind::NetworkTransient,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
+    );
+    assert_eq!(second.cutoff.card_id.as_deref(), Some(card_id.as_str()));
     assert!(store.session_is_paused(&session).expect("stays paused"));
     assert_eq!(
         event_types(&store),
-        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+        vec![
+            EVENT_TURN_CUTOFF_OPENED.to_string(),
+            EVENT_CARD_CREATED.to_string(),
+        ]
     );
     assert_no_publish(&mut subscriber);
     assert_eq!(clock.waiter_count(), 0);
@@ -1417,7 +1800,10 @@ async fn second_transient_failure_stops_without_third_attempt() {
     );
     assert_eq!(
         event_types(&store),
-        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+        vec![
+            EVENT_TURN_CUTOFF_OPENED.to_string(),
+            EVENT_CARD_CREATED.to_string(),
+        ]
     );
 
     let observations = control.observations();
@@ -1504,6 +1890,8 @@ async fn auth_rate_and_unknown_failures_perform_zero_automatic_retries() {
             .expect("record failed turn")
             .expect("cutoff opened");
         assert_eq!(outcome.cutoff.kind, kind);
+        let card_event = subscriber.try_recv().expect("card event published");
+        assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
         let event = subscriber.try_recv().expect("opened event published");
         assert_eq!(event.event_type, EVENT_TURN_CUTOFF_OPENED);
         assert_eq!(
@@ -1511,26 +1899,472 @@ async fn auth_rate_and_unknown_failures_perform_zero_automatic_retries() {
             Some(TurnCutoffRecovery { kind, path })
         );
         assert_eq!(clock.waiter_count(), 0);
-        opened.push((session, outcome.cutoff.id));
+        assert_recovery_card(
+            &store,
+            &outcome.cutoff,
+            kind,
+            Provider::Deepseek,
+            ModelRole::Mind,
+            false,
+            1_700_000_000_000,
+        );
+        opened.push((session, outcome.cutoff));
     }
 
     clock.advance_to(1_700_000_010_500);
     assert!(control.calls().is_empty(), "{:?}", control.calls());
     assert_no_publish(&mut subscriber);
-    assert_eq!(
-        event_types(&store),
-        vec![EVENT_TURN_CUTOFF_OPENED.to_string(); 4]
-    );
-    for (session, cutoff_id) in opened {
+    let mut expected_events = Vec::new();
+    for _ in 0..4 {
+        expected_events.push(EVENT_CARD_CREATED.to_string());
+        expected_events.push(EVENT_TURN_CUTOFF_OPENED.to_string());
+    }
+    assert_eq!(event_types(&store), expected_events);
+    for (session, cutoff) in opened {
         assert!(store.session_is_paused(&session).expect("paused"));
-        assert_eq!(
-            store
-                .get_open_turn_cutoff(&session)
-                .expect("open lookup")
-                .expect("cutoff open")
-                .id,
-            cutoff_id
+        let open = store
+            .get_open_turn_cutoff(&session)
+            .expect("open lookup")
+            .expect("cutoff open");
+        assert_eq!(open.id, cutoff.id);
+        assert_eq!(open.card_id, cutoff.card_id);
+        assert!(open.card_id.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_cutoff_kind_emits_exact_host_authored_recovery_card_and_typed_payloads() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Trigger {
+        Immediate,
+        RetriedTransient,
+        RetriedOverflow,
+    }
+
+    let cases = [
+        (
+            CutoffKind::AuthMissing,
+            Provider::Deepseek,
+            ModelRole::Mind,
+            false,
+            Trigger::Immediate,
+        ),
+        (
+            CutoffKind::AuthRejected,
+            Provider::Zai,
+            ModelRole::Drone,
+            false,
+            Trigger::Immediate,
+        ),
+        (
+            CutoffKind::RateLimited,
+            Provider::Deepseek,
+            ModelRole::SpecialCircumstances,
+            true,
+            Trigger::Immediate,
+        ),
+        (
+            CutoffKind::ContextOverflow,
+            Provider::Deepseek,
+            ModelRole::Mind,
+            false,
+            Trigger::RetriedOverflow,
+        ),
+        (
+            CutoffKind::NetworkTransient,
+            Provider::Zai,
+            ModelRole::Drone,
+            false,
+            Trigger::RetriedTransient,
+        ),
+        (
+            CutoffKind::Unknown,
+            Provider::Deepseek,
+            ModelRole::Mind,
+            false,
+            Trigger::Immediate,
+        ),
+    ];
+
+    for (index, (kind, provider, role, other_provider_configured, trigger)) in
+        cases.into_iter().enumerate()
+    {
+        let label = kind.as_str();
+        let (_directory, _home, store) = test_home();
+        let session = entity(1700 + index as u128);
+        open_session(
+            &store,
+            &session,
+            &format!("session-{label}"),
+            SessionKind::Mind,
+            1_700_000_000_000,
         );
+        let keychain = Arc::new(MemoryKeychain::new());
+        keychain
+            .store("zai", &Secret::new("sk-zai-other-provider-sentinel"))
+            .expect("store zai key");
+        let publisher = EventPublisher::new(32);
+        let mut subscriber = publisher.subscribe();
+        let clock = ManualClock::new(1_700_000_000_500);
+        let control = FakeControl::new(store.clone());
+        let service = TurnCutoffService::new(
+            store.clone(),
+            publisher,
+            Some(Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>),
+        )
+        .with_retry_clock(clock.clone())
+        .with_retry_control(control.clone());
+
+        let mut input = match kind {
+            CutoffKind::NetworkTransient => transient_input(&session),
+            CutoffKind::ContextOverflow => context_overflow_input(&session),
+            _ => failed_input(&session),
+        };
+        input.provider = provider;
+        input.role = role;
+        match kind {
+            CutoffKind::AuthMissing => {
+                input.key_state = ProviderKeyState {
+                    configured: false,
+                    keychain_unavailable: false,
+                    verification: ProviderVerification::Unverified,
+                };
+                input.error_status = None;
+                input.error_id = None;
+                input.retryable = None;
+            }
+            CutoffKind::AuthRejected => {
+                input.error_status = Some(401);
+                input.error_id = None;
+                input.retryable = Some(false);
+            }
+            CutoffKind::Unknown => {
+                input.error_status = None;
+                input.error_id = None;
+                input.retryable = None;
+            }
+            _ => {}
+        }
+
+        let outcome = match trigger {
+            Trigger::Immediate => service
+                .record_failed_turn(input)
+                .await
+                .expect("record failed turn")
+                .expect("cutoff opened"),
+            Trigger::RetriedTransient => {
+                let first = service
+                    .record_failed_turn(input.clone())
+                    .await
+                    .expect("record first transient")
+                    .expect("first cutoff opened");
+                assert_eq!(first.cutoff.card_id, None, "{label}");
+                let second = service
+                    .record_failed_turn(input)
+                    .await
+                    .expect("record retry failure")
+                    .expect("existing cutoff returned");
+                assert_eq!(second.cutoff.id, first.cutoff.id, "{label}");
+                second
+            }
+            Trigger::RetriedOverflow => {
+                let first = service
+                    .record_failed_turn(input.clone())
+                    .await
+                    .expect("record first overflow")
+                    .expect("first cutoff opened");
+                assert_eq!(first.cutoff.card_id, None, "{label}");
+                let second = service
+                    .record_failed_turn(input)
+                    .await
+                    .expect("record retry failure")
+                    .expect("existing cutoff returned");
+                assert_eq!(second.cutoff.id, first.cutoff.id, "{label}");
+                second
+            }
+        };
+
+        assert_eq!(outcome.cutoff.kind, kind, "{label}");
+        assert_eq!(outcome.cutoff.project_id, Some(entity(101)), "{label}");
+        assert_eq!(outcome.cutoff.task_id, Some(entity(102)), "{label}");
+        assert_eq!(outcome.cutoff.drone_id, Some(entity(103)), "{label}");
+        let card_id = assert_recovery_card(
+            &store,
+            &outcome.cutoff,
+            kind,
+            provider,
+            role,
+            other_provider_configured,
+            1_700_000_000_000,
+        );
+        assert_eq!(
+            outcome.cutoff.card_id.as_deref(),
+            Some(card_id.as_str()),
+            "{label}"
+        );
+        let open = store
+            .get_open_turn_cutoff(&session)
+            .expect("open lookup")
+            .expect("cutoff open");
+        assert_eq!(open.id, outcome.cutoff.id, "{label}");
+        assert_eq!(open.card_id.as_deref(), Some(card_id.as_str()), "{label}");
+
+        let stored_card = store
+            .card_by_id(&card_id)
+            .expect("card lookup")
+            .expect("card row");
+        let serialized_actions =
+            serde_json::to_value(&stored_card.actions).expect("serialize actions");
+        let actions = serialized_actions.as_array().expect("actions array");
+        let provider_wire = match provider {
+            Provider::Deepseek => "deepseek",
+            Provider::Zai => "zai",
+            Provider::LocalJev => "local_jev",
+        };
+        match kind {
+            CutoffKind::AuthMissing | CutoffKind::AuthRejected => {
+                assert_eq!(
+                    actions[0]["effect"]["type"],
+                    json!("open_provider_settings"),
+                    "{label}"
+                );
+                assert_eq!(
+                    actions[0]["effect"]["content"]["provider"],
+                    json!(provider_wire),
+                    "{label}"
+                );
+            }
+            CutoffKind::RateLimited => {
+                assert_eq!(actions[0]["effect"]["type"], json!("retry_turn"), "{label}");
+                assert_eq!(
+                    actions[0]["effect"]["content"]["cutoffId"],
+                    json!(outcome.cutoff.id),
+                    "{label}"
+                );
+                assert_eq!(
+                    actions[1]["effect"]["type"],
+                    json!("use_other_provider"),
+                    "{label}"
+                );
+                assert_eq!(
+                    actions[1]["effect"]["content"]["provider"],
+                    json!("zai"),
+                    "{label}"
+                );
+                assert_eq!(
+                    actions[1]["effect"]["content"]["targetRole"],
+                    json!("special_circumstances"),
+                    "{label}"
+                );
+                assert_eq!(
+                    actions[1]["effect"]["content"]["cutoffId"],
+                    json!(outcome.cutoff.id),
+                    "{label}"
+                );
+            }
+            CutoffKind::ContextOverflow => {
+                assert_eq!(
+                    actions[0]["effect"]["type"],
+                    json!("start_new_session"),
+                    "{label}"
+                );
+                assert_eq!(
+                    actions[0]["effect"]["content"]["cutoffId"],
+                    json!(outcome.cutoff.id),
+                    "{label}"
+                );
+            }
+            CutoffKind::NetworkTransient | CutoffKind::Unknown => {
+                assert_eq!(actions[0]["effect"]["type"], json!("retry_turn"), "{label}");
+                assert_eq!(
+                    actions[0]["effect"]["content"]["cutoffId"],
+                    json!(outcome.cutoff.id),
+                    "{label}"
+                );
+            }
+        }
+
+        let events = store
+            .events(&EventsQuery {
+                limit: 100,
+                ..EventsQuery::default()
+            })
+            .expect("events");
+        assert_eq!(events.len(), 2, "{label}");
+        let card_created = events
+            .iter()
+            .find(|event| event.event_type == EVENT_CARD_CREATED)
+            .expect("card_created event");
+        let opened = events
+            .iter()
+            .find(|event| event.event_type == EVENT_TURN_CUTOFF_OPENED)
+            .expect("turn_cutoff_opened event");
+        assert_eq!(
+            card_created.refs.card_id.as_deref(),
+            Some(card_id.as_str()),
+            "{label}"
+        );
+        assert_eq!(
+            card_created.refs.session_id.as_deref(),
+            Some(session.as_str()),
+            "{label}"
+        );
+        if trigger == Trigger::Immediate {
+            assert_eq!(events[0].event_type, EVENT_CARD_CREATED, "{label}");
+            assert_eq!(events[1].event_type, EVENT_TURN_CUTOFF_OPENED, "{label}");
+            assert_eq!(
+                opened.refs.card_id.as_deref(),
+                Some(card_id.as_str()),
+                "{label}"
+            );
+            assert_eq!(
+                opened.payload.fields.get("cardId"),
+                Some(&json!(card_id)),
+                "{label}"
+            );
+        } else {
+            assert_eq!(events[0].event_type, EVENT_TURN_CUTOFF_OPENED, "{label}");
+            assert_eq!(events[1].event_type, EVENT_CARD_CREATED, "{label}");
+            assert_eq!(opened.refs.card_id, None, "{label}");
+        }
+        let mut published = Vec::new();
+        while let Ok(event) = subscriber.try_recv() {
+            published.push(event);
+        }
+        assert!(
+            published.iter().any(|event| {
+                event.event_type == EVENT_CARD_CREATED
+                    && event.refs.card_id.as_deref() == Some(card_id.as_str())
+            }),
+            "{label}: card_created must be published"
+        );
+        assert!(
+            published
+                .iter()
+                .any(|event| event.event_type == EVENT_TURN_CUTOFF_OPENED),
+            "{label}: turn_cutoff_opened must be published"
+        );
+        let snapshot = store.snapshot().expect("snapshot");
+        assert_eq!(snapshot.seq, 2, "{label}");
+        assert_eq!(snapshot.cards.len(), 1, "{label}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limited_secondary_action_follows_other_chat_provider_key_presence() {
+    #[derive(Debug)]
+    enum KeychainKind {
+        OtherConfigured,
+        MissingOther,
+        Unavailable,
+    }
+
+    let cases = [
+        (
+            Provider::Deepseek,
+            ModelRole::Mind,
+            KeychainKind::OtherConfigured,
+            true,
+        ),
+        (
+            Provider::Zai,
+            ModelRole::Drone,
+            KeychainKind::OtherConfigured,
+            true,
+        ),
+        (
+            Provider::Deepseek,
+            ModelRole::Mind,
+            KeychainKind::MissingOther,
+            false,
+        ),
+        (
+            Provider::Deepseek,
+            ModelRole::Mind,
+            KeychainKind::Unavailable,
+            false,
+        ),
+    ];
+
+    for (index, (provider, role, keychain_kind, expected_other)) in cases.into_iter().enumerate() {
+        let label = format!("{provider:?}-{keychain_kind:?}-{index}");
+        let (_directory, _home, store) = test_home();
+        let session = entity(1800 + index as u128);
+        open_session(
+            &store,
+            &session,
+            &format!("rate-session-{index}"),
+            SessionKind::Mind,
+            1_700_000_000_000,
+        );
+        let keychain: Option<Arc<dyn Keychain + Send + Sync>> = match keychain_kind {
+            KeychainKind::OtherConfigured => {
+                let keychain = Arc::new(MemoryKeychain::new());
+                let other_account = match provider {
+                    Provider::Deepseek => "zai",
+                    Provider::Zai => "deepseek",
+                    Provider::LocalJev => "deepseek",
+                };
+                keychain
+                    .store(other_account, &Secret::new("sk-other-provider-sentinel"))
+                    .expect("store other key");
+                Some(keychain as Arc<dyn Keychain + Send + Sync>)
+            }
+            KeychainKind::MissingOther => {
+                let keychain = Arc::new(MemoryKeychain::new());
+                // The selected provider's own key must not count as the other provider.
+                let own_account = match provider {
+                    Provider::Deepseek => "deepseek",
+                    Provider::Zai => "zai",
+                    Provider::LocalJev => "local_jev",
+                };
+                keychain
+                    .store(own_account, &Secret::new("sk-own-provider-sentinel"))
+                    .expect("store own key");
+                Some(keychain as Arc<dyn Keychain + Send + Sync>)
+            }
+            KeychainKind::Unavailable => {
+                Some(Arc::new(UnavailableKeychain) as Arc<dyn Keychain + Send + Sync>)
+            }
+        };
+        let publisher = EventPublisher::new(16);
+        let service = TurnCutoffService::new(store.clone(), publisher, keychain);
+        let mut input = failed_input(&session);
+        input.provider = provider;
+        input.role = role;
+        let outcome = service
+            .record_failed_turn(input)
+            .await
+            .expect("record rate limited")
+            .expect("cutoff opened");
+        assert_eq!(outcome.cutoff.kind, CutoffKind::RateLimited, "{label}");
+        let card_id = assert_recovery_card(
+            &store,
+            &outcome.cutoff,
+            CutoffKind::RateLimited,
+            provider,
+            role,
+            expected_other,
+            1_700_000_000_000,
+        );
+        let card = store
+            .card_by_id(&card_id)
+            .expect("card lookup")
+            .expect("card row");
+        assert_eq!(
+            card.actions.len(),
+            if expected_other { 2 } else { 1 },
+            "{label}"
+        );
+        assert_eq!(card.actions[0].label, "Try again", "{label}");
+        if expected_other {
+            let other_display = match provider {
+                Provider::Deepseek => "Use z.AI",
+                Provider::Zai => "Use DeepSeek",
+                Provider::LocalJev => "unexpected",
+            };
+            assert_eq!(card.actions[1].label, other_display, "{label}");
+        }
     }
 }
 
@@ -1603,6 +2437,7 @@ async fn context_overflow_runs_compact_then_one_retry_without_card_and_resolves(
         .expect("cutoff opened");
     let cutoff_id = outcome.cutoff.id.clone();
     assert_eq!(outcome.cutoff.kind, CutoffKind::ContextOverflow);
+    assert_eq!(outcome.cutoff.card_id, None);
     assert_eq!(
         control.calls(),
         vec![format!("compact:{session}"), format!("retry:{session}")]
@@ -1611,6 +2446,7 @@ async fn context_overflow_runs_compact_then_one_retry_without_card_and_resolves(
     let opened = subscriber.try_recv().expect("opened event published");
     assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
     assert_no_publish(&mut subscriber);
+    assert!(store.snapshot().expect("snapshot").cards.is_empty());
     assert_eq!(
         store
             .get_open_turn_cutoff(&session)
@@ -1698,6 +2534,7 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
         .await
         .expect("record retry-fail overflow")
         .expect("cutoff opened");
+    assert_eq!(first.cutoff.card_id, None);
     let first_event = subscriber.try_recv().expect("first opened");
     assert_eq!(first_event.event_type, EVENT_TURN_CUTOFF_OPENED);
     assert_eq!(control.calls().len(), 2);
@@ -1707,7 +2544,13 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
         .expect("overflow retry failure handled without conflict")
         .expect("existing cutoff returned");
     assert_eq!(retried_overflow.cutoff.id, first.cutoff.id);
-    assert!(retried_overflow.committed_events.is_empty());
+    assert_eq!(retried_overflow.committed_events.len(), 1);
+    assert_eq!(
+        retried_overflow.committed_events[0].event_type,
+        EVENT_CARD_CREATED
+    );
+    let retried_overflow_card = subscriber.try_recv().expect("overflow card published");
+    assert_eq!(retried_overflow_card.event_type, EVENT_CARD_CREATED);
     assert_eq!(control.calls().len(), 2);
     assert_eq!(
         service.recovery_for(&first.cutoff.id),
@@ -1716,12 +2559,22 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
             path: RecoveryPath::StartNewSession,
         })
     );
+    assert_recovery_card(
+        &store,
+        &retried_overflow.cutoff,
+        CutoffKind::ContextOverflow,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
+    );
 
     let second = service
         .record_failed_turn(context_overflow_input(&retry_fails_rate))
         .await
         .expect("record second overflow")
         .expect("cutoff opened");
+    assert_eq!(second.cutoff.card_id, None);
     let second_event = subscriber.try_recv().expect("second opened");
     assert_eq!(second_event.event_type, EVENT_TURN_CUTOFF_OPENED);
     assert_eq!(control.calls().len(), 4);
@@ -1733,7 +2586,13 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
         .expect("rate-limit retry failure handled without conflict")
         .expect("existing cutoff returned");
     assert_eq!(retried_rate.cutoff.id, second.cutoff.id);
-    assert!(retried_rate.committed_events.is_empty());
+    assert_eq!(retried_rate.committed_events.len(), 1);
+    assert_eq!(
+        retried_rate.committed_events[0].event_type,
+        EVENT_CARD_CREATED
+    );
+    let retried_rate_card = subscriber.try_recv().expect("rate card published");
+    assert_eq!(retried_rate_card.event_type, EVENT_CARD_CREATED);
     assert_eq!(control.calls().len(), 4);
     assert_eq!(
         service.recovery_for(&second.cutoff.id),
@@ -1741,6 +2600,15 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
             kind: CutoffKind::RateLimited,
             path: RecoveryPath::RetryTurn,
         })
+    );
+    assert_recovery_card(
+        &store,
+        &retried_rate.cutoff,
+        CutoffKind::RateLimited,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
     );
 
     control.script_compact(Err(TurnRetryControlError::Unavailable));
@@ -1751,12 +2619,33 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
         .expect("cutoff opened");
     let third_event = subscriber.try_recv().expect("third opened");
     assert_eq!(third_event.event_type, EVENT_TURN_CUTOFF_OPENED);
+    let third_card = subscriber.try_recv().expect("third card published");
+    assert_eq!(third_card.event_type, EVENT_CARD_CREATED);
+    assert_eq!(third.cutoff.card_id, third_card.refs.card_id);
+    assert_eq!(third.committed_events.len(), 2);
+    assert_eq!(
+        third.committed_events[0].event_type,
+        EVENT_TURN_CUTOFF_OPENED
+    );
+    assert_eq!(third.committed_events[1].event_type, EVENT_CARD_CREATED);
     assert_eq!(
         service.recovery_for(&third.cutoff.id),
         Some(TurnCutoffRecovery {
             kind: CutoffKind::ContextOverflow,
             path: RecoveryPath::StartNewSession,
         })
+    );
+    assert_recovery_card(
+        &store,
+        &store
+            .get_open_turn_cutoff(&compact_fails)
+            .expect("open lookup")
+            .expect("cutoff open"),
+        CutoffKind::ContextOverflow,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
     );
 
     control.script_retry(Err(TurnRetryControlError::CommandFailed));
@@ -1767,12 +2656,33 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
         .expect("cutoff opened");
     let fourth_event = subscriber.try_recv().expect("fourth opened");
     assert_eq!(fourth_event.event_type, EVENT_TURN_CUTOFF_OPENED);
+    let fourth_card = subscriber.try_recv().expect("fourth card published");
+    assert_eq!(fourth_card.event_type, EVENT_CARD_CREATED);
+    assert_eq!(fourth.cutoff.card_id, fourth_card.refs.card_id);
+    assert_eq!(fourth.committed_events.len(), 2);
+    assert_eq!(
+        fourth.committed_events[0].event_type,
+        EVENT_TURN_CUTOFF_OPENED
+    );
+    assert_eq!(fourth.committed_events[1].event_type, EVENT_CARD_CREATED);
     assert_eq!(
         service.recovery_for(&fourth.cutoff.id),
         Some(TurnCutoffRecovery {
             kind: CutoffKind::ContextOverflow,
             path: RecoveryPath::StartNewSession,
         })
+    );
+    assert_recovery_card(
+        &store,
+        &store
+            .get_open_turn_cutoff(&retry_command_fails)
+            .expect("open lookup")
+            .expect("cutoff open"),
+        CutoffKind::ContextOverflow,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
     );
 
     assert_eq!(
@@ -1800,14 +2710,17 @@ async fn context_overflow_stops_after_compact_or_retry_failure_and_keeps_cutoff_
             .expect("cutoff remains open");
         assert_eq!(open.id, outcome.cutoff.id);
         assert_eq!(open.resolved_at, None);
+        assert!(open.card_id.is_some());
         assert!(store.session_is_paused(&session).expect("paused"));
     }
-    assert_eq!(
-        event_types(&store),
-        vec![EVENT_TURN_CUTOFF_OPENED.to_string(); 4]
-    );
+    let mut expected_events = Vec::new();
+    for _ in 0..4 {
+        expected_events.push(EVENT_TURN_CUTOFF_OPENED.to_string());
+        expected_events.push(EVENT_CARD_CREATED.to_string());
+    }
+    assert_eq!(event_types(&store), expected_events);
     assert_no_publish(&mut subscriber);
-    assert!(store.snapshot().expect("snapshot").cards.is_empty());
+    assert_eq!(store.snapshot().expect("snapshot").cards.len(), 4);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1865,6 +2778,8 @@ async fn dropping_service_cancels_scheduled_retry_and_fresh_service_does_not_ret
         .expect("open lookup")
         .expect("cutoff stays open");
     assert_eq!(open.id, cutoff_id);
+    assert_eq!(open.card_id, None);
+    assert!(store.snapshot().expect("snapshot").cards.is_empty());
     assert!(store.session_is_paused(&session).expect("paused"));
     assert_eq!(
         event_types(&store),
@@ -1920,6 +2835,10 @@ async fn transient_retry_command_error_stops_without_further_attempt() {
     let retry_at_ms = 1_700_000_000_500 + NETWORK_TRANSIENT_RETRY_DELAY_MS;
     clock.advance_to(retry_at_ms);
     with_timeout(control.wait_for_calls(1), "transient retry command").await;
+    let card_event = with_timeout(subscriber.recv(), "transient error card published")
+        .await
+        .expect("card event broadcast");
+    assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
 
     assert_eq!(control.calls(), vec![format!("retry:{session}")]);
     assert_eq!(
@@ -1935,10 +2854,24 @@ async fn transient_retry_command_error_stops_without_further_attempt() {
         .expect("cutoff remains open");
     assert_eq!(open.id, cutoff_id);
     assert_eq!(open.resolved_at, None);
+    assert_eq!(open.card_id, card_event.refs.card_id);
+    assert!(open.card_id.is_some());
     assert!(store.session_is_paused(&session).expect("stays paused"));
+    assert_recovery_card(
+        &store,
+        &open,
+        CutoffKind::NetworkTransient,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_000_000,
+    );
     assert_eq!(
         event_types(&store),
-        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+        vec![
+            EVENT_TURN_CUTOFF_OPENED.to_string(),
+            EVENT_CARD_CREATED.to_string(),
+        ]
     );
     assert_no_publish(&mut subscriber);
     assert_eq!(clock.waiter_count(), 0);
@@ -1955,7 +2888,10 @@ async fn transient_retry_command_error_stops_without_further_attempt() {
     );
     assert_eq!(
         event_types(&store),
-        vec![EVENT_TURN_CUTOFF_OPENED.to_string()]
+        vec![
+            EVENT_TURN_CUTOFF_OPENED.to_string(),
+            EVENT_CARD_CREATED.to_string(),
+        ]
     );
 }
 
@@ -2044,7 +2980,16 @@ async fn retry_failure_selects_recovery_path_from_final_typed_kind() {
             .expect("retry failure handled without conflict")
             .expect("existing cutoff returned");
         assert_eq!(stopped.cutoff.id, cutoff_id, "scenario {label}");
-        assert!(stopped.committed_events.is_empty(), "scenario {label}");
+        assert_eq!(stopped.committed_events.len(), 1, "scenario {label}");
+        assert_eq!(
+            stopped.committed_events[0].event_type, EVENT_CARD_CREATED,
+            "scenario {label}"
+        );
+        let published_card = subscriber.try_recv().expect("card event published");
+        assert_eq!(
+            published_card.event_type, EVENT_CARD_CREATED,
+            "scenario {label}"
+        );
         assert_eq!(
             service.recovery_for(&cutoff_id),
             Some(TurnCutoffRecovery {
@@ -2052,6 +2997,15 @@ async fn retry_failure_selects_recovery_path_from_final_typed_kind() {
                 path: expected_path,
             }),
             "scenario {label}"
+        );
+        assert_recovery_card(
+            &store,
+            &stopped.cutoff,
+            expected_kind,
+            Provider::Deepseek,
+            ModelRole::Mind,
+            false,
+            1_700_000_000_000,
         );
         assert_eq!(
             control.calls(),
@@ -2065,7 +3019,10 @@ async fn retry_failure_selects_recovery_path_from_final_typed_kind() {
         );
         assert_eq!(
             event_types(&store),
-            vec![EVENT_TURN_CUTOFF_OPENED.to_string()],
+            vec![
+                EVENT_TURN_CUTOFF_OPENED.to_string(),
+                EVENT_CARD_CREATED.to_string()
+            ],
             "scenario {label}"
         );
         assert_no_publish(&mut subscriber);
@@ -2075,6 +3032,140 @@ async fn retry_failure_selects_recovery_path_from_final_typed_kind() {
             vec![format!("retry:{session}")],
             "scenario {label}"
         );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overflow_retry_failure_emits_final_kind_card_against_existing_cutoff() {
+    let scenarios = [
+        (
+            "rate_limited",
+            Some(429),
+            None,
+            Some(false),
+            CutoffKind::RateLimited,
+            RecoveryPath::RetryTurn,
+        ),
+        (
+            "auth_rejected",
+            Some(401),
+            None,
+            Some(false),
+            CutoffKind::AuthRejected,
+            RecoveryPath::OpenProviderSettings,
+        ),
+        (
+            "unknown",
+            None,
+            None,
+            None,
+            CutoffKind::Unknown,
+            RecoveryPath::RetryTurn,
+        ),
+        (
+            "context_overflow",
+            None,
+            Some(OMP_ERROR_CONTEXT_OVERFLOW),
+            None,
+            CutoffKind::ContextOverflow,
+            RecoveryPath::StartNewSession,
+        ),
+    ];
+    for (label, error_status, error_id, retryable, expected_kind, expected_path) in scenarios {
+        let (_directory, _home, store) = test_home();
+        let session = entity(1900);
+        open_session(
+            &store,
+            &session,
+            "session-a",
+            SessionKind::Mind,
+            1_700_000_000_000,
+        );
+        let publisher = EventPublisher::new(16);
+        let mut subscriber = publisher.subscribe();
+        let clock = ManualClock::new(1_700_000_000_500);
+        let control = FakeControl::new(store.clone());
+        let service = TurnCutoffService::new(store.clone(), publisher, None)
+            .with_retry_clock(clock.clone())
+            .with_retry_control(control.clone());
+
+        let first = service
+            .record_failed_turn(context_overflow_input(&session))
+            .await
+            .expect("record first overflow")
+            .expect("cutoff opened");
+        assert_eq!(first.cutoff.card_id, None, "scenario {label}");
+        let opened = subscriber.try_recv().expect("opened event published");
+        assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
+        assert_eq!(
+            control.calls(),
+            vec![format!("compact:{session}"), format!("retry:{session}")],
+            "scenario {label}"
+        );
+        assert_eq!(clock.waiter_count(), 0, "scenario {label}");
+
+        let mut failed = failed_input(&session);
+        failed.stop_reason = "error".to_string();
+        failed.error_status = error_status;
+        failed.error_id = error_id;
+        failed.retryable = retryable;
+        failed.card_id = None;
+        let stopped = service
+            .record_failed_turn(failed)
+            .await
+            .expect("overflow retry failure handled without conflict")
+            .expect("existing cutoff returned");
+        assert_eq!(stopped.cutoff.id, first.cutoff.id, "scenario {label}");
+        assert_eq!(stopped.committed_events.len(), 1, "scenario {label}");
+        assert_eq!(
+            stopped.committed_events[0].event_type, EVENT_CARD_CREATED,
+            "scenario {label}"
+        );
+        let published_card = subscriber.try_recv().expect("card event published");
+        assert_eq!(
+            published_card.event_type, EVENT_CARD_CREATED,
+            "scenario {label}"
+        );
+        assert_eq!(
+            service.recovery_for(&first.cutoff.id),
+            Some(TurnCutoffRecovery {
+                kind: expected_kind,
+                path: expected_path,
+            }),
+            "scenario {label}"
+        );
+        assert_recovery_card(
+            &store,
+            &stopped.cutoff,
+            expected_kind,
+            Provider::Deepseek,
+            ModelRole::Mind,
+            false,
+            1_700_000_000_000,
+        );
+        let stored_open = store
+            .get_open_turn_cutoff(&session)
+            .expect("open lookup")
+            .expect("cutoff stays open");
+        assert_eq!(stored_open.id, first.cutoff.id, "scenario {label}");
+        assert_eq!(
+            stored_open.card_id, stopped.cutoff.card_id,
+            "scenario {label}"
+        );
+        assert_eq!(
+            control.calls(),
+            vec![format!("compact:{session}"), format!("retry:{session}")],
+            "scenario {label}"
+        );
+        assert_eq!(
+            event_types(&store),
+            vec![
+                EVENT_TURN_CUTOFF_OPENED.to_string(),
+                EVENT_CARD_CREATED.to_string()
+            ],
+            "scenario {label}"
+        );
+        assert_no_publish(&mut subscriber);
     }
 }
 
