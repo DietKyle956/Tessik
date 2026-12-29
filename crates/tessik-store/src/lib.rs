@@ -5465,7 +5465,7 @@ impl RawUsageRow {
 
     /// Parses the stored row into a typed [`UsageRecord`]. Unknown roles,
     /// providers, negative counts, and half-set Session/message pairs are
-    /// corruption because the schema CHECKs bound written values.
+    /// corruption because the schema CHECK constraints bound written values.
     fn into_usage_record(self) -> Result<UsageRecord, StoreError> {
         validate_stored_usage_reference(&self.id)?;
         validate_stored_optional_usage_reference(&self.session_id)?;
@@ -5530,7 +5530,7 @@ impl RawUsageRow {
 
 /// A stored usage reference must satisfy the domain reference rule in
 /// tessik-core; any refusal means the stored bytes drifted from both the
-/// schema CHECKs and the typed write boundary, so it maps to corruption.
+/// schema CHECK constraints and the typed write boundary, so it maps to corruption.
 fn validate_stored_usage_reference(value: &str) -> Result<(), StoreError> {
     validate_usage_reference(value).map_err(|_| StoreError::Corrupt)
 }
