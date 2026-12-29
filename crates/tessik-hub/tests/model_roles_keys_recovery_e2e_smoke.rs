@@ -377,8 +377,13 @@ impl TestEnv {
 // Raw loopback HTTP helpers
 // ---------------------------------------------------------------------------
 
+/// One parsed raw HTTP response. `raw` preserves the complete response byte
+/// stream (status line, headers, and body) so leak sweeps prove the bearer
+/// token and provider keys never appear anywhere on the wire, including in
+/// the header block that body-only parsing would discard.
 struct HttpResponse {
     status: u16,
+    raw: Vec<u8>,
     body: Vec<u8>,
 }
 
@@ -438,7 +443,7 @@ fn http_request(
     }) {
         body.truncate(length);
     }
-    HttpResponse { status, body }
+    HttpResponse { status, raw, body }
 }
 
 fn get_json(port: u16, path: &str) -> Value {
@@ -550,9 +555,12 @@ fn default_model_roles_value() -> Value {
 
 /// Captures every tracing event emitted inside this test binary so the OMP
 /// stderr redaction path (which logs through `tracing`) can be asserted.
-/// Capture state is a mutex-guarded buffer notified through a condition
-/// variable; parallel tests share the one global subscriber and isolate their
-/// own events with unique probe tags rather than racing over the buffer.
+/// Each captured record keeps its serialized field text plus the emitting
+/// macro's `message` field value, so tests can prove which event carried a
+/// probe line instead of relying on tag uniqueness alone. Capture state is a
+/// mutex-guarded buffer notified through a condition variable; parallel tests
+/// share the one global subscriber and isolate their own events with unique
+/// probe tags rather than racing over the buffer.
 mod trace_capture {
     use std::fmt;
     use std::sync::{Condvar, LazyLock, Mutex};
@@ -562,32 +570,53 @@ mod trace_capture {
     use tracing::span::{Attributes, Id, Record};
     use tracing::{Event, Metadata, Subscriber};
 
+    /// One captured tracing event: the serialized `name=value` field text
+    /// plus the `message` field the emitting macro supplied, when any. A
+    /// format-string message such as `"OMP child stderr"` reaches the visit
+    /// as `fmt::Arguments` through [`Visit::record_debug`], whose `Debug`
+    /// rendering is exactly the message text captured here.
+    #[derive(Clone)]
+    pub struct CapturedEvent {
+        pub message: Option<String>,
+        pub text: String,
+    }
+
     struct CaptureVisitor {
         text: String,
+        message: Option<String>,
     }
 
     impl Visit for CaptureVisitor {
         fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
             use std::fmt::Write as _;
+            if field.name() == "message" {
+                // The tracing macro delivers the implicit format-string
+                // message field as `fmt::Arguments`; its `Debug` rendering
+                // is the plain message text (no quoting or escapes).
+                self.message = Some(format!("{value:?}"));
+            }
             let _ = write!(self.text, "{}={:?} ", field.name(), value);
         }
 
         fn record_str(&mut self, field: &Field, value: &str) {
             use std::fmt::Write as _;
+            if field.name() == "message" {
+                self.message = Some(value.to_string());
+            }
             let _ = write!(self.text, "{}={} ", field.name(), value);
         }
     }
 
     struct CaptureSubscriber;
 
-    static CAPTURED: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
+    static CAPTURED: LazyLock<Mutex<Vec<CapturedEvent>>> = LazyLock::new(|| Mutex::new(Vec::new()));
     static CAPTURED_NOTIFY: LazyLock<Condvar> = LazyLock::new(Condvar::new);
     static CAPTURE_INSTALL: LazyLock<()> = LazyLock::new(|| {
         let _ = tracing::subscriber::set_global_default(CaptureSubscriber);
     });
 
     /// Process-wide captured tracing events for this test binary.
-    pub fn captured_log() -> &'static Mutex<String> {
+    pub fn captured_events() -> &'static Mutex<Vec<CapturedEvent>> {
         &CAPTURED
     }
 
@@ -596,28 +625,36 @@ mod trace_capture {
         LazyLock::force(&CAPTURE_INSTALL);
     }
 
-    /// A snapshot of every captured tracing event line recorded so far.
-    pub fn snapshot() -> String {
-        captured_log().lock().expect("captured log lock").clone()
+    fn joined_text(events: &[CapturedEvent]) -> String {
+        let mut joined = String::new();
+        for event in events {
+            joined.push_str(&event.text);
+            joined.push('\n');
+        }
+        joined
     }
 
-    /// Blocks on a condition variable until one captured line contains
-    /// `needle`, returning that single line. Completion is event-driven
-    /// through the subscriber notify; the timeout exists only to fail loudly,
-    /// never to poll or paper over races.
-    pub fn wait_for_line(timeout: Duration, needle: &str) -> String {
+    /// A snapshot of every captured tracing event field text recorded so far.
+    pub fn snapshot() -> String {
+        joined_text(&captured_events().lock().expect("captured log lock"))
+    }
+
+    /// Blocks on a condition variable until one captured event's serialized
+    /// fields contain `needle`, returning that full event record. Completion
+    /// is event-driven through the subscriber notify; the timeout exists only
+    /// to fail loudly, never to poll or paper over races.
+    pub fn wait_for_event(timeout: Duration, needle: &str) -> CapturedEvent {
         let deadline = Instant::now() + timeout;
-        let mut captured = captured_log().lock().expect("captured log lock");
+        let mut captured = captured_events().lock().expect("captured log lock");
         loop {
-            if let Some(line) = captured
-                .lines()
-                .find(|line| line.contains(needle))
-                .map(str::to_string)
-            {
-                return line;
+            if let Some(event) = captured.iter().find(|event| event.text.contains(needle)) {
+                return event.clone();
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                panic!("timed out waiting for a captured line containing {needle:?}: {captured}");
+                panic!(
+                    "timed out waiting for a captured event containing {needle:?}: {}",
+                    joined_text(&captured)
+                );
             };
             let (next, _) = CAPTURED_NOTIFY
                 .wait_timeout(captured, remaining)
@@ -642,11 +679,14 @@ mod trace_capture {
         fn event(&self, event: &Event<'_>) {
             let mut visitor = CaptureVisitor {
                 text: String::new(),
+                message: None,
             };
             event.record(&mut visitor);
-            if let Ok(mut captured) = captured_log().lock() {
-                captured.push_str(&visitor.text);
-                captured.push('\n');
+            if let Ok(mut captured) = captured_events().lock() {
+                captured.push(CapturedEvent {
+                    message: visitor.message,
+                    text: visitor.text,
+                });
             }
             CAPTURED_NOTIFY.notify_all();
         }
@@ -1582,7 +1622,7 @@ async fn cli_model_role_get_set_clear_flow_with_events_and_v1_refusals() {
     // Raw wire-byte sweep: the served snapshot never echoes the bearer token.
     let final_snapshot = http_request(port, "GET", "/api/snapshot", Some(TOKEN), None);
     assert_eq!(final_snapshot.status, 200);
-    assert_absent(&final_snapshot.body, TOKEN, "snapshot response body");
+    assert_absent(&final_snapshot.raw, TOKEN, "snapshot raw response");
 
     env.hub.stop().await;
 }
@@ -1796,22 +1836,14 @@ async fn cli_provider_key_save_verify_remove_flow_with_exact_requests_and_saniti
         String::from_utf8_lossy(&snapshot_response.body)
     );
     assert_absent(
-        &snapshot_response.body,
+        &snapshot_response.raw,
         DEEPSEEK_KEY,
-        "snapshot response body",
+        "snapshot raw response",
     );
-    assert_absent(&snapshot_response.body, ZAI_KEY, "snapshot response body");
-    assert_absent(
-        &snapshot_response.body,
-        "local_jev",
-        "snapshot response body",
-    );
-    assert_absent(
-        &snapshot_response.body,
-        "checkedAt",
-        "snapshot response body",
-    );
-    assert_absent(&snapshot_response.body, "apiKey", "snapshot response body");
+    assert_absent(&snapshot_response.raw, ZAI_KEY, "snapshot raw response");
+    assert_absent(&snapshot_response.raw, "local_jev", "snapshot raw response");
+    assert_absent(&snapshot_response.raw, "checkedAt", "snapshot raw response");
+    assert_absent(&snapshot_response.raw, "apiKey", "snapshot raw response");
     let events_response = http_request(port, "GET", "/api/events", Some(TOKEN), None);
     assert_eq!(
         events_response.status,
@@ -1819,8 +1851,8 @@ async fn cli_provider_key_save_verify_remove_flow_with_exact_requests_and_saniti
         "body: {:?}",
         String::from_utf8_lossy(&events_response.body)
     );
-    assert_absent(&events_response.body, DEEPSEEK_KEY, "events response body");
-    assert_absent(&events_response.body, ZAI_KEY, "events response body");
+    assert_absent(&events_response.raw, DEEPSEEK_KEY, "events raw response");
+    assert_absent(&events_response.raw, ZAI_KEY, "events raw response");
     common::assert_log_files_sanitized(
         &env.home.join("logs"),
         &[DEEPSEEK_KEY, ZAI_KEY, TOKEN],
@@ -2148,17 +2180,27 @@ async fn rate_limited_failure_recovers_through_cli_card_answer_with_single_retry
 
     // OMP stderr carrying the loaded key and credential header patterns is
     // captured only as `[redacted]` on this test's uniquely tagged probe
-    // line; the scoped marker assertion is deterministic and cannot be
-    // satisfied by another parallel test's events.
-    let tagged_line =
-        trace_capture::wait_for_line(Duration::from_secs(5), RATE_LIMITED_STDERR_PROBE_TAG);
+    // line; the scoped assertion is deterministic and cannot be satisfied by
+    // another parallel test's events. The captured record must also carry the
+    // `OMP child stderr` message identity, proving the probe travelled through
+    // the real OMP stderr redaction path rather than any other event that
+    // happens to quote the unique tag.
+    let tagged =
+        trace_capture::wait_for_event(Duration::from_secs(5), RATE_LIMITED_STDERR_PROBE_TAG);
+    assert_eq!(
+        tagged.message.as_deref(),
+        Some("OMP child stderr"),
+        "tagged stderr probe must be emitted by the OMP child stderr event: {}",
+        tagged.text
+    );
     assert!(
-        tagged_line.contains("[redacted]"),
-        "expected redaction marker on the tagged stderr line: {tagged_line}"
+        tagged.text.contains("[redacted]"),
+        "expected redaction marker on the tagged stderr line: {}",
+        tagged.text
     );
     for sentinel in [DEEPSEEK_KEY, BEARER_SENTINEL, API_KEY_SENTINEL] {
         assert!(
-            !tagged_line.contains(sentinel),
+            !tagged.text.contains(sentinel),
             "secret `{sentinel}` leaked into the tagged stderr trace line"
         );
     }
@@ -2341,13 +2383,13 @@ async fn rate_limited_failure_recovers_through_cli_card_answer_with_single_retry
         String::from_utf8_lossy(&snapshot_response.body)
     );
     assert_absent(
-        &snapshot_response.body,
+        &snapshot_response.raw,
         DEEPSEEK_KEY,
-        "snapshot response body",
+        "snapshot raw response",
     );
-    assert_absent(&snapshot_response.body, ZAI_KEY, "snapshot response body");
-    assert_absent(&events_response.body, DEEPSEEK_KEY, "events response body");
-    assert_absent(&events_response.body, ZAI_KEY, "events response body");
+    assert_absent(&snapshot_response.raw, ZAI_KEY, "snapshot raw response");
+    assert_absent(&events_response.raw, DEEPSEEK_KEY, "events raw response");
+    assert_absent(&events_response.raw, ZAI_KEY, "events raw response");
     common::assert_log_files_sanitized(
         &env.home.join("logs"),
         &[
@@ -2587,8 +2629,8 @@ async fn http_card_answer_commits_once_and_fixed_command_id_replays_cleanly() {
     assert!(!resolution_id.is_empty());
 
     // Raw wire-byte sweep of the committed answer response.
-    assert_absent(&response.body, DEEPSEEK_KEY, "card answer response body");
-    assert_absent(&response.body, TOKEN, "card answer response body");
+    assert_absent(&response.raw, DEEPSEEK_KEY, "card answer raw response");
+    assert_absent(&response.raw, TOKEN, "card answer raw response");
 
     // The committed RetryTurn plan ran exactly once through the bridge.
     assert_eq!(
@@ -2630,8 +2672,8 @@ async fn http_card_answer_commits_once_and_fixed_command_id_replays_cleanly() {
     let replay_value: Value = serde_json::from_slice(&replay.body).expect("replay JSON");
     assert_eq!(replay_value, first_result, "replay receipt must match");
     // Raw wire-byte sweep of the replayed receipt.
-    assert_absent(&replay.body, DEEPSEEK_KEY, "replayed receipt response body");
-    assert_absent(&replay.body, TOKEN, "replayed receipt response body");
+    assert_absent(&replay.raw, DEEPSEEK_KEY, "replayed receipt raw response");
+    assert_absent(&replay.raw, TOKEN, "replayed receipt raw response");
     assert_eq!(
         env.effect_bridge.executor_plans().len(),
         1,
@@ -2657,8 +2699,8 @@ async fn http_card_answer_commits_once_and_fixed_command_id_replays_cleanly() {
     let conflict: Value = serde_json::from_slice(&conflicting.body).expect("conflict JSON");
     common::assert_error_object(&conflict, "conflict", "second answer");
     // Raw wire-byte sweep of the conflict error response.
-    assert_absent(&conflicting.body, DEEPSEEK_KEY, "conflict response body");
-    assert_absent(&conflicting.body, TOKEN, "conflict response body");
+    assert_absent(&conflicting.raw, DEEPSEEK_KEY, "conflict raw response");
+    assert_absent(&conflicting.raw, TOKEN, "conflict raw response");
     assert_eq!(env.effect_bridge.executor_plans().len(), 1);
     assert_eq!(event_types(&env.store), sequence_after_first_answer);
 
@@ -2686,12 +2728,10 @@ async fn v1_snapshot_settings_expose_only_chat_roles_and_chat_providers() {
     assert_eq!(response.status, 200);
     let text = String::from_utf8(response.body).expect("snapshot UTF-8");
 
-    // No V1-reserved value reaches the settings surface in any casing.
+    // No V1-reserved value reaches the settings surface in any casing, across
+    // the full raw response bytes: status line, headers, and body alike.
     for forbidden in ["local_jev", "sub_mind", "checkedAt", "apiKey"] {
-        assert!(
-            !text.contains(forbidden),
-            "{forbidden:?} leaked into snapshot"
-        );
+        assert_absent(&response.raw, forbidden, "snapshot raw response");
     }
 
     let snapshot: Value = serde_json::from_str(&text).expect("snapshot JSON");
