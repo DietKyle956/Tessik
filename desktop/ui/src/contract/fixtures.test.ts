@@ -90,6 +90,7 @@ import {
   decodeTurnCutoffResolvedEvent,
   decodeTurnCutoffStatus,
   decodeUnsubscribeStreamFrame,
+  decodeUsageRecordedEvent,
   decodeWake,
   decodeWakeKind,
   decodeWakeRecipient,
@@ -157,6 +158,7 @@ import {
   encodeTurnCutoffResolvedEvent,
   encodeTurnCutoffStatus,
   encodeUnsubscribeStreamFrame,
+  encodeUsageRecordedEvent,
   encodeWake,
   encodeWakeKind,
   encodeWakeRecipient,
@@ -1251,6 +1253,30 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "usage_recorded_event.json",
+    "event",
+    decodeUsageRecordedEvent,
+    encodeUsageRecordedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "usage_recorded_event_absent_optional.json",
+    "event",
+    decodeUsageRecordedEvent,
+    encodeUsageRecordedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
     "error.json",
     "error",
     decodeErrorEnvelope,
@@ -1716,6 +1742,8 @@ describe("canonical fixtures", () => {
       "event",
       "event",
       "event",
+      "event",
+      "event",
       "events",
       "meta",
       "model-roles",
@@ -1969,6 +1997,97 @@ describe("canonical fixtures", () => {
       configured: false,
       verification: "unverified",
     });
+  });
+
+  test("usage_recorded fixtures carry attribution and keep absent optionals distinct", async () => {
+    const full = decodeUsageRecordedEvent(
+      await readFixture("usage_recorded_event.json"),
+    );
+    expect(full.seq).toBe(1);
+    expect(full.type).toBe("usage_recorded");
+    expect(full.actor).toEqual({ kind: "host" });
+    expect(full.createdAt).toBe("2026-12-16T16:54:00.000Z");
+    expect(full.refs).toEqual({
+      projectId: "0190d8f0-0000-7000-8000-000000000003",
+      taskId: "0190d8f0-0000-7000-8000-000000000004",
+      droneId: "0190d8f0-0000-7000-8000-000000000005",
+      cardId: null,
+      sessionId: "0190d8f0-0000-7000-8000-000000000902",
+    });
+    expect(full.payload).toEqual({
+      usageId: "0190d8f0-0000-7000-8000-000000000501",
+      role: "drone",
+      provider: "deepseek",
+      modelId: "deepseek-v4-flash",
+      messageId: "0190d8f0-0000-7000-8000-000000000302",
+      inputTokens: 1200,
+      outputTokens: 340,
+      cacheReadTokens: 100,
+      cacheWriteTokens: 50,
+      totalTokens: 1690,
+      reasoningTokens: 80,
+      contextTokens: 2048,
+      costInputUsd: 0.0012,
+      costOutputUsd: 0.0034,
+      costCacheReadUsd: 0.0001,
+      costCacheWriteUsd: 0.0002,
+      costTotalUsd: 0.0049,
+    });
+
+    const absentRaw = await readFixture(
+      "usage_recorded_event_absent_optional.json",
+    );
+    const absent = decodeUsageRecordedEvent(absentRaw);
+    expect(absent.seq).toBe(2);
+    expect(absent.type).toBe("usage_recorded");
+    expect(absent.createdAt).toBe("2026-12-16T16:54:30.000Z");
+    expect(absent.refs).toEqual({
+      projectId: null,
+      taskId: null,
+      droneId: null,
+      cardId: null,
+      sessionId: "0190d8f0-0000-7000-8000-000000000903",
+    });
+    expect(absent.payload).toEqual({
+      usageId: "0190d8f0-0000-7000-8000-000000000502",
+      role: "mind",
+      provider: "deepseek",
+      modelId: "deepseek-v4-flash",
+      messageId: "0190d8f0-0000-7000-8000-000000000303",
+      inputTokens: 100,
+      outputTokens: 25,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 125,
+    });
+    for (const field of [
+      "reasoningTokens",
+      "contextTokens",
+      "costInputUsd",
+      "costOutputUsd",
+      "costCacheReadUsd",
+      "costCacheWriteUsd",
+      "costTotalUsd",
+    ]) {
+      expect(absent.payload).not.toHaveProperty(field);
+      expect(encodeUsageRecordedEvent(absent)).not.toContain(`"${field}"`);
+    }
+    expect(absent.payload).toHaveProperty("cacheReadTokens", 0);
+    expect(absent.payload).toHaveProperty("cacheWriteTokens", 0);
+    expect(absentRaw).not.toContain("cost");
+  });
+
+  test("usage_recorded payload keeps explicit zero cost distinct from absent", () => {
+    const wire =
+      '{"actor":{"kind":"host"},"createdAt":"2026-12-16T16:55:00.000Z","payload":{"cacheReadTokens":0,"cacheWriteTokens":0,"costTotalUsd":0,"inputTokens":0,"messageId":"0190d8f0-0000-7000-8000-000000000304","modelId":"deepseek-v4-flash","outputTokens":0,"provider":"deepseek","role":"mind","totalTokens":0,"usageId":"0190d8f0-0000-7000-8000-000000000503"},"refs":{"cardId":null,"droneId":null,"projectId":null,"sessionId":null,"taskId":null},"seq":3,"type":"usage_recorded"}';
+    const event = decodeUsageRecordedEvent(wire);
+    expect(event.payload.costTotalUsd).toBe(0);
+    expect(event.payload).toHaveProperty("costTotalUsd", 0);
+    expect(event.payload).not.toHaveProperty("costInputUsd");
+    expect(event.payload.inputTokens).toBe(0);
+    const encoded = encodeUsageRecordedEvent(event);
+    expect(encoded).toContain('"costTotalUsd":0');
+    expect(encoded).not.toContain("costInputUsd");
   });
 
   test("snapshot settings carry resolved defaults and unconfigured providers", async () => {
