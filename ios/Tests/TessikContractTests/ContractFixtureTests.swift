@@ -848,6 +848,27 @@ final class ContractFixtureTests: XCTestCase {
         assertFixtureBytes(try encodeSessionRenewedEventJSON(event), equalsFixture: fixtureText)
     }
 
+    func testSessionRenewedContextOverflowEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_renewed_context_overflow_event.json")
+        let event = try decodeSessionRenewedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 8)
+        XCTAssertEqual(event.type, "session_renewed")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:56:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.refs.taskId, "0190d8f0-0000-7000-8000-000000000004")
+        XCTAssertEqual(event.refs.droneId, "0190d8f0-0000-7000-8000-000000000005")
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertEqual(event.refs.sessionId, "0190d8f0-0000-7000-8000-000000000802")
+        XCTAssertEqual(event.payload.previousSessionId, "0190d8f0-0000-7000-8000-000000000801")
+        XCTAssertEqual(event.payload.sessionId, "0190d8f0-0000-7000-8000-000000000802")
+        XCTAssertEqual(event.payload.reason.rawValue, "context_overflow")
+        XCTAssertNil(event.payload.resumeFailure)
+
+        assertFixtureBytes(try encodeSessionRenewedEventJSON(event), equalsFixture: fixtureText)
+    }
+
     func testSessionRenewedWireValuesMatchDocumentedValues() throws {
         XCTAssertEqual(SessionKind.mind.rawValue, "mind")
         XCTAssertEqual(SessionKind.drone.rawValue, "drone")
@@ -861,6 +882,7 @@ final class ContractFixtureTests: XCTestCase {
             (.worktreeChanged, "worktree_changed"),
             (.fileMissing, "file_missing"),
             (.fileCorrupt, "file_corrupt"),
+            (.contextOverflow, "context_overflow"),
         ]
         for (reason, wire) in reasons {
             XCTAssertEqual(reason.rawValue, wire)
