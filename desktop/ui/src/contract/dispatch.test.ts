@@ -20,6 +20,7 @@ import {
   decodeTurnCutoffOpenedEvent,
   decodeSubscribeStreamFrame,
   decodeUnsubscribeStreamFrame,
+  decodeUsageRecordedEvent,
   decodeWelcomeFrame,
   dispatchClientFrame,
   dispatchCommand,
@@ -548,6 +549,66 @@ describe("event dispatch", () => {
   test("turn_cutoff_opened event with unknown kind requests snapshot resync", async () => {
     const event = await readFixtureObject("turn_cutoff_opened_event.json");
     objectAt(event, "payload").kind = "future_kind";
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("usage_recorded_event fixture dispatches as typed usage_recorded event", async () => {
+    const raw = await readFixture("usage_recorded_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("usage_recorded");
+    expect(outcome.event).toEqual(decodeUsageRecordedEvent(raw));
+    expect(outcome.event.seq).toBe(1);
+    expect(outcome.event.type).toBe("usage_recorded");
+    expect(outcome.event.actor.kind).toBe("host");
+    expect(outcome.event.createdAt).toBe("2026-12-16T16:54:00.000Z");
+    expect(outcome.event.refs.sessionId).toBe(
+      "0190d8f0-0000-7000-8000-000000000902",
+    );
+    expect(outcome.event.payload.usageId).toBe(
+      "0190d8f0-0000-7000-8000-000000000501",
+    );
+    expect(outcome.event.payload.role).toBe("drone");
+    expect(outcome.event.payload.provider).toBe("deepseek");
+    expect(outcome.event.payload.modelId).toBe("deepseek-v4-flash");
+    expect(outcome.event.payload.messageId).toBe(
+      "0190d8f0-0000-7000-8000-000000000302",
+    );
+    expect(outcome.event.payload.inputTokens).toBe(1200);
+    expect(outcome.event.payload.outputTokens).toBe(340);
+    expect(outcome.event.payload.totalTokens).toBe(1690);
+    expect(outcome.event.payload.reasoningTokens).toBe(80);
+    expect(outcome.event.payload.contextTokens).toBe(2048);
+    expect(outcome.event.payload.costTotalUsd).toBe(0.0049);
+  });
+
+  test("usage_recorded_event_absent_optional fixture dispatches with absent optionals absent", async () => {
+    const raw = await readFixture("usage_recorded_event_absent_optional.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("usage_recorded");
+    expect(outcome.event).toEqual(decodeUsageRecordedEvent(raw));
+    expect(outcome.event.seq).toBe(2);
+    expect(outcome.event.payload.role).toBe("mind");
+    expect(outcome.event.payload.messageId).toBe(
+      "0190d8f0-0000-7000-8000-000000000303",
+    );
+    expect(outcome.event.payload.cacheReadTokens).toBe(0);
+    expect(outcome.event.payload.cacheWriteTokens).toBe(0);
+    expect(outcome.event.payload).not.toHaveProperty("reasoningTokens");
+    expect(outcome.event.payload).not.toHaveProperty("contextTokens");
+    expect(outcome.event.payload).not.toHaveProperty("costTotalUsd");
+  });
+
+  test("usage_recorded event with unknown payload role requests snapshot resync", async () => {
+    const event = await readFixtureObject("usage_recorded_event.json");
+    objectAt(event, "payload").role = "future_role";
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("usage_recorded event missing payload field requests snapshot resync", async () => {
+    const event = await readFixtureObject("usage_recorded_event.json");
+    delete objectAt(event, "payload").modelId;
     const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
     expect(outcome.reason).toContain("event_payload_decode_failed");
   });

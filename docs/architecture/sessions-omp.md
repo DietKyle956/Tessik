@@ -437,6 +437,27 @@ sent to the configured `UsageRecorder` at most once per Session and message
 id, or buffered in pending usage when no recorder is configured; a failed
 recorder call leaves the key unrecorded so a replay can retry.
 
+The Hub's usage ingestion seam (`crates/tessik-hub/src/usage.rs`) provides
+the `UsageRecorder` implementation for OMP Sessions: `HubUsageRecorder`
+binds one resolved Session attribution and `set_attribution` replaces it,
+and `UsageIngestionService` attributes every fact to the resolved Session
+role and model; provider and model hints reported by the adapter never
+override it. Because ADR 0005 applies a changed role assignment to a
+running Session at the next idle boundary, Session wiring calls
+`set_attribution` when the resolved Session model or role changes; later
+facts attribute to the new assignment while rows committed earlier keep
+their recorded attribution. Under its commit and
+publish lock the service commits the idempotent `usage_events` row together
+with its `usage_recorded` event through `Store::record_usage`, then
+publishes only the events that call committed; a duplicate
+`(session_id, message_id)` observation commits and publishes nothing, and
+store errors propagate so a replay can retry. The commit/publish lock is per
+`UsageIngestionService` instance, so it serializes only facts recorded through
+the same service; a Hub that needs total ordering of usage events shares one
+instance or preserves ordering externally. Project, Task, and Drone scope is
+recorded when the caller has it; strict global ordering with command events is
+deferred until a Session runtime shares the Hub command lock.
+
 The Session event stream is consumed with `next_event` or `subscribe`.
 `subscribe` always returns the current `session_snapshot` as its first payload
 and then delegates to `next_event`. `next_event` never spawns; a Prepared

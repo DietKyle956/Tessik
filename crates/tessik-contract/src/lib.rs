@@ -43,6 +43,8 @@ mod session;
 pub use session::*;
 mod sub_mind;
 pub use sub_mind::*;
+mod usage;
+pub use usage::*;
 
 fn decode_frame_value<T, E>(value: serde_json::Value) -> Result<T, E>
 where
@@ -380,6 +382,21 @@ fn compact_turn_cutoff_fields(
     fields
 }
 
+/// JSON number for one reported usage cost.
+///
+/// Non-finite floats are not JSON-representable; `serde_json` renders them as
+/// `null` when serializing typed structs, and the flat payload mirrors that
+/// representation. Tessik validates finiteness in `tessik-core` before any
+/// usage row commits, so a well-formed caller never reaches this fallback.
+fn usage_cost_value(cost: f64) -> serde_json::Value {
+    serde_json::Number::from_f64(cost).map_or(serde_json::Value::Null, serde_json::Value::Number)
+}
+
+/// Flat-payload value for one reported usage token count.
+fn usage_token_value(value: U53) -> serde_json::Value {
+    serde_json::Value::from(u64::from(value))
+}
+
 impl EventPayload {
     /// Creates an empty event payload.
     pub fn empty() -> Self {
@@ -457,6 +474,92 @@ impl EventPayload {
             "verification".to_string(),
             serde_json::Value::String(payload.verification.as_str().to_string()),
         );
+        Self { fields }
+    }
+
+    /// Creates the payload for a `usage_recorded` event.
+    ///
+    /// The payload carries the ledger row's attribution and measured facts.
+    /// Absent message, purpose, reasoning, context, and cost values stay
+    /// absent; a measured zero stays zero. Session, Project, Task, and Drone
+    /// references travel in the event's entity refs, never in the payload.
+    pub fn from_usage_recorded(payload: &UsageRecordedPayload) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "usageId".to_string(),
+            serde_json::Value::String(payload.usage_id.clone()),
+        );
+        fields.insert(
+            "role".to_string(),
+            serde_json::Value::String(payload.role.as_str().to_string()),
+        );
+        fields.insert(
+            "provider".to_string(),
+            serde_json::Value::String(payload.provider.as_str().to_string()),
+        );
+        fields.insert(
+            "modelId".to_string(),
+            serde_json::Value::String(payload.model_id.clone()),
+        );
+        if let Some(message_id) = &payload.message_id {
+            fields.insert(
+                "messageId".to_string(),
+                serde_json::Value::String(message_id.clone()),
+            );
+        }
+        if let Some(purpose) = &payload.purpose {
+            fields.insert(
+                "purpose".to_string(),
+                serde_json::Value::String(purpose.clone()),
+            );
+        }
+        fields.insert(
+            "inputTokens".to_string(),
+            usage_token_value(payload.input_tokens),
+        );
+        fields.insert(
+            "outputTokens".to_string(),
+            usage_token_value(payload.output_tokens),
+        );
+        fields.insert(
+            "cacheReadTokens".to_string(),
+            usage_token_value(payload.cache_read_tokens),
+        );
+        fields.insert(
+            "cacheWriteTokens".to_string(),
+            usage_token_value(payload.cache_write_tokens),
+        );
+        fields.insert(
+            "totalTokens".to_string(),
+            usage_token_value(payload.total_tokens),
+        );
+        if let Some(reasoning_tokens) = payload.reasoning_tokens {
+            fields.insert(
+                "reasoningTokens".to_string(),
+                usage_token_value(reasoning_tokens),
+            );
+        }
+        if let Some(context_tokens) = payload.context_tokens {
+            fields.insert(
+                "contextTokens".to_string(),
+                usage_token_value(context_tokens),
+            );
+        }
+        if let Some(cost) = payload.cost_input_usd {
+            fields.insert("costInputUsd".to_string(), usage_cost_value(cost));
+        }
+        if let Some(cost) = payload.cost_output_usd {
+            fields.insert("costOutputUsd".to_string(), usage_cost_value(cost));
+        }
+        if let Some(cost) = payload.cost_cache_read_usd {
+            fields.insert("costCacheReadUsd".to_string(), usage_cost_value(cost));
+        }
+        if let Some(cost) = payload.cost_cache_write_usd {
+            fields.insert("costCacheWriteUsd".to_string(), usage_cost_value(cost));
+        }
+        if let Some(cost) = payload.cost_total_usd {
+            fields.insert("costTotalUsd".to_string(), usage_cost_value(cost));
+        }
         Self { fields }
     }
 
