@@ -469,14 +469,17 @@ revising the open recovery Card with `card_revised` or emitting a replacement
 host Card with `card_created` and relinking `turn_cutoffs.card_id`, and writes
 no retry. On a fresh `verified` result the same transaction resolves each
 matching cut-off with `turn_cutoff_resolved`. Event order is
-`provider_status_changed` first, then the recovery events. An invalid
-recovery envelope, or a planned recovery item whose cut-off or linked Card
-changed after planning, returns `409` `conflict` with the static message
-`provider key recovery conflicts with current cutoff or card state` and rolls
-back the whole command, writing no provider status, receipt, or events; a
-reused command id carrying a different payload instead returns `409`
-`conflict` with `commandId already used with a different payload`. An
-`unverified` result records the sanitized status only and never recovers.
+`provider_status_changed` first, then the recovery events. A planned recovery
+item whose cut-off or linked Card changed after planning returns `409`
+`conflict` with the static message `provider key recovery conflicts with
+current cutoff or card state`; a reused command id carrying a different
+payload instead returns `409` `conflict` with `commandId already used with a
+different payload`. Both refusals roll back the whole command, writing no
+provider status, receipt, or events. The recovery envelope is computed by the
+Hub itself and never arrives from a client; an internally invalid envelope
+instead surfaces as `500` `internal` with the static message `internal
+error`, also writing nothing. An `unverified` result records the sanitized
+status only and never recovers.
 
 After a fresh `verified` commit has committed and published, the Hub invokes
 `TurnRetryControl::retry_last_turn(sessionId)` once per Session whose matching

@@ -496,9 +496,13 @@ pub enum StoreError {
     WriterStopped,
     Conflict,
     /// A planned provider key recovery item could not be applied because its
-    /// cut-off or linked Card changed between planning and commit. Distinct
-    /// from [`Self::Conflict`], which is exclusively a command receipt payload
-    /// mismatch; nothing was written for either.
+    /// cut-off or linked Card changed between planning and commit. Within
+    /// [`Store::provider_key_status_with_recovery`], [`Self::Conflict`] means
+    /// a reused command id carried a different receipt payload, while this
+    /// variant marks the recovery-state conflict; nothing was written for
+    /// either. Elsewhere in the store [`Self::Conflict`] also refuses other
+    /// conflicting operations such as duplicate open cut-offs, so it is not
+    /// limited to receipt payloads.
     RecoveryConflict,
     CardNotOpen,
     Forbidden,
