@@ -10,9 +10,12 @@
 //! committed (commit-then-emit). Duplicate `(session_id, message_id)`
 //! observations commit nothing and publish nothing.
 //!
-//! Ordering caveat: the service's commit/publish lock orders usage events
-//! among themselves; strict global ordering with command events is deferred
-//! until a Session runtime exists to share the Hub command lock.
+//! Ordering caveat: the commit/publish lock is per [`UsageIngestionService`]
+//! instance, so it serializes only the usage facts recorded through that one
+//! instance; a Hub that needs total ordering of usage events should share a
+//! single service instance or preserve ordering externally. Strict global
+//! ordering with command events is deferred until a Session runtime exists to
+//! share the Hub command lock.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -109,6 +112,10 @@ impl std::error::Error for UsageIngestError {
 /// [`UsageIngestionService::record_fact`] is synchronous: the store blocks
 /// on its dedicated writer thread, so callers on any thread can record
 /// usage without an async bridge.
+///
+/// The commit/publish lock is per instance: each service serializes its own
+/// `record_fact` calls. A Hub that needs total ordering of usage events should
+/// share one service instance or preserve ordering externally.
 #[derive(Clone)]
 pub struct UsageIngestionService {
     store: Store,

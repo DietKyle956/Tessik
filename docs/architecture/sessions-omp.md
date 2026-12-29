@@ -451,10 +451,12 @@ publish lock the service commits the idempotent `usage_events` row together
 with its `usage_recorded` event through `Store::record_usage`, then
 publishes only the events that call committed; a duplicate
 `(session_id, message_id)` observation commits and publishes nothing, and
-store errors propagate so a replay can retry. Project, Task, and Drone
-scope is recorded when the caller has it; strict global ordering with
-command events is deferred until a Session runtime shares the Hub command
-lock.
+store errors propagate so a replay can retry. The commit/publish lock is per
+`UsageIngestionService` instance, so it serializes only facts recorded through
+the same service; a Hub that needs total ordering of usage events shares one
+instance or preserves ordering externally. Project, Task, and Drone scope is
+recorded when the caller has it; strict global ordering with command events is
+deferred until a Session runtime shares the Hub command lock.
 
 The Session event stream is consumed with `next_event` or `subscribe`.
 `subscribe` always returns the current `session_snapshot` as its first payload

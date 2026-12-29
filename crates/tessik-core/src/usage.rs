@@ -209,7 +209,23 @@ fn validate_usage_model_id(model_id: &str) -> Result<(), UsageRecordValidationEr
         ModelRoleValidationError::EmptyModelId => UsageRecordValidationError::EmptyModelId,
         ModelRoleValidationError::OversizedModelId => UsageRecordValidationError::OversizedModelId,
         ModelRoleValidationError::InvalidModelId => UsageRecordValidationError::InvalidModelId,
-        // validate_model_id only reports model-id failures.
-        _ => UsageRecordValidationError::InvalidModelId,
+        // validate_model_id only reports the three model-id failures above. The
+        // remaining variants are listed exhaustively so a new
+        // ModelRoleValidationError variant fails to compile here instead of being
+        // silently folded into InvalidModelId.
+        ModelRoleValidationError::UnknownRole
+        | ModelRoleValidationError::UnknownProvider
+        | ModelRoleValidationError::InvalidThinkingLevel
+        | ModelRoleValidationError::SubMindOverrideForbidden
+        | ModelRoleValidationError::ChatProviderRequired
+        | ModelRoleValidationError::SubMindProviderRequired
+        | ModelRoleValidationError::ThinkingLevelRequired
+        | ModelRoleValidationError::ThinkingLevelNotAllowed
+        | ModelRoleValidationError::MissingProvider
+        | ModelRoleValidationError::MissingModelId
+        | ModelRoleValidationError::MalformedOverrides
+        | ModelRoleValidationError::MalformedAssignment => {
+            UsageRecordValidationError::InvalidModelId
+        }
     })
 }
