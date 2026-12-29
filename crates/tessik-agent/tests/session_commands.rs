@@ -40,6 +40,17 @@ mod unix {
     const STANDIN_PATH: &str = env!("CARGO_BIN_EXE_tessik-omp-standin");
     const OMP_VERSION: &str = "18.12.6";
     const SENTINEL_KEY: &str = "sk-session-commands-sentinel-7a3f9c2e";
+    /// Known-good SHA-256 hex digest of [`SENTINEL_KEY`] bytes, computed
+    /// independently of the crate under test so the environment assertion
+    /// proves the injected value without echoing the secret.
+    const SENTINEL_KEY_SHA256: &str =
+        "5026bf63626a8ae7adcbebbcd50f1a7490c38c64894e93a0e4344f3d814a0bb1";
+    /// Replacement key value used to prove a removed key is never reused and
+    /// a restored key is injected afresh.
+    const RESTORED_KEY: &str = "sk-session-commands-restored-c92e5a1b";
+    /// Known-good SHA-256 hex digest of [`RESTORED_KEY`] bytes.
+    const RESTORED_KEY_SHA256: &str =
+        "092907c0b945267afb2f56f5ab9d56925131859d11747e4fc513483e7e3b922d";
     const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 
     struct FakeKeychain {
@@ -68,6 +79,13 @@ mod unix {
                 .lock()
                 .expect("keychain entries")
                 .remove(account);
+        }
+
+        fn put(&self, account: &str, secret: Secret) {
+            self.entries
+                .lock()
+                .expect("keychain entries")
+                .insert(account.to_string(), secret);
         }
 
         fn set_unavailable(&self, account: &str, unavailable: bool) {
@@ -1938,6 +1956,362 @@ mod unix {
             );
             assert!(!session.is_spawned(), "{label}");
         }
+    }
+
+    #[test]
+    fn removed_key_never_touches_a_running_child_until_disposal() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let mut scenario = base_scenario();
+        scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &scenario);
+        session.prompt("first turn").expect("first prompt accepted");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+
+        // The spawned child received exactly the selected provider key.
+        let observation = read_observation(&obs_path);
+        let pid = observation_pid(&observation);
+        assert!(pid_alive(pid));
+        let env_keys = env_key_names(&observation);
+        assert!(env_keys.contains(&"DEEPSEEK_API_KEY"), "{env_keys:?}");
+        assert!(!env_keys.contains(&"ZAI_API_KEY"), "{env_keys:?}");
+        assert_eq!(
+            observation["envKeyHashes"],
+            json!({"DEEPSEEK_API_KEY": SENTINEL_KEY_SHA256})
+        );
+        let initial_model = session.model().clone();
+
+        // Removing the key from the keychain must not disturb the running
+        // child: its injected environment is its custody until disposal.
+        world.keychain.remove("deepseek");
+        assert!(pid_alive(pid), "running child must survive key removal");
+        assert!(session.is_spawned());
+        assert_eq!(session.model(), &initial_model, "no silent provider switch");
+        let after_removal = read_observation(&obs_path);
+        assert_eq!(
+            observation_pid(&after_removal),
+            pid,
+            "no respawn on removal"
+        );
+        assert_eq!(env_key_names(&after_removal), env_keys);
+        assert_eq!(
+            after_removal["envKeyHashes"],
+            json!({"DEEPSEEK_API_KEY": SENTINEL_KEY_SHA256}),
+            "injected environment is unchanged after removal"
+        );
+        expect_no_event(&mut session);
+
+        // The live child keeps serving turns from its injected key.
+        session
+            .prompt("second turn")
+            .expect("live child accepts prompts");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+        expect_no_event(&mut session);
+        let after_second_turn = read_observation(&obs_path);
+        assert_eq!(
+            observation_pid(&after_second_turn),
+            pid,
+            "the same child served both turns"
+        );
+        let prompts: Vec<&Value> = control_commands(&after_second_turn)
+            .iter()
+            .filter(|command| command["type"] == "prompt")
+            .collect();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["message"], "first turn");
+        assert_eq!(prompts[1]["message"], "second turn");
+        assert_eq!(
+            after_second_turn["envKeyHashes"],
+            json!({"DEEPSEEK_API_KEY": SENTINEL_KEY_SHA256})
+        );
+        session.dispose();
+    }
+
+    #[test]
+    fn key_removed_after_use_blocks_respawn_as_auth_missing_and_restore_reinjects_fresh() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let initial_model = session.model().clone();
+        let mut crash_scenario = base_scenario();
+        crash_scenario["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                {"op": "crash", "code": 7},
+            ],
+        });
+        write_scenario(&session, &crash_scenario);
+        session.prompt("start").expect("prompt accepted");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), status_event("exited"));
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "process_exited",
+                "content": {"exitCode": 7},
+            }))
+        );
+        assert_eq!(
+            session.next_event(EVENT_TIMEOUT),
+            Err(SessionEventError::Rpc(RpcFailure::ProcessExited {
+                code: Some(7),
+            }))
+        );
+
+        // The crashed child ran with the keychain key injected.
+        let crashed = read_observation(&obs_path);
+        let crashed_pid = observation_pid(&crashed);
+        assert_eq!(
+            crashed["envKeyHashes"],
+            json!({"DEEPSEEK_API_KEY": SENTINEL_KEY_SHA256})
+        );
+
+        // Remove the key that was just used; a future spawn must observe it.
+        world.keychain.remove("deepseek");
+        let error = session
+            .prompt("next")
+            .expect_err("respawn must observe removal");
+        assert_eq!(
+            error,
+            SessionCommandError::AuthMissing {
+                provider: Provider::Deepseek,
+            }
+        );
+        assert!(!error.to_string().contains(SENTINEL_KEY));
+        assert!(!session.is_spawned());
+        assert_eq!(session.model(), &initial_model, "no silent provider switch");
+        assert_eq!(session.prepared().model(), &initial_model);
+        assert_eq!(
+            observation_pid(&read_observation(&obs_path)),
+            crashed_pid,
+            "no child may spawn without the provider key"
+        );
+        let overlay = session.prepared().overlay();
+        assert!(
+            overlay
+                .model_roles
+                .values()
+                .all(|selector| selector == "deepseek/deepseek-v4-flash"),
+            "role assignment must not change: {:?}",
+            overlay.model_roles
+        );
+
+        // Restoring a different key value lets the next spawn inject afresh;
+        // the removed key must never be reused.
+        world.keychain.put("deepseek", Secret::new(RESTORED_KEY));
+        let mut healthy = base_scenario();
+        healthy["onCommand"] = json!({
+            "prompt": [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({"type": "turn_end"})),
+            ],
+        });
+        write_scenario(&session, &healthy);
+        session
+            .prompt("again")
+            .expect("restored key allows respawn");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(next_checked(&mut session), idle_event());
+        let respowned = read_observation(&obs_path);
+        let new_pid = observation_pid(&respowned);
+        assert_ne!(new_pid, crashed_pid, "respawn produced a fresh child");
+        let env_keys = env_key_names(&respowned);
+        assert!(env_keys.contains(&"DEEPSEEK_API_KEY"), "{env_keys:?}");
+        assert!(!env_keys.contains(&"ZAI_API_KEY"), "{env_keys:?}");
+        assert_eq!(
+            respowned["envKeyHashes"],
+            json!({"DEEPSEEK_API_KEY": RESTORED_KEY_SHA256}),
+            "the restored key value is injected, never the removed one"
+        );
+        let argv: Vec<&str> = respowned["argv"]
+            .as_array()
+            .expect("argv array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for arg in &argv {
+            assert!(!arg.contains(SENTINEL_KEY));
+            assert!(!arg.contains(RESTORED_KEY));
+        }
+        assert_eq!(session.model(), &initial_model);
+        expect_no_event(&mut session);
+        session.dispose();
+    }
+
+    #[test]
+    fn retry_after_key_removal_and_restoration_resends_once_without_duplicate_user_message() {
+        let world = TestWorld::new();
+        let mut session = world.open(true);
+        let obs_path = observation_path(&session);
+        let retained_text = "retry this turn after the key is saved again";
+        let mut scenario = base_scenario();
+        scenario["onCommandSequence"] = json!({"prompt": [
+            [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({
+                    "type": "message_end",
+                    "messageId": "msg-retained-original",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": retained_text}],
+                    },
+                })),
+                emit(json!({
+                    "type": "prompt_result",
+                    "messageId": "msg-wire-failed",
+                    "status": "error",
+                    "error": {
+                        "stopReason": "error",
+                        "errorStatus": 401,
+                        "errorMessage": "provider rejected the key",
+                    },
+                    "sessionSettled": true,
+                })),
+            ],
+            [
+                emit(json!({"type": "turn_start"})),
+                emit(json!({
+                    "type": "message_end",
+                    "messageId": "msg-wire-duplicate",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": retained_text}],
+                    },
+                })),
+                emit(json!({
+                    "type": "message_end",
+                    "messageId": "msg-assistant-recovered",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Recovered."}],
+                        "provider": "deepseek",
+                        "model": "deepseek-v4-flash",
+                        "stopReason": "stop",
+                    },
+                })),
+                emit(json!({
+                    "type": "prompt_result",
+                    "messageId": "msg-wire-retry",
+                    "status": "success",
+                    "sessionSettled": true,
+                })),
+            ],
+        ]});
+        write_scenario(&session, &scenario);
+        session
+            .prompt(retained_text)
+            .expect("first prompt accepted");
+
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "user_message",
+                "content": {
+                    "messageId": "msg-retained-original",
+                    "text": retained_text,
+                    "steering": false,
+                },
+            }))
+        );
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "turn_failed",
+                "content": {
+                    "messageId": "msg-retained-original",
+                    "stopReason": "error",
+                    "errorStatus": 401,
+                    "errorMessage": "provider rejected the key",
+                },
+            }))
+        );
+        assert_eq!(next_checked(&mut session), idle_event());
+        let pid = observation_pid(&read_observation(&obs_path));
+
+        // The Citizen removes the rejected key and saves a fresh one before
+        // retrying; the explicit retry must still resend exactly once.
+        world.keychain.remove("deepseek");
+        world.keychain.put("deepseek", Secret::new(RESTORED_KEY));
+
+        session.retry_last_turn().expect("explicit retry accepted");
+        assert_eq!(next_checked(&mut session), busy_event());
+        assert_eq!(
+            next_checked(&mut session),
+            expected(json!({
+                "type": "assistant_message",
+                "content": {
+                    "messageId": "msg-assistant-recovered",
+                    "blocks": [{"type": "text", "content": {"text": "Recovered."}}],
+                    "stopReason": "stop",
+                },
+            }))
+        );
+        assert_eq!(next_checked(&mut session), idle_event());
+        expect_no_event(&mut session);
+
+        // A clean retry clears retention.
+        assert_eq!(
+            session.retry_last_turn(),
+            Err(SessionCommandError::NoFailedTurnToRetry)
+        );
+
+        // The append-only transcript keeps the original user message once.
+        let persisted = transcript_events(&session);
+        assert_eq!(persisted.len(), 3);
+        assert_eq!(persisted[0]["type"], "user_message");
+        assert_eq!(
+            persisted[0]["content"]["messageId"],
+            "msg-retained-original"
+        );
+        assert_eq!(persisted[0]["content"]["text"], retained_text);
+        assert_eq!(persisted[1]["type"], "turn_failed");
+        assert_eq!(
+            persisted[1]["content"]["messageId"],
+            "msg-retained-original"
+        );
+        assert_eq!(persisted[1]["content"]["errorStatus"], 401);
+        assert_eq!(persisted[2]["type"], "assistant_message");
+        assert_eq!(
+            persisted[2]["content"]["messageId"],
+            "msg-assistant-recovered"
+        );
+        let user_count = persisted
+            .iter()
+            .filter(|event| event["type"] == "user_message")
+            .count();
+        assert_eq!(
+            user_count, 1,
+            "the retry must not duplicate the user message"
+        );
+
+        // The live child served the retry from its originally injected key.
+        let observation = read_observation(&obs_path);
+        assert_eq!(
+            observation_pid(&observation),
+            pid,
+            "the live child served the retry without respawning"
+        );
+        assert_eq!(
+            observation["envKeyHashes"],
+            json!({"DEEPSEEK_API_KEY": SENTINEL_KEY_SHA256})
+        );
+        let prompts: Vec<&Value> = control_commands(&observation)
+            .iter()
+            .filter(|command| command["type"] == "prompt")
+            .collect();
+        assert_eq!(prompts.len(), 2, "the retained text is resent exactly once");
+        assert_eq!(prompts[0]["message"], retained_text);
+        assert_eq!(prompts[1]["message"], retained_text);
+        session.dispose();
     }
 
     #[test]

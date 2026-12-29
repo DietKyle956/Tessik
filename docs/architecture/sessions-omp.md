@@ -532,8 +532,38 @@ sanitized without altering the stored result. Card-driven
 dismissal commits `turn_cutoff_dismissed` atomically when the linked Card is
 withdrawn or superseded by a revision whose actions no longer reference the
 cut-off, when the owning Session is renewed (closing the previous Session row
-without retry), and as part of `start_new_session`. Verification-triggered
-retry remains future TES-84 work.
+without retry), and as part of `start_new_session`. Provider key verification
+drives auth cut-off recovery outside Card answers. `SaveProviderKey` and
+`VerifyProviderKey` both commit sanitized provider status; for a fresh
+`verified` or `rejected` result the same writer-thread transaction also
+commits matching open `auth_missing` or `auth_rejected` cut-off recovery and
+the command receipt, with `provider_status_changed` emitted first and
+recovery events after it. Matching uses the cut-off's store-only role and
+provider context, requiring the stored provider to equal the command's
+provider and the stored role to resolve to that provider through current
+`model_roles`. A fresh `verified` result resolves each matching cut-off with
+`turn_cutoff_resolved` and then invokes
+`TurnRetryControl::retry_last_turn(sessionId)` once per resolved Session as a
+post-commit external effect, resending the retained failed turn without
+appending a duplicate `user_message`. A fresh `rejected` result performs no
+retry: it updates each matching cut-off to kind `auth_rejected` with the
+matching Card wording, revising an open recovery Card with `card_revised` or
+emitting a replacement host Card with `card_created` and relinking
+`turn_cutoffs.card_id`. An invalid recovery rolls back the whole command with
+no provider status, receipt, or events written, and post-commit retry errors
+are logged sanitized without rolling back the committed provider status. An
+`unverified` result records sanitized status only and never retries.
+Verification and key removal never modify `model_roles` or switch provider.
+A replayed save or verify command id returns its stored receipt without
+reapplying recovery or retrying, even if a matching open cut-off exists later,
+and a concurrent duplicate command loser does not recover. Key removal
+performs no recovery and affects future spawns, respawns, and turns only: a
+running OMP child keeps its injected provider key environment until disposal.
+Verification itself performs no network call when the keychain has no stored
+key; it commits only the receipt with no event or recovery and returns the
+sanitized unconfigured status instead. Hub tests exercise the post-commit
+retry seam with a scripted retry control and the scripted RPC stand-in, not a
+production Session runtime.
 
 Before a provider request, `check_pre_request` uses the injected
 keychain presence and stored sanitized `provider_status` verification to open

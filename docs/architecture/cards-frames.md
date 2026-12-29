@@ -105,8 +105,15 @@ restart. Dismissals (`turn_cutoff_dismissed`) commit atomically when a Card
 linked to an open cut-off is withdrawn, when a revision supersedes a Card so
 no action still references the cut-off (`card_actions_reference_cutoff`),
 when the owning Session is renewed (closing the previous Session row without
-retry), and as part of `start_new_session`. Verification-
-triggered retry remains future TES-84 work.
+retry), and as part of `start_new_session`. Provider key verification
+recovers auth cut-offs outside Card answers: saving or verifying a key that
+completes `verified` retries the paused turn behind one open `auth_missing`
+or `auth_rejected` cut-off for that provider once and resolves it with
+`turn_cutoff_resolved`; a `rejected` result does not retry and instead
+updates the matching open auth cut-off to kind `auth_rejected`, revising the
+open Card with the matching wording (`card_revised`) or emitting a new host
+Card (`card_created`) when the prior Card was answered. An `unverified`
+result does not retry.
 
 ### Evidence
 

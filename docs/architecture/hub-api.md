@@ -228,7 +228,8 @@ cut-offs in this spec.
 `with_retry_clock(Arc<dyn TurnRetryClock>)` and
 `with_retry_control(Arc<dyn TurnRetryControl>)` inject the automatic retry
 time and post-commit RPC command seams; the defaults use the system clock and
-an unavailable control. No retry schedule is persisted. `TurnRetryControl`
+an unavailable control, and Hub tests use a scripted retry control and the
+scripted RPC stand-in seam. No retry schedule is persisted. `TurnRetryControl`
 methods are command-triggering operations: `retry_last_turn(sessionId)` and
 `compact(sessionId)` return only a typed command acknowledgment or
 `TurnRetryControlError` (`Unavailable` or `CommandFailed`), never a turn
@@ -274,7 +275,28 @@ publish `turn_cutoff_opened` and then execute the planned action:
   or superseding revision whose actions no longer reference the cut-off,
   Session renewal (`renew_session`) closing the previous Session row without
   retry, and `start_new_session` commit `turn_cutoff_dismissed` atomically.
-  Verification-triggered retry remains future TES-84 work.
+- Provider key verification drives auth cut-off recovery. Both
+  `SaveProviderKey` and `VerifyProviderKey` write sanitized provider status;
+  for a fresh `verified` or `rejected` result the same writer-thread
+  transaction also commits matching open `auth_missing` or `auth_rejected`
+  cut-off recovery and the command receipt (see
+  [Commands and receipts](#commands-and-receipts)). Matching uses the
+  cut-off's store-only role/provider context and resolves the stored role
+  through current `model_roles`: a `verified` result resolves each matching
+  cut-off with `turn_cutoff_resolved`, and a `rejected` result performs no
+  retry and updates each matching cut-off to kind `auth_rejected` with the
+  matching Card wording, revising an open Card with `card_revised` or
+  emitting a replacement host Card with `card_created` and relinking
+  `turn_cutoffs.card_id`. Event order is `provider_status_changed` first,
+  then recovery events; an invalid recovery rolls back the whole command with
+  no provider status, receipt, or events written. A fresh `verified` commit
+  invokes `TurnRetryControl::retry_last_turn(sessionId)` once per resolved
+  Session after commit. Receipt replay returns the stored result without
+  reapplying recovery or retrying even if a matching open cut-off exists
+  later, and a concurrent duplicate command loser does not recover. An
+  `unverified` result records the sanitized status only and never recovers.
+  Verification and key removal never modify `model_roles` or switch
+  provider.
 - `recovery_for(cutoffId)` exposes the in-memory final typed kind and selected
   `tessik-core` recovery path for a cut-off that stopped after automatic
   recovery work; it is ephemeral, lost on restart, and not persisted.
@@ -415,9 +437,11 @@ Oversized bodies are truncated at the discard cap and body read or size issues
 never change the observed status. Status mapping is 2xx `verified`, 401/403
 `rejected` (the key is retained), and any other status or transport failure
 `unverified`. Saving captures the completion timestamp after keychain and
-verification work and commits the sanitized `provider_status` setting
-(`{verification, checkedAt}`), the durable `provider_status_changed` event
-(`{provider, configured, verification}`), and the receipt in one transaction;
+verification work. Its single writer-thread command transaction commits the
+sanitized `provider_status` setting (`{verification, checkedAt}`), matching
+open auth cut-off recovery when the result is `verified` or `rejected`, the
+durable `provider_status_changed` event (`{provider, configured,
+verification}`), any recovery events, and the command receipt;
 `checkedAt`, the event `createdAt`, and the receipt share that timestamp, and
 `model_roles` is never modified.
 
@@ -426,10 +450,48 @@ and when it is missing (`NotFound`) makes no network call and commits only the
 receipt, returning the same sanitized unconfigured status the snapshot
 projection shows (a fresh provider projects `configured: false, verification:
 "unverified"`, while a previously recorded verification result is retained)
-without writing settings or an event. When present, the loaded key is
+without writing settings, events, or recovery. When present, the loaded key is
 registered with the logger, verified through the same request and transport,
-and its `{verification, checkedAt}` setting, event, and receipt commit
-together with the completion timestamp.
+and its command transaction commits the sanitized `provider_status` setting,
+matching open auth cut-off recovery for `verified` or `rejected`, the
+`provider_status_changed` event, any recovery events, and the receipt with the
+completion timestamp, exactly as saving does.
+
+The verification result drives auth cut-off recovery atomically. Matching
+requires an open `auth_missing` or `auth_rejected` cut-off whose store-only
+role and provider context are present, whose stored provider equals the
+command's provider, and whose stored role resolves to that provider through
+the current `model_roles` assignments and defaults; cut-offs without context,
+for another provider, or for a role now assigned to another provider are left
+untouched. On a fresh `rejected` result the same transaction updates each
+matching cut-off to kind `auth_rejected` with the matching Card wording,
+revising the open recovery Card with `card_revised` or emitting a replacement
+host Card with `card_created` and relinking `turn_cutoffs.card_id`, and writes
+no retry. On a fresh `verified` result the same transaction resolves each
+matching cut-off with `turn_cutoff_resolved`. Event order is
+`provider_status_changed` first, then the recovery events. A planned recovery
+item whose cut-off or linked Card changed after planning returns `409`
+`conflict` with the static message `provider key recovery conflicts with
+current cutoff or card state`; a reused command id carrying a different
+payload instead returns `409` `conflict` with `commandId already used with a
+different payload`. Both refusals roll back the whole command, writing no
+provider status, receipt, or events. The recovery envelope is computed by the
+Hub itself and never arrives from a client; an internally invalid envelope
+instead surfaces as `500` `internal` with the static message `internal
+error`, also writing nothing. An `unverified` result records the sanitized
+status only and never recovers.
+
+After a fresh `verified` commit has committed and published, the Hub invokes
+`TurnRetryControl::retry_last_turn(sessionId)` once per Session whose matching
+cut-off was resolved as a post-commit external effect; a retry command error
+is logged sanitized and does not roll back the committed provider status. A
+replayed save or verify command id returns its stored receipt without
+reapplying recovery or retrying, even if a matching open cut-off exists later;
+a concurrent duplicate command loser likewise commits nothing and does not
+recover. Verification and key removal never modify `model_roles` or switch
+provider. Key removal performs no recovery and affects future spawns,
+respawns, and turns only: a running OMP child keeps its injected provider key
+environment until disposal.
 `remove_provider_key` pre-checks the receipt and deletes the keychain entry
 before committing `{verification: "unverified"}` with no `checkedAt`, the
 `provider_status_changed` event, and the receipt; a missing key (`NotFound`) is
@@ -533,7 +595,9 @@ effect currently fails closed and stores `effect_failed` atomically with
 message `host effect handler unavailable`; in particular answering an
 `open_provider_settings` recovery action leaves the cut-off open. Production
 host effect handler and executor wiring remains unavailable until Session
-runtime wiring, and verification-triggered retry remains future TES-84 work.
+runtime wiring. Verification-triggered auth cut-off recovery runs through the
+provider key command path described under [Turn cut-offs](#turn-cut-offs),
+not through Card effect execution.
 
 ### Artifacts over HTTP
 

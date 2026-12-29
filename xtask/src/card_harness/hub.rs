@@ -739,6 +739,8 @@ fn seed_into(store: &Store, artifacts: &ArtifactStore) -> Result<HarnessFixtures
                 retryable: Some(true),
                 failed_message_id: None,
                 card_id: Some(host_effect_card_id.clone()),
+                role: None,
+                provider: None,
                 created_at_ms: created_at_ms + 10,
             },
             &CardAuthorScope::Host,

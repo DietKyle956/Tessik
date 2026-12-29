@@ -111,6 +111,7 @@ async fn run_locked(
             keychain,
             provider_keys,
             session_roles: Arc::new(SessionRoleRegistry::new()),
+            turn_retry_control: None,
         },
         shutdown_signal(),
     )

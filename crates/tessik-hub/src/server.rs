@@ -46,14 +46,15 @@ use tessik_core::{
 };
 use tessik_store::{
     AnswerCardInput, AnswerCardPreparation, CardAnswerOutcome, CardMessagesQuery,
-    ClearRoleOverrideInput, EventsQuery, MarkCardReadInput, ProviderKeyStatusInput,
-    ProviderKeyStatusOutcome, ReplyCardInput, SetRoleOverrideInput, Store, StoreError, StoredCard,
-    StoredCardMessage, StoredCardRevision, StoredEvent, WithdrawCardInput,
+    ClearRoleOverrideInput, EventsQuery, MarkCardReadInput, ProviderKeyRecoveryInput,
+    ProviderKeyStatusInput, ProviderKeyStatusOutcome, ReplyCardInput, SetRoleOverrideInput, Store,
+    StoreError, StoredCard, StoredCardMessage, StoredCardRevision, StoredEvent, WithdrawCardInput,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
 
 use crate::artifacts::ArtifactStore;
+use crate::cutoffs::{TurnCutoffError, TurnCutoffService, TurnRetryControl};
 use crate::effects::{HostEffectContext, HostEffectError, HostEffectExecutor, HostEffectHandler};
 use crate::error::HubError;
 use crate::logging::{HubLogger, RequestId};
@@ -93,6 +94,8 @@ pub(crate) struct AppState {
     pub(crate) provider_keys: Arc<dyn ProviderKeyVerificationTransport>,
     /// Runtime registry of chat Sessions and their role targets.
     pub(crate) session_roles: Arc<SessionRoleRegistry>,
+    /// Cut-off recovery service sharing the Hub publisher and command lock.
+    pub(crate) turn_cutoffs: TurnCutoffService,
     /// Serializes command commit and broadcast so concurrent commands publish
     /// in ascending sequence order with gap-free WebSocket handoff.
     pub(crate) command_lock: Arc<tokio::sync::Mutex<()>>,
@@ -130,6 +133,8 @@ pub struct ServeParams {
     pub provider_keys: Arc<dyn ProviderKeyVerificationTransport>,
     /// Runtime registry of chat Sessions and their role targets.
     pub session_roles: Arc<SessionRoleRegistry>,
+    /// Optional injected post-commit retry/compact control for turn cut-offs.
+    pub turn_retry_control: Option<Arc<dyn TurnRetryControl>>,
 }
 
 /// Serve the Hub HTTP API on `listener` until `shutdown` resolves.
@@ -138,6 +143,17 @@ pub async fn serve(
     params: ServeParams,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    let publisher = EventPublisher::new(EVENT_PUBLISHER_CAPACITY);
+    let command_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let mut turn_cutoffs = TurnCutoffService::new(
+        params.store.clone(),
+        publisher.clone(),
+        Some(Arc::clone(&params.keychain)),
+    )
+    .with_command_lock(Arc::clone(&command_lock));
+    if let Some(control) = params.turn_retry_control {
+        turn_cutoffs = turn_cutoffs.with_retry_control(control);
+    }
     let state = AppState {
         boot_hub_name: params.hub_name,
         token: params.token,
@@ -145,7 +161,7 @@ pub async fn serve(
         expected_host: format!("127.0.0.1:{}", params.port),
         store: params.store,
         artifacts: params.artifacts,
-        publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
+        publisher,
         logger: params.logger,
         effect_handler: params.effect_handler,
         effect_executor: params.effect_executor,
@@ -153,7 +169,8 @@ pub async fn serve(
         keychain: params.keychain,
         provider_keys: params.provider_keys,
         session_roles: params.session_roles,
-        command_lock: Arc::new(tokio::sync::Mutex::new(())),
+        turn_cutoffs,
+        command_lock,
         #[cfg(test)]
         fail_next_publish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
@@ -866,6 +883,8 @@ async fn execute_command(
 const PROVIDER_KEY_PROVIDER_MESSAGE: &str =
     "provider key commands require provider deepseek or zai";
 const PROVIDER_KEY_CONFLICT_MESSAGE: &str = "commandId already used with a different payload";
+const PROVIDER_KEY_RECOVERY_CONFLICT_MESSAGE: &str =
+    "provider key recovery conflicts with current cutoff or card state";
 
 fn validate_provider_key_provider(provider: Provider) -> Result<(), (ErrorCode, String)> {
     if provider_key_account(provider).is_some() {
@@ -907,40 +926,66 @@ async fn lookup_provider_key_receipt(
     }
 }
 
+fn map_provider_key_recovery_plan_error(error: TurnCutoffError) -> (ErrorCode, String) {
+    match error {
+        TurnCutoffError::Conflict => (
+            ErrorCode::Conflict,
+            "turn cutoff conflicts with current state".to_string(),
+        ),
+        _ => (ErrorCode::Internal, "internal error".to_string()),
+    }
+}
+
 async fn commit_provider_key_status(
     state: &AppState,
     input: ProviderKeyStatusInput,
+    recovery: ProviderKeyRecoveryInput,
     command_id: String,
-) -> Result<CommandResponse, (ErrorCode, String)> {
+) -> Result<(CommandResponse, bool), (ErrorCode, String)> {
     let store = state.store.clone();
     // Acquire the global command lock only for the store commit and the
-    // post-commit publish; keychain and network work happen before this.
-    let outcome = {
+    // post-commit publish; keychain, network, and recovery planning happen
+    // before this. Provider status plus matching auth recovery commit in one
+    // store transaction.
+    let (outcome, committed) = {
         let _command_guard = state.command_lock.lock().await;
-        let outcome =
-            match tokio::task::spawn_blocking(move || store.provider_key_status(input)).await {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(StoreError::Conflict)) => {
-                    return Err((
-                        ErrorCode::Conflict,
-                        PROVIDER_KEY_CONFLICT_MESSAGE.to_string(),
-                    ));
-                }
-                _ => return Err((ErrorCode::Internal, "internal error".to_string())),
-            };
+        let outcome = match tokio::task::spawn_blocking(move || {
+            store.provider_key_status_with_recovery(input, recovery)
+        })
+        .await
+        {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(StoreError::Conflict)) => {
+                return Err((
+                    ErrorCode::Conflict,
+                    PROVIDER_KEY_CONFLICT_MESSAGE.to_string(),
+                ));
+            }
+            Ok(Err(StoreError::RecoveryConflict)) => {
+                return Err((
+                    ErrorCode::Conflict,
+                    PROVIDER_KEY_RECOVERY_CONFLICT_MESSAGE.to_string(),
+                ));
+            }
+            _ => return Err((ErrorCode::Internal, "internal error".to_string())),
+        };
 
         let tessik_store::CommandOutcome {
             result,
             committed_events,
         } = outcome;
+        let committed = !committed_events.is_empty();
         publish_committed_events(state, committed_events)?;
-        result
+        (result, committed)
     };
 
-    Ok(CommandResponse {
-        command_id,
-        result: outcome,
-    })
+    Ok((
+        CommandResponse {
+            command_id,
+            result: outcome,
+        },
+        committed,
+    ))
 }
 
 enum ProviderKeyVerificationWork {
@@ -996,7 +1041,14 @@ async fn execute_provider_key_verification(
                         outcome: ProviderKeyStatusOutcome::MissingKey,
                         completed_at_ms,
                     };
-                    return commit_provider_key_status(state, input, command_id).await;
+                    return commit_provider_key_status(
+                        state,
+                        input,
+                        ProviderKeyRecoveryInput::None,
+                        command_id,
+                    )
+                    .await
+                    .map(|(response, _)| response);
                 }
                 Ok(Err(error)) => return Err(map_keychain_error(error)),
                 Err(_) => {
@@ -1026,6 +1078,12 @@ async fn execute_provider_key_verification(
     } else {
         ProviderKeyStatusOutcome::Verified { verification }
     };
+    let recovery_plan = state
+        .turn_cutoffs
+        .plan_provider_key_recovery(provider, verification, completed_at_ms)
+        .await
+        .map_err(map_provider_key_recovery_plan_error)?;
+    let recovery = recovery_plan.store_recovery_input();
     let input = ProviderKeyStatusInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -1033,7 +1091,22 @@ async fn execute_provider_key_verification(
         outcome,
         completed_at_ms,
     };
-    commit_provider_key_status(state, input, command_id).await
+    let (response, committed) =
+        commit_provider_key_status(state, input, recovery, command_id).await?;
+    if committed {
+        // The combined commit released the shared command lock; post-commit
+        // retries run outside it and only for a fresh commit, never on replay.
+        if let Err(error) = state
+            .turn_cutoffs
+            .apply_committed_provider_key_recovery(recovery_plan)
+        {
+            let account = provider_key_account(provider).unwrap_or("unknown");
+            let _ = state
+                .logger
+                .log_turn_cutoff_recovery_error(account, error.message());
+        }
+    }
+    Ok(response)
 }
 
 async fn execute_save_provider_key(
@@ -1102,7 +1175,9 @@ async fn execute_remove_provider_key(
         outcome: ProviderKeyStatusOutcome::Removed,
         completed_at_ms,
     };
-    commit_provider_key_status(state, input, command_id).await
+    commit_provider_key_status(state, input, ProviderKeyRecoveryInput::None, command_id)
+        .await
+        .map(|(response, _)| response)
 }
 
 async fn execute_set_hub_name(
@@ -2377,6 +2452,14 @@ mod tests {
         keychain: Arc<dyn Keychain + Send + Sync>,
     ) -> AppState {
         let logger = Arc::new(HubLogger::open(dir.path()).expect("open test logger"));
+        let publisher = EventPublisher::new(EVENT_PUBLISHER_CAPACITY);
+        let command_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let turn_cutoffs = TurnCutoffService::new(
+            store.clone(),
+            publisher.clone(),
+            Some(Arc::clone(&keychain)),
+        )
+        .with_command_lock(Arc::clone(&command_lock));
         AppState {
             boot_hub_name: "Tessik".to_string(),
             token: "token".to_string(),
@@ -2384,7 +2467,7 @@ mod tests {
             expected_host: "127.0.0.1:0".to_string(),
             store: store.clone(),
             artifacts: ArtifactStore::new(dir.path(), store),
-            publisher: EventPublisher::new(EVENT_PUBLISHER_CAPACITY),
+            publisher,
             logger,
             effect_handler,
             effect_executor,
@@ -2392,7 +2475,8 @@ mod tests {
             keychain,
             provider_keys: Arc::new(ScriptedTransport::new()),
             session_roles: Arc::new(SessionRoleRegistry::new()),
-            command_lock: Arc::new(tokio::sync::Mutex::new(())),
+            turn_cutoffs,
+            command_lock,
             fail_next_publish: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -2530,6 +2614,8 @@ mod tests {
             retryable: Some(false),
             failed_message_id: Some("msg-user-failed".to_string()),
             card_id: Some(card_id.to_string()),
+            role: None,
+            provider: None,
             created_at_ms: 1_700_000_001_000,
         };
         store
@@ -3534,6 +3620,8 @@ mod tests {
                 retryable: Some(false),
                 failed_message_id: Some(entity(325)),
                 card_id: Some(card_id.clone()),
+                role: None,
+                provider: None,
                 created_at_ms: 1_700_000_000_001,
             })
             .expect("open cutoff");
@@ -6323,6 +6411,171 @@ mod tests {
                 .expect("original key")
                 .expose_secret(),
             "sk-first"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_key_commit_separates_recovery_conflict_from_receipt_conflict() {
+        let dir = tempdir().expect("create tempdir");
+        let keychain = Arc::new(tessik_core::MemoryKeychain::new());
+        let transport = Arc::new(ScriptedTransport::new());
+        let (state, store) = provider_state_with(
+            &dir,
+            Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+            Arc::clone(&transport),
+        );
+
+        // Seed an open auth cut-off with its linked recovery Card, then resolve
+        // it directly so a planned resolution for it goes stale before commit.
+        let session_id = entity(70);
+        store
+            .open_session(OpenSessionRecord {
+                id: session_id.clone(),
+                kind: SessionKind::Mind,
+                drone_id: None,
+                session_dir: "stale-recovery-session".to_string(),
+                native_session_file: "native-stale.jsonl".to_string(),
+                stamp: std::iter::repeat_n('a', 64).collect(),
+                prompt_hash: std::iter::repeat_n('b', 64).collect(),
+                tools_hash: std::iter::repeat_n('c', 64).collect(),
+                cwd: "/work".to_string(),
+                created_at_ms: 1_700_000_000_000,
+            })
+            .expect("open session");
+        let cutoff_id = entity(71);
+        let card_ids = CardIds {
+            card_id: entity(72),
+            revision_id: entity(73),
+        };
+        let cutoff_input = OpenTurnCutoffInput {
+            session_id: session_id.clone(),
+            project_id: None,
+            task_id: None,
+            drone_id: None,
+            kind: CutoffKind::AuthMissing,
+            stop_reason: "error".to_string(),
+            error_status: None,
+            error_id: None,
+            retryable: None,
+            failed_message_id: None,
+            card_id: Some(card_ids.card_id.clone()),
+            role: Some(ModelRole::Mind),
+            provider: Some(Provider::Deepseek),
+            created_at_ms: 1_700_000_000_000,
+        };
+        let authoring = CardAuthoring {
+            project_id: None,
+            task_id: None,
+            drone_id: None,
+            session_id: Some(session_id.clone()),
+            title: "Add your DeepSeek key".to_string(),
+            body: "Tessik can't use DeepSeek because no API key is saved.".to_string(),
+            actions: vec![test_action(
+                "open_settings",
+                "Open Settings",
+                true,
+                Some(CardEffect::OpenProviderSettings(
+                    CardEffectOpenProviderSettings {
+                        provider: Provider::Deepseek,
+                    },
+                )),
+            )],
+            evidence: None,
+        };
+        store
+            .open_turn_cutoff_with_card(
+                &cutoff_id,
+                cutoff_input,
+                &CardAuthorScope::Host,
+                &authoring,
+                card_ids.clone(),
+            )
+            .expect("open cutoff with card");
+        store
+            .resolve_turn_cutoff(&cutoff_id, 1_700_000_010_000)
+            .expect("resolve seeded cutoff");
+
+        // A fresh commandId whose planned recovery targets the already-resolved
+        // cut-off is a recovery state conflict, never the commandId payload
+        // conflict message.
+        let stale_input = ProviderKeyStatusInput {
+            command_id: "cmd-stale-recovery".to_string(),
+            payload_hash: "stale-recovery-hash".to_string(),
+            provider: Provider::Deepseek,
+            outcome: ProviderKeyStatusOutcome::Verified {
+                verification: ProviderVerification::Verified,
+            },
+            completed_at_ms: 1_700_000_010_000,
+        };
+        let error = commit_provider_key_status(
+            &state,
+            stale_input,
+            ProviderKeyRecoveryInput::ResolveCutoffs {
+                resolved_at_ms: 1_700_000_010_000,
+                cutoff_ids: vec![cutoff_id.clone()],
+            },
+            "cmd-stale-recovery".to_string(),
+        )
+        .await
+        .expect_err("stale recovery must refuse the combined commit");
+        assert_eq!(error.0, ErrorCode::Conflict);
+        assert_eq!(error.1, PROVIDER_KEY_RECOVERY_CONFLICT_MESSAGE);
+        assert_ne!(error.1, PROVIDER_KEY_CONFLICT_MESSAGE);
+        assert!(
+            store
+                .lookup_command_receipt("cmd-stale-recovery", "stale-recovery-hash")
+                .expect("receipt lookup")
+                .is_none(),
+            "a refused recovery must leave no receipt"
+        );
+        assert!(
+            !store
+                .snapshot()
+                .expect("snapshot")
+                .settings
+                .contains_key("provider_status"),
+            "a refused recovery must write no provider status"
+        );
+
+        // A reused commandId carrying a different payload remains the accurate
+        // receipt payload conflict.
+        let first_input = ProviderKeyStatusInput {
+            command_id: "cmd-reuse-payload".to_string(),
+            payload_hash: "first-payload-hash".to_string(),
+            provider: Provider::Deepseek,
+            outcome: ProviderKeyStatusOutcome::Verified {
+                verification: ProviderVerification::Verified,
+            },
+            completed_at_ms: 1_700_000_020_000,
+        };
+        let (response, committed) = commit_provider_key_status(
+            &state,
+            first_input.clone(),
+            ProviderKeyRecoveryInput::None,
+            "cmd-reuse-payload".to_string(),
+        )
+        .await
+        .expect("first commit stores the receipt");
+        assert!(committed);
+        let conflicting_input = ProviderKeyStatusInput {
+            payload_hash: "second-payload-hash".to_string(),
+            ..first_input
+        };
+        let conflict = commit_provider_key_status(
+            &state,
+            conflicting_input,
+            ProviderKeyRecoveryInput::None,
+            "cmd-reuse-payload".to_string(),
+        )
+        .await
+        .expect_err("different payload under one command id must conflict");
+        assert_eq!(conflict.0, ErrorCode::Conflict);
+        assert_eq!(conflict.1, PROVIDER_KEY_CONFLICT_MESSAGE);
+        assert_eq!(
+            store
+                .lookup_command_receipt("cmd-reuse-payload", "first-payload-hash")
+                .expect("receipt lookup"),
+            Some(response.result)
         );
     }
 

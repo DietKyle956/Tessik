@@ -195,6 +195,8 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
         retryable: Some(true),
         failed_message_id: None,
         card_id: Some(card_ids.card_id.clone()),
+        role: None,
+        provider: None,
         created_at_ms: 1_000,
     };
     cutoff_input.card_id = Some(card_ids.card_id.clone());

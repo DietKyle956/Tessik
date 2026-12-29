@@ -2,16 +2,24 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 use tempfile::tempdir;
 use tessik_contract::{
-    ActorKind, CardActionAuthoring, CardAuthor, CardAuthoring, CardEffect, CardEffectRetryTurn,
-    CutoffKind, EVENT_CARD_CREATED, EVENT_CARD_WITHDRAWN, EVENT_TURN_CUTOFF_DISMISSED,
-    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs,
-    Sequence, SessionKind, SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload,
-    TurnCutoffOpenedPayload, TurnCutoffResolvedPayload, TurnCutoffStatus,
+    ActorKind, CardActionAuthoring, CardAuthor, CardAuthoring, CardEffect,
+    CardEffectOpenProviderSettings, CardEffectRetryTurn, CardRevisedPayload, CardStatus,
+    CommandResult, CutoffKind, EVENT_CARD_CREATED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN,
+    EVENT_PROVIDER_STATUS_CHANGED, EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED,
+    EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs, ModelRole, Provider,
+    ProviderStatus, ProviderVerification, Sequence, SessionKind, SessionSnapshot, TurnCutoff,
+    TurnCutoffDismissedPayload, TurnCutoffOpenedPayload, TurnCutoffResolvedPayload,
+    TurnCutoffStatus,
 };
 use tessik_core::{
-    CardAuthorScope, CardIds, OpenSessionRecord, new_session_id, new_turn_cutoff_id,
+    CardActionSource, CardAuthorScope, CardEffectHostFacts, CardIds, CardRevisionChange,
+    OpenSessionRecord, new_session_id, new_turn_cutoff_id,
 };
-use tessik_store::{EventsQuery, OpenTurnCutoffInput, SUPPORTED_SCHEMA_VERSION, Store, StoreError};
+use tessik_store::{
+    AnswerCardInput, AuthRejectionCardChange, AuthRejectionInput, EventsQuery, OpenTurnCutoffInput,
+    ProviderKeyRecoveryInput, ProviderKeyStatusInput, ProviderKeyStatusOutcome,
+    SUPPORTED_SCHEMA_VERSION, Store, StoreError,
+};
 
 const CREATED_AT_MS: i64 = 1_700_000_000_000;
 const CREATED_AT_RFC3339: &str = "2023-11-14T22:13:20.000Z";
@@ -63,6 +71,8 @@ fn full_input(session_id: &str) -> OpenTurnCutoffInput {
         retryable: Some(true),
         failed_message_id: Some("msg-user-failed".to_string()),
         card_id: Some(entity(104)),
+        role: None,
+        provider: None,
         created_at_ms: CREATED_AT_MS,
     }
 }
@@ -83,6 +93,8 @@ const TURN_CUTOFF_COLUMNS: &[&str] = &[
     "status",
     "created_at",
     "resolved_at",
+    "role",
+    "provider",
 ];
 
 const INSERT_SQL: &str = "INSERT INTO turn_cutoffs (id, session_id, project_id, task_id, \
@@ -122,13 +134,13 @@ fn insert_cutoff(
 }
 
 #[test]
-fn migration_v8_creates_turn_cutoffs_table_checks_and_indexes() {
+fn migration_creates_turn_cutoffs_table_checks_indexes_and_context_columns() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     let store = Store::open(&db).expect("open store");
     store.close_clean().expect("close clean");
 
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 8);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 9);
 
     let conn = Connection::open(&db).expect("direct open");
     let version: i64 = conn
@@ -145,6 +157,56 @@ fn migration_v8_creates_turn_cutoffs_table_checks_and_indexes() {
         .collect::<Result<_, _>>()
         .expect("column names");
     assert_eq!(columns, TURN_CUTOFF_COLUMNS);
+
+    // Context columns are nullable store-only fields. The role CHECK spans
+    // the full model-role vocabulary; the provider CHECK covers chat
+    // providers only because local_jev is the non-chat Sub-Mind endpoint and
+    // must never appear in the Record or its persisted schema text (ADR 0005).
+    let mut context_stmt = conn
+        .prepare("PRAGMA table_info(turn_cutoffs)")
+        .expect("context table info");
+    let context_notnull: Vec<i64> = context_stmt
+        .query_map([], |row| row.get(3))
+        .expect("context notnull rows")
+        .collect::<Result<_, _>>()
+        .expect("context notnull values");
+    assert_eq!(context_notnull.len(), TURN_CUTOFF_COLUMNS.len());
+    for (name, notnull) in TURN_CUTOFF_COLUMNS.iter().zip(&context_notnull) {
+        if *name == "role" || *name == "provider" {
+            assert_eq!(*notnull, 0, "column {name} must be nullable");
+        }
+    }
+    let insert_with_context = |id: &str, role: Option<&str>, provider: Option<&str>| {
+        conn.execute(
+            "INSERT INTO turn_cutoffs (id, session_id, kind, stop_reason, status, created_at, \
+             role, provider) \
+             VALUES (?1, ?2, 'unknown', 'error', 'open', 100, ?3, ?4)",
+            params![id, format!("ctx-{id}"), role, provider],
+        )
+    };
+    assert!(insert_with_context("ctx-plain", None, None).is_ok());
+    assert!(insert_with_context("ctx-chat", Some("drone"), Some("deepseek")).is_ok());
+    assert!(insert_with_context("ctx-review", Some("special_circumstances"), Some("zai")).is_ok());
+    assert!(insert_with_context("ctx-sub-mind", Some("sub_mind"), None).is_ok());
+    assert!(insert_with_context("ctx-bad-role", Some("bogus"), None).is_err());
+    assert!(insert_with_context("ctx-bad-provider", None, Some("openai")).is_err());
+    assert!(insert_with_context("ctx-jev-provider", None, Some("local_jev")).is_err());
+    assert!(insert_with_context("ctx-empty-role", Some(""), None).is_err());
+    assert!(insert_with_context("ctx-empty-provider", None, Some("")).is_err());
+
+    // The persisted schema text must not reference local_jev anywhere; the
+    // hub key-absence sweep rejects any occurrence inside hub.db bytes.
+    let mut schema_stmt = conn
+        .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")
+        .expect("schema query");
+    let schema_text: Vec<String> = schema_stmt
+        .query_map([], |row| row.get(0))
+        .expect("schema rows")
+        .collect::<Result<_, _>>()
+        .expect("schema text");
+    for sql in &schema_text {
+        assert!(!sql.contains("local_jev"), "schema leaked local_jev: {sql}");
+    }
 
     for index in [
         "idx_turn_cutoffs_one_open_per_session",
@@ -411,7 +473,7 @@ fn insert_existing_session(conn: &Connection, id: &str, session_dir: &str) {
 }
 
 #[test]
-fn upgrades_version_7_database_to_version_8_preserving_sessions() {
+fn upgrades_version_7_database_preserving_sessions() {
     let dir = tempdir().expect("tempdir");
     let db = dir.path().join("hub.db");
     {
@@ -460,7 +522,7 @@ fn upgrades_version_7_database_to_version_8_preserving_sessions() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 8);
+    assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
     assert!(
         insert_cutoff(
             &conn,
@@ -1297,6 +1359,8 @@ fn open_turn_cutoff_persists_boundary_values_and_minimal_optional_fields() {
         retryable: None,
         failed_message_id: None,
         card_id: None,
+        role: None,
+        provider: None,
         created_at_ms: CREATED_AT_MS,
     };
     let minimal_outcome = store.open_turn_cutoff(minimal).expect("minimal cutoff");
@@ -1924,6 +1988,2036 @@ fn attached_recovery_card_stays_open_until_withdrawal_dismisses_cutoff() {
     assert_eq!(
         outcome.committed_events[1].refs.card_id.as_deref(),
         Some(ids.card_id.as_str())
+    );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn open_turn_cutoff_round_trips_role_and_provider_context_through_reads() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let context_session = new_session_id();
+    let plain_session = new_session_id();
+    open_session(&store, &context_session, "context-session");
+    open_session(&store, &plain_session, "plain-session");
+
+    let mut input = full_input(&context_session);
+    input.role = Some(ModelRole::Drone);
+    input.provider = Some(Provider::Deepseek);
+    let opened = store
+        .open_turn_cutoff(input)
+        .expect("open cutoff with context");
+    let plain = store
+        .open_turn_cutoff(full_input(&plain_session))
+        .expect("open cutoff without context");
+
+    // The wire cut-off read back by id never carries the store-only context.
+    assert_eq!(
+        store
+            .get_open_turn_cutoff(&context_session)
+            .expect("get open cutoff"),
+        Some(opened.cutoff.clone())
+    );
+
+    let listed = store.list_open_turn_cutoffs().expect("list open cutoffs");
+    assert_eq!(listed.len(), 2);
+    let context_entry = listed
+        .iter()
+        .find(|entry| entry.cutoff.session_id == context_session)
+        .expect("context entry");
+    assert_eq!(context_entry.cutoff, opened.cutoff);
+    assert_eq!(context_entry.role, Some(ModelRole::Drone));
+    assert_eq!(context_entry.provider, Some(Provider::Deepseek));
+    let plain_entry = listed
+        .iter()
+        .find(|entry| entry.cutoff.session_id == plain_session)
+        .expect("plain entry");
+    assert_eq!(plain_entry.cutoff, plain.cutoff);
+    assert_eq!(plain_entry.role, None);
+    assert_eq!(plain_entry.provider, None);
+
+    // Persisted context survives closing and reopening the store.
+    store.close_clean().expect("close clean");
+    let reopened = Store::open(&db).expect("reopen store");
+    let listed = reopened
+        .list_open_turn_cutoffs()
+        .expect("list after reopen");
+    assert_eq!(listed.len(), 2);
+    let context_entry = listed
+        .iter()
+        .find(|entry| entry.cutoff.session_id == context_session)
+        .expect("context entry after reopen");
+    assert_eq!(context_entry.role, Some(ModelRole::Drone));
+    assert_eq!(context_entry.provider, Some(Provider::Deepseek));
+    reopened.close_clean().expect("close clean");
+}
+
+#[test]
+fn list_open_turn_cutoffs_excludes_resolved_and_dismissed_cutoffs() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let resolved_session = new_session_id();
+    let dismissed_session = new_session_id();
+    let open_survivor = new_session_id();
+    open_session(&store, &resolved_session, "resolved-session");
+    open_session(&store, &dismissed_session, "dismissed-session");
+    open_session(&store, &open_survivor, "open-session");
+
+    let mut resolved_input = full_input(&resolved_session);
+    resolved_input.role = Some(ModelRole::SpecialCircumstances);
+    resolved_input.provider = Some(Provider::Zai);
+    let resolved = store
+        .open_turn_cutoff(resolved_input)
+        .expect("open cutoff later resolved");
+    let dismissed = store
+        .open_turn_cutoff(full_input(&dismissed_session))
+        .expect("open cutoff later dismissed");
+    let mut survivor_input = full_input(&open_survivor);
+    survivor_input.role = Some(ModelRole::Mind);
+    survivor_input.provider = Some(Provider::Deepseek);
+    let survivor = store
+        .open_turn_cutoff(survivor_input)
+        .expect("open cutoff that stays open");
+
+    store
+        .resolve_turn_cutoff(&resolved.cutoff.id, RESOLVED_AT_MS)
+        .expect("resolve cutoff");
+    store
+        .dismiss_turn_cutoff(&dismissed.cutoff.id, RESOLVED_AT_MS)
+        .expect("dismiss cutoff");
+
+    let listed = store.list_open_turn_cutoffs().expect("list open cutoffs");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].cutoff.id, survivor.cutoff.id);
+    assert_eq!(listed[0].cutoff.session_id, open_survivor);
+    assert_eq!(listed[0].role, Some(ModelRole::Mind));
+    assert_eq!(listed[0].provider, Some(Provider::Deepseek));
+
+    // With no open row left, the list is empty rather than an error.
+    store
+        .resolve_turn_cutoff(&survivor.cutoff.id, RESOLVED_AT_MS)
+        .expect("resolve last cutoff");
+    assert!(
+        store
+            .list_open_turn_cutoffs()
+            .expect("list after all closed")
+            .is_empty()
+    );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn upgrades_version_8_database_leaving_existing_cutoff_context_null() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    {
+        let conn = Connection::open(&db).expect("direct open");
+        for migration in [
+            include_str!("../migrations/0001_baseline.sql"),
+            include_str!("../migrations/0002_cards.sql"),
+            include_str!("../migrations/0003_cards_resolution.sql"),
+            include_str!("../migrations/0004_card_freeze.sql"),
+            include_str!("../migrations/0005_card_evidence.sql"),
+            include_str!("../migrations/0006_card_threads_read_state.sql"),
+            include_str!("../migrations/0007_sessions.sql"),
+            include_str!("../migrations/0008_turn_cutoffs.sql"),
+        ] {
+            conn.execute_batch(migration).expect("apply migration");
+        }
+        conn.execute_batch("PRAGMA user_version = 8;")
+            .expect("set version");
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('record_id', 'test-record')",
+            [],
+        )
+        .expect("meta");
+        insert_existing_session(&conn, "s-legacy", "legacy-dir");
+        assert!(
+            insert_cutoff(
+                &conn,
+                "legacy-open",
+                "s-legacy",
+                "unknown",
+                "open",
+                100,
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    let store = Store::open(&db).expect("open upgrades database");
+    let listed = store.list_open_turn_cutoffs().expect("list after upgrade");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].cutoff.id, "legacy-open");
+    assert_eq!(listed[0].cutoff.session_id, "s-legacy");
+    assert_eq!(listed[0].role, None);
+    assert_eq!(listed[0].provider, None);
+    store.close_clean().expect("close clean");
+
+    let conn = Connection::open(&db).expect("direct reopen");
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("version");
+    assert_eq!(version, i64::from(SUPPORTED_SCHEMA_VERSION));
+}
+
+#[test]
+fn open_turn_cutoff_refuses_non_chat_provider_context_without_writing() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "jev-context-session");
+
+    let mut input = full_input(&session_id);
+    input.role = Some(ModelRole::SubMind);
+    input.provider = Some(Provider::LocalJev);
+    let error = store
+        .open_turn_cutoff(input)
+        .expect_err("non-chat provider context refused");
+    assert!(
+        matches!(error, StoreError::InvalidInput(_)),
+        "unexpected error: {error:?}"
+    );
+
+    // The refusal writes nothing: no row, no event, Session not paused.
+    assert!(
+        store
+            .get_open_turn_cutoff(&session_id)
+            .expect("get open cutoff")
+            .is_none()
+    );
+    assert!(store.events(&events_query()).expect("events").is_empty());
+    assert!(!store.session_is_paused(&session_id).expect("paused check"));
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn provider_key_status_with_recovery_revises_linked_open_card_and_reclassifies_cutoff() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "revise-session");
+
+    let cutoff_id = new_turn_cutoff_id();
+    let card_ids = CardIds {
+        card_id: entity(941),
+        revision_id: entity(942),
+    };
+    let mut input = full_input(&session_id);
+    input.kind = CutoffKind::AuthMissing;
+    input.card_id = Some(card_ids.card_id.clone());
+    input.role = Some(ModelRole::Drone);
+    input.provider = Some(Provider::Deepseek);
+    let add_key_authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: "Add your DeepSeek key".to_string(),
+        body: "Tessik can't use DeepSeek because no API key is saved. Add one in Settings; the unfinished turn will run again once the key is verified.".to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    };
+    let opened = store
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &add_key_authoring,
+            card_ids.clone(),
+        )
+        .expect("open cutoff with card");
+    assert_eq!(opened.cutoff.kind, CutoffKind::AuthMissing);
+
+    let rejected_revision_id = entity(943);
+    let rejected_body = "DeepSeek did not accept the saved API key. Replace it in Settings; the unfinished turn will run again once the key is verified.";
+    let outcome = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-revise-open-card",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Rejected,
+                },
+                RESOLVED_AT_MS,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: cutoff_id.clone(),
+                    created_at_ms: RESOLVED_AT_MS,
+                    card: AuthRejectionCardChange::ReviseOpenCard {
+                        revision_id: rejected_revision_id.clone(),
+                        change: CardRevisionChange {
+                            title: Some("Your DeepSeek key was rejected".to_string()),
+                            body: Some(rejected_body.to_string()),
+                            actions: Some(vec![CardActionAuthoring {
+                                id: "replace_key".to_string(),
+                                label: "Replace key".to_string(),
+                                default: Some(true),
+                                danger: None,
+                                declines: None,
+                                effect: Some(CardEffect::OpenProviderSettings(
+                                    CardEffectOpenProviderSettings {
+                                        provider: Provider::Deepseek,
+                                    },
+                                )),
+                            }]),
+                            evidence: None,
+                        },
+                    },
+                }],
+            },
+        )
+        .expect("combined auth rejection commit");
+
+    // The cut-off is reclassified in place: still open, same card link, context kept.
+    let cutoff_after = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("cutoff lookup")
+        .expect("reclassified cutoff");
+    assert_eq!(cutoff_after.id, cutoff_id);
+    assert_eq!(cutoff_after.kind, CutoffKind::AuthRejected);
+    assert_eq!(cutoff_after.status, TurnCutoffStatus::Open);
+    assert_eq!(
+        cutoff_after.card_id.as_deref(),
+        Some(card_ids.card_id.as_str())
+    );
+    assert_eq!(cutoff_after.created_at, CREATED_AT_RFC3339);
+    assert_eq!(cutoff_after.resolved_at, None);
+    let listed = store.list_open_turn_cutoffs().expect("list open cutoffs");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].role, Some(ModelRole::Drone));
+    assert_eq!(listed[0].provider, Some(Provider::Deepseek));
+
+    // Provider status commits first, then the card_revised event carrying the
+    // caller content.
+    assert_eq!(outcome.committed_events.len(), 2);
+    assert_eq!(
+        outcome.committed_events[0].event_type,
+        EVENT_PROVIDER_STATUS_CHANGED
+    );
+    let event = &outcome.committed_events[1];
+    assert_eq!(event.event_type, EVENT_CARD_REVISED);
+    assert_eq!(event.seq, 4);
+    assert_eq!(event.created_at_ms, RESOLVED_AT_MS);
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(
+        event.refs.card_id.as_deref(),
+        Some(card_ids.card_id.as_str())
+    );
+    assert_eq!(
+        event.payload,
+        EventPayload::from_card_revised(&CardRevisedPayload {
+            card_id: card_ids.card_id.clone(),
+            revision_id: rejected_revision_id.clone(),
+            title: "Your DeepSeek key was rejected".to_string(),
+            status: CardStatus::Open,
+        })
+    );
+
+    // The linked Card keeps its id and gains an immutable revision with the
+    // caller's auth_rejected wording; the prior revision is untouched.
+    let card = store
+        .card_by_id(&card_ids.card_id)
+        .expect("card lookup")
+        .expect("revised card");
+    assert_eq!(card.title, "Your DeepSeek key was rejected");
+    assert_eq!(card.current_revision_id, rejected_revision_id);
+    assert_eq!(card.status, CardStatus::Open);
+    assert_eq!(card.updated_at_ms, RESOLVED_AT_MS);
+    let revised = store
+        .card_revision(&card_ids.card_id, &rejected_revision_id)
+        .expect("revision lookup")
+        .expect("revised revision");
+    assert_eq!(revised.revision_number, 2);
+    assert_eq!(revised.body, rejected_body);
+    let original = store
+        .card_revision(&card_ids.card_id, &card_ids.revision_id)
+        .expect("original revision lookup")
+        .expect("original revision intact");
+    assert_eq!(original.revision_number, 1);
+    assert_eq!(
+        original.body,
+        "Tessik can't use DeepSeek because no API key is saved. Add one in Settings; the unfinished turn will run again once the key is verified."
+    );
+
+    // The Session stays paused and the durable log holds the three events in order.
+    assert!(store.session_is_paused(&session_id).expect("paused"));
+    let events = store.events(&events_query()).expect("events");
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3], *event);
+
+    store.close_clean().expect("close clean");
+    let conn = Connection::open(&db).expect("direct open");
+    let row: (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT kind, role, provider FROM turn_cutoffs WHERE id = ?1",
+            params![cutoff_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("cutoff row");
+    assert_eq!(
+        row,
+        (
+            "auth_rejected".to_string(),
+            Some("drone".to_string()),
+            Some("deepseek".to_string())
+        )
+    );
+}
+
+#[test]
+fn provider_key_status_with_recovery_replaces_answered_card_relinks_and_answer_resolves_cutoff() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "replace-answer-session");
+
+    // Open an auth_missing cut-off linked to a host Card whose only action opens
+    // provider settings; answering it freezes the Card but leaves the cut-off open.
+    let cutoff_id = new_turn_cutoff_id();
+    let old_ids = CardIds {
+        card_id: entity(951),
+        revision_id: entity(952),
+    };
+    let old_body = "Tessik can't use DeepSeek because no API key is saved. Add one in Settings.";
+    let mut input = full_input(&session_id);
+    input.kind = CutoffKind::AuthMissing;
+    input.card_id = Some(old_ids.card_id.clone());
+    let add_key_authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: "Add your DeepSeek key".to_string(),
+        body: old_body.to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    };
+    store
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &add_key_authoring,
+            old_ids.clone(),
+        )
+        .expect("open cutoff with card");
+
+    let answered_at_ms = CREATED_AT_MS + 100;
+    store
+        .answer_card(AnswerCardInput {
+            command_id: "cmd-open-settings".to_string(),
+            payload_hash: "hash-open-settings".to_string(),
+            card_id: old_ids.card_id.clone(),
+            action_id: "open_settings".to_string(),
+            answers: Vec::new(),
+            source: CardActionSource::HostChrome,
+            host_facts: CardEffectHostFacts::default(),
+            created_at_ms: answered_at_ms,
+        })
+        .expect("answer old card");
+    let old_card_before = store
+        .card_by_id(&old_ids.card_id)
+        .expect("card lookup")
+        .expect("old card");
+    assert_eq!(old_card_before.status, CardStatus::Answered);
+
+    // A rejected verification authors a replacement host Card carrying the
+    // auth_rejected wording and a retry action referencing the cut-off.
+    let new_ids = CardIds {
+        card_id: entity(953),
+        revision_id: entity(954),
+    };
+    let rejected_title = "Your DeepSeek key was rejected";
+    let rejected_body = "DeepSeek did not accept the saved API key. Replace it in Settings; the unfinished turn will run again once the key is verified.";
+    let replacement_authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: rejected_title.to_string(),
+        body: rejected_body.to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "action_retry".to_string(),
+            label: "Try again".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::RetryTurn(CardEffectRetryTurn {
+                cutoff_id: cutoff_id.clone(),
+            })),
+        }],
+        evidence: None,
+    };
+    let rejection_at_ms = CREATED_AT_MS + 200;
+    let outcome = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-replace-answer",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Rejected,
+                },
+                rejection_at_ms,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: cutoff_id.clone(),
+                    created_at_ms: rejection_at_ms,
+                    card: AuthRejectionCardChange::AuthorReplacementCard {
+                        authoring: replacement_authoring,
+                        ids: new_ids.clone(),
+                    },
+                }],
+            },
+        )
+        .expect("combined auth rejection replacement commit");
+
+    // The cut-off is reclassified and relinked to the new Card, still open.
+    let cutoff_after = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("cutoff lookup")
+        .expect("relinked cutoff");
+    assert_eq!(cutoff_after.id, cutoff_id);
+    assert_eq!(cutoff_after.kind, CutoffKind::AuthRejected);
+    assert_eq!(cutoff_after.status, TurnCutoffStatus::Open);
+    assert_eq!(cutoff_after.created_at, CREATED_AT_RFC3339);
+    assert_eq!(cutoff_after.resolved_at, None);
+    assert_eq!(
+        cutoff_after.card_id.as_deref(),
+        Some(new_ids.card_id.as_str())
+    );
+    let replacement = store
+        .card_by_id(&new_ids.card_id)
+        .expect("lookup")
+        .expect("replacement card");
+    assert_eq!(replacement.id, new_ids.card_id);
+    assert_eq!(replacement.author, CardAuthor::Host);
+    assert_eq!(replacement.title, rejected_title);
+    assert_eq!(replacement.status, CardStatus::Open);
+    let replacement_revision = store
+        .card_revision(&new_ids.card_id, &replacement.current_revision_id)
+        .expect("lookup")
+        .expect("replacement revision");
+    assert_eq!(replacement_revision.body, rejected_body);
+    // Provider status commits first, then the replacement Card creation event.
+    assert_eq!(outcome.committed_events.len(), 2);
+    assert_eq!(
+        outcome.committed_events[0].event_type,
+        EVENT_PROVIDER_STATUS_CHANGED
+    );
+    assert_eq!(outcome.committed_events[1].event_type, EVENT_CARD_CREATED);
+    assert_eq!(outcome.committed_events[1].created_at_ms, rejection_at_ms);
+    assert_eq!(
+        outcome.committed_events[1].refs.card_id.as_deref(),
+        Some(new_ids.card_id.as_str())
+    );
+
+    // The old answered Card is untouched: same id, frozen content, original revision.
+    let old_card_after = store
+        .card_by_id(&old_ids.card_id)
+        .expect("card lookup")
+        .expect("old card intact");
+    assert_eq!(old_card_after.status, CardStatus::Answered);
+    assert_eq!(old_card_after.title, "Add your DeepSeek key");
+    assert_eq!(old_card_after.current_revision_id, old_ids.revision_id);
+    assert_eq!(old_card_after.answered_at_ms, Some(answered_at_ms));
+    let old_revision = store
+        .card_revision(&old_ids.card_id, &old_ids.revision_id)
+        .expect("revision lookup")
+        .expect("old revision");
+    assert_eq!(old_revision.body, old_body);
+
+    // The relinked replacement Card answers through the existing path and
+    // resolves the cut-off, resuming the Session.
+    let resolved = store
+        .answer_card(AnswerCardInput {
+            command_id: "cmd-retry".to_string(),
+            payload_hash: "hash-retry".to_string(),
+            card_id: new_ids.card_id.clone(),
+            action_id: "action_retry".to_string(),
+            answers: Vec::new(),
+            source: CardActionSource::HostChrome,
+            host_facts: CardEffectHostFacts::default(),
+            created_at_ms: RESOLVED_AT_MS,
+        })
+        .expect("answer replacement card");
+    assert_eq!(resolved.committed_events.len(), 2);
+    assert_eq!(
+        resolved.committed_events[1].event_type,
+        EVENT_TURN_CUTOFF_RESOLVED
+    );
+    let cutoff = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("cutoff lookup")
+        .expect("present");
+    assert_eq!(cutoff.status, TurnCutoffStatus::Resolved);
+    assert_eq!(cutoff.resolved_at.as_deref(), Some(RESOLVED_AT_RFC3339));
+    assert!(!store.session_is_paused(&session_id).expect("paused check"));
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn provider_key_status_with_recovery_repeated_rejections_revise_open_card_without_duplicates() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "repeat-session");
+
+    let cutoff_id = new_turn_cutoff_id();
+    let card_ids = CardIds {
+        card_id: entity(961),
+        revision_id: entity(962),
+    };
+    let mut input = full_input(&session_id);
+    input.kind = CutoffKind::AuthMissing;
+    input.card_id = Some(card_ids.card_id.clone());
+    let authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: "Add your DeepSeek key".to_string(),
+        body: "Tessik can't use DeepSeek because no API key is saved.".to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    };
+    store
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &authoring,
+            card_ids.clone(),
+        )
+        .expect("open cutoff with card");
+
+    let first = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-repeat-1",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS + 100,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: cutoff_id.clone(),
+                    created_at_ms: CREATED_AT_MS + 100,
+                    card: AuthRejectionCardChange::ReviseOpenCard {
+                        revision_id: entity(963),
+                        change: CardRevisionChange {
+                            title: Some("Your DeepSeek key was rejected".to_string()),
+                            body: Some("DeepSeek did not accept the saved API key.".to_string()),
+                            actions: None,
+                            evidence: None,
+                        },
+                    },
+                }],
+            },
+        )
+        .expect("first rejection");
+    assert_eq!(first.committed_events.len(), 2);
+    assert_eq!(
+        first.committed_events[0].event_type,
+        EVENT_PROVIDER_STATUS_CHANGED
+    );
+    assert_eq!(first.committed_events[1].event_type, EVENT_CARD_REVISED);
+    let cutoff_after_first = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff after first rejection");
+    assert_eq!(cutoff_after_first.kind, CutoffKind::AuthRejected);
+    assert_eq!(
+        cutoff_after_first.card_id.as_deref(),
+        Some(card_ids.card_id.as_str())
+    );
+    let revision_two = store
+        .card_revision(&card_ids.card_id, &entity(963))
+        .expect("lookup")
+        .expect("second revision");
+    assert_eq!(revision_two.revision_number, 2);
+
+    let second = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-repeat-2",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS + 200,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: cutoff_id.clone(),
+                    created_at_ms: CREATED_AT_MS + 200,
+                    card: AuthRejectionCardChange::ReviseOpenCard {
+                        revision_id: entity(964),
+                        change: CardRevisionChange {
+                            title: Some("Your DeepSeek key was rejected".to_string()),
+                            body: Some(
+                                "DeepSeek still did not accept the saved API key.".to_string(),
+                            ),
+                            actions: None,
+                            evidence: None,
+                        },
+                    },
+                }],
+            },
+        )
+        .expect("second rejection");
+    assert_eq!(second.committed_events.len(), 2);
+    assert_eq!(second.committed_events[1].event_type, EVENT_CARD_REVISED);
+    let revision_three = store
+        .card_revision(&card_ids.card_id, &entity(964))
+        .expect("lookup")
+        .expect("third revision");
+    assert_eq!(revision_three.revision_number, 3);
+
+    // One Card carries both new revisions; the current revision is the latest.
+    let card = store
+        .card_by_id(&card_ids.card_id)
+        .expect("card lookup")
+        .expect("card");
+    assert_eq!(card.current_revision_id, entity(964));
+    assert_eq!(card.status, CardStatus::Open);
+    assert_eq!(store.snapshot().expect("snapshot").cards.len(), 1);
+    assert!(store.session_is_paused(&session_id).expect("paused"));
+
+    // Authoring a replacement over an already-open Card is refused so a repeated
+    // rejection can never emit a duplicate Card.
+    let dup_ids = CardIds {
+        card_id: entity(965),
+        revision_id: entity(966),
+    };
+    let dup_authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: "Duplicate".to_string(),
+        body: "Should never be authored.".to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    };
+    let events_before = store.events(&events_query()).expect("events").len();
+    let error = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-repeat-duplicate",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS + 300,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: cutoff_id.clone(),
+                    created_at_ms: CREATED_AT_MS + 300,
+                    card: AuthRejectionCardChange::AuthorReplacementCard {
+                        authoring: dup_authoring,
+                        ids: dup_ids.clone(),
+                    },
+                }],
+            },
+        )
+        .expect_err("replacement over open card must be refused");
+    assert!(
+        matches!(error, StoreError::RecoveryConflict),
+        "unexpected: {error:?}"
+    );
+    assert_eq!(
+        store.card_by_id(&dup_ids.card_id).expect("card lookup"),
+        None
+    );
+    assert_eq!(
+        store.events(&events_query()).expect("events").len(),
+        events_before
+    );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn provider_key_status_with_recovery_refuses_invalid_cutoff_state_without_writing() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    fn revise(rev: u128) -> AuthRejectionCardChange {
+        AuthRejectionCardChange::ReviseOpenCard {
+            revision_id: entity(rev),
+            change: CardRevisionChange {
+                title: Some("Rejected key".to_string()),
+                body: Some("The saved key was rejected.".to_string()),
+                actions: None,
+                evidence: None,
+            },
+        }
+    }
+
+    // An unknown cut-off id refuses with no write.
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let error = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-unknown-cutoff",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS + 100,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: new_turn_cutoff_id(),
+                    created_at_ms: CREATED_AT_MS + 100,
+                    card: revise(970),
+                }],
+            },
+        )
+        .expect_err("unknown cutoff refused");
+    assert!(matches!(error, StoreError::NotFound), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+
+    // A resolved cut-off refuses with no write.
+    let resolved_session = new_session_id();
+    open_session(&store, &resolved_session, "resolved-dir");
+    let mut auth_input = full_input(&resolved_session);
+    auth_input.kind = CutoffKind::AuthMissing;
+    auth_input.card_id = None;
+    let opened = store
+        .open_turn_cutoff(auth_input)
+        .expect("open auth cutoff");
+    store
+        .resolve_turn_cutoff(&opened.cutoff.id, CREATED_AT_MS + 50)
+        .expect("resolve cutoff");
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let error = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-resolved-cutoff",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS + 100,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: opened.cutoff.id.clone(),
+                    created_at_ms: CREATED_AT_MS + 100,
+                    card: revise(971),
+                }],
+            },
+        )
+        .expect_err("resolved cutoff refused");
+    assert!(matches!(error, StoreError::RecoveryConflict), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+
+    // A non-auth kind refuses with no write and leaves the row unchanged.
+    let rate_session = new_session_id();
+    open_session(&store, &rate_session, "rate-dir");
+    let mut rate_input = full_input(&rate_session);
+    rate_input.card_id = None;
+    let rate_opened = store
+        .open_turn_cutoff(rate_input)
+        .expect("open rate cutoff");
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let error = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-non-auth-kind",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS + 100,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: rate_opened.cutoff.id.clone(),
+                    created_at_ms: CREATED_AT_MS + 100,
+                    card: revise(972),
+                }],
+            },
+        )
+        .expect_err("non-auth kind refused");
+    assert!(matches!(error, StoreError::InvalidInput(_)), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+    let rate = store
+        .get_turn_cutoff(&rate_opened.cutoff.id)
+        .expect("lookup")
+        .expect("rate cutoff");
+    assert_eq!(rate.kind, CutoffKind::RateLimited);
+
+    // An auth cut-off with no linked Card refuses with no write.
+    let unlinked_session = new_session_id();
+    open_session(&store, &unlinked_session, "unlinked-dir");
+    let mut unlinked = full_input(&unlinked_session);
+    unlinked.kind = CutoffKind::AuthMissing;
+    unlinked.card_id = None;
+    let unlinked_opened = store
+        .open_turn_cutoff(unlinked)
+        .expect("open unlinked cutoff");
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let error = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-unlinked-card",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS + 100,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: unlinked_opened.cutoff.id.clone(),
+                    created_at_ms: CREATED_AT_MS + 100,
+                    card: revise(973),
+                }],
+            },
+        )
+        .expect_err("missing linked card refused");
+    assert!(matches!(error, StoreError::NotFound), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+
+    // An auth cut-off linked to a nonexistent Card refuses with no write.
+    let dangling_session = new_session_id();
+    open_session(&store, &dangling_session, "dangling-dir");
+    let mut dangling = full_input(&dangling_session);
+    dangling.kind = CutoffKind::AuthMissing;
+    dangling.card_id = Some(entity(974));
+    let dangling_opened = store
+        .open_turn_cutoff(dangling)
+        .expect("open dangling cutoff");
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let error = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-dangling-card",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS + 100,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: dangling_opened.cutoff.id.clone(),
+                    created_at_ms: CREATED_AT_MS + 100,
+                    card: revise(975),
+                }],
+            },
+        )
+        .expect_err("dangling linked card refused");
+    assert!(matches!(error, StoreError::NotFound), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn provider_key_status_with_recovery_refuses_inconsistent_change_and_bad_inputs() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "inconsistent-session");
+
+    // ReviseOpenCard against a terminal (answered) Card refuses with no write.
+    let cutoff_id = new_turn_cutoff_id();
+    let card_ids = CardIds {
+        card_id: entity(981),
+        revision_id: entity(982),
+    };
+    let mut input = full_input(&session_id);
+    input.kind = CutoffKind::AuthMissing;
+    input.card_id = Some(card_ids.card_id.clone());
+    let authoring = CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.clone()),
+        title: "Add your DeepSeek key".to_string(),
+        body: "Tessik can't use DeepSeek because no API key is saved.".to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    };
+    store
+        .open_turn_cutoff_with_card(
+            &cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &authoring,
+            card_ids.clone(),
+        )
+        .expect("open cutoff with card");
+    store
+        .answer_card(AnswerCardInput {
+            command_id: "cmd-open-settings".to_string(),
+            payload_hash: "hash-open-settings".to_string(),
+            card_id: card_ids.card_id.clone(),
+            action_id: "open_settings".to_string(),
+            answers: Vec::new(),
+            source: CardActionSource::HostChrome,
+            host_facts: CardEffectHostFacts::default(),
+            created_at_ms: CREATED_AT_MS + 100,
+        })
+        .expect("answer card");
+
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let cards_before = store.snapshot().expect("snapshot").cards.len();
+    let error = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-revise-terminal-card",
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS + 200,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: cutoff_id.clone(),
+                    created_at_ms: CREATED_AT_MS + 200,
+                    card: AuthRejectionCardChange::ReviseOpenCard {
+                        revision_id: entity(983),
+                        change: CardRevisionChange {
+                            title: Some("x".to_string()),
+                            body: Some("y".to_string()),
+                            actions: None,
+                            evidence: None,
+                        },
+                    },
+                }],
+            },
+        )
+        .expect_err("revise terminal card refused");
+    assert!(matches!(error, StoreError::RecoveryConflict), "{error:?}");
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before);
+    assert_eq!(
+        store.snapshot().expect("snapshot").cards.len(),
+        cards_before
+    );
+    let cutoff = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff");
+    assert_eq!(cutoff.kind, CutoffKind::AuthMissing);
+
+    // Invalid recovery inputs refuse with no write; no cut-off required.
+    let negative = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-negative-timestamp",
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS + 100,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: new_turn_cutoff_id(),
+                    created_at_ms: -1,
+                    card: AuthRejectionCardChange::ReviseOpenCard {
+                        revision_id: entity(984),
+                        change: CardRevisionChange {
+                            title: None,
+                            body: None,
+                            actions: None,
+                            evidence: None,
+                        },
+                    },
+                }],
+            },
+        )
+        .expect_err("negative timestamp refused");
+    assert!(
+        matches!(negative, StoreError::InvalidInput(_)),
+        "{negative:?}"
+    );
+
+    let empty_cutoff = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-empty-cutoff-id",
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: String::new(),
+                    created_at_ms: CREATED_AT_MS,
+                    card: AuthRejectionCardChange::ReviseOpenCard {
+                        revision_id: entity(985),
+                        change: CardRevisionChange {
+                            title: None,
+                            body: None,
+                            actions: None,
+                            evidence: None,
+                        },
+                    },
+                }],
+            },
+        )
+        .expect_err("empty cutoff id refused");
+    assert!(
+        matches!(empty_cutoff, StoreError::InvalidInput(_)),
+        "{empty_cutoff:?}"
+    );
+
+    let empty_revision = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-empty-revision-id",
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: new_turn_cutoff_id(),
+                    created_at_ms: CREATED_AT_MS,
+                    card: AuthRejectionCardChange::ReviseOpenCard {
+                        revision_id: String::new(),
+                        change: CardRevisionChange {
+                            title: None,
+                            body: None,
+                            actions: None,
+                            evidence: None,
+                        },
+                    },
+                }],
+            },
+        )
+        .expect_err("empty revision id refused");
+    assert!(
+        matches!(empty_revision, StoreError::InvalidInput(_)),
+        "{empty_revision:?}"
+    );
+
+    let empty_card_id = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-empty-card-id",
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Rejected,
+                },
+                CREATED_AT_MS,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: new_turn_cutoff_id(),
+                    created_at_ms: CREATED_AT_MS,
+                    card: AuthRejectionCardChange::AuthorReplacementCard {
+                        authoring: CardAuthoring {
+                            project_id: None,
+                            task_id: None,
+                            drone_id: None,
+                            session_id: Some(session_id.clone()),
+                            title: "Title".to_string(),
+                            body: "Body".to_string(),
+                            actions: Vec::new(),
+                            evidence: None,
+                        },
+                        ids: CardIds {
+                            card_id: String::new(),
+                            revision_id: entity(986),
+                        },
+                    },
+                }],
+            },
+        )
+        .expect_err("empty replacement card id refused");
+    assert!(
+        matches!(empty_card_id, StoreError::InvalidInput(_)),
+        "{empty_card_id:?}"
+    );
+
+    store.close_clean().expect("close clean");
+}
+
+fn auth_recovery_card_authoring(session_id: &str, title: &str, body: &str) -> CardAuthoring {
+    CardAuthoring {
+        project_id: Some(entity(101)),
+        task_id: Some(entity(102)),
+        drone_id: Some(entity(103)),
+        session_id: Some(session_id.to_string()),
+        title: title.to_string(),
+        body: body.to_string(),
+        actions: vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }],
+        evidence: None,
+    }
+}
+
+fn open_auth_cutoff_with_card(
+    store: &Store,
+    session_id: &str,
+    cutoff_id: &str,
+    card_ids: &CardIds,
+) {
+    let mut input = full_input(session_id);
+    input.kind = CutoffKind::AuthMissing;
+    input.card_id = Some(card_ids.card_id.clone());
+    input.role = Some(ModelRole::Mind);
+    input.provider = Some(Provider::Deepseek);
+    let authoring = auth_recovery_card_authoring(
+        session_id,
+        "Add your DeepSeek key",
+        "Tessik can't use DeepSeek because no API key is saved.",
+    );
+    store
+        .open_turn_cutoff_with_card(
+            cutoff_id,
+            input,
+            &CardAuthorScope::Host,
+            &authoring,
+            card_ids.clone(),
+        )
+        .expect("open auth cutoff with card");
+}
+
+fn provider_key_status_input(
+    command_id: &str,
+    outcome: ProviderKeyStatusOutcome,
+    completed_at_ms: i64,
+) -> ProviderKeyStatusInput {
+    ProviderKeyStatusInput {
+        command_id: command_id.to_string(),
+        payload_hash: hash('d'),
+        provider: Provider::Deepseek,
+        outcome,
+        completed_at_ms,
+    }
+}
+
+#[test]
+fn provider_key_status_with_recovery_resolves_cutoff_atomically_in_event_order() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "combined-resolve-session");
+
+    let cutoff_id = new_turn_cutoff_id();
+    let card_ids = CardIds {
+        card_id: entity(1101),
+        revision_id: entity(1102),
+    };
+    open_auth_cutoff_with_card(&store, &session_id, &cutoff_id, &card_ids);
+    let seq_before = store.snapshot().expect("snapshot").seq;
+
+    let input = provider_key_status_input(
+        "cmd-combined-verify",
+        ProviderKeyStatusOutcome::Saved {
+            verification: ProviderVerification::Verified,
+        },
+        RESOLVED_AT_MS,
+    );
+    let outcome = store
+        .provider_key_status_with_recovery(
+            input.clone(),
+            ProviderKeyRecoveryInput::ResolveCutoffs {
+                resolved_at_ms: RESOLVED_AT_MS,
+                cutoff_ids: vec![cutoff_id.clone()],
+            },
+        )
+        .expect("combined verified commit");
+
+    let expected_status = ProviderStatus {
+        provider: Provider::Deepseek,
+        configured: true,
+        verification: ProviderVerification::Verified,
+    };
+    assert_eq!(
+        outcome.result,
+        CommandResult::ProviderKeySaved(expected_status)
+    );
+    assert_eq!(outcome.committed_events.len(), 2);
+    assert_eq!(
+        outcome.committed_events[0].event_type,
+        EVENT_PROVIDER_STATUS_CHANGED
+    );
+    assert_eq!(
+        outcome.committed_events[1].event_type,
+        EVENT_TURN_CUTOFF_RESOLVED
+    );
+    assert_eq!(outcome.committed_events[0].seq, seq_before + 1);
+    assert_eq!(outcome.committed_events[1].seq, seq_before + 2);
+    assert_eq!(outcome.committed_events[0].created_at_ms, RESOLVED_AT_MS);
+    assert_eq!(outcome.committed_events[1].created_at_ms, RESOLVED_AT_MS);
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, seq_before + 2);
+    assert_eq!(
+        snapshot.settings.get("provider_status"),
+        Some(&json!({
+            "deepseek": {"verification": "verified", "checkedAt": RESOLVED_AT_MS}
+        }))
+    );
+    let cutoff = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("cutoff lookup")
+        .expect("cutoff row");
+    assert_eq!(cutoff.status, TurnCutoffStatus::Resolved);
+    assert_eq!(cutoff.resolved_at.as_deref(), Some(RESOLVED_AT_RFC3339));
+    assert!(!store.session_is_paused(&session_id).expect("paused check"));
+    let events = store.events(&events_query()).expect("events");
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2..], outcome.committed_events[..]);
+    assert_eq!(
+        store
+            .lookup_command_receipt("cmd-combined-verify", &hash('d'))
+            .expect("receipt lookup"),
+        Some(outcome.result.clone())
+    );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn provider_key_status_with_recovery_rejects_cards_atomically_in_event_order() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let open_session_id = new_session_id();
+    let answered_session_id = new_session_id();
+    open_session(&store, &open_session_id, "combined-reject-open");
+    open_session(&store, &answered_session_id, "combined-reject-answered");
+
+    let open_cutoff_id = new_turn_cutoff_id();
+    let open_card_ids = CardIds {
+        card_id: entity(1111),
+        revision_id: entity(1112),
+    };
+    open_auth_cutoff_with_card(&store, &open_session_id, &open_cutoff_id, &open_card_ids);
+
+    let answered_cutoff_id = new_turn_cutoff_id();
+    let answered_card_ids = CardIds {
+        card_id: entity(1113),
+        revision_id: entity(1114),
+    };
+    open_auth_cutoff_with_card(
+        &store,
+        &answered_session_id,
+        &answered_cutoff_id,
+        &answered_card_ids,
+    );
+    store
+        .answer_card(AnswerCardInput {
+            command_id: "cmd-combined-answer".to_string(),
+            payload_hash: hash('e'),
+            card_id: answered_card_ids.card_id.clone(),
+            action_id: "open_settings".to_string(),
+            answers: Vec::new(),
+            source: CardActionSource::HostChrome,
+            host_facts: CardEffectHostFacts::default(),
+            created_at_ms: CREATED_AT_MS + 100,
+        })
+        .expect("answer linked card");
+    let frozen_answered = store
+        .card_by_id(&answered_card_ids.card_id)
+        .expect("card lookup")
+        .expect("answered card");
+    assert_eq!(frozen_answered.status, CardStatus::Answered);
+
+    let rejected_title = "Your DeepSeek key was rejected";
+    let rejected_body = "DeepSeek did not accept the saved API key. Replace it in Settings.";
+    let revised_revision_id = entity(1115);
+    let replacement_ids = CardIds {
+        card_id: entity(1116),
+        revision_id: entity(1117),
+    };
+    let revision_change = CardRevisionChange {
+        title: Some(rejected_title.to_string()),
+        body: Some(rejected_body.to_string()),
+        actions: Some(vec![CardActionAuthoring {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(CardEffect::OpenProviderSettings(
+                CardEffectOpenProviderSettings {
+                    provider: Provider::Deepseek,
+                },
+            )),
+        }]),
+        evidence: None,
+    };
+    let rejection_at_ms = RESOLVED_AT_MS;
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let input = provider_key_status_input(
+        "cmd-combined-reject",
+        ProviderKeyStatusOutcome::Saved {
+            verification: ProviderVerification::Rejected,
+        },
+        rejection_at_ms,
+    );
+    let outcome = store
+        .provider_key_status_with_recovery(
+            input,
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![
+                    AuthRejectionInput {
+                        cutoff_id: open_cutoff_id.clone(),
+                        created_at_ms: rejection_at_ms,
+                        card: AuthRejectionCardChange::ReviseOpenCard {
+                            revision_id: revised_revision_id.clone(),
+                            change: revision_change,
+                        },
+                    },
+                    AuthRejectionInput {
+                        cutoff_id: answered_cutoff_id.clone(),
+                        created_at_ms: rejection_at_ms,
+                        card: AuthRejectionCardChange::AuthorReplacementCard {
+                            authoring: auth_recovery_card_authoring(
+                                &answered_session_id,
+                                rejected_title,
+                                rejected_body,
+                            ),
+                            ids: replacement_ids.clone(),
+                        },
+                    },
+                ],
+            },
+        )
+        .expect("combined rejected commit");
+
+    assert_eq!(
+        outcome.result,
+        CommandResult::ProviderKeySaved(ProviderStatus {
+            provider: Provider::Deepseek,
+            configured: true,
+            verification: ProviderVerification::Rejected,
+        })
+    );
+    let event_types: Vec<&str> = outcome
+        .committed_events
+        .iter()
+        .map(|event| event.event_type.as_str())
+        .collect();
+    assert_eq!(
+        event_types,
+        vec![
+            EVENT_PROVIDER_STATUS_CHANGED,
+            EVENT_CARD_REVISED,
+            EVENT_CARD_CREATED
+        ]
+    );
+    assert_eq!(outcome.committed_events[0].seq, seq_before + 1);
+    assert_eq!(outcome.committed_events[1].seq, seq_before + 2);
+    assert_eq!(outcome.committed_events[2].seq, seq_before + 3);
+
+    let open_cutoff = store
+        .get_turn_cutoff(&open_cutoff_id)
+        .expect("lookup")
+        .expect("open cutoff");
+    assert_eq!(open_cutoff.kind, CutoffKind::AuthRejected);
+    assert_eq!(open_cutoff.status, TurnCutoffStatus::Open);
+    assert_eq!(
+        open_cutoff.card_id.as_deref(),
+        Some(open_card_ids.card_id.as_str())
+    );
+    let revised_card = store
+        .card_by_id(&open_card_ids.card_id)
+        .expect("lookup")
+        .expect("revised card");
+    assert_eq!(revised_card.current_revision_id, revised_revision_id);
+    assert_eq!(revised_card.title, rejected_title);
+    let revised_revision = store
+        .card_revision(&open_card_ids.card_id, &revised_revision_id)
+        .expect("lookup")
+        .expect("revised revision");
+    assert_eq!(revised_revision.body, rejected_body);
+
+    let answered_cutoff = store
+        .get_turn_cutoff(&answered_cutoff_id)
+        .expect("lookup")
+        .expect("answered cutoff");
+    assert_eq!(answered_cutoff.kind, CutoffKind::AuthRejected);
+    assert_eq!(answered_cutoff.status, TurnCutoffStatus::Open);
+    assert_eq!(
+        answered_cutoff.card_id.as_deref(),
+        Some(replacement_ids.card_id.as_str())
+    );
+    let replacement = store
+        .card_by_id(&replacement_ids.card_id)
+        .expect("lookup")
+        .expect("replacement card");
+    assert_eq!(replacement.author, CardAuthor::Host);
+    assert_eq!(replacement.title, rejected_title);
+    assert_eq!(
+        store
+            .card_by_id(&answered_card_ids.card_id)
+            .expect("lookup")
+            .expect("frozen card"),
+        frozen_answered
+    );
+
+    let snapshot = store.snapshot().expect("snapshot");
+    assert_eq!(snapshot.seq, seq_before + 3);
+    assert_eq!(
+        snapshot.settings.get("provider_status"),
+        Some(&json!({
+            "deepseek": {"verification": "rejected", "checkedAt": rejection_at_ms}
+        }))
+    );
+    assert_eq!(
+        store
+            .lookup_command_receipt("cmd-combined-reject", &hash('d'))
+            .expect("receipt lookup"),
+        Some(outcome.result.clone())
+    );
+    assert!(store.session_is_paused(&open_session_id).expect("paused"));
+    assert!(
+        store
+            .session_is_paused(&answered_session_id)
+            .expect("paused")
+    );
+    let events = store.events(&events_query()).expect("events");
+    assert_eq!(events[events.len() - 3..], outcome.committed_events[..]);
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn provider_key_status_with_recovery_replay_ignores_new_open_cutoff_and_emits_no_events() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_a = new_session_id();
+    let session_b = new_session_id();
+    open_session(&store, &session_a, "combined-replay-a");
+    open_session(&store, &session_b, "combined-replay-b");
+
+    let cutoff_a = new_turn_cutoff_id();
+    let card_a = CardIds {
+        card_id: entity(1121),
+        revision_id: entity(1122),
+    };
+    open_auth_cutoff_with_card(&store, &session_a, &cutoff_a, &card_a);
+
+    let input = provider_key_status_input(
+        "cmd-combined-replay",
+        ProviderKeyStatusOutcome::Verified {
+            verification: ProviderVerification::Verified,
+        },
+        RESOLVED_AT_MS,
+    );
+    let first = store
+        .provider_key_status_with_recovery(
+            input.clone(),
+            ProviderKeyRecoveryInput::ResolveCutoffs {
+                resolved_at_ms: RESOLVED_AT_MS,
+                cutoff_ids: vec![cutoff_a.clone()],
+            },
+        )
+        .expect("first combined commit");
+    assert_eq!(first.committed_events.len(), 2);
+
+    let cutoff_b = new_turn_cutoff_id();
+    let card_b = CardIds {
+        card_id: entity(1123),
+        revision_id: entity(1124),
+    };
+    open_auth_cutoff_with_card(&store, &session_b, &cutoff_b, &card_b);
+    let seq_before_replay = store.snapshot().expect("snapshot").seq;
+    let events_before_replay = store.events(&events_query()).expect("events");
+
+    let replay = store
+        .provider_key_status_with_recovery(
+            input,
+            ProviderKeyRecoveryInput::ResolveCutoffs {
+                resolved_at_ms: RESOLVED_AT_MS + 500,
+                cutoff_ids: vec![cutoff_b.clone()],
+            },
+        )
+        .expect("replay");
+    assert_eq!(replay.result, first.result);
+    assert!(replay.committed_events.is_empty());
+    assert_eq!(store.snapshot().expect("snapshot").seq, seq_before_replay);
+    assert_eq!(
+        store.events(&events_query()).expect("events"),
+        events_before_replay
+    );
+    let replay_cutoff = store
+        .get_turn_cutoff(&cutoff_b)
+        .expect("lookup")
+        .expect("cutoff b");
+    assert_eq!(replay_cutoff.status, TurnCutoffStatus::Open);
+    assert_eq!(replay_cutoff.kind, CutoffKind::AuthMissing);
+    assert!(store.session_is_paused(&session_b).expect("paused"));
+    assert_eq!(
+        store
+            .lookup_command_receipt("cmd-combined-replay", &hash('d'))
+            .expect("receipt lookup"),
+        Some(first.result.clone())
+    );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn provider_key_status_with_recovery_invalid_item_rolls_back_all_writes() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "combined-rollback-session");
+    let cutoff_id = new_turn_cutoff_id();
+    let card_ids = CardIds {
+        card_id: entity(1131),
+        revision_id: entity(1132),
+    };
+    open_auth_cutoff_with_card(&store, &session_id, &cutoff_id, &card_ids);
+
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let events_before = store.events(&events_query()).expect("events");
+    let input = provider_key_status_input(
+        "cmd-combined-rollback",
+        ProviderKeyStatusOutcome::Saved {
+            verification: ProviderVerification::Verified,
+        },
+        RESOLVED_AT_MS,
+    );
+    let error = store
+        .provider_key_status_with_recovery(
+            input,
+            ProviderKeyRecoveryInput::ResolveCutoffs {
+                resolved_at_ms: RESOLVED_AT_MS,
+                cutoff_ids: vec![cutoff_id.clone(), entity(1999)],
+            },
+        )
+        .expect_err("unknown recovery cutoff must roll back");
+    assert!(matches!(error, StoreError::NotFound), "{error:?}");
+
+    let snapshot = store.snapshot().expect("snapshot after rollback");
+    assert_eq!(snapshot.seq, seq_before);
+    assert!(!snapshot.settings.contains_key("provider_status"));
+    assert_eq!(
+        store.events(&events_query()).expect("events"),
+        events_before
+    );
+    assert_eq!(
+        store
+            .lookup_command_receipt("cmd-combined-rollback", &hash('d'))
+            .expect("receipt lookup"),
+        None
+    );
+    let cutoff = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(cutoff.status, TurnCutoffStatus::Open);
+    assert_eq!(cutoff.kind, CutoffKind::AuthMissing);
+
+    let mismatched = [
+        provider_key_status_input(
+            "cmd-combined-mismatch-unverified",
+            ProviderKeyStatusOutcome::Saved {
+                verification: ProviderVerification::Unverified,
+            },
+            RESOLVED_AT_MS,
+        ),
+        provider_key_status_input(
+            "cmd-combined-mismatch-missing",
+            ProviderKeyStatusOutcome::MissingKey,
+            RESOLVED_AT_MS,
+        ),
+        provider_key_status_input(
+            "cmd-combined-mismatch-removed",
+            ProviderKeyStatusOutcome::Removed,
+            RESOLVED_AT_MS,
+        ),
+    ];
+    for input in mismatched {
+        let error = store
+            .provider_key_status_with_recovery(
+                input,
+                ProviderKeyRecoveryInput::ResolveCutoffs {
+                    resolved_at_ms: RESOLVED_AT_MS,
+                    cutoff_ids: vec![cutoff_id.clone()],
+                },
+            )
+            .expect_err("mismatched recovery outcome refused");
+        assert!(matches!(error, StoreError::InvalidInput(_)), "{error:?}");
+    }
+    let error = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-mismatch-reject",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Verified,
+                },
+                RESOLVED_AT_MS,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: cutoff_id.clone(),
+                    created_at_ms: RESOLVED_AT_MS,
+                    card: AuthRejectionCardChange::ReviseOpenCard {
+                        revision_id: entity(1133),
+                        change: CardRevisionChange {
+                            title: Some("Title".to_string()),
+                            body: Some("Body".to_string()),
+                            actions: None,
+                            evidence: None,
+                        },
+                    },
+                }],
+            },
+        )
+        .expect_err("rejected recovery with verified outcome refused");
+    assert!(matches!(error, StoreError::InvalidInput(_)), "{error:?}");
+    let snapshot = store.snapshot().expect("snapshot unchanged");
+    assert_eq!(snapshot.seq, seq_before);
+    assert!(!snapshot.settings.contains_key("provider_status"));
+    assert_eq!(
+        store.events(&events_query()).expect("events"),
+        events_before
+    );
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn provider_key_combined_resolve_refuses_as_recovery_conflict_once_cutoff_is_resolved() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = new_session_id();
+    open_session(&store, &session_id, "combined-conflict-resolve-session");
+
+    let cutoff_id = new_turn_cutoff_id();
+    let card_ids = CardIds {
+        card_id: entity(1201),
+        revision_id: entity(1202),
+    };
+    open_auth_cutoff_with_card(&store, &session_id, &cutoff_id, &card_ids);
+
+    // A concurrent actor resolves the planned cut-off after recovery planning
+    // but before the combined commit reaches it.
+    store
+        .resolve_turn_cutoff(&cutoff_id, CREATED_AT_MS + 50)
+        .expect("resolve cutoff");
+
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let events_before = store.events(&events_query()).expect("events");
+    let input = provider_key_status_input(
+        "cmd-combined-conflict-resolve",
+        ProviderKeyStatusOutcome::Verified {
+            verification: ProviderVerification::Verified,
+        },
+        RESOLVED_AT_MS,
+    );
+    let error = store
+        .provider_key_status_with_recovery(
+            input,
+            ProviderKeyRecoveryInput::ResolveCutoffs {
+                resolved_at_ms: RESOLVED_AT_MS,
+                cutoff_ids: vec![cutoff_id.clone()],
+            },
+        )
+        .expect_err("stale planned cutoff must refuse the combined commit");
+    assert!(
+        matches!(error, StoreError::RecoveryConflict),
+        "unexpected: {error:?}"
+    );
+
+    // The whole command rolls back: no provider status, receipt, or events, and
+    // the cut-off keeps the concurrent resolution.
+    let snapshot = store.snapshot().expect("snapshot after refusal");
+    assert_eq!(snapshot.seq, seq_before);
+    assert!(!snapshot.settings.contains_key("provider_status"));
+    assert_eq!(
+        store.events(&events_query()).expect("events"),
+        events_before
+    );
+    assert_eq!(
+        store
+            .lookup_command_receipt("cmd-combined-conflict-resolve", &hash('d'))
+            .expect("receipt lookup"),
+        None
+    );
+    let cutoff = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(cutoff.status, TurnCutoffStatus::Resolved);
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn provider_key_combined_reject_refuses_as_recovery_conflict_when_linked_card_state_changed() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    // Case 1: the planned revision targets a Card answered after planning.
+    let answered_session = new_session_id();
+    open_session(&store, &answered_session, "combined-conflict-answered");
+    let answered_cutoff = new_turn_cutoff_id();
+    let answered_card_ids = CardIds {
+        card_id: entity(1211),
+        revision_id: entity(1212),
+    };
+    open_auth_cutoff_with_card(
+        &store,
+        &answered_session,
+        &answered_cutoff,
+        &answered_card_ids,
+    );
+    store
+        .answer_card(AnswerCardInput {
+            command_id: "cmd-combined-answer-before-commit".to_string(),
+            payload_hash: hash('e'),
+            card_id: answered_card_ids.card_id.clone(),
+            action_id: "open_settings".to_string(),
+            answers: Vec::new(),
+            source: CardActionSource::HostChrome,
+            host_facts: CardEffectHostFacts::default(),
+            created_at_ms: CREATED_AT_MS + 50,
+        })
+        .expect("answer linked card");
+
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let events_before = store.events(&events_query()).expect("events");
+    let error = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-conflict-revise",
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Rejected,
+                },
+                RESOLVED_AT_MS,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: answered_cutoff.clone(),
+                    created_at_ms: RESOLVED_AT_MS,
+                    card: AuthRejectionCardChange::ReviseOpenCard {
+                        revision_id: entity(1213),
+                        change: CardRevisionChange {
+                            title: Some("Your DeepSeek key was rejected".to_string()),
+                            body: Some("Replace the saved API key.".to_string()),
+                            actions: None,
+                            evidence: None,
+                        },
+                    },
+                }],
+            },
+        )
+        .expect_err("revision over an answered card must refuse");
+    assert!(
+        matches!(error, StoreError::RecoveryConflict),
+        "unexpected: {error:?}"
+    );
+    let snapshot = store.snapshot().expect("snapshot after revise refusal");
+    assert_eq!(snapshot.seq, seq_before);
+    assert!(!snapshot.settings.contains_key("provider_status"));
+    assert_eq!(
+        store.events(&events_query()).expect("events"),
+        events_before
+    );
+    assert_eq!(
+        store
+            .lookup_command_receipt("cmd-combined-conflict-revise", &hash('d'))
+            .expect("receipt lookup"),
+        None
+    );
+    let cutoff = store
+        .get_turn_cutoff(&answered_cutoff)
+        .expect("lookup")
+        .expect("answered cutoff");
+    assert_eq!(cutoff.kind, CutoffKind::AuthMissing);
+    assert_eq!(cutoff.status, TurnCutoffStatus::Open);
+
+    // Case 2: the planned replacement targets a Card still open after planning.
+    let open_session_id = new_session_id();
+    open_session(&store, &open_session_id, "combined-conflict-open");
+    let open_cutoff = new_turn_cutoff_id();
+    let open_card_ids = CardIds {
+        card_id: entity(1221),
+        revision_id: entity(1222),
+    };
+    open_auth_cutoff_with_card(&store, &open_session_id, &open_cutoff, &open_card_ids);
+
+    let seq_before = store.snapshot().expect("snapshot").seq;
+    let events_before = store.events(&events_query()).expect("events");
+    let cards_before = store.snapshot().expect("snapshot").cards.len();
+    let error = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-conflict-replace",
+                ProviderKeyStatusOutcome::Saved {
+                    verification: ProviderVerification::Rejected,
+                },
+                RESOLVED_AT_MS,
+            ),
+            ProviderKeyRecoveryInput::RejectCutoffs {
+                rejections: vec![AuthRejectionInput {
+                    cutoff_id: open_cutoff.clone(),
+                    created_at_ms: RESOLVED_AT_MS,
+                    card: AuthRejectionCardChange::AuthorReplacementCard {
+                        authoring: auth_recovery_card_authoring(
+                            &open_session_id,
+                            "Your DeepSeek key was rejected",
+                            "Replace the saved API key.",
+                        ),
+                        ids: CardIds {
+                            card_id: entity(1223),
+                            revision_id: entity(1224),
+                        },
+                    },
+                }],
+            },
+        )
+        .expect_err("replacement over an open card must refuse");
+    assert!(
+        matches!(error, StoreError::RecoveryConflict),
+        "unexpected: {error:?}"
+    );
+    let snapshot = store.snapshot().expect("snapshot after replace refusal");
+    assert_eq!(snapshot.seq, seq_before);
+    assert!(!snapshot.settings.contains_key("provider_status"));
+    assert_eq!(snapshot.cards.len(), cards_before);
+    assert_eq!(
+        store.events(&events_query()).expect("events"),
+        events_before
+    );
+    assert_eq!(
+        store
+            .lookup_command_receipt("cmd-combined-conflict-replace", &hash('d'))
+            .expect("receipt lookup"),
+        None
+    );
+    let cutoff = store
+        .get_turn_cutoff(&open_cutoff)
+        .expect("lookup")
+        .expect("open cutoff");
+    assert_eq!(cutoff.kind, CutoffKind::AuthMissing);
+    assert_eq!(cutoff.status, TurnCutoffStatus::Open);
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn provider_key_combined_duplicate_command_id_different_payload_stays_command_conflict() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let first = store
+        .provider_key_status_with_recovery(
+            provider_key_status_input(
+                "cmd-combined-dup-payload",
+                ProviderKeyStatusOutcome::Verified {
+                    verification: ProviderVerification::Verified,
+                },
+                RESOLVED_AT_MS,
+            ),
+            ProviderKeyRecoveryInput::None,
+        )
+        .expect("first combined commit");
+    let seq_after_first = store.snapshot().expect("snapshot").seq;
+
+    let conflicting = ProviderKeyStatusInput {
+        command_id: "cmd-combined-dup-payload".to_string(),
+        payload_hash: hash('e'),
+        provider: Provider::Deepseek,
+        outcome: ProviderKeyStatusOutcome::Verified {
+            verification: ProviderVerification::Verified,
+        },
+        completed_at_ms: RESOLVED_AT_MS,
+    };
+    let error = store
+        .provider_key_status_with_recovery(conflicting, ProviderKeyRecoveryInput::None)
+        .expect_err("different payload under one command id must stay a command conflict");
+    assert!(matches!(error, StoreError::Conflict), "{error:?}");
+
+    assert_eq!(
+        store.snapshot().expect("snapshot").seq,
+        seq_after_first,
+        "the conflicting retry must roll back completely"
+    );
+    assert_eq!(
+        store
+            .lookup_command_receipt("cmd-combined-dup-payload", &hash('d'))
+            .expect("receipt lookup"),
+        Some(first.result)
     );
     store.close_clean().expect("close clean");
 }
