@@ -1,11 +1,12 @@
 //! Pure Special Circumstances provider-conflict decision (ADR 0005).
 //!
 //! A Special Circumstances Drone reviews another Drone's completed work and
-//! must run on a provider different from the reviewed Drone's. The Hub
-//! refuses the review dispatch when both roles resolve to the same provider;
-//! no Drone starts and no silent provider switch happens. This module owns
-//! that refusal decision only: no filesystem, network, process, clock, or
-//! Record I/O occurs here.
+//! must run on a provider different from the reviewed Drone's. This module
+//! owns the pure decision that refuses when both roles resolve to the same
+//! provider: no filesystem, network, process, clock, or Record I/O occurs
+//! here. The Hub consumes the decision in its provider-conflict Card
+//! emission, emitting nothing when the providers differ and committing the
+//! recovery Card on conflict.
 
 use tessik_contract::Provider;
 

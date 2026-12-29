@@ -134,10 +134,19 @@ provider/model through `use_other_provider` with `targetRole:
 special_circumstances` and a null `cutoffId`; answering changes the role
 override only, transitions no cut-off, and never starts a Drone. The
 other-provider action is offered only when the other chat provider's key is
-configured; otherwise the Card opens provider settings for that provider
-instead, falling back to the conflicting provider only when no other chat
-provider exists. Drone dispatch is gated by this pure decision, so a
-conflicting review is refused before any Drone starts.
+configured; otherwise the Card opens provider settings for that other chat
+provider so the Citizen can add the missing key. A Special Circumstances
+provider with no other chat provider (local JEV) has no answerable
+recovery: authoring fails closed with the typed code
+`provider_conflict_non_chat_provider`, the Hub maps the error to
+`TurnCutoffError::ProviderConflictCard`, and no Card is emitted; the Card
+never opens provider settings for the conflicting provider. The seam is
+explicit: `tessik-core` owns the pure `reviewer_provider_conflict` decision
+and this fail-closed refusal; the Hub's `emit_provider_conflict_card`
+consumes the decision, emitting nothing when the providers differ and
+committing the recovery Card on conflict. The role override itself commits
+through the ordinary Card-answer transaction when the Citizen answers. This
+path neither starts nor gates a Drone.
 
 ### Evidence
 

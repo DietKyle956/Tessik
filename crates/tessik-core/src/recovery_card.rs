@@ -135,12 +135,12 @@ pub fn recovery_card_authoring(input: &RecoveryCardInput<'_>) -> CardAuthoring {
 
 /// Input facts for building the Special Circumstances provider-conflict Card.
 ///
-/// The Hub refuses a review dispatch when the Special Circumstances provider
-/// equals the reviewed Drone's provider
-/// ([`crate::reviewer_provider_conflict`]); this Card is the one-step fix
-/// offered afterwards (ADR 0005). The review never started: the Card
-/// references no Session, no cut-off exists, and the re-pin effect carries
-/// a null cutoff id.
+/// The pure core decision ([`crate::reviewer_provider_conflict`]) refuses a
+/// review when the Special Circumstances provider equals the reviewed Drone's
+/// provider; the Hub consumes that decision in `emit_provider_conflict_card`
+/// and commits this Card as the one-step fix (ADR 0005). The review never
+/// started: the Card references no Session, no cut-off exists, and the re-pin
+/// effect carries a null cutoff id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderConflictCardInput<'a> {
     pub project_id: Option<&'a str>,
