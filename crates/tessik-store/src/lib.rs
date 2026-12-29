@@ -1945,6 +1945,22 @@ impl Store {
         self.roundtrip_writer(|reply| WriterCommand::RecordUsage { input, reply })
     }
 
+    /// Reads one usage ledger row by its `(session_id, message_id)` key
+    /// through the read-only pool, without writing or emitting events.
+    ///
+    /// Absent cost, reasoning, and context values come back as `None` and a
+    /// measured zero stays a zero, matching the committed row. An unknown
+    /// `(session_id, message_id)` pair returns `Ok(None)`.
+    pub fn usage_record_by_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<UsageRecord>, StoreError> {
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        query_usage_record_by_message(conn, session_id, message_id)
+    }
+
     fn roundtrip_writer<T>(
         &self,
         command: impl FnOnce(Sender<Result<T, StoreError>>) -> WriterCommand,
