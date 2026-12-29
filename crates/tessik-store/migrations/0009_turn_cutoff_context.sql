@@ -5,7 +5,7 @@
 -- covers chat providers only: local_jev is the non-chat Sub-Mind endpoint and
 -- must never appear in the Record or its persisted schema text; the hub
 -- key-absence sweep rejects any occurrence inside hub.db bytes. Typed contract
--- enums guard the store boundary and these CHECKs guard direct SQL.
+-- enums guard the store boundary and these CHECK constraints guard direct SQL.
 ALTER TABLE turn_cutoffs ADD COLUMN role TEXT NULL CHECK (
     role IS NULL OR role IN ('mind', 'drone', 'special_circumstances', 'sub_mind')
 );
