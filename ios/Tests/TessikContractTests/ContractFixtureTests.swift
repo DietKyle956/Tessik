@@ -323,6 +323,7 @@ final class ContractFixtureTests: XCTestCase {
             XCTAssertEqual(try decodeThinkingLevel("\"\(wire)\""), level)
         }
         XCTAssertNil(ThinkingLevel(rawValue: "future_level"))
+        XCTAssertThrowsError(try decodeThinkingLevel(#""future_level""#))
 
         let verifications: [(ProviderVerification, String)] = [
             (.verified, "verified"),

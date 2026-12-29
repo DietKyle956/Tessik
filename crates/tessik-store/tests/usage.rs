@@ -1004,3 +1004,277 @@ fn record_usage_validates_inputs_before_writing() {
     assert_eq!(count_rows(&db), 0);
     assert!(store.events(&events_query()).expect("events").is_empty());
 }
+
+#[test]
+fn usage_record_by_message_reads_committed_row_with_all_fields() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let recorded = store
+        .record_usage(omp_record_input(full_usage()))
+        .expect("record usage");
+    assert!(recorded.committed);
+
+    let read = store
+        .usage_record_by_message(
+            "018f0000-0000-7000-8000-000000000001",
+            "018f0000-0000-7000-8000-000000000002",
+        )
+        .expect("read by message");
+    let read = read.expect("committed row must read back");
+
+    // Every persisted field round-trips, including the store-generated row
+    // id and the caller's attribution.
+    assert_eq!(read, recorded.usage);
+    assert_eq!(
+        read.session_id.as_deref(),
+        Some("018f0000-0000-7000-8000-000000000001")
+    );
+    assert_eq!(
+        read.message_id.as_deref(),
+        Some("018f0000-0000-7000-8000-000000000002")
+    );
+    assert_eq!(
+        read.project_id.as_deref(),
+        Some("018f0000-0000-7000-8000-000000000003")
+    );
+    assert_eq!(
+        read.task_id.as_deref(),
+        Some("018f0000-0000-7000-8000-000000000004")
+    );
+    assert_eq!(
+        read.drone_id.as_deref(),
+        Some("018f0000-0000-7000-8000-000000000005")
+    );
+    assert_eq!(read.role, ModelRole::Drone);
+    assert_eq!(read.purpose, None);
+    assert_eq!(read.provider, Provider::Deepseek);
+    assert_eq!(read.model_id, "deepseek-v4-flash");
+    assert_eq!(read.input_tokens, 1200);
+    assert_eq!(read.output_tokens, 340);
+    assert_eq!(read.cache_read_tokens, 100);
+    assert_eq!(read.cache_write_tokens, 50);
+    assert_eq!(read.total_tokens, 1690);
+    assert_eq!(read.reasoning_tokens, Some(80));
+    assert_eq!(read.context_tokens, Some(2048));
+    assert_eq!(read.cost_input_usd, Some(0.0012));
+    assert_eq!(read.cost_output_usd, Some(0.0034));
+    assert_eq!(read.cost_cache_read_usd, Some(0.0001));
+    assert_eq!(read.cost_cache_write_usd, Some(0.0002));
+    assert_eq!(read.cost_total_usd, Some(0.0049));
+    assert_eq!(read.created_at_ms, CREATED_AT_MS);
+
+    // The read seam never mutates state or emits events.
+    assert_eq!(count_rows(&db), 1);
+    assert_eq!(store.events(&events_query()).expect("events").len(), 1);
+}
+
+#[test]
+fn usage_record_by_message_preserves_null_and_measured_zero_distinction() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let zero = store
+        .record_usage(omp_record_input(measured_zero_no_costs_usage()))
+        .expect("record zero row");
+    assert!(zero.committed);
+    let mut full_input = omp_record_input(full_usage());
+    full_input.message_id = Some("018f0000-0000-7000-8000-000000000007".to_string());
+    let full = store.record_usage(full_input).expect("record full row");
+    assert!(full.committed);
+
+    // The measured-zero row keeps its zeros as zeros and its absent
+    // reasoning, context, and cost values as NULL.
+    let read_zero = store
+        .usage_record_by_message(
+            "018f0000-0000-7000-8000-000000000001",
+            "018f0000-0000-7000-8000-000000000002",
+        )
+        .expect("read zero row")
+        .expect("zero row must read back");
+    assert_eq!(read_zero.input_tokens, 100);
+    assert_eq!(read_zero.output_tokens, 25);
+    assert_eq!(read_zero.cache_read_tokens, 0, "measured zero stays zero");
+    assert_eq!(read_zero.cache_write_tokens, 0, "measured zero stays zero");
+    assert_eq!(read_zero.total_tokens, 125);
+    assert_eq!(
+        read_zero.reasoning_tokens, None,
+        "absent reasoning stays NULL"
+    );
+    assert_eq!(read_zero.context_tokens, None, "absent context stays NULL");
+    assert_eq!(read_zero.cost_input_usd, None, "absent cost stays NULL");
+    assert_eq!(read_zero.cost_output_usd, None, "absent cost stays NULL");
+    assert_eq!(
+        read_zero.cost_cache_read_usd, None,
+        "absent cost stays NULL"
+    );
+    assert_eq!(
+        read_zero.cost_cache_write_usd, None,
+        "absent cost stays NULL"
+    );
+    assert_eq!(read_zero.cost_total_usd, None, "absent cost stays NULL");
+    assert_eq!(read_zero.created_at_ms, CREATED_AT_MS);
+
+    // The fully reported row read through the same seam keeps every
+    // optional value, so NULL and a reported value never collapse.
+    let read_full = store
+        .usage_record_by_message(
+            "018f0000-0000-7000-8000-000000000001",
+            "018f0000-0000-7000-8000-000000000007",
+        )
+        .expect("read full row")
+        .expect("full row must read back");
+    assert_eq!(read_full.reasoning_tokens, Some(80));
+    assert_eq!(read_full.context_tokens, Some(2048));
+    assert_eq!(read_full.cost_input_usd, Some(0.0012));
+    assert_eq!(read_full.cost_output_usd, Some(0.0034));
+    assert_eq!(read_full.cost_cache_read_usd, Some(0.0001));
+    assert_eq!(read_full.cost_cache_write_usd, Some(0.0002));
+    assert_eq!(read_full.cost_total_usd, Some(0.0049));
+    assert_eq!(read_full.cache_read_tokens, 100);
+}
+
+#[test]
+fn usage_record_by_message_returns_none_for_absent_message() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    // An empty ledger reads back as absent.
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000001",
+                "018f0000-0000-7000-8000-000000000002",
+            )
+            .expect("read absent row")
+            .is_none()
+    );
+
+    let recorded = store
+        .record_usage(omp_record_input(measured_zero_no_costs_usage()))
+        .expect("record usage");
+    assert!(recorded.committed);
+
+    // The recorded key reads back; an unrecorded message in the same
+    // Session reads back as absent.
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000001",
+                "018f0000-0000-7000-8000-000000000002",
+            )
+            .expect("read recorded row")
+            .is_some()
+    );
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000001",
+                "018f0000-0000-7000-8000-000000000008",
+            )
+            .expect("read unknown message")
+            .is_none()
+    );
+
+    assert_eq!(count_rows(&db), 1);
+    assert_eq!(store.events(&events_query()).expect("events").len(), 1);
+}
+
+#[test]
+fn usage_record_by_message_returns_none_for_wrong_session_or_message() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let recorded = store
+        .record_usage(omp_record_input(measured_zero_no_costs_usage()))
+        .expect("record usage");
+    assert!(recorded.committed);
+
+    // A row keyed to one (session, message) pair never answers for a
+    // different Session, a different message, or an unrelated pair.
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000009",
+                "018f0000-0000-7000-8000-000000000002",
+            )
+            .expect("read other session")
+            .is_none()
+    );
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000001",
+                "018f0000-0000-7000-8000-000000000008",
+            )
+            .expect("read other message")
+            .is_none()
+    );
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000009",
+                "018f0000-0000-7000-8000-000000000008",
+            )
+            .expect("read unrelated pair")
+            .is_none()
+    );
+
+    assert_eq!(count_rows(&db), 1);
+    assert_eq!(store.events(&events_query()).expect("events").len(), 1);
+}
+
+#[test]
+fn usage_record_by_message_refuses_malformed_session_or_message_ids() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let recorded = store
+        .record_usage(omp_record_input(measured_zero_no_costs_usage()))
+        .expect("record usage");
+    assert!(recorded.committed);
+
+    // Malformed references are refused through the domain reference rule
+    // instead of silently reading back as absent.
+    let cases: [(&str, &str, &str); 4] = [
+        (
+            "empty session id",
+            "",
+            "018f0000-0000-7000-8000-000000000002",
+        ),
+        (
+            "control-character session id",
+            "bad\u{7}session",
+            "018f0000-0000-7000-8000-000000000002",
+        ),
+        (
+            "empty message id",
+            "018f0000-0000-7000-8000-000000000001",
+            "",
+        ),
+        (
+            "control-character message id",
+            "018f0000-0000-7000-8000-000000000001",
+            "bad\nmessage",
+        ),
+    ];
+    for (label, session_id, message_id) in cases {
+        let error = store
+            .usage_record_by_message(session_id, message_id)
+            .expect_err(label);
+        assert!(
+            matches!(error, StoreError::InvalidInput(_)),
+            "{label} must refuse as InvalidInput, got {error:?}"
+        );
+    }
+
+    // The refusals wrote nothing: the committed row and its single event
+    // survive untouched and no new row or event appeared.
+    assert_eq!(count_rows(&db), 1);
+    assert_eq!(store.events(&events_query()).expect("events").len(), 1);
+}
