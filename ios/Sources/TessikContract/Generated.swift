@@ -3298,19 +3298,21 @@ public enum SubMindReason: String, Codable {
 
 /// One bounded Sub-Mind answer (ADR 0005).
 /// 
-/// `value` carries the answered or abstained option and is absent when the
-/// call failed; `reason` carries the typed machine reason for an abstention
-/// or failure and is absent when the model answered. Unknown JSON fields are
-/// ignored on decode.
+/// `value` always carries the answered or abstained option; a failed call
+/// returns the question's declared abstention with the typed reason.
+/// `reason` carries the typed machine reason for an abstention or failure
+/// and is absent when the model answered. Unknown JSON fields are ignored
+/// on decode.
 public struct SubMindAnswer: Codable {
-	/// Answered or abstained option value; absent when the call failed.
-	public let value: String?
+	/// Answered or abstained option value; a failed call carries the
+	/// question's declared abstention.
+	public let value: String
 	/// Outcome of the one-shot call.
 	public let outcome: SubMindOutcome
 	/// Typed machine reason for an abstention or failure; absent when answered.
 	public let reason: SubMindReason?
 
-	public init(value: String?, outcome: SubMindOutcome, reason: SubMindReason?) {
+	public init(value: String, outcome: SubMindOutcome, reason: SubMindReason?) {
 		self.value = value
 		self.outcome = outcome
 		self.reason = reason

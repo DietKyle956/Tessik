@@ -236,12 +236,26 @@ final class ContractFixtureTests: XCTestCase {
 
         let failedText = try loadFixture("sub_mind_answer_failed.json")
         let failed = try decodeSubMindAnswer(failedText)
-        XCTAssertNil(failed.value)
+        XCTAssertEqual(failed.value, "abstain")
         XCTAssertEqual(failed.outcome, .failed)
         XCTAssertEqual(failed.reason, .schema)
-        let failedEncoded = try encodeSubMindAnswerJSON(failed)
-        XCTAssertFalse(failedEncoded.contains("value"))
-        assertFixtureBytes(failedEncoded, equalsFixture: failedText)
+        assertFixtureBytes(try encodeSubMindAnswerJSON(failed), equalsFixture: failedText)
+
+        let reasonFixtures: [(String, SubMindReason)] = [
+            ("sub_mind_answer_no_model.json", .noModel),
+            ("sub_mind_answer_timeout.json", .timeout),
+            ("sub_mind_answer_rate_limited.json", .rateLimited),
+            ("sub_mind_answer_key_rejected.json", .keyRejected),
+            ("sub_mind_answer_aborted.json", .aborted),
+        ]
+        for (name, reason) in reasonFixtures {
+            let text = try loadFixture(name)
+            let answer = try decodeSubMindAnswer(text)
+            XCTAssertEqual(answer.value, "abstain")
+            XCTAssertEqual(answer.outcome, .abstained)
+            XCTAssertEqual(answer.reason, reason)
+            assertFixtureBytes(try encodeSubMindAnswerJSON(answer), equalsFixture: text)
+        }
     }
 
     func testModelRoleAssignmentsFixtureRoundTrip() throws {

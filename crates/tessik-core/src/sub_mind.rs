@@ -9,6 +9,8 @@
 //! question's declared abstention and [`SubMindReason::ProviderUnavailable`]
 //! until a future loopback-only endpoint under ADR 0005's bounds lands.
 
+use std::collections::HashSet;
+
 use tessik_contract::{SubMindAnswer, SubMindOutcome, SubMindReason};
 
 /// One named fact carried into a Sub-Mind question.
@@ -33,50 +35,61 @@ pub struct SubMindQuestion {
     pub abstention: String,
 }
 
+/// Cancellation state of one bounded Sub-Mind call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubMindCancel {
+    /// The call is running to completion.
+    NotCancelled,
+    /// The call was cancelled before completion.
+    Cancelled,
+}
+
 /// Answer one bounded Sub-Mind question in a single shot.
 ///
 /// This function never panics and never returns a `Result`; every path
 /// yields one [`SubMindAnswer`]. Schema validation runs first: an invalid
-/// question fails with [`SubMindReason::Schema`] and no value. A valid but
-/// cancelled call abstains with the declared abstention and
-/// [`SubMindReason::Aborted`]; any other valid call abstains with
-/// [`SubMindReason::ProviderUnavailable`] while V1 has no local JEV endpoint
-/// (ADR 0011).
-pub fn answer_sub_mind(question: &SubMindQuestion, cancelled: bool) -> SubMindAnswer {
+/// question fails with [`SubMindReason::Schema`] and the question's declared
+/// abstention as value. A valid but cancelled call abstains with the declared
+/// abstention and [`SubMindReason::Aborted`]; any other valid call abstains
+/// with [`SubMindReason::ProviderUnavailable`] while V1 has no local JEV
+/// endpoint (ADR 0011).
+pub fn answer_sub_mind(question: &SubMindQuestion, cancel: SubMindCancel) -> SubMindAnswer {
     if !question_is_valid(question) {
         return SubMindAnswer {
-            value: None,
+            value: question.abstention.clone(),
             outcome: SubMindOutcome::Failed,
             reason: Some(SubMindReason::Schema),
         };
     }
-    let reason = if cancelled {
-        SubMindReason::Aborted
-    } else {
-        SubMindReason::ProviderUnavailable
+    let reason = match cancel {
+        SubMindCancel::Cancelled => SubMindReason::Aborted,
+        SubMindCancel::NotCancelled => SubMindReason::ProviderUnavailable,
     };
     SubMindAnswer {
-        value: Some(question.abstention.clone()),
+        value: question.abstention.clone(),
         outcome: SubMindOutcome::Abstained,
         reason: Some(reason),
     }
 }
 
+/// Returns whether every name is non-blank and distinct. Blankness uses
+/// Unicode whitespace trimming; duplicates are exact string matches.
+fn names_are_valid<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut names = names.into_iter();
+    let mut seen = HashSet::with_capacity(names.size_hint().0);
+    names.all(|name| !name.trim().is_empty() && seen.insert(name))
+}
+
 /// Returns whether the question satisfies the seam's schema rules: a
 /// non-blank name, a non-empty option set of distinct non-blank options, the
 /// declared abstention present among those options, and distinct non-blank
-/// fact names. Blankness uses Unicode whitespace trimming; duplicates are
-/// exact string matches.
+/// fact names.
 fn question_is_valid(question: &SubMindQuestion) -> bool {
     if question.name.trim().is_empty() || question.options.is_empty() {
         return false;
     }
-    let mut seen_options: Vec<&str> = Vec::with_capacity(question.options.len());
-    for option in &question.options {
-        if option.trim().is_empty() || seen_options.contains(&option.as_str()) {
-            return false;
-        }
-        seen_options.push(option.as_str());
+    if !names_are_valid(question.options.iter().map(String::as_str)) {
+        return false;
     }
     if !question
         .options
@@ -85,12 +98,5 @@ fn question_is_valid(question: &SubMindQuestion) -> bool {
     {
         return false;
     }
-    let mut seen_fact_names: Vec<&str> = Vec::with_capacity(question.facts.len());
-    for fact in &question.facts {
-        if fact.name.trim().is_empty() || seen_fact_names.contains(&fact.name.as_str()) {
-            return false;
-        }
-        seen_fact_names.push(fact.name.as_str());
-    }
-    true
+    names_are_valid(question.facts.iter().map(|fact| fact.name.as_str()))
 }

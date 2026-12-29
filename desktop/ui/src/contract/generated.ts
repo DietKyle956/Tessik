@@ -1868,14 +1868,18 @@ export enum SubMindReason {
 /**
  * One bounded Sub-Mind answer (ADR 0005).
  * 
- * `value` carries the answered or abstained option and is absent when the
- * call failed; `reason` carries the typed machine reason for an abstention
- * or failure and is absent when the model answered. Unknown JSON fields are
- * ignored on decode.
+ * `value` always carries the answered or abstained option; a failed call
+ * returns the question's declared abstention with the typed reason.
+ * `reason` carries the typed machine reason for an abstention or failure
+ * and is absent when the model answered. Unknown JSON fields are ignored
+ * on decode.
  */
 export interface SubMindAnswer {
-	/** Answered or abstained option value; absent when the call failed. */
-	value?: string;
+	/**
+	 * Answered or abstained option value; a failed call carries the
+	 * question's declared abstention.
+	 */
+	value: string;
 	/** Outcome of the one-shot call. */
 	outcome: SubMindOutcome;
 	/** Typed machine reason for an abstention or failure; absent when answered. */
@@ -5258,9 +5262,7 @@ function decodeSubMindAnswerValue(input: unknown, path: string): SubMindAnswer {
 	const value = expectRecord(input, path);
 	const result: Record<string, unknown> = {};
 	const raw0 = value["value"];
-	if (raw0 !== undefined && raw0 !== null) {
-		result["value"] = expectString(raw0, fieldPath(path, "value"));
-	}
+	result["value"] = expectString(raw0, fieldPath(path, "value"));
 	const raw1 = value["outcome"];
 	result["outcome"] = decodeSubMindOutcomeValue(raw1, fieldPath(path, "outcome"));
 	const raw2 = value["reason"];

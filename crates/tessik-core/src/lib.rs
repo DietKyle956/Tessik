@@ -104,7 +104,7 @@ pub use session_roles::{
     RoleChangePlan, SessionTarget, SessionTargetError, plan_role_change, resolve_session_target,
 };
 
-pub use sub_mind::{SubMindFact, SubMindQuestion, answer_sub_mind};
+pub use sub_mind::{SubMindCancel, SubMindFact, SubMindQuestion, answer_sub_mind};
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576;

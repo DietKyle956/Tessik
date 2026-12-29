@@ -377,7 +377,7 @@ fn sub_mind_answer_answered_fixture_round_trips_and_matches_literals() {
     assert_eq!(
         answer,
         SubMindAnswer {
-            value: Some("allow".to_string()),
+            value: "allow".to_string(),
             outcome: SubMindOutcome::Answered,
             reason: None,
         }
@@ -393,7 +393,7 @@ fn sub_mind_answer_abstained_fixture_round_trips_and_matches_literals() {
     assert_eq!(
         answer,
         SubMindAnswer {
-            value: Some("abstain".to_string()),
+            value: "abstain".to_string(),
             outcome: SubMindOutcome::Abstained,
             reason: Some(SubMindReason::ProviderUnavailable),
         }
@@ -411,14 +411,106 @@ fn sub_mind_answer_failed_fixture_round_trips_and_matches_literals() {
     assert_eq!(
         answer,
         SubMindAnswer {
-            value: None,
+            value: "abstain".to_string(),
             outcome: SubMindOutcome::Failed,
             reason: Some(SubMindReason::Schema),
         }
     );
     let encoded = serde_json::to_string(&answer).expect("answer must encode");
-    assert_eq!(encoded, r#"{"outcome":"failed","reason":"schema"}"#);
-    assert!(!encoded.contains("value"));
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"failed","reason":"schema"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_no_model_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_no_model.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::NoModel),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"no-model"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_timeout_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_timeout.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::Timeout),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"timeout"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_rate_limited_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_rate_limited.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::RateLimited),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"rate_limited"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_key_rejected_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_key_rejected.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::KeyRejected),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"key-rejected"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_aborted_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_aborted.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::Aborted),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"aborted"}"#
+    );
 }
 
 #[test]

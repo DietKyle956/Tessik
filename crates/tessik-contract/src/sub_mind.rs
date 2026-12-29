@@ -121,17 +121,18 @@ impl FromStr for SubMindReason {
 
 /// One bounded Sub-Mind answer (ADR 0005).
 ///
-/// `value` carries the answered or abstained option and is absent when the
-/// call failed; `reason` carries the typed machine reason for an abstention
-/// or failure and is absent when the model answered. Unknown JSON fields are
-/// ignored on decode.
+/// `value` always carries the answered or abstained option; a failed call
+/// returns the question's declared abstention with the typed reason.
+/// `reason` carries the typed machine reason for an abstention or failure
+/// and is absent when the model answered. Unknown JSON fields are ignored
+/// on decode.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubMindAnswer {
-    /// Answered or abstained option value; absent when the call failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
+    /// Answered or abstained option value; a failed call carries the
+    /// question's declared abstention.
+    pub value: String,
     /// Outcome of the one-shot call.
     pub outcome: SubMindOutcome,
     /// Typed machine reason for an abstention or failure; absent when answered.
