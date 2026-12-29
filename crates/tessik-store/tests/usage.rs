@@ -1100,25 +1100,18 @@ fn usage_record_by_message_preserves_null_and_measured_zero_distinction() {
     assert_eq!(read_zero.cache_write_tokens, 0, "measured zero stays zero");
     assert_eq!(read_zero.total_tokens, 125);
     assert_eq!(
-        read_zero.reasoning_tokens,
-        None,
+        read_zero.reasoning_tokens, None,
         "absent reasoning stays NULL"
     );
-    assert_eq!(
-        read_zero.context_tokens,
-        None,
-        "absent context stays NULL"
-    );
+    assert_eq!(read_zero.context_tokens, None, "absent context stays NULL");
     assert_eq!(read_zero.cost_input_usd, None, "absent cost stays NULL");
     assert_eq!(read_zero.cost_output_usd, None, "absent cost stays NULL");
     assert_eq!(
-        read_zero.cost_cache_read_usd,
-        None,
+        read_zero.cost_cache_read_usd, None,
         "absent cost stays NULL"
     );
     assert_eq!(
-        read_zero.cost_cache_write_usd,
-        None,
+        read_zero.cost_cache_write_usd, None,
         "absent cost stays NULL"
     );
     assert_eq!(read_zero.cost_total_usd, None, "absent cost stays NULL");
@@ -1150,13 +1143,15 @@ fn usage_record_by_message_returns_none_for_absent_message() {
     let store = Store::open(&db).expect("open store");
 
     // An empty ledger reads back as absent.
-    assert!(store
-        .usage_record_by_message(
-            "018f0000-0000-7000-8000-000000000001",
-            "018f0000-0000-7000-8000-000000000002",
-        )
-        .expect("read absent row")
-        .is_none());
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000001",
+                "018f0000-0000-7000-8000-000000000002",
+            )
+            .expect("read absent row")
+            .is_none()
+    );
 
     let recorded = store
         .record_usage(omp_record_input(measured_zero_no_costs_usage()))
@@ -1165,20 +1160,24 @@ fn usage_record_by_message_returns_none_for_absent_message() {
 
     // The recorded key reads back; an unrecorded message in the same
     // Session reads back as absent.
-    assert!(store
-        .usage_record_by_message(
-            "018f0000-0000-7000-8000-000000000001",
-            "018f0000-0000-7000-8000-000000000002",
-        )
-        .expect("read recorded row")
-        .is_some());
-    assert!(store
-        .usage_record_by_message(
-            "018f0000-0000-7000-8000-000000000001",
-            "018f0000-0000-7000-8000-000000000008",
-        )
-        .expect("read unknown message")
-        .is_none());
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000001",
+                "018f0000-0000-7000-8000-000000000002",
+            )
+            .expect("read recorded row")
+            .is_some()
+    );
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000001",
+                "018f0000-0000-7000-8000-000000000008",
+            )
+            .expect("read unknown message")
+            .is_none()
+    );
 
     assert_eq!(count_rows(&db), 1);
     assert_eq!(store.events(&events_query()).expect("events").len(), 1);
@@ -1197,27 +1196,33 @@ fn usage_record_by_message_returns_none_for_wrong_session_or_message() {
 
     // A row keyed to one (session, message) pair never answers for a
     // different Session, a different message, or an unrelated pair.
-    assert!(store
-        .usage_record_by_message(
-            "018f0000-0000-7000-8000-000000000009",
-            "018f0000-0000-7000-8000-000000000002",
-        )
-        .expect("read other session")
-        .is_none());
-    assert!(store
-        .usage_record_by_message(
-            "018f0000-0000-7000-8000-000000000001",
-            "018f0000-0000-7000-8000-000000000008",
-        )
-        .expect("read other message")
-        .is_none());
-    assert!(store
-        .usage_record_by_message(
-            "018f0000-0000-7000-8000-000000000009",
-            "018f0000-0000-7000-8000-000000000008",
-        )
-        .expect("read unrelated pair")
-        .is_none());
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000009",
+                "018f0000-0000-7000-8000-000000000002",
+            )
+            .expect("read other session")
+            .is_none()
+    );
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000001",
+                "018f0000-0000-7000-8000-000000000008",
+            )
+            .expect("read other message")
+            .is_none()
+    );
+    assert!(
+        store
+            .usage_record_by_message(
+                "018f0000-0000-7000-8000-000000000009",
+                "018f0000-0000-7000-8000-000000000008",
+            )
+            .expect("read unrelated pair")
+            .is_none()
+    );
 
     assert_eq!(count_rows(&db), 1);
     assert_eq!(store.events(&events_query()).expect("events").len(), 1);
