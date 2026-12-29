@@ -78,7 +78,7 @@ registered by version:
 | 7 | `0007_sessions.sql` | `sessions` ledger and one-open-per-directory index |
 | 8 | `0008_turn_cutoffs.sql` | `turn_cutoffs` ledger and one-open-per-Session index |
 | 9 | `0009_turn_cutoff_context.sql` | nullable `turn_cutoffs.role`/`provider` context columns |
-| 10 | `0010_usage_events.sql` | `usage_events` ledger, role/shape checks, and one-row-per-message partial index |
+| 10 | `0010_usage_events.sql` | `usage_events` ledger, role/shape/provider checks, and one-row-per-message partial index |
 
 Schema conventions are implemented in SQL: TEXT ids and statuses with `CHECK`
 constraints, UTC epoch millisecond timestamps, JSON TEXT validated with
@@ -437,10 +437,11 @@ reserved Sub-Mind rows), nullable `project_id`/`task_id`/`drone_id`, `role`
 in UTC epoch milliseconds. A row-level check couples `role` to the reference
 shape: chat roles (`mind`, `drone`, `special_circumstances`) require both
 `session_id` and `message_id`, and reserved `sub_mind` rows require both
-NULL. The persisted schema text never names the non-chat Sub-Mind provider:
-provider values are validated at the typed Rust boundary through the contract
-`Provider` enum, and the SQL check only requires a non-empty value, so the
-hub key-absence sweep stays clean.
+NULL. A provider check closes chat roles to the chat providers `deepseek`
+and `zai` and accepts the reserved `sub_mind` shape with any non-empty
+provider. The persisted schema text never names the non-chat Sub-Mind
+provider: provider values are validated at the typed Rust boundary through
+the contract `Provider` enum, so the hub key-absence sweep stays clean.
 
 `Store::record_usage` validates the input through `tessik-core`, generates the
 UUIDv7 row id, and commits the row plus its compact quiet `usage_recorded`

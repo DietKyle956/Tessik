@@ -3,13 +3,13 @@
 -- reasoning, and context values stay NULL; measured zeros stay zero. Scope
 -- references are plain ids, matching events and turn_cutoffs. Chat roles set
 -- both session_id and message_id; reserved Sub-Mind rows keep both NULL and
--- are the only rows allowed to carry purpose. V1 emits no Sub-Mind usage
--- rows: the reserved shape is accepted at the typed Rust boundary, not by
--- this SQL. The schema bytes must never embed a literal for the reserved
--- Sub-Mind provider because the hub key-absence sweep scans hub.db bytes and
--- rejects any occurrence inside them; provider values are validated at the
--- typed Rust boundary (the contract Provider enum), so the provider CHECK
--- only requires a non-empty value.
+-- are the only rows allowed to carry purpose. The provider CHECK closes chat
+-- roles to the deepseek and zai chat providers and accepts the reserved
+-- Sub-Mind shape with any non-empty provider; the typed Rust boundary
+-- validates the full provider enum, so the schema bytes never embed a
+-- literal for the reserved non-chat provider (the hub key-absence sweep
+-- scans hub.db bytes and rejects any occurrence inside them). V1 emits no
+-- Sub-Mind usage rows.
 CREATE TABLE usage_events (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) > 0),
     session_id TEXT NULL CHECK (session_id IS NULL OR length(session_id) > 0),
@@ -21,7 +21,7 @@ CREATE TABLE usage_events (
         role IN ('mind', 'drone', 'special_circumstances', 'sub_mind')
     ),
     purpose TEXT NULL CHECK (purpose IS NULL OR role = 'sub_mind'),
-    provider TEXT NOT NULL CHECK (length(provider) > 0),
+    provider TEXT NOT NULL,
     model_id TEXT NOT NULL CHECK (length(model_id) > 0),
     input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
     output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
@@ -46,6 +46,13 @@ CREATE TABLE usage_events (
             AND session_id IS NOT NULL
             AND message_id IS NOT NULL
         )
+    ),
+    -- Provider CHECK closes chat roles to the chat provider set; the
+    -- reserved Sub-Mind branch accepts any non-empty provider, which the
+    -- typed Rust boundary validates against the full provider enum.
+    CHECK (
+        provider IN ('deepseek', 'zai')
+        OR (role = 'sub_mind' AND length(provider) > 0)
     )
 );
 

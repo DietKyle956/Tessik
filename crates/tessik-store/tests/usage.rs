@@ -425,8 +425,9 @@ fn migration_creates_usage_events_table_checks_indexes_and_schema_absence() {
         .is_err(),
         "purpose on an OMP row must be refused"
     );
-    // The provider CHECK only requires a non-empty value because the schema
-    // text must never name local_jev; the typed Rust boundary validates it.
+    // The provider CHECK closes chat roles to deepseek/zai and accepts the
+    // reserved Sub-Mind shape with any non-empty provider; the typed Rust
+    // boundary validates the full provider enum.
     assert!(
         insert_usage_row(
             &conn,
@@ -445,6 +446,48 @@ fn migration_creates_usage_events_table_checks_indexes_and_schema_absence() {
         )
         .is_err(),
         "empty provider must be refused"
+    );
+
+    // Chat roles are closed to the chat provider set: any other provider
+    // literal is refused even on a well-shaped row.
+    assert!(
+        insert_usage_row(
+            &conn,
+            UsageRow {
+                id: "u19",
+                session_id: Some("s3"),
+                message_id: Some("m12"),
+                role: "drone",
+                purpose: None,
+                provider: "openai",
+                input_tokens: 10,
+                reasoning_tokens: None,
+                cost_total_usd: None,
+                created_at: 117,
+            },
+        )
+        .is_err(),
+        "chat role with a non-chat provider must be refused"
+    );
+    // Reserved Sub-Mind rows still require a non-empty provider.
+    assert!(
+        insert_usage_row(
+            &conn,
+            UsageRow {
+                id: "u20",
+                session_id: None,
+                message_id: None,
+                role: "sub_mind",
+                purpose: Some("classify"),
+                provider: "",
+                input_tokens: 10,
+                reasoning_tokens: None,
+                cost_total_usd: None,
+                created_at: 118,
+            },
+        )
+        .is_err(),
+        "reserved Sub-Mind row with empty provider must be refused"
     );
     // Token counts and timestamps cannot go negative.
     assert!(
