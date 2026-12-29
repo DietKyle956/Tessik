@@ -3263,6 +3263,62 @@ public struct SessionSnapshotPayload: Codable {
 	}
 }
 
+/// Outcome of one bounded Sub-Mind call (ADR 0005).
+public enum SubMindOutcome: String, Codable {
+	/// The model returned an answer from the closed option set.
+	case answered
+	/// The model abstained using the question's declared abstention option.
+	case abstained
+	/// The call failed; `reason` carries the typed machine reason.
+	case failed
+}
+
+/// Typed machine reason for a Sub-Mind abstention or failure (ADR 0005).
+/// 
+/// Wire labels are exactly the ADR 0005 set: `no-model`,
+/// `provider_unavailable`, `timeout`, `rate_limited`, `key-rejected`,
+/// `schema`, and `aborted`. The hyphenated labels keep their explicit serde
+/// renames because snake_case renaming would produce underscores.
+public enum SubMindReason: String, Codable {
+	/// No Sub-Mind model is configured.
+	case noModel = "no-model"
+	/// The configured provider could not serve the call.
+	case providerUnavailable = "provider_unavailable"
+	/// The call exceeded its bounded time budget.
+	case timeout
+	/// The provider rate-limited the call.
+	case rateLimited = "rate_limited"
+	/// The provider rejected the configured key.
+	case keyRejected = "key-rejected"
+	/// The answer did not match the question's declared schema.
+	case schema
+	/// The call was aborted before completion.
+	case aborted
+}
+
+/// One bounded Sub-Mind answer (ADR 0005).
+/// 
+/// `value` always carries the answered or abstained option; a failed call
+/// returns the question's declared abstention with the typed reason.
+/// `reason` carries the typed machine reason for an abstention or failure
+/// and is absent when the model answered. Unknown JSON fields are ignored
+/// on decode.
+public struct SubMindAnswer: Codable {
+	/// Answered or abstained option value; a failed call carries the
+	/// question's declared abstention.
+	public let value: String
+	/// Outcome of the one-shot call.
+	public let outcome: SubMindOutcome
+	/// Typed machine reason for an abstention or failure; absent when answered.
+	public let reason: SubMindReason?
+
+	public init(value: String, outcome: SubMindOutcome, reason: SubMindReason?) {
+		self.value = value
+		self.outcome = outcome
+		self.reason = reason
+	}
+}
+
 /// Closed typed bridge envelope union.
 /// 
 /// Tagged adjacently with `type` (snake_case) and `content`.
@@ -4041,6 +4097,38 @@ public func encodeStreamTopicKind(_ value: StreamTopicKind) throws -> Data {
 }
 
 public func encodeStreamTopicKindJSON(_ value: StreamTopicKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSubMindOutcome(_ data: Data) throws -> SubMindOutcome {
+	try ContractWire.decode(SubMindOutcome.self, from: data)
+}
+
+public func decodeSubMindOutcome(_ json: String) throws -> SubMindOutcome {
+	try ContractWire.decode(SubMindOutcome.self, from: json)
+}
+
+public func encodeSubMindOutcome(_ value: SubMindOutcome) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSubMindOutcomeJSON(_ value: SubMindOutcome) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSubMindReason(_ data: Data) throws -> SubMindReason {
+	try ContractWire.decode(SubMindReason.self, from: data)
+}
+
+public func decodeSubMindReason(_ json: String) throws -> SubMindReason {
+	try ContractWire.decode(SubMindReason.self, from: json)
+}
+
+public func encodeSubMindReason(_ value: SubMindReason) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSubMindReasonJSON(_ value: SubMindReason) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -6057,6 +6145,22 @@ public func encodeStreamTopicWire(_ value: StreamTopicWire) throws -> Data {
 }
 
 public func encodeStreamTopicWireJSON(_ value: StreamTopicWire) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeSubMindAnswer(_ data: Data) throws -> SubMindAnswer {
+	try ContractWire.decode(SubMindAnswer.self, from: data)
+}
+
+public func decodeSubMindAnswer(_ json: String) throws -> SubMindAnswer {
+	try ContractWire.decode(SubMindAnswer.self, from: json)
+}
+
+public func encodeSubMindAnswer(_ value: SubMindAnswer) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSubMindAnswerJSON(_ value: SubMindAnswer) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
