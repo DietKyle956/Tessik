@@ -33,7 +33,15 @@ fn use_other_provider(target_role: ModelRole, provider: Provider) -> CardEffect 
     CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
         target_role,
         provider,
-        cutoff_id: CUTOFF_ID.to_string(),
+        cutoff_id: Some(CUTOFF_ID.to_string()),
+    })
+}
+
+fn use_other_provider_without_cutoff(target_role: ModelRole, provider: Provider) -> CardEffect {
+    CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+        target_role,
+        provider,
+        cutoff_id: None,
     })
 }
 
@@ -547,6 +555,124 @@ fn use_other_provider_requires_present_valid_matching_default_assignment() {
     let non_default = use_other_provider_facts(Provider::Zai, "custom-model");
     assert_eq!(
         plan(&non_default),
+        CardEffectPlanOutcome::Failed {
+            message: "other provider assignment does not match the role default".to_string()
+        }
+    );
+}
+
+#[test]
+fn null_cutoff_use_other_provider_plans_special_circumstances_override() {
+    let facts = use_other_provider_facts(Provider::Zai, "glm-5.3-flashx");
+    assert_eq!(
+        plan_card_effect(
+            &use_other_provider_without_cutoff(ModelRole::SpecialCircumstances, Provider::Zai,),
+            CARD_ID,
+            None,
+            None,
+            None,
+            &facts,
+        ),
+        CardEffectPlanOutcome::Succeeded(CardEffectExecutionPlan::OverrideRole {
+            role: ModelRole::SpecialCircumstances,
+            assignment: assignment(Provider::Zai, "glm-5.3-flashx"),
+        })
+    );
+
+    // A card Session id is not a substitute for a cutoff or Session record.
+    assert_eq!(
+        plan_card_effect(
+            &use_other_provider_without_cutoff(ModelRole::SpecialCircumstances, Provider::Zai,),
+            CARD_ID,
+            Some(SESSION_ID),
+            None,
+            None,
+            &facts,
+        ),
+        CardEffectPlanOutcome::Succeeded(CardEffectExecutionPlan::OverrideRole {
+            role: ModelRole::SpecialCircumstances,
+            assignment: assignment(Provider::Zai, "glm-5.3-flashx"),
+        })
+    );
+}
+
+#[test]
+fn null_cutoff_use_other_provider_refuses_non_special_roles() {
+    let facts = use_other_provider_facts(Provider::Zai, "glm-5.3-flashx");
+    for role in [ModelRole::Mind, ModelRole::Drone, ModelRole::SubMind] {
+        assert_eq!(
+            plan_card_effect(
+                &use_other_provider_without_cutoff(role, Provider::Zai),
+                CARD_ID,
+                None,
+                None,
+                None,
+                &facts,
+            ),
+            CardEffectPlanOutcome::Failed {
+                message: "null cutoff use other provider requires the special_circumstances role"
+                    .to_string()
+            },
+            "role {role:?} must be refused without a cutoff"
+        );
+    }
+}
+
+#[test]
+fn null_cutoff_use_other_provider_enforces_host_and_assignment_facts() {
+    let override_effect =
+        use_other_provider_without_cutoff(ModelRole::SpecialCircumstances, Provider::Zai);
+
+    // Host failure precedes every other fact check.
+    let facts = CardEffectHostFacts {
+        host_failure: Some("host unavailable".to_string()),
+        ..CardEffectHostFacts::default()
+    };
+    assert_eq!(
+        plan_card_effect(&override_effect, CARD_ID, None, None, None, &facts),
+        CardEffectPlanOutcome::Failed {
+            message: "host unavailable".to_string()
+        }
+    );
+
+    // Even a wrong target role reports the host failure first.
+    let drone_effect = use_other_provider_without_cutoff(ModelRole::Drone, Provider::Zai);
+    assert_eq!(
+        plan_card_effect(&drone_effect, CARD_ID, None, None, None, &facts),
+        CardEffectPlanOutcome::Failed {
+            message: "host unavailable".to_string()
+        }
+    );
+
+    let mut unconfigured = use_other_provider_facts(Provider::Zai, "glm-5.3-flashx");
+    unconfigured.other_provider_configured = false;
+    assert_eq!(
+        plan_card_effect(&override_effect, CARD_ID, None, None, None, &unconfigured),
+        CardEffectPlanOutcome::Failed {
+            message: "provider is not configured".to_string()
+        }
+    );
+
+    let mut missing = use_other_provider_facts(Provider::Zai, "glm-5.3-flashx");
+    missing.other_provider_assignment = None;
+    assert_eq!(
+        plan_card_effect(&override_effect, CARD_ID, None, None, None, &missing),
+        CardEffectPlanOutcome::Failed {
+            message: "other provider assignment is not available".to_string()
+        }
+    );
+
+    let mismatch = use_other_provider_facts(Provider::Deepseek, "deepseek-v4-flash");
+    assert_eq!(
+        plan_card_effect(&override_effect, CARD_ID, None, None, None, &mismatch),
+        CardEffectPlanOutcome::Failed {
+            message: "other provider assignment does not match the selected provider".to_string()
+        }
+    );
+
+    let non_default = use_other_provider_facts(Provider::Zai, "custom-model");
+    assert_eq!(
+        plan_card_effect(&override_effect, CARD_ID, None, None, None, &non_default),
         CardEffectPlanOutcome::Failed {
             message: "other provider assignment does not match the role default".to_string()
         }

@@ -61,8 +61,14 @@ author's own decline option, and notes are never answerable
 four cut-off recovery effects and their typed payload structs:
 `open_provider_settings` (`CardEffectOpenProviderSettings { provider }`),
 `retry_turn` (`CardEffectRetryTurn { cutoffId }`), `use_other_provider`
-(`CardEffectUseOtherProvider { targetRole, provider, cutoffId }`), and
-`start_new_session` (`CardEffectStartNewSession { cutoffId }`). The wire shape
+(`CardEffectUseOtherProvider { targetRole, provider, cutoffId }`, with
+nullable `cutoffId`), and `start_new_session`
+(`CardEffectStartNewSession { cutoffId }`). A null `cutoffId` encodes as
+explicit JSON `null` and means role-override-only re-pinning with no
+paused-turn retry, linking no cut-off. The wire layer decodes a null cutoff
+for any `targetRole`, but the core effect gate accepts a null cutoff only
+for `special_circumstances` and refuses it for other target roles. The wire
+shape
 is `{type, content}` with a snake_case effect `type` and camelCase payload
 fields; `provider` and `targetRole` use the contract wire values (`deepseek`,
 `zai`; `mind`, `drone`, `special_circumstances`), while Citizen-visible Card
@@ -87,7 +93,8 @@ linked open cut-off and resolves it with `turn_cutoff_resolved`;
 `use_other_provider` requires the other provider key to be configured and the
 typed assignment to match that provider's default, re-pins the target role to
 the other provider's default model and thinking level, writes the sparse role
-override and `model_role_changed`, and resolves the cut-off;
+override and `model_role_changed`, and resolves the linked cut-off; an effect
+with a null `cutoffId` resolves no cut-off and emits no cut-off event;
 `start_new_session` requires fresh Session and native-file facts reserved
 without spawning an OMP child, closes the previous Session and opens the new
 one with `session_renewed` reason `context_overflow`, and dismisses the linked
@@ -114,6 +121,32 @@ updates the matching open auth cut-off to kind `auth_rejected`, revising the
 open Card with the matching wording (`card_revised`) or emitting a new host
 Card (`card_created`) when the prior Card was answered. An `unverified`
 result does not retry.
+
+The null-cutoff form serves the Special Circumstances provider-conflict
+recovery path defined in
+[ADR 0005](../adr/0005-model-roles-providers-and-failure-handling.md): when a
+`special_circumstances` review would resolve to the same provider as the
+reviewed Drone's recorded active provider, the pure `tessik-core` decision
+refuses with typed code `reviewer_provider_conflict`, mutates no Drone,
+worktree, Task, or Session row, and the Hub never switches providers
+silently. Its recovery Card offers a one-step change of the reviewer role's
+provider/model through `use_other_provider` with `targetRole:
+special_circumstances` and a null `cutoffId`; answering changes the role
+override only, transitions no cut-off, and never starts a Drone. The
+other-provider action is offered only when the other chat provider's key is
+configured; otherwise the Card opens provider settings for that other chat
+provider so the Citizen can add the missing key. A Special Circumstances
+provider with no other chat provider (local JEV) has no answerable
+recovery: authoring fails closed with the typed code
+`provider_conflict_non_chat_provider`, the Hub maps the error to
+`TurnCutoffError::ProviderConflictCard`, and no Card is emitted; the Card
+never opens provider settings for the conflicting provider. The seam is
+explicit: `tessik-core` owns the pure `reviewer_provider_conflict` decision
+and this fail-closed refusal; the Hub's `emit_provider_conflict_card`
+consumes the decision, emitting nothing when the providers differ and
+committing the recovery Card on conflict. The role override itself commits
+through the ordinary Card-answer transaction when the Citizen answers. This
+path neither starts nor gates a Drone.
 
 ### Evidence
 

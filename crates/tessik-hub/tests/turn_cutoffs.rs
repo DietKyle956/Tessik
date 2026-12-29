@@ -503,7 +503,7 @@ fn expected_recovery_card(
                     CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
                         target_role: role,
                         provider: other,
-                        cutoff_id: cutoff_id.to_string(),
+                        cutoff_id: Some(cutoff_id.to_string()),
                     }),
                 ));
             }

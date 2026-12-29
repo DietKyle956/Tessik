@@ -494,7 +494,10 @@ action id.
   re-pins the target role to that provider's default model and thinking
   level, writes the sparse role override and `model_role_changed`, resolves
   the linked cut-off, and applies the role switch through the post-commit
-  executor (dispose/respawn or live update) once.
+  executor (dispose/respawn or live update) once. An effect with a null
+  `cutoffId` resolves no cut-off and changes only the role override; the
+  Special Circumstances provider-conflict recovery Card uses this form, and
+  core accepts a null cutoff only for `special_circumstances`.
 - `start_new_session` reserves a fresh Session generation before the ledger
   commit through `Session::prepare_new_session`. Preparation requires the
   current Session row open, reserves deterministic new Session and

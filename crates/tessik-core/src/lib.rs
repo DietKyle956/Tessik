@@ -22,6 +22,7 @@ pub mod provider_keys;
 pub mod recovery_card;
 pub mod redaction;
 pub mod retry;
+pub mod reviewer;
 pub mod secret;
 mod session;
 pub mod session_roles;
@@ -37,13 +38,15 @@ pub use provider_keys::{
     verification_for_transport_failure,
 };
 pub use recovery_card::{
-    RecoveryCardInput, other_chat_provider, provider_display_name, recovery_card_authoring,
+    ProviderConflictCardError, ProviderConflictCardInput, RecoveryCardInput, other_chat_provider,
+    provider_conflict_card_authoring, provider_display_name, recovery_card_authoring,
 };
 pub use redaction::{REDACTED, Redactor, redact_and_cap, redact_patterns};
 pub use retry::{
     NETWORK_TRANSIENT_RETRY_DELAY_MS, RecoveryPath, RetryPlan, RetryState, plan_retry,
     recovery_path,
 };
+pub use reviewer::{ReviewerProviderConflict, reviewer_provider_conflict};
 pub use secret::Secret;
 
 pub use artifact::{

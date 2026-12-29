@@ -10,8 +10,9 @@ use tessik_contract::{
     ModelRole, Provider, Sequence,
 };
 use tessik_core::{
-    CardAuthorScope, CardIds, CardValidationError, emit_card, emit_card_from_json,
-    frame_action_ids, new_card_id, new_card_ids, new_card_revision_id, parse_card_authoring_json,
+    CardAuthorScope, CardIds, CardValidationError, card_actions_reference_cutoff,
+    card_effect_cutoff_id, emit_card, emit_card_from_json, frame_action_ids, new_card_id,
+    new_card_ids, new_card_revision_id, parse_card_authoring_json,
 };
 use uuid::Uuid;
 
@@ -309,7 +310,7 @@ fn all_four_effect_kinds_parse_and_emit_for_host() {
             CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
                 target_role: ModelRole::Drone,
                 provider: Provider::Zai,
-                cutoff_id: CUTOFF_ID.to_string(),
+                cutoff_id: Some(CUTOFF_ID.to_string()),
             }),
         ),
         (
@@ -638,7 +639,7 @@ fn strict_parse_requires_exact_effect_wire_shape_and_payload_fields() {
             CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
                 target_role: ModelRole::Drone,
                 provider: Provider::Zai,
-                cutoff_id: CUTOFF_ID.to_string(),
+                cutoff_id: Some(CUTOFF_ID.to_string()),
             }),
         ),
         (
@@ -726,7 +727,7 @@ fn effect_cutoff_ids_require_valid_uuids() {
             CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
                 target_role: ModelRole::Mind,
                 provider: Provider::Deepseek,
-                cutoff_id: cutoff_id.to_string(),
+                cutoff_id: Some(cutoff_id.to_string()),
             }),
         ]
     };
@@ -799,6 +800,103 @@ fn effect_cutoff_ids_require_valid_uuids() {
             r#"{{"title":"T","body":"B","actions":[{{"id":"a","label":"A","default":true,"effect":{effect}}}]}}"#
         );
         parse_card_authoring_json(&json).expect("valid UUID cutoff id must parse");
+    }
+}
+
+#[test]
+fn null_cutoff_use_other_provider_emits_without_cutoff_reference() {
+    let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+        target_role: ModelRole::SpecialCircumstances,
+        provider: Provider::Zai,
+        cutoff_id: None,
+    });
+    assert_eq!(card_effect_cutoff_id(&effect), None);
+
+    let action = CardAction {
+        id: "review".to_string(),
+        label: "Review".to_string(),
+        default: Some(true),
+        danger: None,
+        declines: None,
+        effect: Some(effect.clone()),
+    };
+    assert!(
+        !card_actions_reference_cutoff(std::slice::from_ref(&action), CUTOFF_ID),
+        "a null-cutoff action must not reference any cutoff"
+    );
+
+    let authoring = CardAuthoring {
+        actions: vec![CardActionAuthoring {
+            id: "review".to_string(),
+            label: "Review".to_string(),
+            default: Some(true),
+            danger: None,
+            declines: None,
+            effect: Some(effect.clone()),
+        }],
+        ..minimal_authoring("Review", "Body")
+    };
+    let emitted = emit_card(&CardAuthorScope::Host, &authoring, ids(), CREATED_AT_MS)
+        .expect("null-cutoff use other provider must emit");
+    assert_eq!(emitted.card.actions[0].effect, Some(effect));
+
+    // A string cutoff id still extracts and references the cutoff.
+    let referenced = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+        target_role: ModelRole::SpecialCircumstances,
+        provider: Provider::Zai,
+        cutoff_id: Some(CUTOFF_ID.to_string()),
+    });
+    assert_eq!(card_effect_cutoff_id(&referenced), Some(CUTOFF_ID));
+    let referencing_action = CardAction {
+        id: "review".to_string(),
+        label: "Review".to_string(),
+        default: Some(true),
+        danger: None,
+        declines: None,
+        effect: Some(referenced),
+    };
+    assert!(card_actions_reference_cutoff(
+        std::slice::from_ref(&referencing_action),
+        CUTOFF_ID
+    ));
+}
+
+#[test]
+fn authoring_accepts_null_cutoff_only_for_use_other_provider() {
+    let json = r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"use_other_provider","content":{"targetRole":"special_circumstances","provider":"zai","cutoffId":null}}}]}"#
+        .to_string();
+    let parsed = parse_card_authoring_json(&json)
+        .unwrap_or_else(|error| panic!("null cutoffId must parse: {error}"));
+    assert_eq!(
+        parsed.actions[0].effect,
+        Some(CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+            target_role: ModelRole::SpecialCircumstances,
+            provider: Provider::Zai,
+            cutoff_id: None,
+        }))
+    );
+    emit_card_from_json(&CardAuthorScope::Host, &json, ids(), CREATED_AT_MS)
+        .expect("host card with null cutoffId must emit");
+
+    // The cutoffId key stays required even when null is allowed.
+    let missing_cutoff = r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"use_other_provider","content":{"targetRole":"special_circumstances","provider":"zai"}}}]}"#
+        .to_string();
+    assert_eq!(
+        parse_card_authoring_json(&missing_cutoff),
+        Err(CardValidationError::MissingAuthoringField),
+        "use_other_provider must refuse a missing cutoffId key"
+    );
+
+    // retry_turn and start_new_session keep requiring a non-null cutoffId.
+    for wire in ["retry_turn", "start_new_session"] {
+        let json = format!(
+            r#"{{"title":"T","body":"B","actions":[{{"id":"a","label":"A","default":true,"effect":{{"type":"{wire}","content":{{"cutoffId":null}}}}}}]}}"#
+        );
+        assert_eq!(
+            parse_card_authoring_json(&json),
+            Err(CardValidationError::MalformedAuthoring),
+            "{wire} must refuse a null cutoffId"
+        );
     }
 }
 

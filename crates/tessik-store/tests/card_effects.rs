@@ -12,6 +12,7 @@ use tessik_contract::{
 use tessik_core::{
     CardActionSource, CardAuthorScope, CardEffectExecutionPlan, CardEffectHostFacts, CardIds,
     CardRevisionChange, OpenSessionRecord, PreparedNewSession, RenewSessionRecord,
+    repin_role_assignment,
 };
 use tessik_store::{
     AnswerCardInput, EventsQuery, OpenTurnCutoffInput, Store, StoreError, WithdrawCardInput,
@@ -533,7 +534,7 @@ fn use_other_provider_writes_override_event_and_resolves_cutoff_atomically() {
     let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
         target_role: ModelRole::Mind,
         provider: Provider::Zai,
-        cutoff_id: cutoff_id.clone(),
+        cutoff_id: Some(cutoff_id.clone()),
     });
     store
         .open_turn_cutoff_with_card(
@@ -655,7 +656,7 @@ fn use_other_provider_unconfigured_records_failed_effect_without_state_change() 
     let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
         target_role: ModelRole::Mind,
         provider: Provider::Zai,
-        cutoff_id: cutoff_id.clone(),
+        cutoff_id: Some(cutoff_id.clone()),
     });
     store
         .open_turn_cutoff_with_card(
@@ -715,6 +716,222 @@ fn use_other_provider_unconfigured_records_failed_effect_without_state_change() 
             .iter()
             .all(|event| event.event_type != EVENT_MODEL_ROLE_CHANGED
                 && event.event_type != EVENT_TURN_CUTOFF_RESOLVED)
+    );
+
+    let replay = store.answer_card(input).expect("replay");
+    assert_eq!(replay.result, outcome.result);
+    assert!(replay.committed_events.is_empty());
+    assert_eq!(replay.effect_plan, None);
+    assert!(!replay.committed);
+    store.close_clean().expect("close clean");
+}
+
+fn special_circumstances_zai_assignment() -> RoleAssignment {
+    repin_role_assignment(ModelRole::SpecialCircumstances, Provider::Zai)
+        .expect("re-pin special circumstances to zai")
+}
+
+#[test]
+fn use_other_provider_without_cutoff_applies_role_override_only() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = entity(136);
+    open_session(&store, &session_id, "role-only-session");
+    let session_before = store
+        .get_session(&session_id)
+        .expect("session")
+        .expect("present");
+
+    let card_ids = ids(37, 38);
+    let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+        target_role: ModelRole::SpecialCircumstances,
+        provider: Provider::Zai,
+        cutoff_id: None,
+    });
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &recovery_authoring(&session_id, effect.clone()),
+            card_ids.clone(),
+            SESSION_CREATED_MS,
+        )
+        .expect("emit cutoff-free provider card");
+
+    let assignment = special_circumstances_zai_assignment();
+    let input = answer_input(
+        "cmd-role-only",
+        "hash-role-only",
+        &card_ids.card_id,
+        "recover",
+        CardEffectHostFacts {
+            other_provider_configured: true,
+            other_provider_assignment: Some(assignment.clone()),
+            ..Default::default()
+        },
+        ANSWERED_AT_MS,
+    );
+    let outcome = store
+        .answer_card(input.clone())
+        .expect("answer role-only override");
+    assert!(outcome.committed);
+    assert_eq!(
+        outcome.effect_plan,
+        Some(CardEffectExecutionPlan::OverrideRole {
+            role: ModelRole::SpecialCircumstances,
+            assignment: assignment.clone(),
+        })
+    );
+
+    // The commit is exactly the answer plus the role override: no cutoff
+    // event appears because no turn was paused.
+    assert_eq!(outcome.committed_events.len(), 2);
+    assert_eq!(outcome.committed_events[0].event_type, EVENT_CARD_ANSWERED);
+    assert_eq!(
+        outcome.committed_events[1].event_type,
+        EVENT_MODEL_ROLE_CHANGED
+    );
+    assert_eq!(outcome.committed_events[0].seq, 2);
+    assert_eq!(outcome.committed_events[1].seq, 3);
+    assert_eq!(outcome.committed_events[0].created_at_ms, ANSWERED_AT_MS);
+    assert_eq!(outcome.committed_events[1].created_at_ms, ANSWERED_AT_MS);
+    let role_event = &outcome.committed_events[1];
+    assert_eq!(
+        role_event.actor,
+        tessik_contract::EventActor {
+            kind: tessik_contract::ActorKind::Host
+        }
+    );
+    assert_eq!(role_event.refs, EventRefs::default());
+    assert_eq!(
+        role_event.payload.fields.get("role"),
+        Some(&serde_json::json!("special_circumstances"))
+    );
+    assert_eq!(
+        role_event.payload.fields.get("provider"),
+        Some(&serde_json::json!("zai"))
+    );
+    assert_eq!(
+        role_event.payload.fields.get("modelId"),
+        Some(&serde_json::json!("glm-5.3-flashx"))
+    );
+    assert_eq!(
+        role_event.payload.fields.get("thinkingLevel"),
+        Some(&serde_json::json!("high"))
+    );
+    assert_eq!(
+        store
+            .card_resolution(&card_ids.card_id)
+            .expect("resolution")
+            .expect("present")
+            .result,
+        CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+            effect: effect.clone()
+        })
+    );
+
+    // The override lands only in the sparse model_roles settings.
+    let snapshot = store.snapshot().expect("snapshot");
+    let roles = snapshot.settings.get("model_roles").expect("stored roles");
+    assert_eq!(
+        roles.get("special_circumstances"),
+        Some(&serde_json::to_value(&assignment).expect("assignment json"))
+    );
+
+    // No cutoff row is created or changed and the Session is untouched.
+    assert_eq!(table_count(&db, "turn_cutoffs"), 0);
+    assert_eq!(table_count(&db, "command_receipts"), 1);
+    assert_eq!(table_count(&db, "card_resolutions"), 1);
+    assert!(!store.session_is_paused(&session_id).expect("paused"));
+    assert_eq!(
+        store
+            .get_session(&session_id)
+            .expect("session")
+            .expect("present"),
+        session_before
+    );
+
+    // Replay returns the stored result without another override event.
+    let replay = store.answer_card(input).expect("replay");
+    assert_eq!(replay.result, outcome.result);
+    assert!(replay.committed_events.is_empty());
+    assert_eq!(replay.effect_plan, None);
+    assert!(!replay.committed);
+    let all_events = store.events(&events_query()).expect("events");
+    assert_eq!(all_events.len(), 3);
+    assert_eq!(all_events[0].event_type, EVENT_CARD_CREATED);
+    assert_eq!(all_events[1], outcome.committed_events[0]);
+    assert_eq!(all_events[2], outcome.committed_events[1]);
+    assert_eq!(table_count(&db, "events"), 3);
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn use_other_provider_without_cutoff_unconfigured_records_failed_effect_without_state_change() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    let session_id = entity(137);
+    open_session(&store, &session_id, "role-only-failure-session");
+
+    let card_ids = ids(39, 40);
+    let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+        target_role: ModelRole::SpecialCircumstances,
+        provider: Provider::Zai,
+        cutoff_id: None,
+    });
+    store
+        .emit_card(
+            &CardAuthorScope::Host,
+            &recovery_authoring(&session_id, effect.clone()),
+            card_ids.clone(),
+            SESSION_CREATED_MS,
+        )
+        .expect("emit cutoff-free provider card");
+
+    let input = answer_input(
+        "cmd-role-only-unconfigured",
+        "hash-role-only-unconfigured",
+        &card_ids.card_id,
+        "recover",
+        CardEffectHostFacts {
+            other_provider_configured: false,
+            other_provider_assignment: Some(special_circumstances_zai_assignment()),
+            ..Default::default()
+        },
+        ANSWERED_AT_MS,
+    );
+    let outcome = store.answer_card(input.clone()).expect("answer");
+    assert!(outcome.committed);
+    assert_eq!(outcome.effect_plan, None);
+    assert_eq!(outcome.committed_events.len(), 1);
+    assert_eq!(outcome.committed_events[0].event_type, EVENT_CARD_ANSWERED);
+    assert_eq!(
+        store
+            .card_resolution(&card_ids.card_id)
+            .expect("resolution")
+            .expect("present")
+            .result,
+        CardResolutionResult::EffectFailed(CardEffectFailure {
+            effect,
+            message: "provider is not configured".to_string(),
+        })
+    );
+    assert!(
+        !store
+            .snapshot()
+            .expect("snapshot")
+            .settings
+            .contains_key("model_roles")
+    );
+    assert_eq!(table_count(&db, "turn_cutoffs"), 0);
+    let events = store.events(&events_query()).expect("events");
+    assert!(
+        events
+            .iter()
+            .all(|event| event.event_type != EVENT_MODEL_ROLE_CHANGED
+                && event.event_type != EVENT_TURN_CUTOFF_RESOLVED
+                && event.event_type != EVENT_TURN_CUTOFF_DISMISSED)
     );
 
     let replay = store.answer_card(input).expect("replay");
@@ -1469,7 +1686,7 @@ fn forced_mid_transaction_failure_rolls_back_card_resolution_effect_and_receipt(
     let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
         target_role: ModelRole::Mind,
         provider: Provider::Zai,
-        cutoff_id: cutoff_id.clone(),
+        cutoff_id: Some(cutoff_id.clone()),
     });
     store
         .open_turn_cutoff_with_card(
