@@ -527,7 +527,7 @@ fn validate_effect_authoring_value(effect: &Value) -> Result<(), CardValidationE
         }
         "retry_turn" => {
             let content = effect_content(object, AUTHORING_RETRY_TURN_FIELDS)?;
-            validate_cutoff_id_field(content)?;
+            validate_entity_id_field(content, "cutoffId", false)?;
             Ok(())
         }
         "use_other_provider" => {
@@ -537,12 +537,12 @@ fn validate_effect_authoring_value(effect: &Value) -> Result<(), CardValidationE
                 return Err(CardValidationError::MalformedAuthoring);
             }
             validate_provider_field(content, "provider")?;
-            validate_cutoff_id_field(content)?;
+            validate_entity_id_field(content, "cutoffId", true)?;
             Ok(())
         }
         "start_new_session" => {
             let content = effect_content(object, AUTHORING_START_NEW_SESSION_FIELDS)?;
-            validate_cutoff_id_field(content)?;
+            validate_entity_id_field(content, "cutoffId", false)?;
             Ok(())
         }
         _ => Err(CardValidationError::UnknownEffectKind),
@@ -584,9 +584,30 @@ fn validate_provider_field(
     Ok(())
 }
 
-fn validate_cutoff_id_field(content: &Map<String, Value>) -> Result<(), CardValidationError> {
-    let cutoff_id = required_string_field(content, "cutoffId")?;
-    if !is_valid_entity_id(cutoff_id) {
+/// Validate an authoring entity id field such as `cutoffId`.
+///
+/// The key must stay present. When `allow_null` is true an explicit `null`
+/// is accepted and selects the field's null behavior; today only the
+/// `use_other_provider` effect allows it (the cutoff-free role override).
+/// Any other value must be a structurally valid entity id.
+fn validate_entity_id_field(
+    content: &Map<String, Value>,
+    key: &str,
+    allow_null: bool,
+) -> Result<(), CardValidationError> {
+    let value = content
+        .get(key)
+        .ok_or(CardValidationError::MissingAuthoringField)?;
+    if value.is_null() {
+        if allow_null {
+            return Ok(());
+        }
+        return Err(CardValidationError::MalformedAuthoring);
+    }
+    let value = value
+        .as_str()
+        .ok_or(CardValidationError::MalformedAuthoring)?;
+    if !is_valid_entity_id(value) {
         return Err(CardValidationError::MalformedAuthoring);
     }
     Ok(())
@@ -994,12 +1015,14 @@ fn validate_action(
 
 /// Return the cutoff id referenced by a typed [`CardEffect`], when present.
 ///
-/// Only `OpenProviderSettings` carries no cutoff id.
+/// `OpenProviderSettings` never references a cutoff. `use_other_provider`
+/// references one only when it continues a paused turn; its cutoff-free role
+/// override reports `None` so cutoff-driven dismissal ignores it.
 pub fn card_effect_cutoff_id(effect: &CardEffect) -> Option<&str> {
     match effect {
         CardEffect::OpenProviderSettings(_) => None,
         CardEffect::RetryTurn(payload) => Some(&payload.cutoff_id),
-        CardEffect::UseOtherProvider(payload) => Some(&payload.cutoff_id),
+        CardEffect::UseOtherProvider(payload) => payload.cutoff_id.as_deref(),
         CardEffect::StartNewSession(payload) => Some(&payload.cutoff_id),
     }
 }

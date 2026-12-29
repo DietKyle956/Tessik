@@ -236,14 +236,22 @@ export enum ModelRole {
 	SubMind = "sub_mind",
 }
 
-/** Payload for the `use_other_provider` effect (ADR 0005). */
+/**
+ * Payload for the `use_other_provider` effect (ADR 0005).
+ * 
+ * Nullable `cutoffId` encodes as explicit `null`. A `null` cutoff means
+ * role-override-only re-pinning with no paused turn retry (TES-85).
+ */
 export interface CardEffectUseOtherProvider {
 	/** Model role re-pinned to the other provider. */
 	targetRole: ModelRole;
 	/** Provider the role is re-pinned to. */
 	provider: Provider;
-	/** Cut-off whose paused turn is retried after re-pinning. */
-	cutoffId: EntityId;
+	/**
+	 * Cut-off whose paused turn is retried after re-pinning. `None` encodes
+	 * as explicit `null` and means role-override-only (no paused turn retry).
+	 */
+	cutoffId?: EntityId;
 }
 
 /** Payload for the `start_new_session` effect (ADR 0005). */
@@ -3317,7 +3325,7 @@ function decodeCardEffectUseOtherProviderValue(input: unknown, path: string): Ca
 	const raw1 = value["provider"];
 	result["provider"] = decodeProviderValue(raw1, fieldPath(path, "provider"));
 	const raw2 = value["cutoffId"];
-	result["cutoffId"] = expectString(raw2, fieldPath(path, "cutoffId"));
+	result["cutoffId"] = raw2 === undefined || raw2 === null ? null : expectString(raw2, fieldPath(path, "cutoffId"));
 	return result as unknown as CardEffectUseOtherProvider;
 }
 

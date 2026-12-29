@@ -3323,6 +3323,14 @@ fn answer_card_command(
                 )?;
                 committed_events.push(resolved_event);
             }
+            CardEffectExecutionPlan::OverrideRole { role, assignment } => {
+                // Cutoff-free `use_other_provider`: apply the role override
+                // only. No cutoff is planned, resolved, or dismissed, and no
+                // Session row changes.
+                let role_event =
+                    apply_role_override_in_tx(&tx, *role, assignment, input.created_at_ms)?;
+                committed_events.push(role_event);
+            }
             CardEffectExecutionPlan::StartNewSession { .. } => {
                 let prepared = input
                     .host_facts

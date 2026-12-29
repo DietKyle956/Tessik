@@ -98,6 +98,9 @@ pub struct CardEffectRetryTurn {
 }
 
 /// Payload for the `use_other_provider` effect (ADR 0005).
+///
+/// Nullable `cutoffId` encodes as explicit `null`. A `null` cutoff means
+/// role-override-only re-pinning with no paused turn retry (TES-85).
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,8 +109,9 @@ pub struct CardEffectUseOtherProvider {
     pub target_role: ModelRole,
     /// Provider the role is re-pinned to.
     pub provider: Provider,
-    /// Cut-off whose paused turn is retried after re-pinning.
-    pub cutoff_id: EntityId,
+    /// Cut-off whose paused turn is retried after re-pinning. `None` encodes
+    /// as explicit `null` and means role-override-only (no paused turn retry).
+    pub cutoff_id: Option<EntityId>,
 }
 
 /// Payload for the `start_new_session` effect (ADR 0005).

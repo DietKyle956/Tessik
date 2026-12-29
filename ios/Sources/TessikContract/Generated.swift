@@ -363,19 +363,35 @@ public enum ModelRole: String, Codable {
 }
 
 /// Payload for the `use_other_provider` effect (ADR 0005).
+/// 
+/// Nullable `cutoffId` encodes as explicit `null`. A `null` cutoff means
+/// role-override-only re-pinning with no paused turn retry (TES-85).
 public struct CardEffectUseOtherProvider: Codable {
 	/// Model role re-pinned to the other provider.
 	public let targetRole: ModelRole
 	/// Provider the role is re-pinned to.
 	public let provider: Provider
-	/// Cut-off whose paused turn is retried after re-pinning.
-	public let cutoffId: EntityId
+	/// Cut-off whose paused turn is retried after re-pinning. `None` encodes
+	/// as explicit `null` and means role-override-only (no paused turn retry).
+	public let cutoffId: EntityId?
 
-	public init(targetRole: ModelRole, provider: Provider, cutoffId: EntityId) {
+	public init(targetRole: ModelRole, provider: Provider, cutoffId: EntityId?) {
 		self.targetRole = targetRole
 		self.provider = provider
 		self.cutoffId = cutoffId
 	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.targetRole, forKey: ContractWireCodingKey("targetRole"))
+		try container.encode(self.provider, forKey: ContractWireCodingKey("provider"))
+		if let value = self.cutoffId {
+			try container.encode(value, forKey: ContractWireCodingKey("cutoffId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("cutoffId"))
+		}
+	}
+
 }
 
 /// Payload for the `start_new_session` effect (ADR 0005).

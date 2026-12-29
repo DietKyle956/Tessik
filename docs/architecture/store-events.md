@@ -120,8 +120,9 @@ host facts, inserts the immutable resolution result (`reply_choice`,
 compact `card_answered` event plus any effect state events, inserts a pending
 Wake for an agent author, and stores the receipt. Effect state events and
 transitions are `turn_cutoff_resolved` for `retry_turn`; the sparse
-`model_roles` setting, `model_role_changed`, and `turn_cutoff_resolved` for
-`use_other_provider`; and the closed old Session row, new open Session row,
+`model_roles` setting and `model_role_changed` for `use_other_provider`, plus
+`turn_cutoff_resolved` only when the effect carries a cutoff id; and the
+closed old Session row, new open Session row,
 `session_renewed` with reason `context_overflow`, and `turn_cutoff_dismissed`
 for `start_new_session`. On success, `open_provider_settings` records
 `effect_succeeded`, leaves the linked cut-off open and adds no cut-off event,
@@ -391,9 +392,11 @@ an event. `Store::get_turn_cutoff`, `get_open_turn_cutoff`, and
 single retry or dismissal.
 
 Open cut-offs are transitioned atomically with every owning command or
-lifecycle write. `retry_turn` and `use_other_provider` Card answers resolve the
-linked cut-off with `turn_cutoff_resolved`; `open_provider_settings` leaves it
-open. Dismissal with `turn_cutoff_dismissed` commits in the same transaction
+lifecycle write. `retry_turn` and `use_other_provider` Card answers resolve
+the linked cut-off with `turn_cutoff_resolved`; a null-cutoff
+`use_other_provider` links no cut-off and transitions none;
+`open_provider_settings` leaves it open. Dismissal with
+`turn_cutoff_dismissed` commits in the same transaction
 when the linked Card is withdrawn, when a revision supersedes the Card so no
 action still references the cut-off, when the owning Session is renewed
 (closing the previous Session row without retry), and as part of a

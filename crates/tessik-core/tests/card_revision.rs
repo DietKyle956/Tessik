@@ -308,7 +308,7 @@ fn revision_refuses_invalid_effect_cutoff_ids() {
             CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
                 target_role: ModelRole::Drone,
                 provider: Provider::Zai,
-                cutoff_id: cutoff_id.to_string(),
+                cutoff_id: Some(cutoff_id.to_string()),
             }),
         ]
     };

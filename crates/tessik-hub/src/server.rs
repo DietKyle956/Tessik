@@ -1519,6 +1519,23 @@ async fn execute_answer_card(
     {
         execute_post_commit_effect(state, plan).await;
     }
+    // A committed provider switch re-pins one chat role: notify every running
+    // Session of that role through the registry, mirroring the direct role
+    // override commands. This covers both the cutoff-bound and the cutoff-free
+    // plan shapes; replay commits nothing, so it never notifies.
+    if committed
+        && let Some(plan) = effect_plan.as_ref()
+        && let Some((role, assignment)) = role_override_from_plan(plan)
+        && let Some(target) = session_target_for_assignment(state, role, &assignment)
+    {
+        notify_role_changed(
+            Arc::clone(&state.logger),
+            Arc::clone(&state.session_roles),
+            role,
+            target,
+        )
+        .await;
+    }
     publish_result?;
 
     Ok(CommandResponse { command_id, result })
@@ -1616,15 +1633,39 @@ async fn discard_if_prepared(state: &AppState, prepared: Option<PreparedNewSessi
 }
 
 fn plan_requires_external_execution(plan: &CardEffectExecutionPlan) -> bool {
-    !matches!(plan, CardEffectExecutionPlan::OpenProviderSettings { .. })
+    !matches!(
+        plan,
+        CardEffectExecutionPlan::OpenProviderSettings { .. }
+            | CardEffectExecutionPlan::OverrideRole { .. }
+    )
 }
 
 fn effect_plan_kind(plan: &CardEffectExecutionPlan) -> &'static str {
     match plan {
         CardEffectExecutionPlan::OpenProviderSettings { .. } => "open_provider_settings",
         CardEffectExecutionPlan::RetryTurn { .. } => "retry_turn",
-        CardEffectExecutionPlan::UseOtherProvider { .. } => "use_other_provider",
+        CardEffectExecutionPlan::UseOtherProvider { .. }
+        | CardEffectExecutionPlan::OverrideRole { .. } => "use_other_provider",
         CardEffectExecutionPlan::StartNewSession { .. } => "start_new_session",
+    }
+}
+
+/// Extract the committed role re-pin carried by a provider-switch plan.
+///
+/// Both the cutoff-bound [`CardEffectExecutionPlan::UseOtherProvider`] and
+/// the cutoff-free [`CardEffectExecutionPlan::OverrideRole`] re-pin one chat
+/// role; every other plan mutates no role and yields `None`.
+fn role_override_from_plan(plan: &CardEffectExecutionPlan) -> Option<(ModelRole, RoleAssignment)> {
+    match plan {
+        CardEffectExecutionPlan::UseOtherProvider {
+            role, assignment, ..
+        } => Some((*role, assignment.clone())),
+        CardEffectExecutionPlan::OverrideRole { role, assignment } => {
+            Some((*role, assignment.clone()))
+        }
+        CardEffectExecutionPlan::OpenProviderSettings { .. }
+        | CardEffectExecutionPlan::RetryTurn { .. }
+        | CardEffectExecutionPlan::StartNewSession { .. } => None,
     }
 }
 
@@ -3254,7 +3295,7 @@ mod tests {
         let use_effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
             target_role: ModelRole::Drone,
             provider: Provider::Zai,
-            cutoff_id: use_cutoff_id.clone(),
+            cutoff_id: Some(use_cutoff_id.clone()),
         });
         let use_cutoff = open_recovery_cutoff_card(
             &store,
@@ -3846,6 +3887,25 @@ mod tests {
         let (state, store) =
             test_state_with_components(&dir, handler.clone(), executor.clone(), keychain);
 
+        // A running Mind Session pinned to the DeepSeek default must be
+        // notified when the committed switch re-pins it to z.AI.
+        let control = Arc::new(RecordingRoleControl::default());
+        state
+            .session_roles
+            .register(
+                crate::session_roles::SessionRegistration {
+                    session_key: "mind-session".to_string(),
+                    role: ModelRole::Mind,
+                    target: SessionTarget {
+                        provider: Provider::Deepseek,
+                        model_id: "deepseek-v4-flash".to_string(),
+                        thinking_level: ThinkingLevel::High,
+                    },
+                },
+                Arc::clone(&control) as Arc<dyn crate::session_roles::SessionRoleControl>,
+            )
+            .expect("register mind session");
+
         let session = open_test_session(&store, &entity(410), "session-switch-configured");
         let cutoff_id = entity(411);
         let card_id = entity(412);
@@ -3853,7 +3913,7 @@ mod tests {
         let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
             target_role: ModelRole::Mind,
             provider: Provider::Zai,
-            cutoff_id: cutoff_id.clone(),
+            cutoff_id: Some(cutoff_id.clone()),
         });
         let cutoff = open_recovery_cutoff_card(
             &store,
@@ -3897,6 +3957,15 @@ mod tests {
                 role: ModelRole::Mind,
                 assignment: assignment.clone(),
             }]
+        );
+        assert_eq!(
+            control.applies(),
+            vec![SessionTarget {
+                provider: Provider::Zai,
+                model_id: "glm-5.3-flashx".to_string(),
+                thinking_level: ThinkingLevel::High,
+            }],
+            "committed cutoff-bound switch notifies the role registry"
         );
         let snapshot = store.snapshot().expect("snapshot");
         let roles = snapshot
@@ -3944,6 +4013,192 @@ mod tests {
         assert!(replay_executor.calls().is_empty());
     }
 
+    #[derive(Default)]
+    struct RecordingRoleControl {
+        applies: Mutex<Vec<SessionTarget>>,
+    }
+
+    impl RecordingRoleControl {
+        fn applies(&self) -> Vec<SessionTarget> {
+            self.applies.lock().expect("lock applies").clone()
+        }
+    }
+
+    impl crate::session_roles::SessionRoleControl for RecordingRoleControl {
+        fn is_idle(&self) -> bool {
+            true
+        }
+
+        fn apply_role_target(
+            &self,
+            target: &SessionTarget,
+        ) -> Result<tessik_agent::SessionTargetOutcome, crate::session_roles::RoleApplyError>
+        {
+            self.applies
+                .lock()
+                .expect("lock applies")
+                .push(target.clone());
+            Ok(tessik_agent::SessionTargetOutcome::Applied)
+        }
+    }
+
+    #[tokio::test]
+    async fn use_other_provider_without_cutoff_commits_role_override_only() {
+        let dir = tempdir().expect("create tempdir");
+        let memory_keychain = Arc::new(MemoryKeychain::new());
+        memory_keychain
+            .store("zai", &Secret::new("test-zai-key"))
+            .expect("seed zai key");
+        let keychain: Arc<dyn Keychain + Send + Sync> = memory_keychain;
+        let handler = Arc::new(RecordingHandler::new());
+        let executor = Arc::new(RecordingExecutor::new());
+        let (state, store) =
+            test_state_with_components(&dir, handler.clone(), executor.clone(), keychain);
+
+        // A running Special Circumstances Session currently pinned to the
+        // conflicting DeepSeek default must be notified of the re-pin.
+        let control = Arc::new(RecordingRoleControl::default());
+        state
+            .session_roles
+            .register(
+                crate::session_roles::SessionRegistration {
+                    session_key: "sc-session".to_string(),
+                    role: ModelRole::SpecialCircumstances,
+                    target: SessionTarget {
+                        provider: Provider::Deepseek,
+                        model_id: "deepseek-v4-flash".to_string(),
+                        thinking_level: ThinkingLevel::High,
+                    },
+                },
+                Arc::clone(&control) as Arc<dyn crate::session_roles::SessionRoleControl>,
+            )
+            .expect("register special circumstances session");
+
+        // The provider-conflict Card offers a null-cutoff re-pin of the
+        // review role onto z.AI; no cut-off or Session row exists.
+        let card_id = entity(460);
+        let revision_id = entity(461);
+        let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+            target_role: ModelRole::SpecialCircumstances,
+            provider: Provider::Zai,
+            cutoff_id: None,
+        });
+        seed_card(
+            &store,
+            CardAuthorScope::Host,
+            &card_id,
+            &revision_id,
+            vec![test_action(
+                "use-other",
+                "Use z.AI",
+                true,
+                Some(effect.clone()),
+            )],
+            1_700_000_000_000,
+        );
+
+        let response = execute_command(
+            &state,
+            answer_command("cmd-switch-no-cutoff", &card_id, "use-other", None),
+        )
+        .await
+        .expect("role override commits");
+        assert!(matches!(response.result, CommandResult::CardAnswered(_)));
+        assert_eq!(
+            store
+                .card_resolution(&card_id)
+                .expect("resolution")
+                .expect("present")
+                .result,
+            CardResolutionResult::EffectSucceeded(CardEffectSucceeded {
+                effect: effect.clone()
+            })
+        );
+
+        // The handler gates the effect with no cutoff and no Session context.
+        let calls = handler.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, EffectCall::UseOtherProvider);
+        assert_eq!(calls[0].1, effect);
+        assert_eq!(calls[0].2.cutoff, None);
+        assert_eq!(calls[0].2.session, None);
+
+        // A role-only override never reaches the post-commit executor.
+        assert!(executor.calls().is_empty());
+
+        // Exactly card_answered plus model_role_changed join the seeded
+        // card_created: no cutoff opens or resolves.
+        assert_eq!(
+            event_types(&store),
+            vec![
+                EVENT_CARD_CREATED.to_string(),
+                EVENT_CARD_ANSWERED.to_string(),
+                EVENT_MODEL_ROLE_CHANGED.to_string(),
+            ]
+        );
+
+        // The sparse role override re-pins the review role to the z.AI
+        // default, and no cut-off row exists anywhere.
+        let assignment = RoleAssignment {
+            provider: Provider::Zai,
+            model_id: "glm-5.3-flashx".to_string(),
+            thinking_level: Some(ThinkingLevel::High),
+        };
+        let snapshot = store.snapshot().expect("snapshot");
+        let roles = snapshot
+            .settings
+            .get("model_roles")
+            .expect("model role override written");
+        assert_eq!(
+            roles.get("special_circumstances"),
+            Some(&serde_json::to_value(&assignment).expect("assignment json"))
+        );
+        assert!(
+            store
+                .list_open_turn_cutoffs()
+                .expect("open cutoffs")
+                .is_empty(),
+            "cutoff-free answer must not create a cut-off"
+        );
+
+        // The running Special Circumstances Session was notified of the
+        // committed re-pin.
+        assert_eq!(
+            control.applies(),
+            vec![SessionTarget {
+                provider: Provider::Zai,
+                model_id: "glm-5.3-flashx".to_string(),
+                thinking_level: ThinkingLevel::High,
+            }]
+        );
+
+        drop(state);
+        let replay_handler = Arc::new(RecordingHandler::new());
+        let replay_executor = Arc::new(RecordingExecutor::new());
+        let replay_state = test_state_from_store(
+            &dir,
+            store.clone(),
+            replay_handler.clone(),
+            replay_executor.clone(),
+            Arc::new(PanicKeychain),
+        );
+        let replay = execute_command(
+            &replay_state,
+            answer_command("cmd-switch-no-cutoff", &card_id, "use-other", None),
+        )
+        .await
+        .expect("replay skips keychain probe and returns stored result");
+        assert_eq!(replay, response);
+        assert!(replay_handler.calls().is_empty());
+        assert!(replay_executor.calls().is_empty());
+        assert_eq!(control.applies().len(), 1, "replay must not re-notify");
+        assert_eq!(
+            event_types(&store).len(),
+            3,
+            "replay must not commit new events"
+        );
+    }
+
     #[tokio::test]
     async fn use_other_provider_unconfigured_and_unavailable_keychain_record_effect_failed() {
         let keychains: [(&str, Arc<dyn Keychain + Send + Sync>); 2] = [
@@ -3967,7 +4222,7 @@ mod tests {
             let effect = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
                 target_role: ModelRole::Mind,
                 provider: Provider::Zai,
-                cutoff_id: cutoff_id.clone(),
+                cutoff_id: Some(cutoff_id.clone()),
             });
             let cutoff = open_recovery_cutoff_card(
                 &store,
