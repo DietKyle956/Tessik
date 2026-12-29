@@ -7,10 +7,10 @@
 use tessik_contract::{ModelRole, Provider, SessionUsage};
 use uuid::Uuid;
 
-use crate::model_roles::MAX_MODEL_ID_BYTES;
+use crate::model_roles::{ModelRoleValidationError, validate_model_id};
 
 /// Generate a new usage ledger row identifier as a lowercase UUIDv7 string.
-pub fn new_usage_event_id() -> String {
+pub fn new_usage_record_id() -> String {
     Uuid::now_v7().to_string()
 }
 
@@ -68,7 +68,7 @@ pub enum UsageRecordValidationError {
     ChatProviderRequired,
     /// The model id was empty.
     EmptyModelId,
-    /// The model id exceeded [`MAX_MODEL_ID_BYTES`].
+    /// The model id exceeded [`crate::model_roles::MAX_MODEL_ID_BYTES`].
     OversizedModelId,
     /// The model id contained whitespace or control characters.
     InvalidModelId,
@@ -177,7 +177,12 @@ pub fn validate_usage_record_input(
     Ok(())
 }
 
-fn validate_usage_reference(value: &str) -> Result<(), UsageRecordValidationError> {
+/// Validate one usage reference value: non-empty and free of control
+/// characters.
+///
+/// The store reuses this domain rule when reading ledger rows back and maps
+/// any refusal to corruption.
+pub fn validate_usage_reference(value: &str) -> Result<(), UsageRecordValidationError> {
     if value.is_empty() {
         return Err(UsageRecordValidationError::EmptyReference);
     }
@@ -194,18 +199,17 @@ fn validate_optional_reference(value: Option<&str>) -> Result<(), UsageRecordVal
     }
 }
 
+/// Validate the ledger row's model id through the shared model-role rule.
+///
+/// The model-id rule itself lives in [`crate::model_roles::validate_model_id`];
+/// only the error mapping is usage-specific, so usage validation keeps its
+/// own distinct messages.
 fn validate_usage_model_id(model_id: &str) -> Result<(), UsageRecordValidationError> {
-    if model_id.is_empty() {
-        return Err(UsageRecordValidationError::EmptyModelId);
-    }
-    if model_id.len() > MAX_MODEL_ID_BYTES {
-        return Err(UsageRecordValidationError::OversizedModelId);
-    }
-    if model_id
-        .chars()
-        .any(|character| character.is_whitespace() || character.is_control())
-    {
-        return Err(UsageRecordValidationError::InvalidModelId);
-    }
-    Ok(())
+    validate_model_id(model_id).map_err(|error| match error {
+        ModelRoleValidationError::EmptyModelId => UsageRecordValidationError::EmptyModelId,
+        ModelRoleValidationError::OversizedModelId => UsageRecordValidationError::OversizedModelId,
+        ModelRoleValidationError::InvalidModelId => UsageRecordValidationError::InvalidModelId,
+        // validate_model_id only reports model-id failures.
+        _ => UsageRecordValidationError::InvalidModelId,
+    })
 }

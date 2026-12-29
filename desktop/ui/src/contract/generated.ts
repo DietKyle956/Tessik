@@ -1890,10 +1890,10 @@ export interface SubMindAnswer {
  * Payload for the durable `usage_recorded` event.
  * 
  * Attribution comes from the resolved Session model and role. Required token
- * counts are always present; optional message, reasoning, context, and cost
- * fields are omitted when absent and never defaulted to zero, so a measured
- * zero stays distinguishable from an absent value. Session, Project, Task,
- * and Drone references travel in the event's entity refs, not here.
+ * counts are always present; optional message, purpose, reasoning, context,
+ * and cost fields are omitted when absent and never defaulted to zero, so a
+ * measured zero stays distinguishable from an absent value. Session, Project,
+ * Task, and Drone references travel in the event's entity refs, not here.
  */
 export interface UsageRecordedPayload {
 	/** Usage ledger row id. */
@@ -1906,6 +1906,8 @@ export interface UsageRecordedPayload {
 	modelId: string;
 	/** Assistant message id for OMP rows; absent for Sub-Mind rows. */
 	messageId?: EntityId;
+	/** Sub-Mind typed-question purpose; absent for every other row. */
+	purpose?: string;
 	/** Input tokens consumed by the request. */
 	inputTokens: number;
 	/** Output tokens produced by the model. */
@@ -5644,43 +5646,47 @@ function decodeUsageRecordedPayloadValue(input: unknown, path: string): UsageRec
 	if (raw4 !== undefined && raw4 !== null) {
 		result["messageId"] = expectString(raw4, fieldPath(path, "messageId"));
 	}
-	const raw5 = value["inputTokens"];
-	result["inputTokens"] = expectU53(raw5, fieldPath(path, "inputTokens"));
-	const raw6 = value["outputTokens"];
-	result["outputTokens"] = expectU53(raw6, fieldPath(path, "outputTokens"));
-	const raw7 = value["cacheReadTokens"];
-	result["cacheReadTokens"] = expectU53(raw7, fieldPath(path, "cacheReadTokens"));
-	const raw8 = value["cacheWriteTokens"];
-	result["cacheWriteTokens"] = expectU53(raw8, fieldPath(path, "cacheWriteTokens"));
-	const raw9 = value["totalTokens"];
-	result["totalTokens"] = expectU53(raw9, fieldPath(path, "totalTokens"));
-	const raw10 = value["reasoningTokens"];
-	if (raw10 !== undefined && raw10 !== null) {
-		result["reasoningTokens"] = expectU53(raw10, fieldPath(path, "reasoningTokens"));
+	const raw5 = value["purpose"];
+	if (raw5 !== undefined && raw5 !== null) {
+		result["purpose"] = expectString(raw5, fieldPath(path, "purpose"));
 	}
-	const raw11 = value["contextTokens"];
+	const raw6 = value["inputTokens"];
+	result["inputTokens"] = expectU53(raw6, fieldPath(path, "inputTokens"));
+	const raw7 = value["outputTokens"];
+	result["outputTokens"] = expectU53(raw7, fieldPath(path, "outputTokens"));
+	const raw8 = value["cacheReadTokens"];
+	result["cacheReadTokens"] = expectU53(raw8, fieldPath(path, "cacheReadTokens"));
+	const raw9 = value["cacheWriteTokens"];
+	result["cacheWriteTokens"] = expectU53(raw9, fieldPath(path, "cacheWriteTokens"));
+	const raw10 = value["totalTokens"];
+	result["totalTokens"] = expectU53(raw10, fieldPath(path, "totalTokens"));
+	const raw11 = value["reasoningTokens"];
 	if (raw11 !== undefined && raw11 !== null) {
-		result["contextTokens"] = expectU53(raw11, fieldPath(path, "contextTokens"));
+		result["reasoningTokens"] = expectU53(raw11, fieldPath(path, "reasoningTokens"));
 	}
-	const raw12 = value["costInputUsd"];
+	const raw12 = value["contextTokens"];
 	if (raw12 !== undefined && raw12 !== null) {
-		result["costInputUsd"] = expectNumber(raw12, fieldPath(path, "costInputUsd"));
+		result["contextTokens"] = expectU53(raw12, fieldPath(path, "contextTokens"));
 	}
-	const raw13 = value["costOutputUsd"];
+	const raw13 = value["costInputUsd"];
 	if (raw13 !== undefined && raw13 !== null) {
-		result["costOutputUsd"] = expectNumber(raw13, fieldPath(path, "costOutputUsd"));
+		result["costInputUsd"] = expectNumber(raw13, fieldPath(path, "costInputUsd"));
 	}
-	const raw14 = value["costCacheReadUsd"];
+	const raw14 = value["costOutputUsd"];
 	if (raw14 !== undefined && raw14 !== null) {
-		result["costCacheReadUsd"] = expectNumber(raw14, fieldPath(path, "costCacheReadUsd"));
+		result["costOutputUsd"] = expectNumber(raw14, fieldPath(path, "costOutputUsd"));
 	}
-	const raw15 = value["costCacheWriteUsd"];
+	const raw15 = value["costCacheReadUsd"];
 	if (raw15 !== undefined && raw15 !== null) {
-		result["costCacheWriteUsd"] = expectNumber(raw15, fieldPath(path, "costCacheWriteUsd"));
+		result["costCacheReadUsd"] = expectNumber(raw15, fieldPath(path, "costCacheReadUsd"));
 	}
-	const raw16 = value["costTotalUsd"];
+	const raw16 = value["costCacheWriteUsd"];
 	if (raw16 !== undefined && raw16 !== null) {
-		result["costTotalUsd"] = expectNumber(raw16, fieldPath(path, "costTotalUsd"));
+		result["costCacheWriteUsd"] = expectNumber(raw16, fieldPath(path, "costCacheWriteUsd"));
+	}
+	const raw17 = value["costTotalUsd"];
+	if (raw17 !== undefined && raw17 !== null) {
+		result["costTotalUsd"] = expectNumber(raw17, fieldPath(path, "costTotalUsd"));
 	}
 	return result as unknown as UsageRecordedPayload;
 }

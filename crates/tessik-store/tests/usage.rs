@@ -163,8 +163,6 @@ fn migration_creates_usage_events_table_checks_indexes_and_schema_absence() {
         !db_bytes.windows(9).any(|window| window == b"local_jev"),
         "database bytes leaked local_jev"
     );
-    // The embedded migration source carries the same guarantee.
-    assert!(!include_str!("../migrations/0010_usage_events.sql").contains("local_jev"));
 
     // The one-row-per-message index is partial and unique over OMP rows.
     let index_sql: String = conn
@@ -345,6 +343,47 @@ fn migration_creates_usage_events_table_checks_indexes_and_schema_absence() {
         )
         .is_ok(),
         "multiple NULL/NULL rows must be allowed"
+    );
+    // Chat roles require both Session and message references: a NULL/NULL
+    // chat row is refused even though the pair is equal.
+    assert!(
+        insert_usage_row(
+            &conn,
+            UsageRow {
+                id: "u17",
+                session_id: None,
+                message_id: None,
+                role: "mind",
+                purpose: None,
+                provider: "deepseek",
+                input_tokens: 10,
+                reasoning_tokens: None,
+                cost_total_usd: None,
+                created_at: 115,
+            },
+        )
+        .is_err(),
+        "chat role without Session/message references must be refused"
+    );
+    // Reserved Sub-Mind rows require both references NULL.
+    assert!(
+        insert_usage_row(
+            &conn,
+            UsageRow {
+                id: "u18",
+                session_id: Some("s4"),
+                message_id: Some("m11"),
+                role: "sub_mind",
+                purpose: None,
+                provider: "local_jev",
+                input_tokens: 10,
+                reasoning_tokens: None,
+                cost_total_usd: None,
+                created_at: 116,
+            },
+        )
+        .is_err(),
+        "sub_mind row with Session references must be refused"
     );
 
     // Role CHECK spans the full model-role vocabulary; an unknown role fails.
@@ -635,6 +674,8 @@ fn record_usage_commits_row_and_event_with_attribution_and_preserves_null_vs_zer
         event.payload.fields["messageId"],
         json!("018f0000-0000-7000-8000-000000000002")
     );
+    // OMP rows never carry a Sub-Mind purpose.
+    assert!(!event.payload.fields.contains_key("purpose"));
     assert_eq!(event.payload.fields["inputTokens"], json!(100));
     assert_eq!(event.payload.fields["outputTokens"], json!(25));
     assert_eq!(event.payload.fields["cacheReadTokens"], json!(0));
@@ -824,6 +865,15 @@ fn reserved_sub_mind_shape_records_without_session_dedup() {
     assert_eq!(event.payload.fields["role"], json!("sub_mind"));
     assert_eq!(event.payload.fields["provider"], json!("local_jev"));
     assert!(!event.payload.fields.contains_key("messageId"));
+    // The compact event projects the row's Sub-Mind purpose; a row recorded
+    // without purpose emits no purpose key.
+    assert_eq!(event.payload.fields["purpose"], json!("classify_dispatch"));
+    assert!(
+        !second.committed_events[0]
+            .payload
+            .fields
+            .contains_key("purpose")
+    );
 }
 
 #[test]

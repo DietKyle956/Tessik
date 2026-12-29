@@ -7377,6 +7377,7 @@ fn full_usage_recorded_payload() -> UsageRecordedPayload {
         provider: Provider::Deepseek,
         model_id: "deepseek-v4-flash".to_string(),
         message_id: Some("0190d8f0-0000-7000-8000-000000000302".to_string()),
+        purpose: None,
         input_tokens: u53(1200),
         output_tokens: u53(340),
         cache_read_tokens: u53(100),
@@ -7399,6 +7400,7 @@ fn absent_optional_usage_recorded_payload() -> UsageRecordedPayload {
         provider: Provider::Deepseek,
         model_id: "deepseek-v4-flash".to_string(),
         message_id: Some("0190d8f0-0000-7000-8000-000000000303".to_string()),
+        purpose: None,
         input_tokens: u53(100),
         output_tokens: u53(25),
         cache_read_tokens: u53(0),
@@ -7475,6 +7477,37 @@ fn usage_recorded_payload_preserves_explicit_zero_cost() {
     let encoded = serde_json::to_string(&event.payload).expect("payload must serialize");
     assert!(encoded.contains(r#""costTotalUsd":0.0"#));
     assert!(!encoded.contains("costInputUsd"));
+}
+
+#[test]
+fn usage_recorded_payload_projects_purpose_only_when_present() {
+    // A reserved Sub-Mind event carries its typed-question purpose; the
+    // payload is the only place purpose travels on the wire.
+    let wire = r#"{"actor":{"kind":"host"},"createdAt":"2026-12-16T16:56:00.000Z","payload":{"cacheReadTokens":0,"cacheWriteTokens":0,"inputTokens":7,"modelId":"jev-1.14","outputTokens":3,"provider":"local_jev","purpose":"classify_dispatch","role":"sub_mind","totalTokens":10,"usageId":"0190d8f0-0000-7000-8000-000000000504"},"refs":{"cardId":null,"droneId":null,"projectId":null,"sessionId":null,"taskId":null},"seq":4,"type":"usage_recorded"}"#;
+    let event: UsageRecordedEvent =
+        serde_json::from_str(wire).expect("sub-mind usage payload must decode");
+    assert_eq!(event.payload.role, ModelRole::SubMind);
+    assert_eq!(event.payload.purpose.as_deref(), Some("classify_dispatch"));
+    assert_eq!(event.payload.message_id, None);
+
+    // The compact projection carries purpose when present and omits it when
+    // absent, matching the wire contract.
+    let projected = EventPayload::from_usage_recorded(&event.payload);
+    assert_eq!(
+        projected.fields["purpose"],
+        serde_json::json!("classify_dispatch")
+    );
+    assert_eq!(projected.fields.len(), 10);
+
+    let absent = EventPayload::from_usage_recorded(&absent_optional_usage_recorded_payload());
+    assert!(!absent.fields.contains_key("purpose"));
+
+    // A serialized Sub-Mind payload keeps purpose; an OMP payload omits it.
+    let encoded = serde_json::to_string(&event.payload).expect("payload must serialize");
+    assert!(encoded.contains(r#""purpose":"classify_dispatch""#));
+    let omp_encoded =
+        serde_json::to_string(&full_usage_recorded_payload()).expect("payload must serialize");
+    assert!(!omp_encoded.contains("purpose"));
 }
 
 #[test]

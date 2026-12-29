@@ -108,7 +108,8 @@ pub use session_roles::{
 pub use sub_mind::{SubMindCancel, SubMindFact, SubMindQuestion, answer_sub_mind};
 
 pub use usage::{
-    RecordUsageInput, UsageRecordValidationError, new_usage_event_id, validate_usage_record_input,
+    RecordUsageInput, UsageRecordValidationError, new_usage_record_id, validate_usage_record_input,
+    validate_usage_reference,
 };
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).

@@ -3322,10 +3322,10 @@ public struct SubMindAnswer: Codable {
 /// Payload for the durable `usage_recorded` event.
 /// 
 /// Attribution comes from the resolved Session model and role. Required token
-/// counts are always present; optional message, reasoning, context, and cost
-/// fields are omitted when absent and never defaulted to zero, so a measured
-/// zero stays distinguishable from an absent value. Session, Project, Task,
-/// and Drone references travel in the event's entity refs, not here.
+/// counts are always present; optional message, purpose, reasoning, context,
+/// and cost fields are omitted when absent and never defaulted to zero, so a
+/// measured zero stays distinguishable from an absent value. Session, Project,
+/// Task, and Drone references travel in the event's entity refs, not here.
 public struct UsageRecordedPayload: Codable {
 	/// Usage ledger row id.
 	public let usageId: EntityId
@@ -3337,6 +3337,8 @@ public struct UsageRecordedPayload: Codable {
 	public let modelId: String
 	/// Assistant message id for OMP rows; absent for Sub-Mind rows.
 	public let messageId: EntityId?
+	/// Sub-Mind typed-question purpose; absent for every other row.
+	public let purpose: String?
 	/// Input tokens consumed by the request.
 	public let inputTokens: UInt64
 	/// Output tokens produced by the model.
@@ -3362,12 +3364,13 @@ public struct UsageRecordedPayload: Codable {
 	/// Total cost in USD when reported; omitted when absent.
 	public let costTotalUsd: Double?
 
-	public init(usageId: EntityId, role: ModelRole, provider: Provider, modelId: String, messageId: EntityId?, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, totalTokens: UInt64, reasoningTokens: UInt64?, contextTokens: UInt64?, costInputUsd: Double?, costOutputUsd: Double?, costCacheReadUsd: Double?, costCacheWriteUsd: Double?, costTotalUsd: Double?) {
+	public init(usageId: EntityId, role: ModelRole, provider: Provider, modelId: String, messageId: EntityId?, purpose: String?, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, totalTokens: UInt64, reasoningTokens: UInt64?, contextTokens: UInt64?, costInputUsd: Double?, costOutputUsd: Double?, costCacheReadUsd: Double?, costCacheWriteUsd: Double?, costTotalUsd: Double?) {
 		self.usageId = usageId
 		self.role = role
 		self.provider = provider
 		self.modelId = modelId
 		self.messageId = messageId
+		self.purpose = purpose
 		self.inputTokens = inputTokens
 		self.outputTokens = outputTokens
 		self.cacheReadTokens = cacheReadTokens

@@ -78,7 +78,7 @@ registered by version:
 | 7 | `0007_sessions.sql` | `sessions` ledger and one-open-per-directory index |
 | 8 | `0008_turn_cutoffs.sql` | `turn_cutoffs` ledger and one-open-per-Session index |
 | 9 | `0009_turn_cutoff_context.sql` | nullable `turn_cutoffs.role`/`provider` context columns |
-| 10 | `0010_usage_events.sql` | `usage_events` ledger and one-row-per-message partial index |
+| 10 | `0010_usage_events.sql` | `usage_events` ledger, role/shape checks, and one-row-per-message partial index |
 
 Schema conventions are implemented in SQL: TEXT ids and statuses with `CHECK`
 constraints, UTC epoch millisecond timestamps, JSON TEXT validated with
@@ -434,15 +434,19 @@ reserved Sub-Mind rows), nullable `project_id`/`task_id`/`drone_id`, `role`
 `model_id`, integer token counts (`input_tokens`, `output_tokens`,
 `cache_read_tokens`, `cache_write_tokens`, `total_tokens`), nullable integer
 `reasoning_tokens`/`context_tokens`, nullable cost columns, and `created_at`
-in UTC epoch milliseconds. A row-level check keeps `session_id` and
-`message_id` both set or both NULL. The persisted schema text never names the
-non-chat Sub-Mind provider: provider values are validated at the typed Rust
-boundary through the contract `Provider` enum, and the SQL check only requires
-a non-empty value, so the hub key-absence sweep stays clean.
+in UTC epoch milliseconds. A row-level check couples `role` to the reference
+shape: chat roles (`mind`, `drone`, `special_circumstances`) require both
+`session_id` and `message_id`, and reserved `sub_mind` rows require both
+NULL. The persisted schema text never names the non-chat Sub-Mind provider:
+provider values are validated at the typed Rust boundary through the contract
+`Provider` enum, and the SQL check only requires a non-empty value, so the
+hub key-absence sweep stays clean.
 
 `Store::record_usage` validates the input through `tessik-core`, generates the
 UUIDv7 row id, and commits the row plus its compact quiet `usage_recorded`
-event in one writer transaction. A duplicate message-end observation for an
+event in one writer transaction. The event projects the row's attribution and
+measured facts, including `purpose` when the row carries one. A duplicate
+message-end observation for an
 existing `(session_id, message_id)` returns the stored row and commits no new
 event; repeated Sub-Mind calls each record one row because the partial index
 never covers NULL pairs. Absent cost, reasoning, and context stay NULL and

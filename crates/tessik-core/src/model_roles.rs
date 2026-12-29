@@ -327,7 +327,12 @@ fn parse_assignment(value: &Value) -> Result<RoleAssignment, ModelRoleValidation
     })
 }
 
-fn validate_model_id(model_id: &str) -> Result<(), ModelRoleValidationError> {
+/// Validate a model id: non-empty, at most [`MAX_MODEL_ID_BYTES`] bytes, and
+/// free of whitespace and control characters.
+///
+/// Shared by role assignments and usage ledger rows; callers map the typed
+/// error into their own validation vocabulary.
+pub fn validate_model_id(model_id: &str) -> Result<(), ModelRoleValidationError> {
     if model_id.is_empty() {
         return Err(ModelRoleValidationError::EmptyModelId);
     }

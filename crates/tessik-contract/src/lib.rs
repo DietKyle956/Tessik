@@ -480,9 +480,9 @@ impl EventPayload {
     /// Creates the payload for a `usage_recorded` event.
     ///
     /// The payload carries the ledger row's attribution and measured facts.
-    /// Absent message, reasoning, context, and cost values stay absent; a
-    /// measured zero stays zero. Session, Project, Task, and Drone references
-    /// travel in the event's entity refs, never in the payload.
+    /// Absent message, purpose, reasoning, context, and cost values stay
+    /// absent; a measured zero stays zero. Session, Project, Task, and Drone
+    /// references travel in the event's entity refs, never in the payload.
     pub fn from_usage_recorded(payload: &UsageRecordedPayload) -> Self {
         let mut fields = BTreeMap::new();
         fields.insert(
@@ -505,6 +505,12 @@ impl EventPayload {
             fields.insert(
                 "messageId".to_string(),
                 serde_json::Value::String(message_id.clone()),
+            );
+        }
+        if let Some(purpose) = &payload.purpose {
+            fields.insert(
+                "purpose".to_string(),
+                serde_json::Value::String(purpose.clone()),
             );
         }
         fields.insert(

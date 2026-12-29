@@ -1,12 +1,15 @@
 -- TES-87: usage ledger (ADR 0005). One idempotent row per new OMP assistant
 -- message id per Session, and one row per Sub-Mind call. Absent cost,
 -- reasoning, and context values stay NULL; measured zeros stay zero. Scope
--- references are plain ids, matching events and turn_cutoffs. OMP rows set
--- both session_id and message_id; reserved Sub-Mind rows keep both NULL.
--- Provider values are validated at the typed Rust boundary (the contract
--- Provider enum); the persisted schema text must never name the non-chat
--- Sub-Mind provider because the hub key-absence sweep rejects any occurrence
--- inside hub.db bytes, so this CHECK only requires a non-empty value.
+-- references are plain ids, matching events and turn_cutoffs. Chat roles set
+-- both session_id and message_id; reserved Sub-Mind rows keep both NULL and
+-- are the only rows allowed to carry purpose. V1 emits no Sub-Mind usage
+-- rows: the reserved shape is accepted at the typed Rust boundary, not by
+-- this SQL. The schema bytes must never embed a literal for the reserved
+-- Sub-Mind provider because the hub key-absence sweep scans hub.db bytes and
+-- rejects any occurrence inside them; provider values are validated at the
+-- typed Rust boundary (the contract Provider enum), so the provider CHECK
+-- only requires a non-empty value.
 CREATE TABLE usage_events (
     id TEXT PRIMARY KEY NOT NULL CHECK (length(id) > 0),
     session_id TEXT NULL CHECK (session_id IS NULL OR length(session_id) > 0),
@@ -33,7 +36,17 @@ CREATE TABLE usage_events (
     cost_cache_write_usd REAL NULL CHECK (cost_cache_write_usd IS NULL OR cost_cache_write_usd >= 0),
     cost_total_usd REAL NULL CHECK (cost_total_usd IS NULL OR cost_total_usd >= 0),
     created_at INTEGER NOT NULL CHECK (created_at >= 0),
-    CHECK ((session_id IS NULL) = (message_id IS NULL))
+    -- Role/shape coupling: chat roles carry both Session and message
+    -- references; reserved Sub-Mind rows carry neither. The both-or-neither
+    -- equality of the two columns is implied for every valid role.
+    CHECK (
+        (role = 'sub_mind' AND session_id IS NULL AND message_id IS NULL)
+        OR (
+            role IN ('mind', 'drone', 'special_circumstances')
+            AND session_id IS NOT NULL
+            AND message_id IS NOT NULL
+        )
+    )
 );
 
 -- One row per (session_id, message_id) for OMP rows. The index is partial:

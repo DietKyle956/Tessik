@@ -38,13 +38,14 @@ use tessik_core::{
     RecordUsageInput, RenewSessionCommittedEvent, RenewSessionOutcome, RenewSessionRecord,
     SessionLedger, SessionLedgerError, SessionRecord, SessionRowStatus, build_new_session_renewal,
     card_actions_reference_cutoff, card_effect_cutoff_id, emit_card as core_emit_card,
-    new_card_message_id, new_card_resolution_id, new_turn_cutoff_id, new_usage_event_id,
+    new_card_message_id, new_card_resolution_id, new_turn_cutoff_id, new_usage_record_id,
     new_wake_id, normalize_effect_error_message, parse_model_role_overrides, parse_session_kind,
     plan_card_answer, plan_card_author_reply, plan_card_effect, plan_card_withdraw,
     provider_key_account, provider_status_for, revise_card as core_revise_card, validate_artifact,
     validate_artifact_link, validate_card_message_body, validate_open_session_record,
     validate_renew_session_record, validate_resolution_result, validate_session_dir,
     validate_session_id, validate_session_record, validate_usage_record_input,
+    validate_usage_reference,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -5381,7 +5382,7 @@ fn record_usage_in_tx(
             committed: false,
         });
     }
-    let id = new_usage_event_id();
+    let id = new_usage_record_id();
     insert_usage_record_in_tx(tx, &id, &input)?;
     let usage = query_usage_record_by_id(tx, &id)?.ok_or(StoreError::Corrupt)?;
     let event = insert_usage_recorded_event_in_tx(tx, &id, &input)?;
@@ -5527,11 +5528,11 @@ impl RawUsageRow {
     }
 }
 
+/// A stored usage reference must satisfy the domain reference rule in
+/// tessik-core; any refusal means the stored bytes drifted from both the
+/// schema CHECKs and the typed write boundary, so it maps to corruption.
 fn validate_stored_usage_reference(value: &str) -> Result<(), StoreError> {
-    if value.is_empty() || value.chars().any(char::is_control) {
-        return Err(StoreError::Corrupt);
-    }
-    Ok(())
+    validate_usage_reference(value).map_err(|_| StoreError::Corrupt)
 }
 
 fn validate_stored_optional_usage_reference(value: &Option<String>) -> Result<(), StoreError> {
@@ -5647,6 +5648,7 @@ fn insert_usage_recorded_event_in_tx(
         provider: input.provider,
         model_id: input.model_id.clone(),
         message_id: input.message_id.clone(),
+        purpose: input.purpose.clone(),
         input_tokens: input.usage.input_tokens,
         output_tokens: input.usage.output_tokens,
         cache_read_tokens: input.usage.cache_read_tokens,

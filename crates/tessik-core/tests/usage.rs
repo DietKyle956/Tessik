@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde_json::json;
 use tessik_contract::{ModelRole, Provider, SessionUsage};
 use tessik_core::{
-    RecordUsageInput, UsageRecordValidationError, new_usage_event_id, validate_usage_record_input,
+    RecordUsageInput, UsageRecordValidationError, new_usage_record_id, validate_usage_record_input,
 };
 
 const CREATED_AT_MS: i64 = 1_700_000_000_000;
@@ -52,10 +52,10 @@ fn sub_mind_input() -> RecordUsageInput {
 }
 
 #[test]
-fn new_usage_event_id_generates_distinct_lowercase_uuidv7_ids() {
+fn new_usage_record_id_generates_distinct_lowercase_uuidv7_ids() {
     let mut ids = BTreeSet::new();
     for _ in 0..64 {
-        let id = new_usage_event_id();
+        let id = new_usage_record_id();
         assert_eq!(id.len(), 36, "id must be a canonical UUID string");
         assert!(
             id.bytes()
@@ -186,23 +186,23 @@ fn validate_enforces_role_provider_and_purpose_coupling() {
 fn validate_enforces_model_id_and_numeric_bounds() {
     let mut empty_model = omp_input();
     empty_model.model_id = String::new();
-    assert_eq!(
-        validate_usage_record_input(&empty_model),
-        Err(UsageRecordValidationError::EmptyModelId)
-    );
+    let error = validate_usage_record_input(&empty_model).expect_err("empty model id");
+    assert_eq!(error, UsageRecordValidationError::EmptyModelId);
+    assert_eq!(error.message(), "modelId must not be empty");
 
     let mut oversized_model = omp_input();
     oversized_model.model_id = "m".repeat(129);
-    assert_eq!(
-        validate_usage_record_input(&oversized_model),
-        Err(UsageRecordValidationError::OversizedModelId)
-    );
+    let error = validate_usage_record_input(&oversized_model).expect_err("oversized model id");
+    assert_eq!(error, UsageRecordValidationError::OversizedModelId);
+    assert_eq!(error.message(), "modelId must be at most 128 bytes");
 
     let mut spaced_model = omp_input();
     spaced_model.model_id = "deepseek v4".to_string();
+    let error = validate_usage_record_input(&spaced_model).expect_err("spaced model id");
+    assert_eq!(error, UsageRecordValidationError::InvalidModelId);
     assert_eq!(
-        validate_usage_record_input(&spaced_model),
-        Err(UsageRecordValidationError::InvalidModelId)
+        error.message(),
+        "modelId must not contain whitespace or control characters"
     );
 
     let mut negative_cost = omp_input();

@@ -16,10 +16,10 @@ pub const EVENT_USAGE_RECORDED: &str = "usage_recorded";
 /// Payload for the durable `usage_recorded` event.
 ///
 /// Attribution comes from the resolved Session model and role. Required token
-/// counts are always present; optional message, reasoning, context, and cost
-/// fields are omitted when absent and never defaulted to zero, so a measured
-/// zero stays distinguishable from an absent value. Session, Project, Task,
-/// and Drone references travel in the event's entity refs, not here.
+/// counts are always present; optional message, purpose, reasoning, context,
+/// and cost fields are omitted when absent and never defaulted to zero, so a
+/// measured zero stays distinguishable from an absent value. Session, Project,
+/// Task, and Drone references travel in the event's entity refs, not here.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +35,9 @@ pub struct UsageRecordedPayload {
     /// Assistant message id for OMP rows; absent for Sub-Mind rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<EntityId>,
+    /// Sub-Mind typed-question purpose; absent for every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
     /// Input tokens consumed by the request.
     pub input_tokens: U53,
     /// Output tokens produced by the model.
