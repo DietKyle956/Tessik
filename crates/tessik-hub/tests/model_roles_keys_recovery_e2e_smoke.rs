@@ -2,11 +2,16 @@
 //! keys, typed adapter failure classification, and turn recovery through the
 //! public Hub, CLI, and agent Session seams (ADR 0004, 0005, 0011).
 //!
-//! Every test runs against a temporary `TESSIK_HOME`, the core in-memory
-//! keychain backend, a scripted verification transport, an injected retry
-//! clock where timing matters, and the scripted OMP stand-in binary. No test
-//! contacts a real provider, spawns a real OMP binary, or depends on wall
-//! clock time. Secret sentinels are swept across every observable surface.
+//! This target is classified as a smoke test: it drives the real
+//! `tessik-cli` binary against the served loopback HTTP surface and the real
+//! agent Session worker over the scripted OMP stand-in binary. Every test
+//! runs against a temporary `TESSIK_HOME`, the core in-memory keychain
+//! backend, a scripted verification transport, and an injected retry clock
+//! where timing matters. No test contacts a real provider, spawns a real OMP
+//! binary, or waits on wall-clock quiescence windows: turn endings are proven
+//! by explicit terminal lifecycle events plus channel and condition-variable
+//! synchronization. Secret sentinels are swept across every observable
+//! surface, including the raw bytes of every HTTP response.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -37,7 +42,7 @@ use tessik_contract::{
 use tessik_core::keychain::Keychain;
 use tessik_core::{
     CardEffectExecutionPlan, HostToolCall, HostToolHandler, HostToolRefusal, HostToolScope,
-    NETWORK_TRANSIENT_RETRY_DELAY_MS, OMP_ERROR_USAGE_LIMIT, ProviderKeyState, Secret,
+    NETWORK_TRANSIENT_RETRY_DELAY_MS, ProviderKeyState,
 };
 use tessik_core::{MemoryKeychain, VerificationTransportFailure};
 use tessik_hub::artifacts::ArtifactStore;
@@ -169,7 +174,7 @@ impl ProviderKeyVerificationTransport for ScriptedTransport {
                 uses_proxy_override: request.uses_proxy_override(),
             });
         let mut results = self.results.lock().expect("lock results");
-        results.pop_front().unwrap_or(self.default.clone())
+        results.pop_front().unwrap_or(self.default)
     }
 }
 
@@ -545,6 +550,9 @@ fn default_model_roles_value() -> Value {
 
 /// Captures every tracing event emitted inside this test binary so the OMP
 /// stderr redaction path (which logs through `tracing`) can be asserted.
+/// Capture state is a mutex-guarded buffer notified through a condition
+/// variable; parallel tests share the one global subscriber and isolate their
+/// own events with unique probe tags rather than racing over the buffer.
 mod trace_capture {
     use std::fmt;
     use std::sync::{Condvar, LazyLock, Mutex};
@@ -588,18 +596,28 @@ mod trace_capture {
         LazyLock::force(&CAPTURE_INSTALL);
     }
 
-    /// Blocks on a condition variable until the captured output contains
-    /// `needle`, returning a snapshot of the full capture. No polling or
-    /// wall-clock sleeps.
-    pub fn wait_for_contains(timeout: Duration, needle: &str) -> String {
+    /// A snapshot of every captured tracing event line recorded so far.
+    pub fn snapshot() -> String {
+        captured_log().lock().expect("captured log lock").clone()
+    }
+
+    /// Blocks on a condition variable until one captured line contains
+    /// `needle`, returning that single line. Completion is event-driven
+    /// through the subscriber notify; the timeout exists only to fail loudly,
+    /// never to poll or paper over races.
+    pub fn wait_for_line(timeout: Duration, needle: &str) -> String {
         let deadline = Instant::now() + timeout;
         let mut captured = captured_log().lock().expect("captured log lock");
         loop {
-            if captured.contains(needle) {
-                return captured.clone();
+            if let Some(line) = captured
+                .lines()
+                .find(|line| line.contains(needle))
+                .map(str::to_string)
+            {
+                return line;
             }
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                panic!("timed out waiting for captured log to contain {needle:?}: {captured}");
+                panic!("timed out waiting for a captured line containing {needle:?}: {captured}");
             };
             let (next, _) = CAPTURED_NOTIFY
                 .wait_timeout(captured, remaining)
@@ -741,6 +759,14 @@ const OMP_STANDIN_VERSION: &str = "18.12.6";
 /// replace all three with `[redacted]` before any log surface sees them.
 const BEARER_SENTINEL: &str = "tes88-bearer-sentinel-4e9a";
 const API_KEY_SENTINEL: &str = "tes88-apikey-sentinel-c1d5";
+
+/// Per-test unique markers embedded in the stand-in stderr probe line. Each
+/// test finds its own captured `OMP child stderr` tracing event by its tag,
+/// so parallel tests sharing the process-wide capture subscriber cannot
+/// satisfy or contaminate each other's redaction assertions.
+const RATE_LIMITED_STDERR_PROBE_TAG: &str = "tes88-rate-limited-stderr-probe-7f3a9c";
+const TRANSIENT_STDERR_PROBE_TAG: &str = "tes88-transient-stderr-probe-b2c48d";
+const HTTP_CARD_ANSWER_STDERR_PROBE_TAG: &str = "tes88-http-card-answer-stderr-probe-c91f57";
 
 enum WorkerRequest {
     WriteScenario { scenario: Value },
@@ -912,15 +938,6 @@ impl SessionWorker {
         match self.request(WorkerRequest::NextEvent { timeout_ms: 5_000 }, "next event") {
             WorkerResponse::Event(Some(event)) => event,
             other => panic!("expected another session event, got {other:?}"),
-        }
-    }
-
-    /// Prove no further normalized events arrive within a short bounded
-    /// window.
-    fn expect_quiet(&self) {
-        match self.request(WorkerRequest::NextEvent { timeout_ms: 250 }, "quiet window") {
-            WorkerResponse::Event(None) => {}
-            other => panic!("expected no further session events, got {other:?}"),
         }
     }
 
@@ -1244,15 +1261,17 @@ fn expected_assistant_recovery() -> SessionEvent {
 }
 
 /// First batch: a persisted user turn followed by a typed 429 / usage-limit
-/// adapter failure, plus a stderr probe line carrying the loaded provider key
-/// and credential header patterns for redaction capture.
-fn rate_limited_scenario() -> Value {
+/// adapter failure, plus a stderr probe line carrying the loaded provider key,
+/// credential header patterns, and the calling test's unique probe tag for
+/// redaction capture.
+fn rate_limited_scenario(stderr_probe_tag: &str) -> Value {
     json!({
         "getState": {"statefulTools": true, "builtinTools": []},
         "onCommandSequence": {"prompt": [
             [
                 {"op": "emitStderr", "line": format!(
-                    "provider key {DEEPSEEK_KEY} Authorization: Bearer {BEARER_SENTINEL} api-key={API_KEY_SENTINEL}"
+                    "provider key {DEEPSEEK_KEY} Authorization: Bearer {BEARER_SENTINEL} \
+                     api-key={API_KEY_SENTINEL} probe={stderr_probe_tag}"
                 )},
                 emit(json!({"type": "turn_start"})),
                 emit(json!({
@@ -1318,8 +1337,8 @@ fn rate_limited_scenario() -> Value {
 
 /// Same shape as the rate-limited scenario but classified `NetworkTransient`
 /// by the typed failure fields alone (errorId 131072, no errorStatus).
-fn transient_scenario() -> Value {
-    let mut scenario = rate_limited_scenario();
+fn transient_scenario(stderr_probe_tag: &str) -> Value {
+    let mut scenario = rate_limited_scenario(stderr_probe_tag);
     let sequence = scenario["onCommandSequence"]["prompt"]
         .as_array_mut()
         .expect("prompt batches");
@@ -1369,31 +1388,47 @@ fn available_key_state() -> ProviderKeyState {
     }
 }
 
-fn rate_limited_failed_input() -> FailedTurnCutoffInput {
+/// Maps one observed normalized turn failure onto the cut-off service input.
+///
+/// The raw adapter fields come straight off the `SessionEvent::TurnFailed`
+/// the Session worker reported, so normalization drift breaks this suite
+/// instead of passing silently against hand-built literals. Role, provider,
+/// scope, clock, and key state are facts of this harness environment rather
+/// than adapter facts, and stay harness-supplied.
+fn failed_cutoff_input(
+    observed: &SessionEvent,
+    role: ModelRole,
+    provider: Provider,
+    key_state: ProviderKeyState,
+) -> FailedTurnCutoffInput {
+    let SessionEvent::TurnFailed(failure) = observed else {
+        panic!("expected the observed failure to be turn_failed, got {observed:?}");
+    };
+    assert!(
+        failure.message_id.is_some(),
+        "the cut-off input attributes the failure to the persisted user message: {observed:?}"
+    );
+    assert!(
+        !failure.stop_reason.is_empty(),
+        "a failed turn carries its raw stop reason: {observed:?}"
+    );
     FailedTurnCutoffInput {
-        role: ModelRole::Mind,
-        provider: Provider::Deepseek,
+        role,
+        provider,
         session_id: SESSION_ID.to_string(),
         project_id: None,
         task_id: None,
         drone_id: None,
-        stop_reason: "error".to_string(),
-        error_status: Some(429),
-        error_id: Some(OMP_ERROR_USAGE_LIMIT),
-        retryable: Some(true),
-        failed_message_id: Some(USER_MESSAGE_ID.to_string()),
-        key_state: available_key_state(),
+        stop_reason: failure.stop_reason.clone(),
+        error_status: failure.error_status,
+        error_id: failure.error_id.map(u64::from),
+        retryable: failure.retryable,
+        failed_message_id: failure.message_id.clone(),
+        key_state,
         created_at_ms: INJECTED_NOW_MS,
     }
 }
 
-fn transient_failed_input() -> FailedTurnCutoffInput {
-    FailedTurnCutoffInput {
-        error_status: None,
-        error_id: Some(tessik_core::OMP_ERROR_TRANSIENT),
-        ..rate_limited_failed_input()
-    }
-}
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1543,6 +1578,11 @@ async fn cli_model_role_get_set_clear_flow_with_events_and_v1_refusals() {
         before_events,
         "refusals emitted events"
     );
+
+    // Raw wire-byte sweep: the served snapshot never echoes the bearer token.
+    let final_snapshot = http_request(port, "GET", "/api/snapshot", Some(TOKEN), None);
+    assert_eq!(final_snapshot.status, 200);
+    assert_absent(&final_snapshot.body, TOKEN, "snapshot response body");
 
     env.hub.stop().await;
 }
@@ -1741,24 +1781,46 @@ async fn cli_provider_key_save_verify_remove_flow_with_exact_requests_and_saniti
         Some(tessik_core::keychain::KeychainError::NotFound)
     );
 
-    // Secret sweep across every CLI surface captured so far, the snapshot
-    // body, durable events, and the Hub log files.
+    // Secret sweep across every CLI surface captured so far, the raw bytes of
+    // the served snapshot and events responses, and the Hub log files.
     for surface in &surfaces {
         assert_absent(surface.as_bytes(), DEEPSEEK_KEY, "CLI surface");
         assert_absent(surface.as_bytes(), ZAI_KEY, "CLI surface");
         assert_absent(surface.as_bytes(), TOKEN, "CLI surface");
     }
-    let snapshot_body =
-        serde_json::to_vec(&get_json(port, "/api/snapshot")).expect("snapshot bytes");
-    assert_absent(&snapshot_body, DEEPSEEK_KEY, "snapshot body");
-    assert_absent(&snapshot_body, ZAI_KEY, "snapshot body");
-    assert_absent(&snapshot_body, "local_jev", "snapshot body");
-    assert_absent(&snapshot_body, "checkedAt", "snapshot body");
-    assert_absent(&snapshot_body, "apiKey", "snapshot body");
-    let events_body =
-        serde_json::to_vec(&get_json(port, "/api/events")).expect("events response bytes");
-    assert_absent(&events_body, DEEPSEEK_KEY, "events body");
-    assert_absent(&events_body, ZAI_KEY, "events body");
+    let snapshot_response = http_request(port, "GET", "/api/snapshot", Some(TOKEN), None);
+    assert_eq!(
+        snapshot_response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&snapshot_response.body)
+    );
+    assert_absent(
+        &snapshot_response.body,
+        DEEPSEEK_KEY,
+        "snapshot response body",
+    );
+    assert_absent(&snapshot_response.body, ZAI_KEY, "snapshot response body");
+    assert_absent(
+        &snapshot_response.body,
+        "local_jev",
+        "snapshot response body",
+    );
+    assert_absent(
+        &snapshot_response.body,
+        "checkedAt",
+        "snapshot response body",
+    );
+    assert_absent(&snapshot_response.body, "apiKey", "snapshot response body");
+    let events_response = http_request(port, "GET", "/api/events", Some(TOKEN), None);
+    assert_eq!(
+        events_response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&events_response.body)
+    );
+    assert_absent(&events_response.body, DEEPSEEK_KEY, "events response body");
+    assert_absent(&events_response.body, ZAI_KEY, "events response body");
     common::assert_log_files_sanitized(
         &env.home.join("logs"),
         &[DEEPSEEK_KEY, ZAI_KEY, TOKEN],
@@ -1806,7 +1868,7 @@ struct FailureWorld {
     card_id: String,
 }
 
-async fn open_rate_limited_world(env: &mut TestEnv) -> FailureWorld {
+async fn open_rate_limited_world(env: &mut TestEnv, stderr_probe_tag: &str) -> FailureWorld {
     // Usage ingestion runs through the Hub seam with a fixed clock so the
     // ledger row and its event carry deterministic timestamps.
     let usage_service = UsageIngestionService::new(env.store.clone(), env.publisher.clone())
@@ -1819,7 +1881,7 @@ async fn open_rate_limited_world(env: &mut TestEnv) -> FailureWorld {
     expect_done(
         worker.request(
             WorkerRequest::WriteScenario {
-                scenario: rate_limited_scenario(),
+                scenario: rate_limited_scenario(stderr_probe_tag),
             },
             "write scenario",
         ),
@@ -1836,13 +1898,23 @@ async fn open_rate_limited_world(env: &mut TestEnv) -> FailureWorld {
     );
     assert_eq!(worker.next_event(), busy_event());
     assert_eq!(worker.next_event(), expected_user_message());
-    assert_eq!(worker.next_event(), expected_rate_limited_failure());
+    let observed_failure = worker.next_event();
+    assert_eq!(observed_failure, expected_rate_limited_failure());
+    // The settled first turn ends at the explicit terminal `idle` lifecycle
+    // event: the stand-in persisted its observation before emitting these
+    // frames, transcript appends and synchronous usage ingestion happen
+    // before events become observable, and the scripted scenario sends no
+    // further prompts, so nothing trails the terminal frame.
     assert_eq!(worker.next_event(), idle_event());
-    worker.expect_quiet();
 
     let service = env.cutoff_service();
     let outcome = service
-        .record_failed_turn(rate_limited_failed_input())
+        .record_failed_turn(failed_cutoff_input(
+            &observed_failure,
+            ModelRole::Mind,
+            Provider::Deepseek,
+            available_key_state(),
+        ))
         .await
         .expect("record failed turn")
         .expect("rate-limited cut-off opens");
@@ -1885,7 +1957,7 @@ async fn rate_limited_failure_recovers_through_cli_card_answer_with_single_retry
         mut worker,
         cutoff_id,
         card_id,
-    } = open_rate_limited_world(&mut env).await;
+    } = open_rate_limited_world(&mut env, RATE_LIMITED_STDERR_PROBE_TAG).await;
 
     // The Session projects paused with the open cut-off while recovery waits.
     let snapshot = get_json(port, "/api/snapshot");
@@ -1991,7 +2063,6 @@ async fn rate_limited_failure_recovers_through_cli_card_answer_with_single_retry
     assert_eq!(worker.next_event(), busy_event());
     assert_eq!(worker.next_event(), expected_assistant_recovery());
     assert_eq!(worker.next_event(), idle_event());
-    worker.expect_quiet();
 
     let (_home, transcript_path, observation_path) = worker.paths();
     let persisted = transcript_events(&transcript_path);
@@ -2035,15 +2106,14 @@ async fn rate_limited_failure_recovers_through_cli_card_answer_with_single_retry
         env_keys.contains(&"DEEPSEEK_API_KEY"),
         "active provider key missing: {env_keys:?}"
     );
-    assert!(
-        !env_keys.contains(&"ZAI_API_KEY"),
-        "other provider key leaked: {env_keys:?}"
-    );
+    // Exact equality: the child environment carries exactly one provider-key
+    // entry, the active DeepSeek key hash, and no ZAI/OPENAI/ANTHROPIC or any
+    // other `*_API_KEY` variable.
     assert_eq!(
-        observation["envKeyHashes"]["DEEPSEEK_API_KEY"],
-        json!(sha256_hex(DEEPSEEK_KEY.as_bytes()))
+        observation["envKeyHashes"],
+        json!({"DEEPSEEK_API_KEY": sha256_hex(DEEPSEEK_KEY.as_bytes())}),
+        "child provider-key env drifted from the single active key: {observation}"
     );
-    assert!(observation["envKeyHashes"].get("ZAI_API_KEY").is_none());
     let argv: Vec<&str> = observation["argv"]
         .as_array()
         .expect("argv array")
@@ -2077,15 +2147,27 @@ async fn rate_limited_failure_recovers_through_cli_card_answer_with_single_retry
     assert_eq!(prompts[1]["message"], json!(PROMPT_TEXT));
 
     // OMP stderr carrying the loaded key and credential header patterns is
-    // captured only as `[redacted]`; raw sentinels never reach the trace.
-    let captured = trace_capture::wait_for_contains(Duration::from_secs(5), "OMP child stderr");
+    // captured only as `[redacted]` on this test's uniquely tagged probe
+    // line; the scoped marker assertion is deterministic and cannot be
+    // satisfied by another parallel test's events.
+    let tagged_line =
+        trace_capture::wait_for_line(Duration::from_secs(5), RATE_LIMITED_STDERR_PROBE_TAG);
     assert!(
-        captured.contains("[redacted]"),
-        "expected redaction marker in captured trace: {captured}"
+        tagged_line.contains("[redacted]"),
+        "expected redaction marker on the tagged stderr line: {tagged_line}"
     );
     for sentinel in [DEEPSEEK_KEY, BEARER_SENTINEL, API_KEY_SENTINEL] {
         assert!(
-            !captured.contains(sentinel),
+            !tagged_line.contains(sentinel),
+            "secret `{sentinel}` leaked into the tagged stderr trace line"
+        );
+    }
+    // Global sweep: nothing captured anywhere in this binary may carry a
+    // sentinel value, whatever the emitting event.
+    let full_capture = trace_capture::snapshot();
+    for sentinel in [DEEPSEEK_KEY, BEARER_SENTINEL, API_KEY_SENTINEL] {
+        assert!(
+            !full_capture.contains(sentinel),
             "secret `{sentinel}` leaked into captured trace logs"
         );
     }
@@ -2131,7 +2213,14 @@ async fn rate_limited_failure_recovers_through_cli_card_answer_with_single_retry
         EVENT_USAGE_RECORDED.to_string(),
     ];
     assert_eq!(event_types(&env.store), expected_sequence);
-    let events_http = get_json(port, "/api/events");
+    let events_response = http_request(port, "GET", "/api/events", Some(TOKEN), None);
+    assert_eq!(
+        events_response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&events_response.body)
+    );
+    let events_http: Value = serde_json::from_slice(&events_response.body).expect("events JSON");
     let http_types: Vec<&str> = events_http["events"]
         .as_array()
         .expect("events array")
@@ -2212,8 +2301,8 @@ async fn rate_limited_failure_recovers_through_cli_card_answer_with_single_retry
         usage_event.payload.fields.get("totalTokens"),
         Some(&json!(150))
     );
-    assert!(usage_event.payload.fields.get("purpose").is_none());
-    assert!(usage_event.payload.fields.get("reasoningTokens").is_none());
+    assert!(!usage_event.payload.fields.contains_key("purpose"));
+    assert!(!usage_event.payload.fields.contains_key("reasoningTokens"));
 
     // Secret sweep: every home file except the test-authored stand-in script,
     // every captured CLI surface, the snapshot, events, and the log files.
@@ -2243,10 +2332,22 @@ async fn rate_limited_failure_recovers_through_cli_card_answer_with_single_retry
         assert_absent(surface.as_bytes(), ZAI_KEY, "CLI surface");
         assert_absent(surface.as_bytes(), TOKEN, "CLI surface");
     }
-    let snapshot_body =
-        serde_json::to_vec(&get_json(port, "/api/snapshot")).expect("snapshot bytes");
-    assert_absent(&snapshot_body, DEEPSEEK_KEY, "snapshot body");
-    assert_absent(&snapshot_body, ZAI_KEY, "snapshot body");
+    // Raw wire-byte sweeps of the served snapshot and events responses.
+    let snapshot_response = http_request(port, "GET", "/api/snapshot", Some(TOKEN), None);
+    assert_eq!(
+        snapshot_response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&snapshot_response.body)
+    );
+    assert_absent(
+        &snapshot_response.body,
+        DEEPSEEK_KEY,
+        "snapshot response body",
+    );
+    assert_absent(&snapshot_response.body, ZAI_KEY, "snapshot response body");
+    assert_absent(&events_response.body, DEEPSEEK_KEY, "events response body");
+    assert_absent(&events_response.body, ZAI_KEY, "events response body");
     common::assert_log_files_sanitized(
         &env.home.join("logs"),
         &[
@@ -2284,7 +2385,7 @@ async fn automatic_transient_retry_fires_once_after_injected_delay_and_resolves(
     expect_done(
         worker.request(
             WorkerRequest::WriteScenario {
-                scenario: transient_scenario(),
+                scenario: transient_scenario(TRANSIENT_STDERR_PROBE_TAG),
             },
             "write scenario",
         ),
@@ -2301,13 +2402,20 @@ async fn automatic_transient_retry_fires_once_after_injected_delay_and_resolves(
     );
     assert_eq!(worker.next_event(), busy_event());
     assert_eq!(worker.next_event(), expected_user_message());
-    assert_eq!(worker.next_event(), expected_transient_failure());
+    let observed_failure = worker.next_event();
+    assert_eq!(observed_failure, expected_transient_failure());
+    // Terminal `idle` ends the settled first turn exactly as documented in
+    // `open_rate_limited_world`; no quiescence window is needed.
     assert_eq!(worker.next_event(), idle_event());
-    worker.expect_quiet();
 
     let service = env.cutoff_service();
     let outcome = service
-        .record_failed_turn(transient_failed_input())
+        .record_failed_turn(failed_cutoff_input(
+            &observed_failure,
+            ModelRole::Mind,
+            Provider::Deepseek,
+            available_key_state(),
+        ))
         .await
         .expect("record failed turn")
         .expect("transient cut-off opens");
@@ -2377,7 +2485,6 @@ async fn automatic_transient_retry_fires_once_after_injected_delay_and_resolves(
     assert_eq!(worker.next_event(), busy_event());
     assert_eq!(worker.next_event(), expected_assistant_recovery());
     assert_eq!(worker.next_event(), idle_event());
-    worker.expect_quiet();
     let (_home, transcript_path, _observation) = worker.paths();
     assert_eq!(
         transcript_events(&transcript_path),
@@ -2390,6 +2497,12 @@ async fn automatic_transient_retry_fires_once_after_injected_delay_and_resolves(
     );
 
     // Success resolves the cut-off at the injected instant and unpauses.
+    // The success fact is the recovered turn observed above (busy, assistant
+    // recovery, terminal idle); `record_retry_succeeded` is the documented
+    // public cut-off seam that the production runtime drives when the Session
+    // reports a cleanly completed retried turn. This harness calls that seam
+    // directly after the observation, so resolution follows observed success
+    // rather than clock advancement.
     let resolved = service
         .record_retry_succeeded(SESSION_ID)
         .await
@@ -2447,7 +2560,7 @@ async fn http_card_answer_commits_once_and_fixed_command_id_replays_cleanly() {
         mut worker,
         cutoff_id,
         card_id,
-    } = open_rate_limited_world(&mut env).await;
+    } = open_rate_limited_world(&mut env, HTTP_CARD_ANSWER_STDERR_PROBE_TAG).await;
 
     // Answer over raw loopback HTTP with one fixed command id.
     const COMMAND_ID: &str = "tes88-http-answer-fixed-id";
@@ -2473,6 +2586,10 @@ async fn http_card_answer_commits_once_and_fixed_command_id_replays_cleanly() {
         .to_string();
     assert!(!resolution_id.is_empty());
 
+    // Raw wire-byte sweep of the committed answer response.
+    assert_absent(&response.body, DEEPSEEK_KEY, "card answer response body");
+    assert_absent(&response.body, TOKEN, "card answer response body");
+
     // The committed RetryTurn plan ran exactly once through the bridge.
     assert_eq!(
         env.effect_bridge.executor_plans(),
@@ -2493,7 +2610,6 @@ async fn http_card_answer_commits_once_and_fixed_command_id_replays_cleanly() {
     assert_eq!(worker.next_event(), busy_event());
     assert_eq!(worker.next_event(), expected_assistant_recovery());
     assert_eq!(worker.next_event(), idle_event());
-    worker.expect_quiet();
     let sequence_after_first_answer = event_types(&env.store);
     assert_eq!(
         sequence_after_first_answer,
@@ -2513,6 +2629,9 @@ async fn http_card_answer_commits_once_and_fixed_command_id_replays_cleanly() {
     assert_eq!(replay.status, 200);
     let replay_value: Value = serde_json::from_slice(&replay.body).expect("replay JSON");
     assert_eq!(replay_value, first_result, "replay receipt must match");
+    // Raw wire-byte sweep of the replayed receipt.
+    assert_absent(&replay.body, DEEPSEEK_KEY, "replayed receipt response body");
+    assert_absent(&replay.body, TOKEN, "replayed receipt response body");
     assert_eq!(
         env.effect_bridge.executor_plans().len(),
         1,
@@ -2537,6 +2656,9 @@ async fn http_card_answer_commits_once_and_fixed_command_id_replays_cleanly() {
     assert_eq!(conflicting.status, 409);
     let conflict: Value = serde_json::from_slice(&conflicting.body).expect("conflict JSON");
     common::assert_error_object(&conflict, "conflict", "second answer");
+    // Raw wire-byte sweep of the conflict error response.
+    assert_absent(&conflicting.body, DEEPSEEK_KEY, "conflict response body");
+    assert_absent(&conflicting.body, TOKEN, "conflict response body");
     assert_eq!(env.effect_bridge.executor_plans().len(), 1);
     assert_eq!(event_types(&env.store), sequence_after_first_answer);
 
@@ -2545,36 +2667,16 @@ async fn http_card_answer_commits_once_and_fixed_command_id_replays_cleanly() {
 }
 
 #[test]
-fn secret_wrapper_debug_and_reserved_v1_contract_variants_conform() {
-    // The core secret wrapper never renders its value through Debug.
-    let secret = Secret::new(DEEPSEEK_KEY);
-    assert_eq!(format!("{secret:?}"), "Secret([redacted])");
-    assert!(!format!("{secret:?}").contains(DEEPSEEK_KEY));
-    assert_eq!(secret.expose_secret(), DEEPSEEK_KEY);
-
-    // Reserved contract variants exist but carry no V1 behavior.
+fn reserved_v1_wire_values_anchor_this_suites_leak_sweeps() {
+    // Core tests own the wrapper and default invariants: `Secret` Debug
+    // renders exactly `Secret([redacted])` (tessik-core `secret.rs`), every
+    // role default is pinned by tessik-core `model_roles.rs`, and `local_jev`
+    // has no keychain account. This suite keeps only the two wire strings its
+    // own leak sweeps forbid on live surfaces (the scenarios above scan for
+    // these exact literals); if the contract renames them, these assertions
+    // fail instead of the sweeps silently scanning for stale values.
     assert_eq!(Provider::LocalJev.as_str(), "local_jev");
     assert_eq!(ModelRole::SubMind.as_str(), "sub_mind");
-    assert_eq!(tessik_core::provider_key_account(Provider::LocalJev), None);
-    assert_eq!(
-        tessik_core::default_chat_assignment(Provider::LocalJev),
-        None
-    );
-    let sub_mind = tessik_core::default_role_assignment(ModelRole::SubMind);
-    assert_eq!(sub_mind.provider, Provider::LocalJev);
-    assert_eq!(sub_mind.model_id, "jev-1.14");
-    assert_eq!(sub_mind.thinking_level, None);
-
-    // Chat-role defaults stay on DeepSeek and z.AI wire values.
-    let mind = tessik_core::default_role_assignment(ModelRole::Mind);
-    assert_eq!(mind.provider, Provider::Deepseek);
-    assert_eq!(mind.model_id, "deepseek-v4-flash");
-    assert_eq!(mind.thinking_level, Some(ThinkingLevel::High));
-    let drone = tessik_core::default_role_assignment(ModelRole::Drone);
-    assert_eq!(drone.provider, Provider::Deepseek);
-    let reviewer = tessik_core::default_role_assignment(ModelRole::SpecialCircumstances);
-    assert_eq!(reviewer.provider, Provider::Zai);
-    assert_eq!(reviewer.model_id, "glm-5.3-flashx");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
