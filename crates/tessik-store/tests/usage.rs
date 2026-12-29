@@ -1227,3 +1227,54 @@ fn usage_record_by_message_returns_none_for_wrong_session_or_message() {
     assert_eq!(count_rows(&db), 1);
     assert_eq!(store.events(&events_query()).expect("events").len(), 1);
 }
+
+#[test]
+fn usage_record_by_message_refuses_malformed_session_or_message_ids() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+
+    let recorded = store
+        .record_usage(omp_record_input(measured_zero_no_costs_usage()))
+        .expect("record usage");
+    assert!(recorded.committed);
+
+    // Malformed references are refused through the domain reference rule
+    // instead of silently reading back as absent.
+    let cases: [(&str, &str, &str); 4] = [
+        (
+            "empty session id",
+            "",
+            "018f0000-0000-7000-8000-000000000002",
+        ),
+        (
+            "control-character session id",
+            "bad\u{7}session",
+            "018f0000-0000-7000-8000-000000000002",
+        ),
+        (
+            "empty message id",
+            "018f0000-0000-7000-8000-000000000001",
+            "",
+        ),
+        (
+            "control-character message id",
+            "018f0000-0000-7000-8000-000000000001",
+            "bad\nmessage",
+        ),
+    ];
+    for (label, session_id, message_id) in cases {
+        let error = store
+            .usage_record_by_message(session_id, message_id)
+            .expect_err(label);
+        assert!(
+            matches!(error, StoreError::InvalidInput(_)),
+            "{label} must refuse as InvalidInput, got {error:?}"
+        );
+    }
+
+    // The refusals wrote nothing: the committed row and its single event
+    // survive untouched and no new row or event appeared.
+    assert_eq!(count_rows(&db), 1);
+    assert_eq!(store.events(&events_query()).expect("events").len(), 1);
+}

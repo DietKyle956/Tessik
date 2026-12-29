@@ -1950,12 +1950,19 @@ impl Store {
     ///
     /// Absent cost, reasoning, and context values come back as `None` and a
     /// measured zero stays a zero, matching the committed row. An unknown
-    /// `(session_id, message_id)` pair returns `Ok(None)`.
+    /// `(session_id, message_id)` pair returns `Ok(None)`. Malformed
+    /// references (empty or containing control characters) are refused with
+    /// [`StoreError::InvalidInput`] through the core domain rule before the
+    /// read runs, and write nothing.
     pub fn usage_record_by_message(
         &self,
         session_id: &str,
         message_id: &str,
     ) -> Result<Option<UsageRecord>, StoreError> {
+        validate_usage_reference(session_id)
+            .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
+        validate_usage_reference(message_id)
+            .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
         let mut pooled = self.inner.read_pool.checkout()?;
         let conn = pooled.connection();
         query_usage_record_by_message(conn, session_id, message_id)
