@@ -537,7 +537,7 @@ fn validate_effect_authoring_value(effect: &Value) -> Result<(), CardValidationE
                 return Err(CardValidationError::MalformedAuthoring);
             }
             validate_provider_field(content, "provider")?;
-            validate_cutoff_id_field(content)?;
+            validate_nullable_cutoff_id_field(content)?;
             Ok(())
         }
         "start_new_session" => {
@@ -586,6 +586,28 @@ fn validate_provider_field(
 
 fn validate_cutoff_id_field(content: &Map<String, Value>) -> Result<(), CardValidationError> {
     let cutoff_id = required_string_field(content, "cutoffId")?;
+    if !is_valid_entity_id(cutoff_id) {
+        return Err(CardValidationError::MalformedAuthoring);
+    }
+    Ok(())
+}
+
+/// Validate an authoring `cutoffId` field whose wire payload allows an
+/// explicit null: the key must stay present, `null` selects the cutoff-free
+/// behavior, and any string value must still be a structurally valid entity
+/// id.
+fn validate_nullable_cutoff_id_field(
+    content: &Map<String, Value>,
+) -> Result<(), CardValidationError> {
+    let cutoff_id = content
+        .get("cutoffId")
+        .ok_or(CardValidationError::MissingAuthoringField)?;
+    if cutoff_id.is_null() {
+        return Ok(());
+    }
+    let cutoff_id = cutoff_id
+        .as_str()
+        .ok_or(CardValidationError::MalformedAuthoring)?;
     if !is_valid_entity_id(cutoff_id) {
         return Err(CardValidationError::MalformedAuthoring);
     }
@@ -994,12 +1016,14 @@ fn validate_action(
 
 /// Return the cutoff id referenced by a typed [`CardEffect`], when present.
 ///
-/// Only `OpenProviderSettings` carries no cutoff id.
+/// `OpenProviderSettings` never references a cutoff. `use_other_provider`
+/// references one only when it continues a paused turn; its cutoff-free role
+/// override reports `None` so cutoff-driven dismissal ignores it.
 pub fn card_effect_cutoff_id(effect: &CardEffect) -> Option<&str> {
     match effect {
         CardEffect::OpenProviderSettings(_) => None,
         CardEffect::RetryTurn(payload) => Some(&payload.cutoff_id),
-        CardEffect::UseOtherProvider(payload) => Some(&payload.cutoff_id),
+        CardEffect::UseOtherProvider(payload) => payload.cutoff_id.as_deref(),
         CardEffect::StartNewSession(payload) => Some(&payload.cutoff_id),
     }
 }

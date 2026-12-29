@@ -27,14 +27,16 @@ use tessik_contract::{
 };
 use tessik_core::keychain::Keychain;
 use tessik_core::{
-    CardAuthorScope, CardIds, CardRevisionChange, CutoffFields, ProviderKeyState,
+    CardAuthorScope, CardIds, CardRevisionChange, CutoffFields,
+    ProviderConflictCardInput as CoreProviderConflictCardInput, ProviderKeyState,
     RecoveryCardInput, RecoveryPath, RetryPlan, RetryState, classify_pre_request_key_state,
     classify_turn_cutoff, new_card_ids, new_card_revision_id, new_turn_cutoff_id,
-    other_chat_provider, parse_model_role_overrides, plan_retry, provider_key_account,
-    recovery_card_authoring, recovery_path, resolve_session_target,
+    other_chat_provider, parse_model_role_overrides, plan_retry, provider_conflict_card_authoring,
+    provider_key_account, recovery_card_authoring, recovery_path, resolve_session_target,
+    reviewer_provider_conflict,
 };
 use tessik_store::{
-    AuthRejectionCardChange, AuthRejectionInput, OpenTurnCutoff, OpenTurnCutoffInput,
+    AuthRejectionCardChange, AuthRejectionInput, CardOutcome, OpenTurnCutoff, OpenTurnCutoffInput,
     ProviderKeyRecoveryInput, Store, StoreError, StoredEvent, TurnCutoffOutcome,
 };
 
@@ -198,6 +200,23 @@ pub struct PreRequestCutoffInput {
     pub drone_id: Option<String>,
     pub failed_message_id: Option<String>,
     pub provider: Provider,
+    pub created_at_ms: i64,
+}
+
+/// Input facts for emitting the Special Circumstances provider-conflict Card.
+///
+/// The caller reports the provider the Special Circumstances review resolved
+/// to and the reviewed Drone's recorded active provider. The pure core
+/// decision refuses equal providers; this service then commits and publishes
+/// the host Card offering the one-step fix. The review never started, so the
+/// Card references no Session and no cut-off exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderConflictCardRequest {
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub drone_id: Option<String>,
+    pub special_circumstances_provider: Provider,
+    pub reviewed_drone_provider: Provider,
     pub created_at_ms: i64,
 }
 
@@ -531,6 +550,12 @@ trait CommittedEventOutcome {
 }
 
 impl CommittedEventOutcome for TurnCutoffOutcome {
+    fn committed_events(&self) -> &[StoredEvent] {
+        &self.committed_events
+    }
+}
+
+impl CommittedEventOutcome for CardOutcome {
     fn committed_events(&self) -> &[StoredEvent] {
         &self.committed_events
     }
@@ -1000,6 +1025,56 @@ impl TurnCutoffService {
             created_at_ms,
         };
         let outcome = emitter.open_cutoff_with_card(&recovery, open_input).await?;
+        Ok(Some(outcome))
+    }
+
+    /// Emit the Special Circumstances provider-conflict recovery Card.
+    ///
+    /// The pure core decision ([`reviewer_provider_conflict`]) refuses a
+    /// review whose Special Circumstances provider equals the reviewed
+    /// Drone's provider; differing providers pass with `Ok(None)` and no
+    /// store, keychain, or event work at all. On conflict this service
+    /// derives whether the other chat provider's key is configured from the
+    /// injected keychain seam exactly like the recovery Cards, builds the
+    /// host Card authoring through the pure core builder, and commits and
+    /// publishes the single `card_created` event under the shared command
+    /// lock. The review never started, so no `turn_cutoffs` row, Session,
+    /// Drone, Task, or role-override mutation occurs and the Card carries no
+    /// cutoff id.
+    pub async fn emit_provider_conflict_card(
+        &self,
+        request: ProviderConflictCardRequest,
+    ) -> Result<Option<CardOutcome>, TurnCutoffError> {
+        let ProviderConflictCardRequest {
+            project_id,
+            task_id,
+            drone_id,
+            special_circumstances_provider,
+            reviewed_drone_provider,
+            created_at_ms,
+        } = request;
+        if reviewer_provider_conflict(special_circumstances_provider, reviewed_drone_provider)
+            .is_ok()
+        {
+            return Ok(None);
+        }
+        let emitter = RecoveryCardEmitter::from_service(self);
+        let other_provider_configured = emitter
+            .other_provider_configured(special_circumstances_provider)
+            .await;
+        let authoring = provider_conflict_card_authoring(&CoreProviderConflictCardInput {
+            project_id: project_id.as_deref(),
+            task_id: task_id.as_deref(),
+            drone_id: drone_id.as_deref(),
+            special_circumstances_provider,
+            other_provider_configured,
+        });
+        let ids = new_card_ids();
+        let store = self.store.clone();
+        let outcome = commit_and_publish(&self.publisher, &self.command_lock, move || {
+            store.emit_card(&CardAuthorScope::Host, &authoring, ids, created_at_ms)
+        })
+        .await?;
         Ok(Some(outcome))
     }
 

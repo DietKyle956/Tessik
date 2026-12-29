@@ -1865,7 +1865,15 @@ fn use_other_provider_effect() -> CardEffect {
     CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
         target_role: ModelRole::Drone,
         provider: Provider::Zai,
-        cutoff_id: CUTOFF_ID.to_string(),
+        cutoff_id: Some(CUTOFF_ID.to_string()),
+    })
+}
+
+fn use_other_provider_special_circumstances_effect() -> CardEffect {
+    CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+        target_role: ModelRole::SpecialCircumstances,
+        provider: Provider::Zai,
+        cutoff_id: None,
     })
 }
 
@@ -2009,6 +2017,45 @@ fn card_effect_fixture_round_trips_and_matches_literals() {
     assert_eq!(
         serde_json::to_string(&effect).expect("effect must encode"),
         r#"{"type":"retry_turn","content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#
+    );
+}
+
+#[test]
+fn card_effect_use_other_provider_fixture_round_trips_and_matches_literals() {
+    let effect: CardEffect = assert_canonical_round_trip("card_effect_use_other_provider.json");
+    assert_eq!(effect, use_other_provider_special_circumstances_effect());
+    assert_eq!(
+        serde_json::to_string(&effect).expect("effect must encode"),
+        r#"{"type":"use_other_provider","content":{"targetRole":"special_circumstances","provider":"zai","cutoffId":null}}"#
+    );
+}
+
+#[test]
+fn use_other_provider_null_cutoff_special_circumstances_round_trips() {
+    // TES-85: `use_other_provider` accepts a null cutoff for role-override-only
+    // re-pinning (special_circumstances) with no paused-turn retry. The null
+    // encodes as an explicit `"cutoffId":null`.
+    let wire = r#"{"type":"use_other_provider","content":{"cutoffId":null,"provider":"zai","targetRole":"special_circumstances"}}"#;
+    let effect: CardEffect = serde_json::from_str(wire).expect("null cutoffId must decode");
+    assert_eq!(effect, use_other_provider_special_circumstances_effect());
+    let encoded = serde_json::to_string(&effect).expect("effect must encode");
+    assert_eq!(
+        encoded,
+        r#"{"type":"use_other_provider","content":{"targetRole":"special_circumstances","provider":"zai","cutoffId":null}}"#
+    );
+
+    // A missing `cutoffId` decodes to `None` (like other nullable wire fields)
+    // and re-encodes as the explicit null.
+    let absent = r#"{"type":"use_other_provider","content":{"provider":"zai","targetRole":"special_circumstances"}}"#;
+    let decoded_absent: CardEffect =
+        serde_json::from_str(absent).expect("absent cutoffId must decode to None");
+    assert_eq!(
+        decoded_absent,
+        use_other_provider_special_circumstances_effect()
+    );
+    assert_eq!(
+        serde_json::to_string(&decoded_absent).expect("effect must encode"),
+        encoded
     );
 }
 
@@ -2497,6 +2544,11 @@ fn card_effect_variants_map_between_variant_and_wire_object() {
             r#"{"type":"use_other_provider","content":{"targetRole":"drone","provider":"zai","cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
         ),
         (
+            use_other_provider_special_circumstances_effect(),
+            r#"{"content":{"cutoffId":null,"provider":"zai","targetRole":"special_circumstances"},"type":"use_other_provider"}"#,
+            r#"{"type":"use_other_provider","content":{"targetRole":"special_circumstances","provider":"zai","cutoffId":null}}"#,
+        ),
+        (
             start_new_session_effect(),
             r#"{"content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"},"type":"start_new_session"}"#,
             r#"{"type":"start_new_session","content":{"cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
@@ -2528,7 +2580,7 @@ fn card_effect_variants_map_between_variant_and_wire_object() {
         r#"{"type":"open_provider_settings"}"#,
         r#"{"type":"open_provider_settings","content":{}}"#,
         r#"{"type":"open_provider_settings","content":{"provider":"bogus"}}"#,
-        r#"{"type":"use_other_provider","content":{"targetRole":"drone","provider":"zai"}}"#,
+        r#"{"type":"use_other_provider","content":{"targetRole":"drone","provider":"zai","cutoffId":7}}"#,
         r#"{"type":"use_other_provider","content":{"targetRole":"drone","cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
         r#"{"type":"use_other_provider","content":{"provider":"zai","cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
         r#"{"type":"use_other_provider","content":{"targetRole":"citizen","provider":"zai","cutoffId":"0190d8f0-0000-7000-8000-000000000901"}}"#,
@@ -2706,7 +2758,7 @@ fn card_authoring_accepts_adr_0007_shape_and_refuses_unknown_fields() {
         r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"retry_turn"}}]}"#,
         r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"type":"retry_turn","content":{}}}]}"#,
         r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"content":{"provider":"bogus"},"type":"open_provider_settings"}}]}"#,
-        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"content":{"provider":"zai","targetRole":"drone"},"type":"use_other_provider"}}]}"#,
+        r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"content":{"provider":"zai","targetRole":"drone","cutoffId":7},"type":"use_other_provider"}}]}"#,
         r#"{"title":"T","body":"B","actions":[{"id":"a","label":"A","default":true,"effect":{"content":{},"type":"start_new_session"}}]}"#,
         r#"{"body":"B"}"#,
         r#"{"title":"T"}"#,

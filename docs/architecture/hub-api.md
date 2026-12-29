@@ -266,7 +266,8 @@ publish `turn_cutoff_opened` and then execute the planned action:
 - Answering a recovery action executes its typed effect through the atomic
   Card answer transaction (see [Commands and receipts](#commands-and-receipts)).
   `retry_turn` and `use_other_provider` resolve the linked open cut-off with
-  `turn_cutoff_resolved`; `use_other_provider` also requires the other
+  `turn_cutoff_resolved`; a null-cutoff `use_other_provider` links no
+  cut-off and resolves none. `use_other_provider` also requires the other
   provider key to be configured, re-pins the target role to that provider's
   default model and thinking level, and emits `model_role_changed`.
   `start_new_session` closes the old Session, opens the reserved generation
@@ -536,7 +537,8 @@ Command semantics follow
 For an effect-bearing `answer_card`, the Hub dispatches on the typed
 `CardEffect` kind and payload: `open_provider_settings` with `{provider}`,
 `retry_turn` with `{cutoffId}`, `use_other_provider` with `{targetRole,
-provider, cutoffId}`, or `start_new_session` with `{cutoffId}`, never on the
+provider, cutoffId}` (nullable `cutoffId`, encoded as explicit `null`), or
+`start_new_session` with `{cutoffId}`, never on the
 action id. Effect-bearing actions are allowed only on host-authored Cards;
 agent-authored Cards declaring an effect and unknown effect kinds are refused.
 `Store::prepare_answer_card` checks receipt idempotency and validates the
@@ -562,7 +564,12 @@ The transaction's effect state changes are:
 - `use_other_provider`: only valid when the other provider key is configured;
   re-pins the target role to that provider's default model and thinking
   level, writes the sparse role override and quiet `model_role_changed` event,
-  resolves the linked cut-off, and returns a post-commit role-apply plan.
+  resolves the linked cut-off, and returns a post-commit role-apply plan. A
+  null `cutoffId` resolves no cut-off, emits no cut-off event, and changes
+  the role override only; the Special Circumstances provider-conflict
+  recovery Card uses this form and never starts a Drone. Core accepts a null
+  cutoff only for `special_circumstances` and refuses it for other target
+  roles at answer/plan time.
 - `start_new_session`: consumes the reserved fresh Session and new native-file
   facts, closes the old Session and opens the new generation with
   `session_renewed` reason `context_overflow`, dismisses the linked cut-off,

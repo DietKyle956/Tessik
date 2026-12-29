@@ -307,7 +307,7 @@ fn all_four_effect_kinds_plan_for_host_chrome_on_host_cards() {
         CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
             target_role: ModelRole::Drone,
             provider: Provider::Zai,
-            cutoff_id: CUTOFF_ID.to_string(),
+            cutoff_id: Some(CUTOFF_ID.to_string()),
         }),
         CardEffect::StartNewSession(CardEffectStartNewSession {
             cutoff_id: CUTOFF_ID.to_string(),
@@ -477,7 +477,7 @@ fn resolution_result_matches_planned_effect() {
             CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
                 target_role: ModelRole::Drone,
                 provider: Provider::Zai,
-                cutoff_id: CUTOFF_ID.to_string(),
+                cutoff_id: Some(CUTOFF_ID.to_string()),
             }),
             CardEffect::StartNewSession(CardEffectStartNewSession {
                 cutoff_id: CUTOFF_ID.to_string(),
@@ -536,23 +536,23 @@ fn resolution_result_compares_effect_payloads_not_only_variants() {
     let expected = CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
         target_role: ModelRole::Drone,
         provider: Provider::Zai,
-        cutoff_id: CUTOFF_ID.to_string(),
+        cutoff_id: Some(CUTOFF_ID.to_string()),
     });
     let mismatches = [
         CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
             target_role: ModelRole::Mind,
             provider: Provider::Zai,
-            cutoff_id: CUTOFF_ID.to_string(),
+            cutoff_id: Some(CUTOFF_ID.to_string()),
         }),
         CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
             target_role: ModelRole::Drone,
             provider: Provider::Deepseek,
-            cutoff_id: CUTOFF_ID.to_string(),
+            cutoff_id: Some(CUTOFF_ID.to_string()),
         }),
         CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
             target_role: ModelRole::Drone,
             provider: Provider::Zai,
-            cutoff_id: "0190d8f0-0000-7000-8000-000000000902".to_string(),
+            cutoff_id: Some("0190d8f0-0000-7000-8000-000000000902".to_string()),
         }),
         CardEffect::RetryTurn(CardEffectRetryTurn {
             cutoff_id: CUTOFF_ID.to_string(),

@@ -75,7 +75,7 @@ pub fn recovery_card_authoring(input: &RecoveryCardInput<'_>) -> CardAuthoring {
                             CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
                                 target_role: input.target_role,
                                 provider: other,
-                                cutoff_id: input.cutoff_id.to_string(),
+                                cutoff_id: Some(input.cutoff_id.to_string()),
                             }),
                         ));
                     }
@@ -129,6 +129,98 @@ pub fn recovery_card_authoring(input: &RecoveryCardInput<'_>) -> CardAuthoring {
         title,
         body,
         actions,
+        evidence: None,
+    }
+}
+
+/// Input facts for building the Special Circumstances provider-conflict Card.
+///
+/// The Hub refuses a review dispatch when the Special Circumstances provider
+/// equals the reviewed Drone's provider
+/// ([`crate::reviewer_provider_conflict`]); this Card is the one-step fix
+/// offered afterwards (ADR 0005). The review never started: the Card
+/// references no Session, no cut-off exists, and the re-pin effect carries
+/// a null cutoff id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderConflictCardInput<'a> {
+    pub project_id: Option<&'a str>,
+    pub task_id: Option<&'a str>,
+    pub drone_id: Option<&'a str>,
+    /// The provider both the review and the reviewed Drone resolved to.
+    pub special_circumstances_provider: Provider,
+    /// Whether the other chat provider's key is configured.
+    pub other_provider_configured: bool,
+}
+
+/// Build the host-authored Special Circumstances provider-conflict Card.
+///
+/// The Card explains that the review must run on a provider other than the
+/// reviewed Drone's and offers the one-step fix (ADR 0005): when the other
+/// chat provider is configured it re-pins the review role with a
+/// `use_other_provider` action carrying no cutoff id (no paused turn to
+/// retry); otherwise it opens Settings: the other chat provider whose key is
+/// missing when one exists, so the Citizen can add that key, or the
+/// conflicting provider when no other chat provider exists. The builder
+/// performs no I/O and never reads or writes the Record.
+pub fn provider_conflict_card_authoring(input: &ProviderConflictCardInput<'_>) -> CardAuthoring {
+    let provider = provider_display_name(input.special_circumstances_provider);
+    let (body, resolution) = match (
+        other_chat_provider(input.special_circumstances_provider),
+        input.other_provider_configured,
+    ) {
+        (Some(other), true) => {
+            let other_name = provider_display_name(other);
+            (
+                format!(
+                    "Tessik can't start this review because the review and the reviewed Drone \
+                         both use {provider}, and a review must run on a provider other than the \
+                         reviewed Drone's. Use {other_name} for this review instead."
+                ),
+                action(
+                    "action_use_other_provider",
+                    &format!("Use {other_name}"),
+                    true,
+                    CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                        target_role: ModelRole::SpecialCircumstances,
+                        provider: other,
+                        cutoff_id: None,
+                    }),
+                ),
+            )
+        }
+        (Some(other), false) => {
+            // The Citizen adds the other provider's key in Settings so the
+            // review can move to it.
+            let other_name = provider_display_name(other);
+            (
+                format!(
+                    "Tessik can't start this review because the review and the reviewed Drone \
+                         both use {provider}, and a review must run on a provider other than the \
+                         reviewed Drone's. Open Settings to add the {other_name} key."
+                ),
+                open_settings_action(other, &format!("Add {other_name} key")),
+            )
+        }
+        (None, _) => (
+            format!(
+                "Tessik can't start this review because the review and the reviewed Drone \
+                     both use {provider}, and a review must run on a provider other than the \
+                     reviewed Drone's. Open Settings to choose a different provider for this \
+                     review."
+            ),
+            open_settings_action(input.special_circumstances_provider, "Open Settings"),
+        ),
+    };
+
+    CardAuthoring {
+        project_id: input.project_id.map(str::to_string),
+        task_id: input.task_id.map(str::to_string),
+        drone_id: input.drone_id.map(str::to_string),
+        // The review never started: no Session row exists to reference.
+        session_id: None,
+        title: "The review needs a different provider".to_string(),
+        body,
+        actions: vec![resolution],
         evidence: None,
     }
 }

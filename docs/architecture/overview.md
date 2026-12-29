@@ -50,9 +50,10 @@ Implemented behavior, scoped by component:
   fixtures under `contract/fixtures/`; `cargo xtask gen` generates TypeScript
   and Swift contract and bridge outputs (ADR 0003, 0004).
 - **Core** - `tessik-core` implements pure domain logic for Cards, Artifacts,
-  Sessions, the Card typed effect gate and execution planning, the host-tool
-  gate, Card body and frame policy, the secret wrapper, keychain seam,
-  redaction, and the egress allowlist (ADR 0001, 0005, 0006, 0011).
+  Sessions, the Card typed effect gate and execution planning, the
+  Special Circumstances provider-conflict decision, the host-tool gate, Card
+  body and frame policy, the secret wrapper, keychain seam, redaction, and
+  the egress allowlist (ADR 0001, 0005, 0006, 0011).
 - **Store** - `tessik-store` implements the SQLite Record, single writer thread
   with read-only pool, embedded forward-only migrations, commit-then-emit
   transactions, command receipts, settings, Events, Cards, wakes, Sessions, and

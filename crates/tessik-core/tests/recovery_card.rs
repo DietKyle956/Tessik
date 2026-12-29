@@ -4,8 +4,9 @@ use tessik_contract::{
     ModelRole, Provider,
 };
 use tessik_core::{
-    CardAuthorScope, CardIds, CardValidationError, RecoveryCardInput, emit_card,
-    other_chat_provider, provider_display_name, recovery_card_authoring,
+    CardAuthorScope, CardIds, CardValidationError, ProviderConflictCardInput, RecoveryCardInput,
+    emit_card, other_chat_provider, provider_conflict_card_authoring, provider_display_name,
+    recovery_card_authoring,
 };
 
 const PROJECT_ID: &str = "0190d8f0-0000-7000-8000-000000000003";
@@ -62,8 +63,29 @@ fn use_other_provider(target_role: ModelRole, provider: Provider) -> CardEffect 
     CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
         target_role,
         provider,
-        cutoff_id: CUTOFF_ID.to_string(),
+        cutoff_id: Some(CUTOFF_ID.to_string()),
     })
+}
+
+fn use_other_provider_without_cutoff(target_role: ModelRole, provider: Provider) -> CardEffect {
+    CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+        target_role,
+        provider,
+        cutoff_id: None,
+    })
+}
+
+fn conflict_input(
+    special_circumstances_provider: Provider,
+    other_provider_configured: bool,
+) -> ProviderConflictCardInput<'static> {
+    ProviderConflictCardInput {
+        project_id: Some(PROJECT_ID),
+        task_id: Some(TASK_ID),
+        drone_id: Some(DRONE_ID),
+        special_circumstances_provider,
+        other_provider_configured,
+    }
 }
 
 fn expected_action(
@@ -255,6 +277,133 @@ fn rate_limited_card_offers_other_provider_only_when_configured() {
             retry_turn(),
         )]
     );
+}
+
+#[test]
+fn provider_conflict_card_offers_other_provider_when_configured() {
+    for (provider, other) in [
+        (Provider::Deepseek, Provider::Zai),
+        (Provider::Zai, Provider::Deepseek),
+    ] {
+        let authoring = provider_conflict_card_authoring(&conflict_input(provider, true));
+        assert_eq!(authoring.title, "The review needs a different provider");
+        assert_eq!(
+            authoring.body,
+            format!(
+                "Tessik can't start this review because the review and the reviewed Drone both \
+                 use {}, and a review must run on a provider other than the reviewed Drone's. \
+                 Use {} for this review instead.",
+                provider_display_name(provider),
+                provider_display_name(other)
+            )
+        );
+        assert_eq!(
+            authoring.actions,
+            vec![expected_action(
+                "action_use_other_provider",
+                &format!("Use {}", provider_display_name(other)),
+                true,
+                use_other_provider_without_cutoff(ModelRole::SpecialCircumstances, other),
+            )]
+        );
+        assert_eq!(
+            serde_json::to_value(
+                authoring.actions[0]
+                    .effect
+                    .clone()
+                    .expect("action carries an effect")
+            )
+            .expect("effect serializes"),
+            serde_json::json!({
+                "type": "use_other_provider",
+                "content": {
+                    "targetRole": "special_circumstances",
+                    "provider": other,
+                    "cutoffId": null,
+                },
+            })
+        );
+    }
+}
+
+#[test]
+fn provider_conflict_card_offers_open_settings_when_other_provider_unavailable() {
+    // The other chat provider exists but its key is not configured.
+    let unconfigured = provider_conflict_card_authoring(&conflict_input(Provider::Deepseek, false));
+    assert_eq!(unconfigured.title, "The review needs a different provider");
+    assert_eq!(
+        unconfigured.body,
+        "Tessik can't start this review because the review and the reviewed Drone both use \
+         DeepSeek, and a review must run on a provider other than the reviewed Drone's. Open \
+         Settings to add the z.AI key."
+    );
+    assert_eq!(
+        unconfigured.actions,
+        vec![expected_action(
+            "action_open_settings",
+            "Add z.AI key",
+            true,
+            open_settings(Provider::Zai),
+        )]
+    );
+
+    // local JEV has no other chat provider at all.
+    let local = provider_conflict_card_authoring(&conflict_input(Provider::LocalJev, true));
+    assert_eq!(
+        local.body,
+        "Tessik can't start this review because the review and the reviewed Drone both use \
+         local JEV, and a review must run on a provider other than the reviewed Drone's. Open \
+         Settings to choose a different provider for this review."
+    );
+    assert_eq!(
+        local.actions,
+        vec![expected_action(
+            "action_open_settings",
+            "Open Settings",
+            true,
+            open_settings(Provider::LocalJev),
+        )]
+    );
+}
+
+#[test]
+fn provider_conflict_card_populates_scope_and_stays_pure() {
+    let authoring = provider_conflict_card_authoring(&conflict_input(Provider::Zai, true));
+    assert_eq!(authoring.project_id.as_deref(), Some(PROJECT_ID));
+    assert_eq!(authoring.task_id.as_deref(), Some(TASK_ID));
+    assert_eq!(authoring.drone_id.as_deref(), Some(DRONE_ID));
+    // The review never started: no Session row exists to reference.
+    assert!(authoring.session_id.is_none());
+    assert!(authoring.evidence.is_none());
+
+    let minimal = provider_conflict_card_authoring(&ProviderConflictCardInput {
+        project_id: None,
+        task_id: None,
+        drone_id: None,
+        special_circumstances_provider: Provider::Deepseek,
+        other_provider_configured: false,
+    });
+    assert!(minimal.project_id.is_none());
+    assert!(minimal.task_id.is_none());
+    assert!(minimal.drone_id.is_none());
+    assert!(minimal.session_id.is_none());
+
+    // The builder is pure: repeated calls with the same facts agree.
+    assert_eq!(
+        provider_conflict_card_authoring(&conflict_input(Provider::Zai, true)),
+        authoring
+    );
+
+    // The host-authored Card emits with a single default action and passes
+    // the null-cutoff effect through unchanged.
+    let emitted = emit_card(&CardAuthorScope::Host, &authoring, ids(), 1_790_000_000_000)
+        .expect("host provider-conflict card must emit");
+    assert_eq!(emitted.card.author, CardAuthor::Host);
+    assert_eq!(emitted.card.title, authoring.title);
+    assert!(emitted.card.session_id.is_none());
+    assert_eq!(emitted.card.actions.len(), 1);
+    assert_eq!(emitted.card.actions[0].default, Some(true));
+    assert_eq!(emitted.card.actions[0].effect, authoring.actions[0].effect);
 }
 
 #[test]

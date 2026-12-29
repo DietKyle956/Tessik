@@ -2014,6 +2014,21 @@ final class ContractFixtureTests: XCTestCase {
             #"{"content":{"cutoffId":"\#(cutoffId)","provider":"zai","targetRole":"drone"},"type":"use_other_provider"}"# + "\n"
         )
 
+        let useOtherNull = try decodeCardEffect(
+            #"{"content":{"cutoffId":null,"provider":"zai","targetRole":"special_circumstances"},"type":"use_other_provider"}"#
+        )
+        guard case .useOtherProvider(let useOtherNullPayload) = useOtherNull else {
+            XCTFail("expected use_other_provider effect")
+            return
+        }
+        XCTAssertEqual(useOtherNullPayload.targetRole, .specialCircumstances)
+        XCTAssertEqual(useOtherNullPayload.provider, .zai)
+        XCTAssertNil(useOtherNullPayload.cutoffId)
+        XCTAssertEqual(
+            try encodeCardEffectJSON(useOtherNull),
+            #"{"content":{"cutoffId":null,"provider":"zai","targetRole":"special_circumstances"},"type":"use_other_provider"}"# + "\n"
+        )
+
         let startNew = try decodeCardEffect(
             #"{"content":{"cutoffId":"\#(cutoffId)"},"type":"start_new_session"}"#
         )
@@ -2042,7 +2057,7 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertThrowsError(try decodeCardEffect(#"{"content":{},"type":"retry_turn"}"#))
         XCTAssertThrowsError(
             try decodeCardEffect(
-                #"{"content":{"provider":"zai","targetRole":"drone"},"type":"use_other_provider"}"#
+                #"{"content":{"provider":"zai","targetRole":"drone","cutoffId":7},"type":"use_other_provider"}"#
             )
         )
         XCTAssertThrowsError(try decodeCardEffect(#"{"content":{},"type":"start_new_session"}"#))
@@ -2240,6 +2255,20 @@ final class ContractFixtureTests: XCTestCase {
             XCTAssertEqual(payload.cutoffId, "0190d8f0-0000-7000-8000-000000000901")
         } else {
             XCTFail("expected retry_turn effect")
+        }
+        assertFixtureBytes(try encodeCardEffectJSON(effect), equalsFixture: fixtureText)
+    }
+
+    func testCardEffectUseOtherProviderFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("card_effect_use_other_provider.json")
+        let effect = try decodeCardEffect(fixtureText)
+
+        if case .useOtherProvider(let payload) = effect {
+            XCTAssertEqual(payload.targetRole, .specialCircumstances)
+            XCTAssertEqual(payload.provider, .zai)
+            XCTAssertNil(payload.cutoffId)
+        } else {
+            XCTFail("expected use_other_provider effect")
         }
         assertFixtureBytes(try encodeCardEffectJSON(effect), equalsFixture: fixtureText)
     }
@@ -2515,6 +2544,17 @@ final class ContractFixtureTests: XCTestCase {
 
         try assertUnknownFieldsIgnored(
             fixture: "card_effect.json",
+            decode: { try decodeCardEffect($0) },
+            encode: { try encodeCardEffectJSON($0) }
+        ) { root in
+            root["futureEffectField"] = ["ignored": true]
+            var content = try XCTUnwrap(root["content"] as? [String: Any])
+            content["futureContentField"] = "ignored"
+            root["content"] = content
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "card_effect_use_other_provider.json",
             decode: { try decodeCardEffect($0) },
             encode: { try encodeCardEffectJSON($0) }
         ) { root in

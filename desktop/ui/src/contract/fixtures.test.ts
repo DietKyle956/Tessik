@@ -628,6 +628,16 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "card_effect_use_other_provider.json",
+    "card-effect",
+    decodeCardEffect,
+    encodeCardEffect,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "content"));
+    },
+  ),
+  defineFixture(
     "card_evidence.json",
     "card-evidence",
     decodeCardEvidence,
@@ -1531,7 +1541,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 115 fixture files and every contract category", () => {
+  test("cover all 116 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -1559,6 +1569,7 @@ describe("canonical fixtures", () => {
       "card_answered_response.json",
       "card_created_event.json",
       "card_effect.json",
+      "card_effect_use_other_provider.json",
       "card_evidence.json",
       "card_message.json",
       "card_messages_response.json",
@@ -1674,6 +1685,7 @@ describe("canonical fixtures", () => {
       "card",
       "card",
       "card-action",
+      "card-effect",
       "card-effect",
       "card-evidence",
       "card-message",
@@ -2258,6 +2270,18 @@ describe("card contract coverage", () => {
         wire: `{"content":{"cutoffId":"${cutoffId}","provider":"zai","targetRole":"drone"},"type":"use_other_provider"}\n`,
       },
       {
+        input: {
+          type: "use_other_provider",
+          content: {
+            targetRole: "special_circumstances",
+            provider: "zai",
+            cutoffId: null,
+          },
+        },
+        wire:
+          '{"content":{"cutoffId":null,"provider":"zai","targetRole":"special_circumstances"},"type":"use_other_provider"}\n',
+      },
+      {
         input: { type: "start_new_session", content: { cutoffId } },
         wire: `{"content":{"cutoffId":"${cutoffId}"},"type":"start_new_session"}\n`,
       },
@@ -2296,12 +2320,37 @@ describe("card contract coverage", () => {
     expect(() =>
       decodeCardEffect({
         type: "use_other_provider",
-        content: { targetRole: "drone", provider: "zai" },
+        content: { targetRole: "drone", provider: "zai", cutoffId: 7 },
       }),
     ).toThrow();
     expect(() =>
       decodeCardEffect({ type: "start_new_session", content: {} }),
     ).toThrow();
+  });
+
+  test("use_other_provider encodes a null cutoff as explicit null", async () => {
+    const raw = await readFixture("card_effect_use_other_provider.json");
+    expect(raw).toContain('"cutoffId":null');
+    expect(raw).toContain('"targetRole":"special_circumstances"');
+    const decoded = decodeCardEffect(raw);
+    expect(decoded).toEqual({
+      type: "use_other_provider",
+      content: {
+        targetRole: "special_circumstances",
+        provider: "zai",
+        cutoffId: null,
+      },
+    });
+    expect(encodeCardEffect(decoded)).toBe(raw);
+
+    // An absent cutoffId decodes to null like other nullable wire fields and
+    // re-encodes as the explicit null.
+    expect(
+      decodeCardEffect({
+        type: "use_other_provider",
+        content: { targetRole: "special_circumstances", provider: "zai" },
+      }),
+    ).toEqual(decoded);
   });
 
   test("CardEffect ignores unknown fields on wire objects and content", () => {

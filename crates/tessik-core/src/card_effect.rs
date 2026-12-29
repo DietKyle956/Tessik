@@ -82,6 +82,15 @@ pub enum CardEffectExecutionPlan {
         role: ModelRole,
         assignment: RoleAssignment,
     },
+    /// Cutoff-free provider switch for the Special Circumstances reviewer.
+    ///
+    /// Re-pins the target role without consuming a paused turn, so it never
+    /// carries a cutoff or Session. Planned only from a `use_other_provider`
+    /// effect whose `cutoff_id` is null.
+    OverrideRole {
+        role: ModelRole,
+        assignment: RoleAssignment,
+    },
     StartNewSession {
         previous_session_id: EntityId,
         session_id: EntityId,
@@ -146,6 +155,43 @@ fn host_failure_outcome(facts: &CardEffectHostFacts) -> Option<CardEffectPlanOut
         .host_failure
         .as_deref()
         .map(|message| failed(normalize_effect_error_message(message)))
+}
+
+/// Validate the host-owned facts behind one `use_other_provider` switch and
+/// return the re-pinned assignment both the cutoff-bearing retry path and
+/// the cutoff-free override path require. Error messages are user-safe
+/// refusals shared verbatim by both paths.
+fn validate_provider_switch_assignment(
+    target_role: ModelRole,
+    provider: Provider,
+    facts: &CardEffectHostFacts,
+) -> Result<RoleAssignment, String> {
+    if !facts.other_provider_configured {
+        return Err("provider is not configured".to_string());
+    }
+    if !provider.is_chat() {
+        return Err("use other provider requires a chat provider".to_string());
+    }
+    if !is_chat_role(target_role) {
+        return Err("target role must be a chat role".to_string());
+    }
+    let Some(assignment) = &facts.other_provider_assignment else {
+        return Err("other provider assignment is not available".to_string());
+    };
+    if let Err(error) = validate_role_assignment(target_role, assignment) {
+        return Err(error.message().to_string());
+    }
+    if assignment.provider != provider {
+        return Err("other provider assignment does not match the selected provider".to_string());
+    }
+    let expected = match repin_role_assignment(target_role, provider) {
+        Ok(expected) => expected,
+        Err(error) => return Err(error.message().to_string()),
+    };
+    if assignment != &expected {
+        return Err("other provider assignment does not match the role default".to_string());
+    }
+    Ok(assignment.clone())
 }
 
 /// Normalize a failed effect message to a bounded, user-safe string.
@@ -214,8 +260,34 @@ pub fn plan_card_effect(
             })
         }
         CardEffect::UseOtherProvider(payload) => {
+            let Some(cutoff_id) = payload.cutoff_id.as_deref() else {
+                // A null cutoff carries no paused turn: plan the pure role
+                // override used by the Special Circumstances reviewer flow
+                // and require no cutoff or Session.
+                if let Some(outcome) = host_failure_outcome(facts) {
+                    return outcome;
+                }
+                if payload.target_role != ModelRole::SpecialCircumstances {
+                    return failed(
+                        "null cutoff use other provider requires the special_circumstances role",
+                    );
+                }
+                return match validate_provider_switch_assignment(
+                    payload.target_role,
+                    payload.provider,
+                    facts,
+                ) {
+                    Ok(assignment) => {
+                        CardEffectPlanOutcome::Succeeded(CardEffectExecutionPlan::OverrideRole {
+                            role: payload.target_role,
+                            assignment,
+                        })
+                    }
+                    Err(message) => failed(message),
+                };
+            };
             let (cutoff, _) = match validate_cutoff_and_session(
-                &payload.cutoff_id,
+                cutoff_id,
                 card_id,
                 card_session_id,
                 cutoff,
@@ -227,35 +299,18 @@ pub fn plan_card_effect(
             if let Some(outcome) = host_failure_outcome(facts) {
                 return outcome;
             }
-            if !facts.other_provider_configured {
-                return failed("provider is not configured");
-            }
-            if !payload.provider.is_chat() {
-                return failed("use other provider requires a chat provider");
-            }
-            if !is_chat_role(payload.target_role) {
-                return failed("target role must be a chat role");
-            }
-            let Some(assignment) = &facts.other_provider_assignment else {
-                return failed("other provider assignment is not available");
+            let assignment = match validate_provider_switch_assignment(
+                payload.target_role,
+                payload.provider,
+                facts,
+            ) {
+                Ok(assignment) => assignment,
+                Err(message) => return failed(message),
             };
-            if let Err(error) = validate_role_assignment(payload.target_role, assignment) {
-                return failed(error.message());
-            }
-            if assignment.provider != payload.provider {
-                return failed("other provider assignment does not match the selected provider");
-            }
-            let expected = match repin_role_assignment(payload.target_role, payload.provider) {
-                Ok(expected) => expected,
-                Err(error) => return failed(error.message()),
-            };
-            if assignment != &expected {
-                return failed("other provider assignment does not match the role default");
-            }
             CardEffectPlanOutcome::Succeeded(CardEffectExecutionPlan::UseOtherProvider {
                 session_id: cutoff.session_id.clone(),
                 role: payload.target_role,
-                assignment: assignment.clone(),
+                assignment,
             })
         }
         CardEffect::StartNewSession(payload) => {
