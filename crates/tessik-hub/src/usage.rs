@@ -200,7 +200,9 @@ fn publish_committed(
 
 /// [`UsageRecorder`] implementation for Session wiring: records each
 /// normalized usage fact through a [`UsageIngestionService`] with the
-/// resolved Session attribution fixed at construction.
+/// resolved Session attribution it holds. Session wiring replaces that
+/// attribution with [`HubUsageRecorder::set_attribution`] whenever the
+/// Session's resolved model or role changes at an idle boundary (ADR 0005).
 pub struct HubUsageRecorder {
     service: UsageIngestionService,
     attribution: UsageAttribution,
@@ -214,6 +216,21 @@ impl HubUsageRecorder {
             service,
             attribution,
         }
+    }
+
+    /// Replace the attribution applied to subsequently recorded facts.
+    ///
+    /// A Session's resolved model and role can change at an idle boundary:
+    /// ADR 0005 applies a changed role assignment to a running Session
+    /// without interrupting an active turn, either in place through RPC
+    /// `set_model`/`set_thinking_level` or by disposing and respawning the
+    /// child for a provider switch. Session wiring must call this whenever
+    /// the resolved Session model or role changes so every later fact
+    /// attributes to the new assignment. Rows and events committed before
+    /// the change keep their recorded attribution, and replaying an earlier
+    /// message end stays idempotent under the original row.
+    pub fn set_attribution(&mut self, attribution: UsageAttribution) {
+        self.attribution = attribution;
     }
 }
 

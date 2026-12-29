@@ -387,3 +387,86 @@ fn hub_usage_recorder_emits_omp_rows_only() {
     assert_eq!(error.to_string(), "store operation failed");
     assert!(usage_events(&fixture.store, &entity(11)).is_empty());
 }
+
+#[test]
+fn hub_usage_recorder_set_attribution_reattributes_subsequent_facts() {
+    let fixture = fixture();
+    let mut subscriber = fixture.publisher.subscribe();
+    let session = entity(1);
+    let first_message = entity(2);
+    let second_message = entity(3);
+    let probe = fixture.service.clone();
+    let mut recorder = HubUsageRecorder::new(
+        fixture.service,
+        UsageAttribution::new(ModelRole::Mind, Provider::Deepseek, "model-a"),
+    );
+
+    // Facts recorded before any update attribute to the construction-time
+    // resolved Session model and role.
+    UsageRecorder::record_usage(
+        &mut recorder,
+        fact(&session, &first_message, measured_zero_usage()),
+    )
+    .expect("record first fact");
+    let first_published = subscriber.try_recv().expect("first published event");
+    assert_eq!(
+        first_published.payload.fields.get("role"),
+        Some(&json!("mind"))
+    );
+    assert_eq!(
+        first_published.payload.fields.get("provider"),
+        Some(&json!("deepseek"))
+    );
+    assert_eq!(
+        first_published.payload.fields.get("modelId"),
+        Some(&json!("model-a"))
+    );
+
+    // The Session's resolved model and role change at an idle boundary
+    // (ADR 0005); Session wiring updates the recorder attribution, and a
+    // later message records under the new attribution.
+    let switched = UsageAttribution::new(ModelRole::Drone, Provider::Zai, "model-b");
+    recorder.set_attribution(switched.clone());
+    UsageRecorder::record_usage(
+        &mut recorder,
+        fact(&session, &second_message, measured_zero_usage()),
+    )
+    .expect("record second fact");
+    let second_published = subscriber.try_recv().expect("second published event");
+    assert_eq!(
+        second_published.payload.fields.get("role"),
+        Some(&json!("drone"))
+    );
+    assert_eq!(
+        second_published.payload.fields.get("provider"),
+        Some(&json!("zai"))
+    );
+    assert_eq!(
+        second_published.payload.fields.get("modelId"),
+        Some(&json!("model-b"))
+    );
+
+    // Replaying the first message-end after the switch stays idempotent
+    // against the original row: nothing new commits, publishes nothing,
+    // and the stored row keeps its recorded attribution even when probed
+    // under the switched attribution.
+    UsageRecorder::record_usage(&mut recorder, fact(&session, &first_message, full_usage()))
+        .expect("replay first fact");
+    let replay = probe
+        .record_fact(fact(&session, &first_message, full_usage()), &switched)
+        .expect("probe replayed row");
+    assert!(!replay.committed);
+    assert!(replay.committed_events.is_empty());
+    assert_eq!(
+        first_published.payload.fields.get("usageId"),
+        Some(&json!(replay.usage.id))
+    );
+    assert_eq!(replay.usage.role, ModelRole::Mind);
+    assert_eq!(replay.usage.provider, Provider::Deepseek);
+    assert_eq!(replay.usage.model_id, "model-a");
+
+    // Exactly the two real facts committed one OMP row each; no stray
+    // publication remains.
+    assert_eq!(usage_events(&fixture.store, &session).len(), 2);
+    assert_no_publish(&mut subscriber);
+}
