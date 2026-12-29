@@ -121,6 +121,7 @@ fn opens_with_required_schema_indexes_and_pragmas() {
         "wakes",
         "sessions",
         "turn_cutoffs",
+        "usage_events",
     ] {
         let count: i64 = conn
             .query_row(

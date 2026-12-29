@@ -57,7 +57,7 @@ changed at runtime.
    `clean_shutdown` marker, reporting whether the marker was present.
 5. The read pool and writer thread start.
 
-`SUPPORTED_SCHEMA_VERSION` is 9. A clean shutdown is recorded by
+`SUPPORTED_SCHEMA_VERSION` is 10. A clean shutdown is recorded by
 `close_clean`, which marks `clean_shutdown` in `meta`, stops the writer thread,
 and closes the read pool; repeated calls succeed. Dropping the last store
 handle sends a shutdown command to the writer.
@@ -78,6 +78,7 @@ registered by version:
 | 7 | `0007_sessions.sql` | `sessions` ledger and one-open-per-directory index |
 | 8 | `0008_turn_cutoffs.sql` | `turn_cutoffs` ledger and one-open-per-Session index |
 | 9 | `0009_turn_cutoff_context.sql` | nullable `turn_cutoffs.role`/`provider` context columns |
+| 10 | `0010_usage_events.sql` | `usage_events` ledger and one-row-per-message partial index |
 
 Schema conventions are implemented in SQL: TEXT ids and statuses with `CHECK`
 constraints, UTC epoch millisecond timestamps, JSON TEXT validated with
@@ -420,6 +421,33 @@ provider status. `unverified` writes nothing beyond the sanitized status
 setting and event committed by the provider key command itself. Receipt
 replay of a save or verify command returns the stored result and never repeats
 the recovery, retry, or rejection update.
+
+## Usage ledger
+
+The `usage_events` table stores one idempotent row per new OMP assistant
+message id per Session and one row per Sub-Mind call (ADR 0005): UUIDv7 `id`,
+nullable `session_id`/`message_id` (both set for OMP rows and unique on
+`(session_id, message_id)` through a partial unique index; both NULL for
+reserved Sub-Mind rows), nullable `project_id`/`task_id`/`drone_id`, `role`
+(`mind`, `drone`, `special_circumstances`, or `sub_mind`), nullable `purpose`
+(Sub-Mind only, enforced together with `role` by a SQL check), `provider`,
+`model_id`, integer token counts (`input_tokens`, `output_tokens`,
+`cache_read_tokens`, `cache_write_tokens`, `total_tokens`), nullable integer
+`reasoning_tokens`/`context_tokens`, nullable cost columns, and `created_at`
+in UTC epoch milliseconds. A row-level check keeps `session_id` and
+`message_id` both set or both NULL. The persisted schema text never names the
+non-chat Sub-Mind provider: provider values are validated at the typed Rust
+boundary through the contract `Provider` enum, and the SQL check only requires
+a non-empty value, so the hub key-absence sweep stays clean.
+
+`Store::record_usage` validates the input through `tessik-core`, generates the
+UUIDv7 row id, and commits the row plus its compact quiet `usage_recorded`
+event in one writer transaction. A duplicate message-end observation for an
+existing `(session_id, message_id)` returns the stored row and commits no new
+event; repeated Sub-Mind calls each record one row because the partial index
+never covers NULL pairs. Absent cost, reasoning, and context stay NULL and
+measured zeros stay zero. There is no pruning or quota polling, and V1 emits
+no Sub-Mind usage rows from the runtime.
 
 ## Retention and cleanup
 

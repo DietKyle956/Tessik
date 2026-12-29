@@ -140,7 +140,7 @@ fn migration_creates_turn_cutoffs_table_checks_indexes_and_context_columns() {
     let store = Store::open(&db).expect("open store");
     store.close_clean().expect("close clean");
 
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 9);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 10);
 
     let conn = Connection::open(&db).expect("direct open");
     let version: i64 = conn
