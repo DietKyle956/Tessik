@@ -10,14 +10,13 @@
 use std::io::{BufRead, stdin};
 
 use tessik_contract::{
-    Command, CommandRequest, CommandResponse, CommandResult, Provider, ProviderStatus,
-    RemoveProviderKey, SaveProviderKey, VerifyProviderKey,
+    Command, CommandResult, Provider, ProviderStatus, RemoveProviderKey, SaveProviderKey,
+    VerifyProviderKey,
 };
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::error::CliError;
-use crate::protocol::HubSession;
+use crate::protocol::{HubSession, send_command};
 
 pub(crate) fn run_status() -> Result<String, CliError> {
     let snapshot = HubSession::connect()?.snapshot()?;
@@ -35,31 +34,28 @@ pub(crate) fn run_save(provider: &str) -> Result<String, CliError> {
     let mut key = read_key_from_stdin()?;
     let key = std::mem::take(&mut *key);
     let command = Command::SaveProviderKey(SaveProviderKey { provider, key });
-    let response = send_command(command)?;
-    match response.result {
-        CommandResult::ProviderKeySaved(status) => Ok(format_status(&status)),
-        _ => Err(CliError::InvalidResponse),
-    }
+    send_command(command, |result| match result {
+        CommandResult::ProviderKeySaved(status) => Some(format_status(&status)),
+        _ => None,
+    })
 }
 
 pub(crate) fn run_remove(provider: &str) -> Result<String, CliError> {
     let provider = parse_provider(provider)?;
     let command = Command::RemoveProviderKey(RemoveProviderKey { provider });
-    let response = send_command(command)?;
-    match response.result {
-        CommandResult::ProviderKeyRemoved(status) => Ok(format_status(&status)),
-        _ => Err(CliError::InvalidResponse),
-    }
+    send_command(command, |result| match result {
+        CommandResult::ProviderKeyRemoved(status) => Some(format_status(&status)),
+        _ => None,
+    })
 }
 
 pub(crate) fn run_verify(provider: &str) -> Result<String, CliError> {
     let provider = parse_provider(provider)?;
     let command = Command::VerifyProviderKey(VerifyProviderKey { provider });
-    let response = send_command(command)?;
-    match response.result {
-        CommandResult::ProviderKeyVerified(status) => Ok(format_status(&status)),
-        _ => Err(CliError::InvalidResponse),
-    }
+    send_command(command, |result| match result {
+        CommandResult::ProviderKeyVerified(status) => Some(format_status(&status)),
+        _ => None,
+    })
 }
 
 fn parse_provider(label: &str) -> Result<Provider, CliError> {
@@ -86,23 +82,6 @@ fn read_key_from_stdin() -> Result<Zeroizing<String>, CliError> {
         return Err(CliError::InvalidProviderKey);
     }
     Ok(line)
-}
-
-fn send_command(command: Command) -> Result<CommandResponse, CliError> {
-    let session = HubSession::connect()?;
-
-    let command_id = Uuid::now_v7().to_string();
-    let request = CommandRequest {
-        command_id: command_id.clone(),
-        command,
-    };
-    let body = Zeroizing::new(serde_json::to_vec(&request).map_err(|_| CliError::InvalidResponse)?);
-
-    let decoded = session.post_command(&body)?;
-    if decoded.command_id != command_id {
-        return Err(CliError::InvalidResponse);
-    }
-    Ok(decoded)
 }
 
 fn format_status(status: &ProviderStatus) -> String {

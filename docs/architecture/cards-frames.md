@@ -76,10 +76,44 @@ payload, never on the action id.
 The Hub cut-off service emits host-authored recovery Cards carrying these
 effects for all six cut-off kinds with the exact ADR 0005 titles, bodies,
 action labels, and defaults; see
-[Hub API](hub-api.md#turn-cut-offs). Answering a recovery action with
-`open_provider_settings` leaves the cut-off open, and atomic Card
-answer/effect execution, verification-triggered retry, role-override
-execution, and Card-driven dismissal remain future TES-83/TES-84 work.
+[Hub API](hub-api.md#turn-cut-offs). The pure typed effect gate in
+`crates/tessik-core/src/card_effect.rs` (`plan_card_effect` with
+`CardEffectHostFacts` and `CardEffectExecutionPlan`) re-validates every
+precondition against current Record facts before any mutation, and the host
+dispatches on the typed effect variant and payload, never on the action id.
+
+Effect execution is atomic with the Card answer. `retry_turn` requires the
+linked open cut-off and resolves it with `turn_cutoff_resolved`;
+`use_other_provider` requires the other provider key to be configured and the
+typed assignment to match that provider's default, re-pins the target role to
+the other provider's default model and thinking level, writes the sparse role
+override and `model_role_changed`, and resolves the cut-off;
+`start_new_session` requires fresh Session and native-file facts reserved
+without spawning an OMP child, closes the previous Session and opens the new
+one with `session_renewed` reason `context_overflow`, and dismisses the linked
+cut-off; on success, `open_provider_settings` records `effect_succeeded` on the
+Card, leaves the cut-off open with no cut-off transition event, and performs no
+post-commit external host work; the View or host chrome opens provider
+settings from the Card action. A failed effect precondition
+or host failure still commits the Card answer and stores `effect_failed`
+atomically while leaving current cut-offs, role overrides, and Sessions
+unchanged. External post-commit host work executes its committed plan once
+after commit; a publication failure still returns to the caller but does not
+suppress execution of the committed plan. Receipt replay returns the stored
+result and never re-executes the plan, including on conflict, reopen, or
+restart. Dismissals (`turn_cutoff_dismissed`) commit atomically when a Card
+linked to an open cut-off is withdrawn, when a revision supersedes a Card so
+no action still references the cut-off (`card_actions_reference_cutoff`),
+when the owning Session is renewed (closing the previous Session row without
+retry), and as part of `start_new_session`. Provider key verification
+recovers auth cut-offs outside Card answers: saving or verifying a key that
+completes `verified` retries the paused turn behind one open `auth_missing`
+or `auth_rejected` cut-off for that provider once and resolves it with
+`turn_cutoff_resolved`; a `rejected` result does not retry and instead
+updates the matching open auth cut-off to kind `auth_rejected`, revising the
+open Card with the matching wording (`card_revised`) or emitting a new host
+Card (`card_created`) when the prior Card was answered. An `unverified`
+result does not retry.
 
 ### Evidence
 
@@ -130,13 +164,24 @@ result must match the planned effect and its full payload: `reply_choice` for
 effect-free actions, or `effect_succeeded` / `effect_failed` carrying the same
 effect. A failed effect message must be non-empty and at most 1,024 bytes.
 
-Answering a Card records one immutable `card_resolutions` row, sets
-`answeredAt`, emits a compact `card_answered` event, inserts a Wake for an
-agent author, and stores the command receipt in one writer transaction. The
-first resolution wins: repeating the same command id returns the stored
-result, and a different later answer against an answered or withdrawn Card is
-refused as a conflict. Host effect dispatch and `UnavailableHostEffectHandler`
-failure behavior are owned by [Hub API](hub-api.md#commands-and-receipts).
+`Store::answer_card` is one writer transaction that re-validates the Card is
+open, the action belongs to the current revision, its source is host chrome
+for a host-authored effect-bearing action, and the typed effect gate holds
+against current Record facts and supplied host facts. The same transaction
+records the immutable `card_resolutions` row with its `reply_choice`,
+`effect_succeeded`, or `effect_failed` result, sets `answeredAt`, emits
+`card_answered` plus the effect's state events, applies the cut-off
+transition or dismissal, role override and `model_role_changed`, or Session
+close/open with `session_renewed` and `turn_cutoff_dismissed`, inserts a Wake
+for an agent author, and stores the command receipt. A failed effect
+precondition or host failure stores `effect_failed` atomically with no
+cut-off, role, or Session mutation. The first resolution wins: repeating the
+same command id returns the stored result with no events, effect
+re-execution, or external work, and a different later answer against an
+answered or withdrawn Card is refused as a conflict. Pre-commit host
+effect handling, post-commit external execution, and the fail-closed
+`UnavailableHostEffectHandler` / `UnavailableHostEffectExecutor` wiring are
+owned by [Hub API](hub-api.md#commands-and-receipts).
 
 A Card thread holds immutable messages (`card_messages`). Replies never
 resolve or answer a Card, may be appended to open, answered, or withdrawn

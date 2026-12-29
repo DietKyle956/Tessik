@@ -228,7 +228,8 @@ cut-offs in this spec.
 `with_retry_clock(Arc<dyn TurnRetryClock>)` and
 `with_retry_control(Arc<dyn TurnRetryControl>)` inject the automatic retry
 time and post-commit RPC command seams; the defaults use the system clock and
-an unavailable control. No retry schedule is persisted. `TurnRetryControl`
+an unavailable control, and Hub tests use a scripted retry control and the
+scripted RPC stand-in seam. No retry schedule is persisted. `TurnRetryControl`
 methods are command-triggering operations: `retry_last_turn(sessionId)` and
 `compact(sessionId)` return only a typed command acknowledgment or
 `TurnRetryControlError` (`Unavailable` or `CommandFailed`), never a turn
@@ -262,10 +263,40 @@ publish `turn_cutoff_opened` and then execute the planned action:
 - `auth_missing`, `auth_rejected`, `rate_limited`, and `unknown` failures
   perform zero automatic retries and emit their recovery Card when the cut-off
   opens.
-- Answering an `open_provider_settings` recovery action leaves the cut-off
-  open. Atomic Card answer/effect execution, verification-triggered retry,
-  role-override execution, and Card-driven dismissal remain future
-  TES-83/TES-84 work.
+- Answering a recovery action executes its typed effect through the atomic
+  Card answer transaction (see [Commands and receipts](#commands-and-receipts)).
+  `retry_turn` and `use_other_provider` resolve the linked open cut-off with
+  `turn_cutoff_resolved`; `use_other_provider` also requires the other
+  provider key to be configured, re-pins the target role to that provider's
+  default model and thinking level, and emits `model_role_changed`.
+  `start_new_session` closes the old Session, opens the reserved generation
+  with `session_renewed` reason `context_overflow`, and dismisses the linked
+  cut-off. `open_provider_settings` leaves the cut-off open. Card withdrawal
+  or superseding revision whose actions no longer reference the cut-off,
+  Session renewal (`renew_session`) closing the previous Session row without
+  retry, and `start_new_session` commit `turn_cutoff_dismissed` atomically.
+- Provider key verification drives auth cut-off recovery. Both
+  `SaveProviderKey` and `VerifyProviderKey` write sanitized provider status;
+  for a fresh `verified` or `rejected` result the same writer-thread
+  transaction also commits matching open `auth_missing` or `auth_rejected`
+  cut-off recovery and the command receipt (see
+  [Commands and receipts](#commands-and-receipts)). Matching uses the
+  cut-off's store-only role/provider context and resolves the stored role
+  through current `model_roles`: a `verified` result resolves each matching
+  cut-off with `turn_cutoff_resolved`, and a `rejected` result performs no
+  retry and updates each matching cut-off to kind `auth_rejected` with the
+  matching Card wording, revising an open Card with `card_revised` or
+  emitting a replacement host Card with `card_created` and relinking
+  `turn_cutoffs.card_id`. Event order is `provider_status_changed` first,
+  then recovery events; an invalid recovery rolls back the whole command with
+  no provider status, receipt, or events written. A fresh `verified` commit
+  invokes `TurnRetryControl::retry_last_turn(sessionId)` once per resolved
+  Session after commit. Receipt replay returns the stored result without
+  reapplying recovery or retrying even if a matching open cut-off exists
+  later, and a concurrent duplicate command loser does not recover. An
+  `unverified` result records the sanitized status only and never recovers.
+  Verification and key removal never modify `model_roles` or switch
+  provider.
 - `recovery_for(cutoffId)` exposes the in-memory final typed kind and selected
   `tessik-core` recovery path for a cut-off that stopped after automatic
   recovery work; it is ephemeral, lost on restart, and not persisted.
@@ -313,7 +344,10 @@ The implemented commands are:
   verification: "unverified"}`.
 - `verify_provider_key` with `{provider}` re-verifies the stored chat provider
   key and returns `provider_key_verified {provider, configured, verification}`.
-- `answer_card` with `{cardId, actionId, answers?}` resolves a decision Card.
+- `answer_card` with `{cardId, actionId, answers?}` resolves a decision Card
+  and atomically commits any typed host effect, its state transition, events,
+  Wake, and receipt; `answers` is optional and omitted when the action carries
+  no named replies.
 - `withdraw_card` with `{cardId}` withdraws a Card.
 - `reply_to_card` with `{cardId, body}` appends an immutable reply.
 - `mark_card_read` with `{cardId}` sets read state once.
@@ -403,9 +437,11 @@ Oversized bodies are truncated at the discard cap and body read or size issues
 never change the observed status. Status mapping is 2xx `verified`, 401/403
 `rejected` (the key is retained), and any other status or transport failure
 `unverified`. Saving captures the completion timestamp after keychain and
-verification work and commits the sanitized `provider_status` setting
-(`{verification, checkedAt}`), the durable `provider_status_changed` event
-(`{provider, configured, verification}`), and the receipt in one transaction;
+verification work. Its single writer-thread command transaction commits the
+sanitized `provider_status` setting (`{verification, checkedAt}`), matching
+open auth cut-off recovery when the result is `verified` or `rejected`, the
+durable `provider_status_changed` event (`{provider, configured,
+verification}`), any recovery events, and the command receipt;
 `checkedAt`, the event `createdAt`, and the receipt share that timestamp, and
 `model_roles` is never modified.
 
@@ -414,10 +450,48 @@ and when it is missing (`NotFound`) makes no network call and commits only the
 receipt, returning the same sanitized unconfigured status the snapshot
 projection shows (a fresh provider projects `configured: false, verification:
 "unverified"`, while a previously recorded verification result is retained)
-without writing settings or an event. When present, the loaded key is
+without writing settings, events, or recovery. When present, the loaded key is
 registered with the logger, verified through the same request and transport,
-and its `{verification, checkedAt}` setting, event, and receipt commit
-together with the completion timestamp.
+and its command transaction commits the sanitized `provider_status` setting,
+matching open auth cut-off recovery for `verified` or `rejected`, the
+`provider_status_changed` event, any recovery events, and the receipt with the
+completion timestamp, exactly as saving does.
+
+The verification result drives auth cut-off recovery atomically. Matching
+requires an open `auth_missing` or `auth_rejected` cut-off whose store-only
+role and provider context are present, whose stored provider equals the
+command's provider, and whose stored role resolves to that provider through
+the current `model_roles` assignments and defaults; cut-offs without context,
+for another provider, or for a role now assigned to another provider are left
+untouched. On a fresh `rejected` result the same transaction updates each
+matching cut-off to kind `auth_rejected` with the matching Card wording,
+revising the open recovery Card with `card_revised` or emitting a replacement
+host Card with `card_created` and relinking `turn_cutoffs.card_id`, and writes
+no retry. On a fresh `verified` result the same transaction resolves each
+matching cut-off with `turn_cutoff_resolved`. Event order is
+`provider_status_changed` first, then the recovery events. A planned recovery
+item whose cut-off or linked Card changed after planning returns `409`
+`conflict` with the static message `provider key recovery conflicts with
+current cutoff or card state`; a reused command id carrying a different
+payload instead returns `409` `conflict` with `commandId already used with a
+different payload`. Both refusals roll back the whole command, writing no
+provider status, receipt, or events. The recovery envelope is computed by the
+Hub itself and never arrives from a client; an internally invalid envelope
+instead surfaces as `500` `internal` with the static message `internal
+error`, also writing nothing. An `unverified` result records the sanitized
+status only and never recovers.
+
+After a fresh `verified` commit has committed and published, the Hub invokes
+`TurnRetryControl::retry_last_turn(sessionId)` once per Session whose matching
+cut-off was resolved as a post-commit external effect; a retry command error
+is logged sanitized and does not roll back the committed provider status. A
+replayed save or verify command id returns its stored receipt without
+reapplying recovery or retrying, even if a matching open cut-off exists later;
+a concurrent duplicate command loser likewise commits nothing and does not
+recover. Verification and key removal never modify `model_roles` or switch
+provider. Key removal performs no recovery and affects future spawns,
+respawns, and turns only: a running OMP child keeps its injected provider key
+environment until disposal.
 `remove_provider_key` pre-checks the receipt and deletes the keychain entry
 before committing `{verification: "unverified"}` with no `checkedAt`, the
 `provider_status_changed` event, and the receipt; a missing key (`NotFound`) is
@@ -445,10 +519,16 @@ Command semantics follow
   result without re-applying state or emitting events. Reusing a `commandId`
   with a different payload returns `409` `conflict`. Failed validation leaves
   no receipt and no state change.
-- Conflicting Card state such as answering a closed Card returns `conflict`;
-  answering a note Card, an unknown action, an empty or oversized reply, or
-  an invalid name returns `invalid_command`; missing Card ids return
-  `not_found`.
+- Conflicting Card state such as answering a closed Card, or a different
+  command id against an already answered or withdrawn Card, returns
+  `conflict`; answering a note Card, an unknown or stale action, a frame
+  effect-bearing action, an empty or oversized reply, or an invalid name
+  returns `invalid_command`; missing Card ids return `not_found`. A failed
+  effect precondition does not refuse the answer: it commits the resolution
+  with a stored `effect_failed` result atomically.
+- A replayed `answer_card` command id returns its stored result with no
+  events, writes, effect plan, or external host work; a reused command id
+  with a different payload returns `409` `conflict`.
 - Commands serialize commit and event publication through one process lock so
   concurrent commands broadcast in ascending sequence order for gap-free
   WebSocket handoff.
@@ -456,20 +536,68 @@ Command semantics follow
 For an effect-bearing `answer_card`, the Hub dispatches on the typed
 `CardEffect` kind and payload: `open_provider_settings` with `{provider}`,
 `retry_turn` with `{cutoffId}`, `use_other_provider` with `{targetRole,
-provider, cutoffId}`, or `start_new_session` with `{cutoffId}` through the
-`HostEffectHandler` seam, never on the action id. Effect-bearing actions are
-allowed only on host-authored Cards; agent-authored Cards declaring an effect
-and unknown effect kinds are refused. The Hub validates and prepares an answer
-through the read pool, dispatches the handler before the resolution commits,
-and stores the typed effect result on the resolution. A failure message is
-bounded to `CARD_EFFECT_ERROR_MAX_BYTES` (1024 bytes) with char-boundary
-truncation and falls back to `effect failed` when empty. A failed effect still
-commits the Card answer, and replay returns the stored failure without invoking
-the handler again. The process wires `UnavailableHostEffectHandler`, so every
-effect resolves as a stored effect failure; in particular answering an
-`open_provider_settings` recovery action leaves the cut-off open. Atomic Card
-answer/effect execution, verification-triggered retry, role-override execution,
-and Card-driven dismissal remain future TES-83/TES-84 work.
+provider, cutoffId}`, or `start_new_session` with `{cutoffId}`, never on the
+action id. Effect-bearing actions are allowed only on host-authored Cards;
+agent-authored Cards declaring an effect and unknown effect kinds are refused.
+`Store::prepare_answer_card` checks receipt idempotency and validates the
+current Card answer against the read pool outside the command lock. The Hub
+then runs the `HostEffectHandler` pre-commit gate and preparation seam outside
+the command lock; the handler performs no external side effects and supplies
+`CardEffectHostFacts`: whether the other provider key is configured and its
+typed default assignment for `use_other_provider`, deterministic reserved
+fresh Session and new native-file facts for `start_new_session` (reserved
+without spawning, launching, or handshaking an OMP child), or a sanitized host
+failure. A handler failure becomes `host_failure` and is stored as
+`effect_failed` atomically with the Card answer. `Store::answer_card` runs one
+writer transaction under the command lock that re-validates Card open status,
+current revision, host author scope, and the typed effect precondition against
+current Record facts and the supplied host facts, and commits the resolution
+result (`effect_succeeded` or `effect_failed`), the effect's state transition,
+events, Wake, and receipt together. A failed precondition stores `effect_failed`
+atomically and leaves the cut-off, role override, and Session rows unchanged.
+The transaction's effect state changes are:
+
+- `retry_turn`: resolves the linked open cut-off with `turn_cutoff_resolved`
+  and returns a post-commit retry plan.
+- `use_other_provider`: only valid when the other provider key is configured;
+  re-pins the target role to that provider's default model and thinking
+  level, writes the sparse role override and quiet `model_role_changed` event,
+  resolves the linked cut-off, and returns a post-commit role-apply plan.
+- `start_new_session`: consumes the reserved fresh Session and new native-file
+  facts, closes the old Session and opens the new generation with
+  `session_renewed` reason `context_overflow`, dismisses the linked cut-off,
+  and returns a post-commit activation plan. Pre-commit reservation allocates
+  only those deterministic facts with no child spawn, RPC, or launch; the
+  post-commit activation launches and handshakes the fresh OMP child and
+  retries the retained failed turn. Uncommitted reserved resources are cleaned
+  up when the command conflicts, fails, or rolls back.
+- `open_provider_settings`: on success, records `effect_succeeded` on the Card
+  and leaves the linked cut-off open with no cut-off transition event; it
+  returns no post-commit external work for `HostEffectExecutor`. The View or
+  host chrome opens provider settings from the Card action.
+
+A failure message is normalized through `normalize_effect_error_message`: it
+is trimmed, falls back to `effect failed` when empty, and is bounded to
+`CARD_EFFECT_ERROR_MAX_BYTES` (1024 bytes) at a character boundary. Event
+publication runs under the command lock, but after the transaction commits the
+Hub runs the `HostEffectExecutor` post-commit external work for a live first
+commit whose effect succeeded (retry prompt, role respawn/apply, or
+new-session activation including OMP child launch/handshake and retained-turn
+retry) exactly once. A publication failure is still returned to the caller
+but does not suppress execution of that committed plan. `open_provider_settings`
+performs no `HostEffectExecutor` work and the View or host chrome opens
+provider settings from the Card action. Receipt replay returns the stored
+result and never re-executes the plan; conflict, reopen, and restart likewise
+never replay that external work. An executor failure is logged sanitized
+without altering the stored result. The process wires
+`UnavailableHostEffectHandler` and `UnavailableHostEffectExecutor`, so every
+effect currently fails closed and stores `effect_failed` atomically with
+message `host effect handler unavailable`; in particular answering an
+`open_provider_settings` recovery action leaves the cut-off open. Production
+host effect handler and executor wiring remains unavailable until Session
+runtime wiring. Verification-triggered auth cut-off recovery runs through the
+provider key command path described under [Turn cut-offs](#turn-cut-offs),
+not through Card effect execution.
 
 ### Artifacts over HTTP
 

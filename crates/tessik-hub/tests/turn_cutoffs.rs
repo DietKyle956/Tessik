@@ -32,14 +32,19 @@ use tessik_hub::cutoffs::{
     FailedTurnCutoffInput, PRE_REQUEST_STOP_REASON, PreRequestCutoffInput, TurnCutoffError,
     TurnCutoffRecovery, TurnCutoffService, TurnRetryClock, TurnRetryControl, TurnRetryControlError,
 };
-use tessik_hub::effects::UnavailableHostEffectHandler;
+use tessik_hub::effects::{UnavailableHostEffectExecutor, UnavailableHostEffectHandler};
 use tessik_hub::logging::HubLogger;
 use tessik_hub::publisher::EventPublisher;
 use tessik_hub::runtime::{RuntimeState, RuntimeUnavailable, RuntimeUnavailableReason};
 use tessik_hub::server::{self, ServeParams};
 use tessik_hub::session_roles::SessionRoleRegistry;
-use tessik_store::{EventsQuery, OpenTurnCutoffInput, Store, StoreError};
+use tessik_store::{
+    EventsQuery, OpenTurnCutoffInput, ProviderKeyStatusInput, ProviderKeyStatusOutcome, Store,
+    StoreError,
+};
 use tokio::sync::watch;
+
+mod common;
 
 const TOKEN: &str = "turn-cutoff-loopback-token";
 
@@ -103,12 +108,14 @@ async fn start_hub(home: &Path, store: Store) -> TestServer {
         artifacts,
         logger,
         effect_handler: Arc::new(UnavailableHostEffectHandler),
+        effect_executor: Arc::new(UnavailableHostEffectExecutor),
         runtime: RuntimeState::Unavailable(RuntimeUnavailable {
             reason: RuntimeUnavailableReason::HubExecutableUnavailable,
         }),
         keychain: Arc::new(tessik_core::MemoryKeychain::new()),
         provider_keys: Arc::new(tessik_hub::provider_keys::HttpsVerificationTransport::new()),
         session_roles: Arc::new(SessionRoleRegistry::new()),
+        turn_retry_control: None,
     };
     let handle = tokio::spawn(async move {
         if let Err(error) = server::serve(listener, params, std::future::pending::<()>()).await {
@@ -268,6 +275,8 @@ async fn snapshot_projects_session_pause_and_open_cutoff_without_mutating_status
                 retryable: Some(true),
                 failed_message_id: Some("msg-user-failed".to_string()),
                 card_id: Some(card_ids.card_id.clone()),
+                role: None,
+                provider: None,
                 created_at_ms: 1_700_000_000_000,
             },
             &CardAuthorScope::Host,
@@ -3236,4 +3245,79 @@ async fn pre_request_usable_key_opens_nothing() {
     );
     assert!(event_types(&store).is_empty());
     assert_no_publish(&mut subscriber);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_provider_status_opens_auth_rejected_with_matching_card() {
+    let (_directory, _home, store) = test_home();
+    let session = entity(360);
+    open_session(
+        &store,
+        &session,
+        "session-a",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let keychain = Arc::new(MemoryKeychain::new());
+    let secret = Secret::new("sk-rejected-status-secret");
+    keychain.store("deepseek", &secret).expect("store key");
+    store
+        .provider_key_status(ProviderKeyStatusInput {
+            command_id: entity(500),
+            payload_hash: hash('e'),
+            provider: Provider::Deepseek,
+            outcome: ProviderKeyStatusOutcome::Verified {
+                verification: ProviderVerification::Rejected,
+            },
+            completed_at_ms: 1_700_000_000_400,
+        })
+        .expect("commit rejected provider status");
+
+    let publisher = EventPublisher::new(16);
+    let mut subscriber = publisher.subscribe();
+    let service = TurnCutoffService::new(
+        store.clone(),
+        publisher,
+        Some(Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>),
+    );
+    let state = service
+        .provider_key_state(Provider::Deepseek)
+        .await
+        .expect("key state");
+    assert!(state.configured);
+    assert!(!state.keychain_unavailable);
+    assert_eq!(state.verification, ProviderVerification::Rejected);
+
+    let mut input = pre_request_input(&session, Provider::Deepseek);
+    input.created_at_ms = 1_700_000_001_000;
+    let outcome = service
+        .check_pre_request(input)
+        .await
+        .expect("pre-request check")
+        .expect("auth_rejected cutoff");
+    assert_eq!(outcome.cutoff.kind, CutoffKind::AuthRejected);
+    assert_ne!(outcome.cutoff.kind, CutoffKind::AuthMissing);
+    assert_recovery_card(
+        &store,
+        &outcome.cutoff,
+        CutoffKind::AuthRejected,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        false,
+        1_700_000_001_000,
+    );
+    let card_event = subscriber.try_recv().expect("published card");
+    assert_eq!(card_event.event_type, EVENT_CARD_CREATED);
+    let opened = subscriber.try_recv().expect("published opened");
+    assert_eq!(opened.event_type, EVENT_TURN_CUTOFF_OPENED);
+    assert_eq!(
+        opened.payload.fields.get("kind"),
+        Some(&json!("auth_rejected"))
+    );
+    assert_no_publish(&mut subscriber);
+    assert_eq!(common::model_roles_setting(&store), None);
+    let snapshot = store.snapshot().expect("snapshot");
+    let serialized =
+        serde_json::to_string(&(snapshot.settings, snapshot.sessions)).expect("serialize");
+    assert!(!serialized.contains(secret.expose_secret()));
 }

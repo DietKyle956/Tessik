@@ -57,7 +57,7 @@ changed at runtime.
    `clean_shutdown` marker, reporting whether the marker was present.
 5. The read pool and writer thread start.
 
-`SUPPORTED_SCHEMA_VERSION` is 8. A clean shutdown is recorded by
+`SUPPORTED_SCHEMA_VERSION` is 9. A clean shutdown is recorded by
 `close_clean`, which marks `clean_shutdown` in `meta`, stops the writer thread,
 and closes the read pool; repeated calls succeed. Dropping the last store
 handle sends a shutdown command to the writer.
@@ -77,6 +77,7 @@ registered by version:
 | 6 | `0006_card_threads_read_state.sql` | `card_messages`, message immutability, monotonic `read_at` |
 | 7 | `0007_sessions.sql` | `sessions` ledger and one-open-per-directory index |
 | 8 | `0008_turn_cutoffs.sql` | `turn_cutoffs` ledger and one-open-per-Session index |
+| 9 | `0009_turn_cutoff_context.sql` | nullable `turn_cutoffs.role`/`provider` context columns |
 
 Schema conventions are implemented in SQL: TEXT ids and statuses with `CHECK`
 constraints, UTC epoch millisecond timestamps, JSON TEXT validated with
@@ -110,6 +111,28 @@ Receipts are written for the Hub commands `set_hub_name`, `set_role_override`,
 authoring `withdraw_card`, and `author_reply_card`) do not record command
 receipts.
 
+`Store::answer_card` runs one writer transaction that covers the wider atomic
+answer: it rechecks the receipt, re-validates that the Card is open and the
+action belongs to the current revision with the expected author scope,
+re-evaluates the typed effect gate against current Record facts and supplied
+host facts, inserts the immutable resolution result (`reply_choice`,
+`effect_succeeded`, or `effect_failed`), marks the Card answered, appends the
+compact `card_answered` event plus any effect state events, inserts a pending
+Wake for an agent author, and stores the receipt. Effect state events and
+transitions are `turn_cutoff_resolved` for `retry_turn`; the sparse
+`model_roles` setting, `model_role_changed`, and `turn_cutoff_resolved` for
+`use_other_provider`; and the closed old Session row, new open Session row,
+`session_renewed` with reason `context_overflow`, and `turn_cutoff_dismissed`
+for `start_new_session`. On success, `open_provider_settings` records
+`effect_succeeded`, leaves the linked cut-off open and adds no cut-off event,
+and performs no post-commit external host work. A failed precondition or host
+failure commits the Card answer with a stored `effect_failed` result and
+leaves cut-off, role, and Session rows unchanged. Receipt replay returns the
+stored result with no events, writes, or post-commit effect plan; a different
+payload conflicts.
+Post-commit external effect work is not stored in the Record and is never
+replayed on receipt replay, conflict, reopen, or restart.
+
 `set_role_override` and `clear_role_override` run one writer transaction that
 writes the sparse `model_roles` setting row (for a clear, removing only the
 target role key), inserts the durable `model_role_changed` event for a state
@@ -129,7 +152,18 @@ hashes, and negative timestamps are refused before reaching the writer thread.
 
 Provider key status commands use one writer transaction to commit the
 sanitized `provider_status` setting, an optional durable
-`provider_status_changed` event, and the command receipt together. The stored
+`provider_status_changed` event, and the command receipt together. When a
+fresh save or verify result is `verified` or `rejected`, that same transaction
+also commits matching open `auth_missing`/`auth_rejected` cut-off recovery:
+`verified` resolves each matching cut-off with `turn_cutoff_resolved`;
+`rejected` flips each matching cut-off to `auth_rejected` and revises its open
+Card (`card_revised`) or emits a replacement host Card (`card_created`) and
+relinks `turn_cutoffs.card_id`. `provider_status_changed` is committed first,
+then any recovery events. An invalid recovery envelope, or a planned recovery
+item whose cut-off or linked Card changed after planning (reported as
+`RecoveryConflict`), fails and rolls back the whole command, leaving no
+provider status, receipt, or events; only a reused command id with a different
+payload hash reports the receipt `Conflict`. The stored
 setting is a JSON object keyed only by the known chat provider accounts
 (`deepseek`, `zai`) with entries `{verification, checkedAt?}`; `checkedAt` is a
 non-negative epoch-millisecond integer. Writing sanitizes existing stored JSON
@@ -140,16 +174,18 @@ way snapshot projection does, refusing malformed known-account entries with
 the timestamp captured when keychain/verification work completed; that same
 timestamp is the durable event `created_at` and the command receipt
 `created_at` committed in the same transaction. Removing resets that account
-to `{verification: "unverified"}` with no `checkedAt`. A verify that finds no
-stored key commits only the command receipt — no setting write and no event —
-and returns the sanitized unconfigured status the snapshot projection shows.
-The durable
+to `{verification: "unverified"}` with no `checkedAt` and performs no
+recovery. A verify that finds no stored key commits only the command receipt —
+no setting write, event, or recovery — and returns the sanitized unconfigured
+status the snapshot projection shows. The durable
 `provider_status_changed` event is written for Host with empty entity refs and
 carries only `{provider, configured, verification}`, never a key or
 `checkedAt`. The store also exposes a receipt lookup method so the Hub can
 return a stored result before keychain or network side effects; the command
-transaction rechecks the receipt for race safety and replays return the stored
-result with no events or writes.
+transaction rechecks the receipt for race safety, so replays return the stored
+result with no events, writes, or recovery even if a matching open cut-off
+exists later, and a concurrent duplicate command loser commits nothing and
+does not recover. `model_roles` is never modified by provider key commands.
 
 `Store::snapshot` performs one read transaction and returns the `record_id`,
 the current maximum event `seq` (zero when no events exist), all `settings`
@@ -226,8 +262,16 @@ Answered and withdrawn Cards freeze all fields except read state, and triggers
 reject new revisions or resolutions on terminal Cards.
 
 Card commands, wakes, and events commit atomically. Answering inserts the
-resolution, transitions the Card, inserts the compact `card_answered` event,
-inserts a pending Wake for a Mind or Drone author, and records the receipt.
+immutable resolution result, transitions the Card, inserts the compact
+`card_answered` event, inserts a pending Wake for a Mind or Drone author, and
+records the receipt in one transaction together with any typed effect state
+changes (see [Transactions and command receipts](#transactions-and-command-receipts)).
+Withdrawing a Card through either the shared authoring path or the Host View
+command dismisses any open cut-off linked to that Card by `card_id` and
+appends `turn_cutoff_dismissed` in the same transaction. Revising an open Card
+dismisses a linked open cut-off when the new actions no longer carry a typed
+effect payload referencing its id (`card_actions_reference_cutoff`); a
+revision that still references the cut-off keeps it open.
 A thread reply inserts the message, `card_replied` event, pending Wake for an
 agent author, and receipt. Wakes are stored in `wakes` with recipient
 (`mind` or `drone`), kind, JSON payload, entity references, status (`pending`,
@@ -290,22 +334,39 @@ requires it to be open, requires the same session directory, checks timestamp
 order and id novelty, closes the previous row with `closed_at`, inserts the
 new open row, and appends a durable `session_renewed` event carrying the
 previous and new session ids, the renewal reason, and an optional typed resume
-failure. Session rows store compact metadata and hashes only; system prompts,
+failure. The renewal reason set includes `context_overflow` for a Citizen
+`start_new_session` Card effect. Renewing a Session also dismisses any open
+turn cut-off for the previous Session with `turn_cutoff_dismissed` in the
+same transaction, after the `session_renewed` event.
+Session rows close only through renewal (`renew_session`, including the
+`start_new_session` Card effect); no standalone Session close API exists.
+Session rows store compact metadata and hashes only; system prompts,
 transcripts, token deltas, and native OMP files stay outside `hub.db`.
 
 ## Turn cut-offs
 
 The `turn_cutoffs` table stores one durable row per provider cut-off: `id`
-(UUIDv7), `session_id`, nullable `project_id`/`task_id`/`drone_id`, `kind`
+(UUIDv7), `session_id`, nullable `project_id`/`task_id`/`drone_id`, nullable
+store-only `role` and `provider` context columns added by migration
+`0009_turn_cutoff_context.sql` (CHECK-constrained: `role` spans the model-role
+labels and `provider` admits only the chat providers `deepseek` and `zai`;
+rows opened before that migration keep NULL), `kind`
 (`auth_missing`, `auth_rejected`, `rate_limited`, `context_overflow`,
 `network_transient`, or `unknown`), raw `stop_reason`, nullable
 `error_status` (u16 range), nullable `error_id` (U53 range), nullable
 `retryable` (stored as 0/1), nullable `failed_message_id`, nullable `card_id`,
 `status` (`open`, `resolved`, or `dismissed`), `created_at`, and nullable
 `resolved_at`. The id columns are plain text references matching `events` and
-`cards`, not foreign keys. `failed_message_id` points at the user message in
-the normalized transcript and never duplicates its body; the store has no
-transcript table or transcript mutation path.
+`cards`, not foreign keys. `role` and `provider` record which model role and
+provider the cut-off was opened for; key-verification recovery matches an open
+`auth_missing` or `auth_rejected` cut-off to the verified or rejected provider
+by requiring the stored `provider` to equal it and resolving the stored
+`role` through the current `model_roles` settings, so cut-offs without context
+or whose role now resolves to another provider are skipped. They never change
+the wire `TurnCutoff` contract and never appear in events.
+`failed_message_id` points at the user message in the normalized transcript
+and never duplicates its body; the store has no transcript table or
+transcript mutation path.
 
 A partial unique index allows at most one `open` row per Session. `status`
 and `resolved_at` are consistent by SQL check: open rows have no
@@ -315,7 +376,12 @@ change: every Session continues to store only `open` or `closed`, and other
 Sessions are unaffected by one Session's cut-off. `Store::open_turn_cutoff`
 generates the UUIDv7 id and atomically inserts the row plus the
 Activity-visible `turn_cutoff_opened` event; a duplicate open attempt for the
-same Session returns `Conflict` and writes or emits nothing.
+same Session returns `Conflict` and writes or emits nothing. Its
+`OpenTurnCutoffInput` carries nullable store-only `role`/`provider` values
+recorded on the row; they never appear on the wire or in events.
+`Store::list_open_turn_cutoffs` reads every open row through the pool for
+key-verification matching.
+
 `Store::resolve_turn_cutoff` and `Store::dismiss_turn_cutoff` atomically
 transition only an open row, set `resolved_at`, and append the matching
 Activity-visible event; repeated or invalid transitions are refused without
@@ -323,6 +389,34 @@ an event. `Store::get_turn_cutoff`, `get_open_turn_cutoff`, and
 `session_is_paused` read through the pool, and malformed stored values map to
 `Corrupt`. The failed turn and its transcript remain untouched for a later
 single retry or dismissal.
+
+Open cut-offs are transitioned atomically with every owning command or
+lifecycle write. `retry_turn` and `use_other_provider` Card answers resolve the
+linked cut-off with `turn_cutoff_resolved`; `open_provider_settings` leaves it
+open. Dismissal with `turn_cutoff_dismissed` commits in the same transaction
+when the linked Card is withdrawn, when a revision supersedes the Card so no
+action still references the cut-off, when the owning Session is renewed
+(closing the previous Session row without retry), and as part of a
+`start_new_session` Card answer.
+
+A rejected provider key verification updates each matching open auth cut-off
+inside the provider key command's writer transaction, applying each planned
+rejection inside that one commit; there is no standalone store entry point for
+a rejection: it flips `kind` to `auth_rejected`, revises
+the linked Card with the ADR 0005 `auth_rejected` wording and appends the
+durable `card_revised` event when the Card is still open, or emits a new host
+Card and appends `card_created` when the prior Card was answered, relinking
+`turn_cutoffs.card_id`. Only `card_revised` and `card_created` recovery events
+are emitted for a rejection, after `provider_status_changed`. A `verified`
+result instead resolves each matching open `auth_missing` or `auth_rejected`
+cut-off with `turn_cutoff_resolved` in the same command transaction so the
+paused turn retries once; the post-commit `retry_last_turn` call is an
+external effect invoked once per resolved Session after a fresh verified
+commit, and its error is logged sanitized without rolling back the committed
+provider status. `unverified` writes nothing beyond the sanitized status
+setting and event committed by the provider key command itself. Receipt
+replay of a save or verify command returns the stored result and never repeats
+the recovery, retry, or rejection update.
 
 ## Retention and cleanup
 

@@ -4,12 +4,13 @@ use rusqlite::{Connection, params};
 use tempfile::tempdir;
 use tessik_contract::{
     ActorKind, CardAction, CardActionAuthoring, CardAuthoring, CardEvidence, CardEvidenceAuthoring,
-    CardPictures, CardPicturesAuthoring, CardResolutionResult, CardRevisedPayload, CardStatus,
-    CardWithdrawn, CardWithdrawnPayload, CommandResult, EVENT_CARD_CREATED, EVENT_CARD_REVISED,
+    CardPictures, CardPicturesAuthoring, CardRevisedPayload, CardStatus, CardWithdrawn,
+    CardWithdrawnPayload, CommandResult, EVENT_CARD_CREATED, EVENT_CARD_REVISED,
     EVENT_CARD_WITHDRAWN, EventActor, EventPayload, EventRefs,
 };
 use tessik_core::{
-    CardActionSource, CardAuthorScope, CardIds, CardRevisionChange, CardValidationError,
+    CardActionSource, CardAuthorScope, CardEffectHostFacts, CardIds, CardRevisionChange,
+    CardValidationError,
 };
 use tessik_store::{AnswerCardInput, EventsQuery, Store, StoreError, WithdrawCardInput};
 
@@ -136,7 +137,7 @@ fn answer_input(
         action_id: action_id.to_string(),
         answers: Vec::new(),
         source: CardActionSource::HostChrome,
-        result: CardResolutionResult::ReplyChoice,
+        host_facts: CardEffectHostFacts::default(),
         created_at_ms,
     }
 }

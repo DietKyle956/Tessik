@@ -59,7 +59,7 @@ Tessik's `tessik-agent` seam owns every OMP child process. One pinned standalone
 
 - One Tessik Session row equals one OMP conversation. The contract stamp is SHA-256 over the canonical system prompt content, the sorted active tool surface (built-in allowlist plus host tool names, descriptions, and parameter schemas), and the Session kind.
 - cwd is a separate resume precondition: a Drone resumes only into the same worktree; a Mind resumes into its neutral scratch cwd.
-- On open or resume, if the stored native file exists and stamp and cwd match, the child starts with `--resume <path>`. Otherwise a new native session file starts in the same session directory, the old Session row closes, a new Session row is created with the new stamp, and a typed `session_renewed` domain event records the reason (`prompt_changed`, `tools_changed`, `worktree_changed`, `file_missing`, `file_corrupt`).
+- On open or resume, if the stored native file exists and stamp and cwd match, the child starts with `--resume <path>`. Otherwise a new native session file starts in the same session directory, the old Session row closes, a new Session row is created with the new stamp, and a typed `session_renewed` domain event records the reason (`prompt_changed`, `tools_changed`, `worktree_changed`, `file_missing`, `file_corrupt`, or `context_overflow` for the ADR 0005 "Start new conversation" reset).
 - A failed resume retries once as a fresh session and records the reason. Old native files and transcripts stay under ADR 0002 retention until explicit purge.
 
 ## Approval, built-in tools, audit, and hook seam

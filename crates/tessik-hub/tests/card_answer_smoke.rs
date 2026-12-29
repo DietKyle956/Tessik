@@ -19,11 +19,11 @@ use tempfile::TempDir;
 use tessik_contract::{
     Card, CardActionAuthoring, CardAnsweredPayload, CardAuthoring, CardEffect, CardEffectFailure,
     CardEffectRetryTurn, CardResolutionResult, CardRevisedPayload, CardRevision, CardStatus,
-    CardWithdrawnPayload, CommandResponse, CommandResult, ErrorCode, ErrorEnvelope, EventPayload,
-    EventsResponse, Sequence,
+    CardWithdrawnPayload, CommandResponse, CommandResult, CutoffKind, ErrorCode, ErrorEnvelope,
+    EventPayload, EventsResponse, Sequence, SessionKind, TurnCutoffStatus,
 };
-use tessik_core::{CardAuthorScope, CardIds, CardRevisionChange};
-use tessik_store::Store;
+use tessik_core::{CardAuthorScope, CardIds, CardRevisionChange, OpenSessionRecord};
+use tessik_store::{OpenTurnCutoffInput, Store};
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -722,19 +722,64 @@ fn answer_host_effect_card_over_http_records_typed_failure_and_replays() {
     let sandbox = Sandbox::new();
     let card_id = entity(20);
     let revision_id = entity(21);
+    let session_id = entity(22);
+    let cutoff_id = entity(900);
     let retry_effect = CardEffect::RetryTurn(CardEffectRetryTurn {
-        cutoff_id: entity(900),
+        cutoff_id: cutoff_id.clone(),
     });
     {
         let store = sandbox.seed_store();
-        seed_card(
-            &store,
-            CardAuthorScope::Host,
-            &card_id,
-            &revision_id,
-            vec![action("recover", "Recover", Some(retry_effect.clone()))],
-            1_700_000_000_000,
-        );
+        store
+            .open_session(OpenSessionRecord {
+                id: session_id.clone(),
+                kind: SessionKind::Mind,
+                drone_id: None,
+                session_dir: "smoke-effect-session".to_string(),
+                native_session_file: "native-smoke-effect.jsonl".to_string(),
+                stamp: "a".repeat(64),
+                prompt_hash: "b".repeat(64),
+                tools_hash: "c".repeat(64),
+                cwd: "/work".to_string(),
+                created_at_ms: 1_700_000_000_000,
+            })
+            .expect("open session");
+        let authoring = CardAuthoring {
+            project_id: Some(entity(101)),
+            task_id: Some(entity(102)),
+            drone_id: None,
+            session_id: Some(session_id.clone()),
+            title: "Smoke card".to_string(),
+            body: "Smoke card body".to_string(),
+            actions: vec![action("recover", "Recover", Some(retry_effect.clone()))],
+            evidence: None,
+        };
+        store
+            .open_turn_cutoff_with_card(
+                &cutoff_id,
+                OpenTurnCutoffInput {
+                    session_id: session_id.clone(),
+                    project_id: Some(entity(101)),
+                    task_id: Some(entity(102)),
+                    drone_id: None,
+                    kind: CutoffKind::ContextOverflow,
+                    stop_reason: "error".to_string(),
+                    error_status: Some(400),
+                    error_id: Some(0x0080_0000),
+                    retryable: Some(false),
+                    failed_message_id: Some("msg-user-failed".to_string()),
+                    card_id: Some(card_id.clone()),
+                    role: None,
+                    provider: None,
+                    created_at_ms: 1_700_000_001_000,
+                },
+                &CardAuthorScope::Host,
+                &authoring,
+                CardIds {
+                    card_id: card_id.clone(),
+                    revision_id: revision_id.clone(),
+                },
+            )
+            .expect("open cutoff with card");
         store.close_clean().expect("close seeded store");
     }
     let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
@@ -805,6 +850,11 @@ fn answer_host_effect_card_over_http_records_typed_failure_and_replays() {
             message: "host effect handler unavailable".to_string(),
         })
     );
+    let cutoff = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("read cutoff")
+        .expect("cutoff present");
+    assert_eq!(cutoff.status, TurnCutoffStatus::Open);
     assert!(store.wakes_for_card(&card_id).expect("wakes").is_empty());
     store.close_clean().expect("close closed reopened store");
 }

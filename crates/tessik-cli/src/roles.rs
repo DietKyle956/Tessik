@@ -4,14 +4,10 @@
 //! authenticated `/api/snapshot` read. Writes use the same protocol gate and
 //! then post one `tessik-contract` `CommandRequest` to `/api/commands`.
 
-use tessik_contract::{
-    ClearRoleOverride, Command, CommandRequest, CommandResponse, CommandResult, RoleAssignment,
-    SetRoleOverride,
-};
-use uuid::Uuid;
+use tessik_contract::{ClearRoleOverride, Command, CommandResult, RoleAssignment, SetRoleOverride};
 
 use crate::error::CliError;
-use crate::protocol::HubSession;
+use crate::protocol::{HubSession, send_command};
 
 pub(crate) fn run_get() -> Result<String, CliError> {
     let snapshot = HubSession::connect()?.snapshot()?;
@@ -45,49 +41,26 @@ pub(crate) fn run_set(
         model_id: model_id.map(str::to_string),
         thinking_level: thinking_level.map(str::to_string),
     });
-    let response = send_command(command)?;
-    match response.result {
-        CommandResult::RoleOverrideSet(result) => Ok(format!(
+    send_command(command, |result| match result {
+        CommandResult::RoleOverrideSet(result) => Some(format!(
             "{}: {}\n",
             result.role.as_str(),
             format_assignment(&result.assignment)
         )),
-        _ => Err(CliError::InvalidResponse),
-    }
+        _ => None,
+    })
 }
 
 pub(crate) fn run_clear(role: &str) -> Result<String, CliError> {
     let command = Command::ClearRoleOverride(ClearRoleOverride {
         role: role.to_string(),
     });
-    let response = send_command(command)?;
-    match response.result {
+    send_command(command, |result| match result {
         CommandResult::RoleOverrideCleared(result) => {
-            Ok(format!("{}: cleared\n", result.role.as_str()))
+            Some(format!("{}: cleared\n", result.role.as_str()))
         }
-        _ => Err(CliError::InvalidResponse),
-    }
-}
-
-fn send_command(command: Command) -> Result<CommandResponse, CliError> {
-    let session = HubSession::connect()?;
-
-    let command_id = generate_command_id();
-    let request = CommandRequest {
-        command_id: command_id.clone(),
-        command,
-    };
-    let body = serde_json::to_vec(&request).map_err(|_| CliError::InvalidResponse)?;
-
-    let decoded = session.post_command(&body)?;
-    if decoded.command_id != command_id {
-        return Err(CliError::InvalidResponse);
-    }
-    Ok(decoded)
-}
-
-fn generate_command_id() -> String {
-    Uuid::now_v7().to_string()
+        _ => None,
+    })
 }
 
 fn format_assignment(assignment: &RoleAssignment) -> String {

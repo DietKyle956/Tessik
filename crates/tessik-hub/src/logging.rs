@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
-use tessik_core::{Redactor, Secret};
+use tessik_core::{REDACTED, Redactor, Secret};
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
 
@@ -135,6 +135,21 @@ impl HubLogger {
         self.lock().redactor.register_secret(secret);
     }
 
+    /// Redact registered secrets, credential patterns, and filesystem paths
+    /// from arbitrary text before it is persisted, logged, or returned.
+    ///
+    /// This reuses the Hub's logger redactor so persisted effect failures and
+    /// log lines apply the same registered-secret and bearer/API-key/sk-token
+    /// filtering, with absolute filesystem path tokens removed as a final
+    /// defense in depth.
+    pub fn redact_text(&self, input: &str) -> String {
+        let redacted = {
+            let state = self.lock();
+            state.redactor.redact(input)
+        };
+        redact_filesystem_paths(&redacted)
+    }
+
     /// Log one completed HTTP request with its correlation identifier.
     ///
     /// `path` must already exclude any query string, and no headers or bodies
@@ -244,6 +259,41 @@ impl HubLogger {
         }))
     }
 
+    /// Log one sanitized post-commit host effect executor failure.
+    ///
+    /// Only the typed effect kind and normalized failure message are recorded;
+    /// the message passes through the standard redactor and rotation path.
+    pub fn log_host_effect_error(&self, effect: &str, message: &str) -> Result<(), HubError> {
+        let redacted = self.redact_text(message);
+        let message = tessik_core::normalize_effect_error_message(&redacted);
+        self.write_value(json!({
+            "timestamp": timestamp_now(),
+            "level": "warn",
+            "event": "host_effect_error",
+            "effect": effect,
+            "message": message,
+        }))
+    }
+
+    /// Log one sanitized post-commit turn cut-off recovery failure.
+    ///
+    /// Only the provider keychain account name and the typed error's static,
+    /// payload-free message are accepted; no raw store error, key material, or
+    /// prompts reach the log line.
+    pub fn log_turn_cutoff_recovery_error(
+        &self,
+        provider: &str,
+        reason: &str,
+    ) -> Result<(), HubError> {
+        self.write_value(json!({
+            "timestamp": timestamp_now(),
+            "level": "warn",
+            "event": "turn_cutoff_recovery_error",
+            "provider": provider,
+            "reason": reason,
+        }))
+    }
+
     fn lock(&self) -> MutexGuard<'_, LoggerState> {
         self.inner.lock().unwrap_or_else(|err| err.into_inner())
     }
@@ -278,6 +328,89 @@ impl HubLogger {
         state.active_len = state.active_len.saturating_add(len);
         Ok(())
     }
+}
+
+/// Replace absolute filesystem path tokens (POSIX, home-relative, Windows
+/// drive, and UNC) with [`REDACTED`].
+///
+/// This complements the core [`Redactor`], which filters registered secrets
+/// and credential-like patterns but has no filesystem-path rule. Non-path
+/// prose is left byte-for-byte unchanged.
+fn redact_filesystem_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if is_path_token_start(bytes, index) {
+            let mut end = index;
+            while end < bytes.len() && !is_path_delimiter(bytes[end]) {
+                end += 1;
+            }
+            let token = &input[index..end];
+            if looks_like_filesystem_path(token) {
+                out.push_str(&input[copied..index]);
+                out.push_str(REDACTED);
+                copied = end;
+                index = end;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+fn is_path_token_start(bytes: &[u8], index: usize) -> bool {
+    let boundary = index == 0 || is_path_start_boundary(bytes[index - 1]);
+    if !boundary {
+        return false;
+    }
+    let byte = bytes[index];
+    if matches!(byte, b'/' | b'~' | b'\\') {
+        return true;
+    }
+    byte.is_ascii_alphabetic()
+        && index + 2 < bytes.len()
+        && bytes[index + 1] == b':'
+        && matches!(bytes[index + 2], b'\\' | b'/')
+}
+
+fn is_path_start_boundary(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b'"' | b'\'' | b'(' | b'[' | b'{' | b'<' | b'>' | b'=' | b',' | b';' | b':'
+        )
+}
+
+fn is_path_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b',' | b';'
+        )
+}
+
+fn looks_like_filesystem_path(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if let Some(rest) = token.strip_prefix('/') {
+        return !rest.is_empty()
+            && rest
+                .bytes()
+                .any(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    }
+    if token.starts_with("~/") || token.starts_with("~\\") {
+        return token.len() > 2;
+    }
+    if token.starts_with("\\\\") {
+        return token.len() > 2;
+    }
+    bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
 }
 
 fn validate_and_enforce_log_paths(logs_dir: &Path) -> Result<(), HubError> {
@@ -436,6 +569,36 @@ mod tests {
             assert!(!text.contains(marker), "leaked {marker} in {text}");
         }
         assert!(text.contains(REDACTED), "log was {text}");
+    }
+
+    #[test]
+    fn redact_text_applies_registered_secrets_patterns_and_paths() {
+        let dir = tempdir().expect("tempdir");
+        let logger = HubLogger::open(dir.path()).expect("open logger");
+        logger.register_secret(Secret::new("loaded-text-marker-1"));
+        let redacted = logger.redact_text(
+            "failed at /home/private/tessik/state.db with Authorization: Bearer bearer-text-marker-2 \
+             api_key=api-text-marker-3 sk-live-text-marker-4 loaded-text-marker-1",
+        );
+        for marker in [
+            "/home/private/tessik/state.db",
+            "bearer-text-marker-2",
+            "api-text-marker-3",
+            "sk-live-text-marker-4",
+            "loaded-text-marker-1",
+        ] {
+            assert!(!redacted.contains(marker), "leaked {marker} in {redacted}");
+        }
+        assert!(redacted.contains(REDACTED), "redacted text was {redacted}");
+        assert!(redacted.contains("failed at [redacted]"), "{redacted}");
+        assert_eq!(
+            logger.redact_text("host effect handler unavailable"),
+            "host effect handler unavailable"
+        );
+        assert_eq!(
+            logger.redact_text("renewal session directory must match previous session directory"),
+            "renewal session directory must match previous session directory"
+        );
     }
 
     #[test]

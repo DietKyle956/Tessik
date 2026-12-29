@@ -17,3 +17,8 @@ zeroize = "1.9"
 
 [dev-dependencies]
 tempfile = "3"
+tessik-core = { path = "../tessik-core" }
+tessik-store = { path = "../tessik-store" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { version = "0.32", features = ["inotify", "poll"] }

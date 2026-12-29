@@ -2708,6 +2708,9 @@ public enum SessionRenewedReason: String, Codable {
 	case fileMissing = "file_missing"
 	/// The persisted Session file was corrupt.
 	case fileCorrupt = "file_corrupt"
+	/// The Citizen started a new conversation after a residual context
+	/// overflow (ADR 0005).
+	case contextOverflow = "context_overflow"
 }
 
 /// Typed, sanitized cause of a failed resume attempt that triggered a fresh
@@ -2769,7 +2772,7 @@ public enum SessionRenewedResumeFailure: String, Codable {
 /// Compact durable facts for a renewed Session.
 /// 
 /// Prompts, paths, and transcripts never travel in the event payload. `reason`
-/// stays within the closed five-value [`SessionRenewedReason`] set;
+/// stays within the closed [`SessionRenewedReason`] set;
 /// `resumeFailure` records why a failed resume attempt was retried as a fresh
 /// Session and is omitted when renewal was not caused by a failed resume.
 public struct SessionRenewedPayload: Codable {

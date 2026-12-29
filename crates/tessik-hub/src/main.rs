@@ -8,7 +8,10 @@ use tessik_core::keychain::Keychain;
 use tessik_core::secret::Secret;
 use tessik_hub::artifacts::ArtifactStore;
 use tessik_hub::config;
-use tessik_hub::effects::UnavailableHostEffectHandler;
+use tessik_hub::effects::{
+    HostEffectExecutor, HostEffectHandler, UnavailableHostEffectExecutor,
+    UnavailableHostEffectHandler,
+};
 use tessik_hub::error::HubError;
 use tessik_hub::home;
 use tessik_hub::keychain::OsKeychain;
@@ -90,6 +93,8 @@ async fn run_locked(
     let provider_keys = Arc::new(HttpsVerificationTransport::new());
 
     let gc_task = spawn_periodic_gc(artifacts.clone());
+    let effect_handler: Arc<dyn HostEffectHandler> = Arc::new(UnavailableHostEffectHandler);
+    let effect_executor: Arc<dyn HostEffectExecutor> = Arc::new(UnavailableHostEffectExecutor);
     let result = server::serve(
         listener,
         server::ServeParams {
@@ -100,11 +105,13 @@ async fn run_locked(
             store: store.clone(),
             artifacts,
             logger,
-            effect_handler: Arc::new(UnavailableHostEffectHandler),
+            effect_handler,
+            effect_executor,
             runtime,
             keychain,
             provider_keys,
             session_roles: Arc::new(SessionRoleRegistry::new()),
+            turn_retry_control: None,
         },
         shutdown_signal(),
     )

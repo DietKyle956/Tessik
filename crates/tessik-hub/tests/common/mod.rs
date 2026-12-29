@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
+use tessik_store::Store;
 
 /// Sentinel values used to prove request and error surfaces never echo
 /// sensitive inputs or internal details.
@@ -223,4 +224,14 @@ pub fn assert_log_files_sanitized(
         );
     }
     combined_logs
+}
+
+/// Read the persisted raw `model_roles` setting for role-preservation checks.
+pub fn model_roles_setting(store: &Store) -> Option<Value> {
+    store
+        .snapshot()
+        .expect("snapshot")
+        .settings
+        .get("model_roles")
+        .cloned()
 }
