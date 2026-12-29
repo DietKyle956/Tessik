@@ -1887,6 +1887,68 @@ export interface SubMindAnswer {
 }
 
 /**
+ * Payload for the durable `usage_recorded` event.
+ * 
+ * Attribution comes from the resolved Session model and role. Required token
+ * counts are always present; optional message, reasoning, context, and cost
+ * fields are omitted when absent and never defaulted to zero, so a measured
+ * zero stays distinguishable from an absent value. Session, Project, Task,
+ * and Drone references travel in the event's entity refs, not here.
+ */
+export interface UsageRecordedPayload {
+	/** Usage ledger row id. */
+	usageId: EntityId;
+	/** Model role the usage is attributed to. */
+	role: ModelRole;
+	/** Provider that served the request. */
+	provider: Provider;
+	/** Model id that served the request. */
+	modelId: string;
+	/** Assistant message id for OMP rows; absent for Sub-Mind rows. */
+	messageId?: EntityId;
+	/** Input tokens consumed by the request. */
+	inputTokens: number;
+	/** Output tokens produced by the model. */
+	outputTokens: number;
+	/** Tokens read from the provider prompt cache. */
+	cacheReadTokens: number;
+	/** Tokens written to the provider prompt cache. */
+	cacheWriteTokens: number;
+	/** Total tokens reported by the provider. */
+	totalTokens: number;
+	/** Reasoning tokens when reported; omitted when absent. */
+	reasoningTokens?: number;
+	/** Context window tokens when reported; omitted when absent. */
+	contextTokens?: number;
+	/** Input cost in USD when reported; omitted when absent. */
+	costInputUsd?: number;
+	/** Output cost in USD when reported; omitted when absent. */
+	costOutputUsd?: number;
+	/** Cache-read cost in USD when reported; omitted when absent. */
+	costCacheReadUsd?: number;
+	/** Cache-write cost in USD when reported; omitted when absent. */
+	costCacheWriteUsd?: number;
+	/** Total cost in USD when reported; omitted when absent. */
+	costTotalUsd?: number;
+}
+
+/**
+ * Wire shape of the durable `usage_recorded` event.
+ * 
+ * The generic [`Event`](crate::Event) wire envelope carries the same flat
+ * payload fields; this specialized type makes the event schema explicit for
+ * clients and fixtures.
+ */
+export interface UsageRecordedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: UsageRecordedPayload;
+}
+
+/**
  * Closed typed bridge envelope union.
  * 
  * Tagged adjacently with `type` (snake_case) and `content`.
@@ -5533,6 +5595,96 @@ function decodeUnsubscribeStreamFrameValue(input: unknown, path: string): Unsubs
 	return result as unknown as UnsubscribeStreamFrame;
 }
 
+export function decodeUsageRecordedEvent(input: unknown): UsageRecordedEvent {
+	return decodeUsageRecordedEventValue(parseJsonInput(input), "UsageRecordedEvent");
+}
+
+export function encodeUsageRecordedEvent(value: UsageRecordedEvent): string {
+	return canonicalJson(decodeUsageRecordedEventValue(value, "UsageRecordedEvent")) + "\n";
+}
+
+function decodeUsageRecordedEventValue(input: unknown, path: string): UsageRecordedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeUsageRecordedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as UsageRecordedEvent;
+}
+
+export function decodeUsageRecordedPayload(input: unknown): UsageRecordedPayload {
+	return decodeUsageRecordedPayloadValue(parseJsonInput(input), "UsageRecordedPayload");
+}
+
+export function encodeUsageRecordedPayload(value: UsageRecordedPayload): string {
+	return canonicalJson(decodeUsageRecordedPayloadValue(value, "UsageRecordedPayload")) + "\n";
+}
+
+function decodeUsageRecordedPayloadValue(input: unknown, path: string): UsageRecordedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["usageId"];
+	result["usageId"] = expectString(raw0, fieldPath(path, "usageId"));
+	const raw1 = value["role"];
+	result["role"] = decodeModelRoleValue(raw1, fieldPath(path, "role"));
+	const raw2 = value["provider"];
+	result["provider"] = decodeProviderValue(raw2, fieldPath(path, "provider"));
+	const raw3 = value["modelId"];
+	result["modelId"] = expectString(raw3, fieldPath(path, "modelId"));
+	const raw4 = value["messageId"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["messageId"] = expectString(raw4, fieldPath(path, "messageId"));
+	}
+	const raw5 = value["inputTokens"];
+	result["inputTokens"] = expectU53(raw5, fieldPath(path, "inputTokens"));
+	const raw6 = value["outputTokens"];
+	result["outputTokens"] = expectU53(raw6, fieldPath(path, "outputTokens"));
+	const raw7 = value["cacheReadTokens"];
+	result["cacheReadTokens"] = expectU53(raw7, fieldPath(path, "cacheReadTokens"));
+	const raw8 = value["cacheWriteTokens"];
+	result["cacheWriteTokens"] = expectU53(raw8, fieldPath(path, "cacheWriteTokens"));
+	const raw9 = value["totalTokens"];
+	result["totalTokens"] = expectU53(raw9, fieldPath(path, "totalTokens"));
+	const raw10 = value["reasoningTokens"];
+	if (raw10 !== undefined && raw10 !== null) {
+		result["reasoningTokens"] = expectU53(raw10, fieldPath(path, "reasoningTokens"));
+	}
+	const raw11 = value["contextTokens"];
+	if (raw11 !== undefined && raw11 !== null) {
+		result["contextTokens"] = expectU53(raw11, fieldPath(path, "contextTokens"));
+	}
+	const raw12 = value["costInputUsd"];
+	if (raw12 !== undefined && raw12 !== null) {
+		result["costInputUsd"] = expectNumber(raw12, fieldPath(path, "costInputUsd"));
+	}
+	const raw13 = value["costOutputUsd"];
+	if (raw13 !== undefined && raw13 !== null) {
+		result["costOutputUsd"] = expectNumber(raw13, fieldPath(path, "costOutputUsd"));
+	}
+	const raw14 = value["costCacheReadUsd"];
+	if (raw14 !== undefined && raw14 !== null) {
+		result["costCacheReadUsd"] = expectNumber(raw14, fieldPath(path, "costCacheReadUsd"));
+	}
+	const raw15 = value["costCacheWriteUsd"];
+	if (raw15 !== undefined && raw15 !== null) {
+		result["costCacheWriteUsd"] = expectNumber(raw15, fieldPath(path, "costCacheWriteUsd"));
+	}
+	const raw16 = value["costTotalUsd"];
+	if (raw16 !== undefined && raw16 !== null) {
+		result["costTotalUsd"] = expectNumber(raw16, fieldPath(path, "costTotalUsd"));
+	}
+	return result as unknown as UsageRecordedPayload;
+}
+
 export function decodeVerifyProviderKey(input: unknown): VerifyProviderKey {
 	return decodeVerifyProviderKeyValue(parseJsonInput(input), "VerifyProviderKey");
 }
@@ -6127,6 +6279,7 @@ export type EventDispatchOutcome =
 	| { kind: "event"; eventType: "turn_cutoff_dismissed"; event: TurnCutoffDismissedEvent }
 	| { kind: "event"; eventType: "turn_cutoff_opened"; event: TurnCutoffOpenedEvent }
 	| { kind: "event"; eventType: "turn_cutoff_resolved"; event: TurnCutoffResolvedEvent }
+	| { kind: "event"; eventType: "usage_recorded"; event: UsageRecordedEvent }
 	| { kind: "snapshot_resync"; reason: string };
 
 export function dispatchEvent(input: unknown): EventDispatchOutcome {
@@ -6222,6 +6375,12 @@ export function dispatchEvent(input: unknown): EventDispatchOutcome {
 		case "turn_cutoff_resolved":
 			try {
 				return { kind: "event", eventType: "turn_cutoff_resolved", event: decodeTurnCutoffResolvedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "usage_recorded":
+			try {
+				return { kind: "event", eventType: "usage_recorded", event: decodeUsageRecordedEventValue(object, "Event") };
 			} catch (error) {
 				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
 			}

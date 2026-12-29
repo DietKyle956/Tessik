@@ -37,12 +37,12 @@ use tessik_contract::{
     CommandResult, CutoffKind, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ,
     EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
     EVENT_MODEL_ROLE_CHANGED, EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED,
-    EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, ErrorBody,
-    ErrorCode, ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs,
-    EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC,
-    FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN,
-    FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX,
-    HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead, MetaResponse, ModelRole,
+    EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED,
+    EVENT_USAGE_RECORDED, ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame, Event, EventActor,
+    EventFrame, EventPayload, EventRefs, EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC,
+    FRAME_CSP_FONT_SRC, FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC,
+    FRAME_FONTS_ORIGIN, FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN,
+    FRAME_SANDBOX, HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead, MetaResponse, ModelRole,
     ModelRoleAssignments, ModelRoleChangedEvent, ModelRoleChangedPayload, ModelRoleOverrides,
     NoticeLevel, PROTOCOL_VERSION, Provider, ProviderStatus, ProviderStatusChangedEvent,
     ProviderStatusChangedPayload, ProviderVerification, RemoveProviderKey, ReplyToCard,
@@ -60,9 +60,10 @@ use tessik_contract::{
     SubscribeStreamFrame, ThinkingLevel, ToolOrigin, TurnCutoff, TurnCutoffDismissedEvent,
     TurnCutoffDismissedPayload, TurnCutoffOpenedEvent, TurnCutoffOpenedPayload,
     TurnCutoffResolvedEvent, TurnCutoffResolvedPayload, TurnCutoffStatus, UnsubscribeStreamFrame,
-    VerifyProviderKey, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED,
-    Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard,
-    bridge_direction, parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
+    UsageRecordedEvent, UsageRecordedPayload, VerifyProviderKey, WS_CLOSE_FORBIDDEN,
+    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
+    WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
+    parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
     validate_bridge_envelope,
 };
 use typeshare::U53;
@@ -6225,6 +6226,8 @@ fn activity_visible_event_types_match_visible_card_event_fixtures() {
         "session_renewed_event.json",
         "session_renewed_resume_failure_event.json",
         "session_renewed_context_overflow_event.json",
+        "usage_recorded_event.json",
+        "usage_recorded_event_absent_optional.json",
     ] {
         let event_type = decode_fixture::<Event>(name).event_type;
         assert!(
@@ -7364,5 +7367,164 @@ fn session_snapshot_wire_shape_exposes_derived_pause_state() {
     assert_eq!(
         serde_json::to_value(&idle).expect("snapshot must encode"),
         idle_value
+    );
+}
+
+fn full_usage_recorded_payload() -> UsageRecordedPayload {
+    UsageRecordedPayload {
+        usage_id: "0190d8f0-0000-7000-8000-000000000501".to_string(),
+        role: ModelRole::Drone,
+        provider: Provider::Deepseek,
+        model_id: "deepseek-v4-flash".to_string(),
+        message_id: Some("0190d8f0-0000-7000-8000-000000000302".to_string()),
+        input_tokens: u53(1200),
+        output_tokens: u53(340),
+        cache_read_tokens: u53(100),
+        cache_write_tokens: u53(50),
+        total_tokens: u53(1690),
+        reasoning_tokens: Some(u53(80)),
+        context_tokens: Some(u53(2048)),
+        cost_input_usd: Some(0.0012),
+        cost_output_usd: Some(0.0034),
+        cost_cache_read_usd: Some(0.0001),
+        cost_cache_write_usd: Some(0.0002),
+        cost_total_usd: Some(0.0049),
+    }
+}
+
+fn absent_optional_usage_recorded_payload() -> UsageRecordedPayload {
+    UsageRecordedPayload {
+        usage_id: "0190d8f0-0000-7000-8000-000000000502".to_string(),
+        role: ModelRole::Mind,
+        provider: Provider::Deepseek,
+        model_id: "deepseek-v4-flash".to_string(),
+        message_id: Some("0190d8f0-0000-7000-8000-000000000303".to_string()),
+        input_tokens: u53(100),
+        output_tokens: u53(25),
+        cache_read_tokens: u53(0),
+        cache_write_tokens: u53(0),
+        total_tokens: u53(125),
+        reasoning_tokens: None,
+        context_tokens: None,
+        cost_input_usd: None,
+        cost_output_usd: None,
+        cost_cache_read_usd: None,
+        cost_cache_write_usd: None,
+        cost_total_usd: None,
+    }
+}
+
+#[test]
+fn usage_recorded_event_fixture_round_trips_and_matches_literals() {
+    let event: UsageRecordedEvent = assert_canonical_round_trip("usage_recorded_event.json");
+    assert_eq!(event.seq, sequence(1));
+    assert_eq!(event.event_type, EVENT_USAGE_RECORDED);
+    assert_eq!(event.event_type, "usage_recorded");
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-16T16:54:00.000Z");
+    assert_eq!(
+        event.refs,
+        EventRefs {
+            project_id: Some("0190d8f0-0000-7000-8000-000000000003".to_string()),
+            task_id: Some("0190d8f0-0000-7000-8000-000000000004".to_string()),
+            drone_id: Some("0190d8f0-0000-7000-8000-000000000005".to_string()),
+            card_id: None,
+            session_id: Some("0190d8f0-0000-7000-8000-000000000902".to_string()),
+        }
+    );
+    assert_eq!(event.payload, full_usage_recorded_payload());
+}
+
+#[test]
+fn usage_recorded_event_absent_optional_fixture_keeps_absent_and_zero_distinct() {
+    let event: UsageRecordedEvent =
+        assert_canonical_round_trip("usage_recorded_event_absent_optional.json");
+    assert_eq!(event.seq, sequence(2));
+    assert_eq!(event.event_type, EVENT_USAGE_RECORDED);
+    assert_eq!(event.created_at, "2026-12-16T16:54:30.000Z");
+    assert_eq!(event.payload, absent_optional_usage_recorded_payload());
+
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    let payload_value = &value["payload"];
+    assert!(payload_value.get("reasoningTokens").is_none());
+    assert!(payload_value.get("contextTokens").is_none());
+    assert!(payload_value.get("costInputUsd").is_none());
+    assert!(payload_value.get("costOutputUsd").is_none());
+    assert!(payload_value.get("costCacheReadUsd").is_none());
+    assert!(payload_value.get("costCacheWriteUsd").is_none());
+    assert!(payload_value.get("costTotalUsd").is_none());
+    // Measured zeros stay zero on the wire.
+    assert_eq!(payload_value["cacheReadTokens"], 0);
+    assert_eq!(payload_value["cacheWriteTokens"], 0);
+    assert!(!read_fixture("usage_recorded_event_absent_optional.json").contains("cost"));
+}
+
+#[test]
+fn usage_recorded_payload_preserves_explicit_zero_cost() {
+    let wire = r#"{"actor":{"kind":"host"},"createdAt":"2026-12-16T16:55:00.000Z","payload":{"cacheReadTokens":0,"cacheWriteTokens":0,"costTotalUsd":0,"inputTokens":0,"messageId":"0190d8f0-0000-7000-8000-000000000304","modelId":"deepseek-v4-flash","outputTokens":0,"provider":"deepseek","role":"mind","totalTokens":0,"usageId":"0190d8f0-0000-7000-8000-000000000503"},"refs":{"cardId":null,"droneId":null,"projectId":null,"sessionId":null,"taskId":null},"seq":3,"type":"usage_recorded"}"#;
+    let event: UsageRecordedEvent =
+        serde_json::from_str(wire).expect("explicit zero usage must decode");
+    assert_eq!(event.payload.cost_total_usd, Some(0.0));
+    assert_eq!(event.payload.cost_input_usd, None);
+    assert_eq!(event.payload.input_tokens, 0_u64);
+    let encoded = serde_json::to_string(&event.payload).expect("payload must serialize");
+    assert!(encoded.contains(r#""costTotalUsd":0.0"#));
+    assert!(!encoded.contains("costInputUsd"));
+}
+
+#[test]
+fn event_payload_from_usage_recorded_omits_absent_optionals() {
+    let payload = EventPayload::from_usage_recorded(&full_usage_recorded_payload());
+    assert_eq!(payload.fields.len(), 17);
+    assert_eq!(
+        payload.fields["usageId"],
+        serde_json::json!("0190d8f0-0000-7000-8000-000000000501")
+    );
+    assert_eq!(payload.fields["role"], serde_json::json!("drone"));
+    assert_eq!(payload.fields["provider"], serde_json::json!("deepseek"));
+    assert_eq!(payload.fields["inputTokens"], serde_json::json!(1200));
+    assert_eq!(payload.fields["reasoningTokens"], serde_json::json!(80));
+    assert_eq!(payload.fields["contextTokens"], serde_json::json!(2048));
+    assert_eq!(payload.fields["costTotalUsd"], serde_json::json!(0.0049));
+
+    let absent = EventPayload::from_usage_recorded(&absent_optional_usage_recorded_payload());
+    assert_eq!(absent.fields.len(), 10);
+    assert!(!absent.fields.contains_key("reasoningTokens"));
+    assert!(!absent.fields.contains_key("contextTokens"));
+    assert!(!absent.fields.contains_key("costInputUsd"));
+    assert!(!absent.fields.contains_key("costOutputUsd"));
+    assert!(!absent.fields.contains_key("costCacheReadUsd"));
+    assert!(!absent.fields.contains_key("costCacheWriteUsd"));
+    assert!(!absent.fields.contains_key("costTotalUsd"));
+    assert_eq!(absent.fields["cacheReadTokens"], serde_json::json!(0));
+}
+
+#[test]
+fn generic_event_decodes_usage_recorded_fixture_preserving_payload() {
+    let event: Event = decode_fixture("usage_recorded_event.json");
+    assert_eq!(event.event_type, "usage_recorded");
+    assert_eq!(
+        event.payload,
+        EventPayload::from_usage_recorded(&full_usage_recorded_payload())
+    );
+}
+
+#[test]
+fn usage_recorded_wire_types_tolerate_unknown_fields_on_decode() {
+    let mut event = fixture_value("usage_recorded_event.json");
+    event["futureEventField"] = serde_json::json!(true);
+    event["actor"]["futureActorField"] = serde_json::json!("ignored");
+    event["refs"]["futureRefId"] = serde_json::json!("ignored");
+    event["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let decoded: UsageRecordedEvent =
+        serde_json::from_value(event).expect("unknown usage fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<UsageRecordedEvent>("usage_recorded_event.json")
     );
 }
