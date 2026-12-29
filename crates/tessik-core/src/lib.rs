@@ -27,6 +27,7 @@ pub mod secret;
 mod session;
 pub mod session_roles;
 pub mod sub_mind;
+pub mod usage;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use keychain::test_support::MemoryKeychain;
@@ -105,6 +106,10 @@ pub use session_roles::{
 };
 
 pub use sub_mind::{SubMindCancel, SubMindFact, SubMindQuestion, answer_sub_mind};
+
+pub use usage::{
+    RecordUsageInput, UsageRecordValidationError, new_usage_event_id, validate_usage_record_input,
+};
 
 /// Maximum HTTP request body size accepted by the Hub (1 MiB).
 pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
