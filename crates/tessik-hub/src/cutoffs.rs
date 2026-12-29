@@ -34,9 +34,8 @@ use tessik_core::{
     recovery_card_authoring, recovery_path, resolve_session_target,
 };
 use tessik_store::{
-    AuthRejectionCardChange, AuthRejectionInput, AuthRejectionOutcome, OpenTurnCutoff,
-    OpenTurnCutoffInput, ProviderKeyRecoveryInput, Store, StoreError, StoredEvent,
-    TurnCutoffOutcome,
+    AuthRejectionCardChange, AuthRejectionInput, OpenTurnCutoff, OpenTurnCutoffInput,
+    ProviderKeyRecoveryInput, Store, StoreError, StoredEvent, TurnCutoffOutcome,
 };
 
 use crate::provider_status::{KeychainPresence, keychain_presence, project_provider_status};
@@ -532,12 +531,6 @@ trait CommittedEventOutcome {
 }
 
 impl CommittedEventOutcome for TurnCutoffOutcome {
-    fn committed_events(&self) -> &[StoredEvent] {
-        &self.committed_events
-    }
-}
-
-impl CommittedEventOutcome for AuthRejectionOutcome {
     fn committed_events(&self) -> &[StoredEvent] {
         &self.committed_events
     }
@@ -1103,78 +1096,6 @@ impl TurnCutoffService {
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
-        }
-    }
-
-    /// Recover matching open auth cut-offs after a provider key verification
-    /// result (ADR 0005, TES-84).
-    ///
-    /// This standalone compatibility entry point plans the recovery and then
-    /// commits each matching store operation in its own transaction and
-    /// publish under the shared command lock. `Verified` resolves each matching
-    /// cut-off before asking [`TurnRetryControl::retry_last_turn`] for that
-    /// Session once; `Rejected` never retries; `Unverified` writes nothing.
-    /// For each matching item, failures do not stop the remaining items and
-    /// the first error is returned after the loop.
-    pub async fn recover_after_provider_key_verification(
-        &self,
-        provider: Provider,
-        verification: ProviderVerification,
-        now_ms: i64,
-    ) -> Result<(), TurnCutoffError> {
-        let plan = self
-            .plan_provider_key_recovery(provider, verification, now_ms)
-            .await?;
-        match verification {
-            ProviderVerification::Unverified => Ok(()),
-            ProviderVerification::Verified => {
-                let mut first_error = None;
-                for resolved in plan.resolved_cutoffs {
-                    let result = match self.resolve_cutoff(&resolved.cutoff_id, now_ms).await {
-                        Ok(_) => self
-                            .retry_control
-                            .retry_last_turn(&resolved.session_id)
-                            .map_err(TurnCutoffError::RetryControl),
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = result
-                        && first_error.is_none()
-                    {
-                        first_error = Some(error);
-                    }
-                }
-                match first_error {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                }
-            }
-            ProviderVerification::Rejected => {
-                let rejections = match plan.recovery {
-                    ProviderKeyRecoveryInput::RejectCutoffs { rejections } => rejections,
-                    ProviderKeyRecoveryInput::None
-                    | ProviderKeyRecoveryInput::ResolveCutoffs { .. } => return Ok(()),
-                };
-                let mut first_error = None;
-                for rejection in rejections {
-                    let store = self.store.clone();
-                    let publisher = self.publisher.clone();
-                    let command_lock = Arc::clone(&self.command_lock);
-                    let result = commit_and_publish(&publisher, &command_lock, move || {
-                        store.record_auth_rejection(rejection)
-                    })
-                    .await
-                    .map(|_| ());
-                    if let Err(error) = result
-                        && first_error.is_none()
-                    {
-                        first_error = Some(error);
-                    }
-                }
-                match first_error {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                }
-            }
         }
     }
 

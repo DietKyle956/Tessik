@@ -323,19 +323,6 @@ pub struct AuthRejectionInput {
     pub card: AuthRejectionCardChange,
 }
 
-/// Result of recording one auth rejection: the updated cut-off (kind
-/// `auth_rejected`, still open), the resulting open Card and its current
-/// immutable revision, and the committed durable events in commit order. On
-/// the revise path `card.id` is the original Card; on the replacement path it
-/// is the newly authored Card the cut-off was relinked to.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AuthRejectionOutcome {
-    pub cutoff: TurnCutoff,
-    pub card: StoredCard,
-    pub revision: StoredCardRevision,
-    pub committed_events: Vec<StoredEvent>,
-}
-
 /// Auth cut-off recovery applied in the same writer transaction as a provider
 /// key status command (ADR 0005, TES-84).
 ///
@@ -498,11 +485,21 @@ pub enum StoreError {
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
     Corrupt,
-    MigrationFailed { version: u32 },
-    NewerSchema { found: u32, supported: u32 },
+    MigrationFailed {
+        version: u32,
+    },
+    NewerSchema {
+        found: u32,
+        supported: u32,
+    },
     Closed,
     WriterStopped,
     Conflict,
+    /// A planned provider key recovery item could not be applied because its
+    /// cut-off or linked Card changed between planning and commit. Distinct
+    /// from [`Self::Conflict`], which is exclusively a command receipt payload
+    /// mismatch; nothing was written for either.
+    RecoveryConflict,
     CardNotOpen,
     Forbidden,
     NotFound,
@@ -526,6 +523,7 @@ impl fmt::Display for StoreError {
             Self::Closed => formatter.write_str("store is closed"),
             Self::WriterStopped => formatter.write_str("store writer is not running"),
             Self::Conflict => formatter.write_str("command id conflict"),
+            Self::RecoveryConflict => formatter.write_str("provider key recovery state conflict"),
             Self::CardNotOpen => formatter.write_str("card is not open"),
             Self::Forbidden => formatter.write_str("forbidden"),
             Self::NotFound => formatter.write_str("not found"),
@@ -546,6 +544,7 @@ impl std::error::Error for StoreError {
             | Self::Closed
             | Self::WriterStopped
             | Self::Conflict
+            | Self::RecoveryConflict
             | Self::CardNotOpen
             | Self::Forbidden
             | Self::NotFound
@@ -775,10 +774,6 @@ enum WriterCommand {
         transition: TurnCutoffTransition,
         resolved_at_ms: i64,
         reply: Sender<Result<TurnCutoffOutcome, StoreError>>,
-    },
-    RecordAuthRejection {
-        input: AuthRejectionInput,
-        reply: Sender<Result<AuthRejectionOutcome, StoreError>>,
     },
     RenewSession {
         renewal: RenewSessionRecord,
@@ -1070,8 +1065,11 @@ impl Store {
     /// `provider_status` setting, optional `provider_status_changed` event,
     /// cut-off resolutions or auth-rejection Card changes and events, and the
     /// command receipt commit atomically. Replays return the stored result
-    /// with no events and ignore `recovery`. Any invalid recovery item rolls
-    /// back the entire transaction.
+    /// with no events and ignore `recovery`. An invalid recovery envelope
+    /// ([`StoreError::InvalidInput`]) or a planned recovery item whose cut-off
+    /// or linked Card changed after planning ([`StoreError::RecoveryConflict`])
+    /// rolls back the entire transaction; a reused command id carrying a
+    /// different payload hash returns [`StoreError::Conflict`].
     pub fn provider_key_status_with_recovery(
         &self,
         input: ProviderKeyStatusInput,
@@ -1794,29 +1792,6 @@ impl Store {
         resolved_at_ms: i64,
     ) -> Result<TurnCutoffOutcome, StoreError> {
         self.transition_turn_cutoff(cutoff_id, TurnCutoffTransition::Dismiss, resolved_at_ms)
-    }
-
-    /// Record one provider key verification rejection against an open auth
-    /// cut-off (ADR 0005). One writer transaction flips the cut-off kind to
-    /// `auth_rejected` and ensures the linked recovery Card carries the
-    /// caller-supplied wording: revising the Card in place (`card_revised`) while
-    /// it is open, or authoring a replacement host Card and relinking the cut-off
-    /// (`card_created`) once it is terminal. The store authors no wording; the
-    /// caller supplies title, body, and actions through [`AuthRejectionCardChange`].
-    ///
-    /// Refuses with no write when the cut-off is unknown
-    /// ([`StoreError::NotFound`]), not open ([`StoreError::Conflict`]), not an auth
-    /// cut-off ([`StoreError::InvalidInput`]), has no resolvable linked Card
-    /// ([`StoreError::NotFound`]), or when the supplied Card change disagrees with
-    /// the linked Card's actual status ([`StoreError::CardNotOpen`] or
-    /// [`StoreError::Conflict`]). Emits only the one Card event and returns the
-    /// updated cut-off with its Card, revision, and ordered committed events.
-    pub fn record_auth_rejection(
-        &self,
-        input: AuthRejectionInput,
-    ) -> Result<AuthRejectionOutcome, StoreError> {
-        validate_auth_rejection_input(&input)?;
-        self.roundtrip_writer(|reply| WriterCommand::RecordAuthRejection { input, reply })
     }
 
     fn transition_turn_cutoff(
@@ -2876,9 +2851,6 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
                     transition,
                     resolved_at_ms,
                 ));
-            }
-            Ok(WriterCommand::RecordAuthRejection { input, reply }) => {
-                let _ = reply.send(record_auth_rejection_command(&mut conn, input));
             }
             Ok(WriterCommand::RenewSession { renewal, reply }) => {
                 let _ = reply.send(renew_session_command(&mut conn, renewal));
@@ -4316,6 +4288,17 @@ fn validate_provider_key_recovery_input(
     }
 }
 
+/// Maps a recovery-phase store refusal onto the typed recovery-state conflict:
+/// a race against the current cut-off or linked Card state surfaces as
+/// [`StoreError::RecoveryConflict`] and never as a receipt payload
+/// [`StoreError::Conflict`]. Every other failure passes through unchanged.
+fn recovery_store_error(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Conflict | StoreError::CardNotOpen => StoreError::RecoveryConflict,
+        other => other,
+    }
+}
+
 fn parse_stored_provider_verification(
     entry: &serde_json::Value,
 ) -> Result<ProviderVerification, StoreError> {
@@ -4556,14 +4539,16 @@ fn provider_key_status_with_recovery_command(
                     cutoff_id,
                     TurnCutoffTransition::Resolve,
                     resolved_at_ms,
-                )?;
+                )
+                .map_err(recovery_store_error)?;
                 committed_events.extend(outcome.committed_events);
             }
         }
         ProviderKeyRecoveryInput::RejectCutoffs { rejections } => {
             for rejection in rejections {
-                let outcome = record_auth_rejection_in_tx(&tx, rejection)?;
-                committed_events.extend(outcome.committed_events);
+                let event =
+                    record_auth_rejection_in_tx(&tx, rejection).map_err(recovery_store_error)?;
+                committed_events.push(event);
             }
         }
     }
@@ -5266,7 +5251,7 @@ fn transition_turn_cutoff_command(
 fn record_auth_rejection_in_tx(
     tx: &rusqlite::Transaction<'_>,
     input: AuthRejectionInput,
-) -> Result<AuthRejectionOutcome, StoreError> {
+) -> Result<StoredEvent, StoreError> {
     // The cut-off must exist, still be open, and be an auth cut-off.
     let raw =
         query_turn_cutoff_row(tx, "id = ?1", &input.cutoff_id)?.ok_or(StoreError::NotFound)?;
@@ -5291,7 +5276,7 @@ fn record_auth_rejection_in_tx(
 
     // The actual linked-Card status selects the update; refuse mismatches so a
     // repeated rejection never emits a duplicate Card over an open one.
-    let (card, revision, card_event) = match &input.card {
+    let (card, _revision, card_event) = match &input.card {
         AuthRejectionCardChange::ReviseOpenCard {
             revision_id,
             change,
@@ -5348,22 +5333,7 @@ fn record_auth_rejection_in_tx(
         return Err(StoreError::Conflict);
     }
 
-    Ok(AuthRejectionOutcome {
-        cutoff: updated,
-        card,
-        revision,
-        committed_events: vec![card_event],
-    })
-}
-
-fn record_auth_rejection_command(
-    conn: &mut Connection,
-    input: AuthRejectionInput,
-) -> Result<AuthRejectionOutcome, StoreError> {
-    let tx = conn.transaction()?;
-    let outcome = record_auth_rejection_in_tx(&tx, input)?;
-    tx.commit()?;
-    Ok(outcome)
+    Ok(card_event)
 }
 
 /// Revise an open Card's content in place inside one transaction: append the

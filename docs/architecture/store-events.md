@@ -159,8 +159,11 @@ also commits matching open `auth_missing`/`auth_rejected` cut-off recovery:
 `rejected` flips each matching cut-off to `auth_rejected` and revises its open
 Card (`card_revised`) or emits a replacement host Card (`card_created`) and
 relinks `turn_cutoffs.card_id`. `provider_status_changed` is committed first,
-then any recovery events. An invalid recovery fails and rolls back the whole
-command, leaving no provider status, receipt, or events. The stored
+then any recovery events. An invalid recovery envelope, or a planned recovery
+item whose cut-off or linked Card changed after planning (reported as
+`RecoveryConflict`), fails and rolls back the whole command, leaving no
+provider status, receipt, or events; only a reused command id with a different
+payload hash reports the receipt `Conflict`. The stored
 setting is a JSON object keyed only by the known chat provider accounts
 (`deepseek`, `zai`) with entries `{verification, checkedAt?}`; `checkedAt` is a
 non-negative epoch-millisecond integer. Writing sanitizes existing stored JSON
@@ -397,8 +400,9 @@ action still references the cut-off, when the owning Session is renewed
 `start_new_session` Card answer.
 
 A rejected provider key verification updates each matching open auth cut-off
-inside the provider key command's writer transaction (through
-`Store::record_auth_rejection`): it flips `kind` to `auth_rejected`, revises
+inside the provider key command's writer transaction, applying each planned
+rejection inside that one commit; there is no standalone store entry point for
+a rejection: it flips `kind` to `auth_rejected`, revises
 the linked Card with the ADR 0005 `auth_rejected` wording and appends the
 durable `card_revised` event when the Card is still open, or emits a new host
 Card and appends `card_created` when the prior Card was answered, relinking

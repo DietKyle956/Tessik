@@ -883,6 +883,8 @@ async fn execute_command(
 const PROVIDER_KEY_PROVIDER_MESSAGE: &str =
     "provider key commands require provider deepseek or zai";
 const PROVIDER_KEY_CONFLICT_MESSAGE: &str = "commandId already used with a different payload";
+const PROVIDER_KEY_RECOVERY_CONFLICT_MESSAGE: &str =
+    "provider key recovery conflicts with current cutoff or card state";
 
 fn validate_provider_key_provider(provider: Provider) -> Result<(), (ErrorCode, String)> {
     if provider_key_account(provider).is_some() {
@@ -959,8 +961,11 @@ async fn commit_provider_key_status(
                     PROVIDER_KEY_CONFLICT_MESSAGE.to_string(),
                 ));
             }
-            Ok(Err(StoreError::CardNotOpen)) => {
-                return Err((ErrorCode::Conflict, "card is not open".to_string()));
+            Ok(Err(StoreError::RecoveryConflict)) => {
+                return Err((
+                    ErrorCode::Conflict,
+                    PROVIDER_KEY_RECOVERY_CONFLICT_MESSAGE.to_string(),
+                ));
             }
             _ => return Err((ErrorCode::Internal, "internal error".to_string())),
         };
@@ -6406,6 +6411,171 @@ mod tests {
                 .expect("original key")
                 .expose_secret(),
             "sk-first"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_key_commit_separates_recovery_conflict_from_receipt_conflict() {
+        let dir = tempdir().expect("create tempdir");
+        let keychain = Arc::new(tessik_core::MemoryKeychain::new());
+        let transport = Arc::new(ScriptedTransport::new());
+        let (state, store) = provider_state_with(
+            &dir,
+            Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+            Arc::clone(&transport),
+        );
+
+        // Seed an open auth cut-off with its linked recovery Card, then resolve
+        // it directly so a planned resolution for it goes stale before commit.
+        let session_id = entity(70);
+        store
+            .open_session(OpenSessionRecord {
+                id: session_id.clone(),
+                kind: SessionKind::Mind,
+                drone_id: None,
+                session_dir: "stale-recovery-session".to_string(),
+                native_session_file: "native-stale.jsonl".to_string(),
+                stamp: std::iter::repeat_n('a', 64).collect(),
+                prompt_hash: std::iter::repeat_n('b', 64).collect(),
+                tools_hash: std::iter::repeat_n('c', 64).collect(),
+                cwd: "/work".to_string(),
+                created_at_ms: 1_700_000_000_000,
+            })
+            .expect("open session");
+        let cutoff_id = entity(71);
+        let card_ids = CardIds {
+            card_id: entity(72),
+            revision_id: entity(73),
+        };
+        let cutoff_input = OpenTurnCutoffInput {
+            session_id: session_id.clone(),
+            project_id: None,
+            task_id: None,
+            drone_id: None,
+            kind: CutoffKind::AuthMissing,
+            stop_reason: "error".to_string(),
+            error_status: None,
+            error_id: None,
+            retryable: None,
+            failed_message_id: None,
+            card_id: Some(card_ids.card_id.clone()),
+            role: Some(ModelRole::Mind),
+            provider: Some(Provider::Deepseek),
+            created_at_ms: 1_700_000_000_000,
+        };
+        let authoring = CardAuthoring {
+            project_id: None,
+            task_id: None,
+            drone_id: None,
+            session_id: Some(session_id.clone()),
+            title: "Add your DeepSeek key".to_string(),
+            body: "Tessik can't use DeepSeek because no API key is saved.".to_string(),
+            actions: vec![test_action(
+                "open_settings",
+                "Open Settings",
+                true,
+                Some(CardEffect::OpenProviderSettings(
+                    CardEffectOpenProviderSettings {
+                        provider: Provider::Deepseek,
+                    },
+                )),
+            )],
+            evidence: None,
+        };
+        store
+            .open_turn_cutoff_with_card(
+                &cutoff_id,
+                cutoff_input,
+                &CardAuthorScope::Host,
+                &authoring,
+                card_ids.clone(),
+            )
+            .expect("open cutoff with card");
+        store
+            .resolve_turn_cutoff(&cutoff_id, 1_700_000_010_000)
+            .expect("resolve seeded cutoff");
+
+        // A fresh commandId whose planned recovery targets the already-resolved
+        // cut-off is a recovery state conflict, never the commandId payload
+        // conflict message.
+        let stale_input = ProviderKeyStatusInput {
+            command_id: "cmd-stale-recovery".to_string(),
+            payload_hash: "stale-recovery-hash".to_string(),
+            provider: Provider::Deepseek,
+            outcome: ProviderKeyStatusOutcome::Verified {
+                verification: ProviderVerification::Verified,
+            },
+            completed_at_ms: 1_700_000_010_000,
+        };
+        let error = commit_provider_key_status(
+            &state,
+            stale_input,
+            ProviderKeyRecoveryInput::ResolveCutoffs {
+                resolved_at_ms: 1_700_000_010_000,
+                cutoff_ids: vec![cutoff_id.clone()],
+            },
+            "cmd-stale-recovery".to_string(),
+        )
+        .await
+        .expect_err("stale recovery must refuse the combined commit");
+        assert_eq!(error.0, ErrorCode::Conflict);
+        assert_eq!(error.1, PROVIDER_KEY_RECOVERY_CONFLICT_MESSAGE);
+        assert_ne!(error.1, PROVIDER_KEY_CONFLICT_MESSAGE);
+        assert!(
+            store
+                .lookup_command_receipt("cmd-stale-recovery", "stale-recovery-hash")
+                .expect("receipt lookup")
+                .is_none(),
+            "a refused recovery must leave no receipt"
+        );
+        assert!(
+            !store
+                .snapshot()
+                .expect("snapshot")
+                .settings
+                .contains_key("provider_status"),
+            "a refused recovery must write no provider status"
+        );
+
+        // A reused commandId carrying a different payload remains the accurate
+        // receipt payload conflict.
+        let first_input = ProviderKeyStatusInput {
+            command_id: "cmd-reuse-payload".to_string(),
+            payload_hash: "first-payload-hash".to_string(),
+            provider: Provider::Deepseek,
+            outcome: ProviderKeyStatusOutcome::Verified {
+                verification: ProviderVerification::Verified,
+            },
+            completed_at_ms: 1_700_000_020_000,
+        };
+        let (response, committed) = commit_provider_key_status(
+            &state,
+            first_input.clone(),
+            ProviderKeyRecoveryInput::None,
+            "cmd-reuse-payload".to_string(),
+        )
+        .await
+        .expect("first commit stores the receipt");
+        assert!(committed);
+        let conflicting_input = ProviderKeyStatusInput {
+            payload_hash: "second-payload-hash".to_string(),
+            ..first_input
+        };
+        let conflict = commit_provider_key_status(
+            &state,
+            conflicting_input,
+            ProviderKeyRecoveryInput::None,
+            "cmd-reuse-payload".to_string(),
+        )
+        .await
+        .expect_err("different payload under one command id must conflict");
+        assert_eq!(conflict.0, ErrorCode::Conflict);
+        assert_eq!(conflict.1, PROVIDER_KEY_CONFLICT_MESSAGE);
+        assert_eq!(
+            store
+                .lookup_command_receipt("cmd-reuse-payload", "first-payload-hash")
+                .expect("receipt lookup"),
+            Some(response.result)
         );
     }
 

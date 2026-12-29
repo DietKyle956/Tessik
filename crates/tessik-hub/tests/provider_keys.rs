@@ -175,9 +175,75 @@ async fn start_hub_with_retry_control(
 
 struct RecordingControl {
     calls: Mutex<Vec<String>>,
+    store: Option<Store>,
+    resolved_before_retry: Mutex<Vec<bool>>,
 }
 
 impl RecordingControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            store: None,
+            resolved_before_retry: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Observes each retry call through the store so tests can prove a
+    /// resolved Session had no open cut-off left when its retry ran.
+    fn observing(store: Store) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            store: Some(store),
+            resolved_before_retry: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("lock control calls").clone()
+    }
+
+    fn resolved_before_retry(&self) -> Vec<bool> {
+        self.resolved_before_retry
+            .lock()
+            .expect("lock retry observations")
+            .clone()
+    }
+}
+
+impl TurnRetryControl for RecordingControl {
+    fn retry_last_turn(&self, session_id: &str) -> Result<(), TurnRetryControlError> {
+        self.calls
+            .lock()
+            .expect("lock control calls")
+            .push(format!("retry:{session_id}"));
+        if let Some(store) = &self.store {
+            let open = store
+                .get_open_turn_cutoff(session_id)
+                .expect("open cutoff probe");
+            self.resolved_before_retry
+                .lock()
+                .expect("lock retry observations")
+                .push(open.is_none());
+        }
+        Ok(())
+    }
+
+    fn compact(&self, session_id: &str) -> Result<(), TurnRetryControlError> {
+        self.calls
+            .lock()
+            .expect("lock control calls")
+            .push(format!("compact:{session_id}"));
+        Ok(())
+    }
+}
+
+/// Post-commit retry control whose retry commands are always refused, the way
+/// a Session runtime unable to accept the retry acknowledgment behaves.
+struct FailingRetryControl {
+    calls: Mutex<Vec<String>>,
+}
+
+impl FailingRetryControl {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
@@ -189,13 +255,13 @@ impl RecordingControl {
     }
 }
 
-impl TurnRetryControl for RecordingControl {
+impl TurnRetryControl for FailingRetryControl {
     fn retry_last_turn(&self, session_id: &str) -> Result<(), TurnRetryControlError> {
         self.calls
             .lock()
             .expect("lock control calls")
             .push(format!("retry:{session_id}"));
-        Ok(())
+        Err(TurnRetryControlError::CommandFailed)
     }
 
     fn compact(&self, session_id: &str) -> Result<(), TurnRetryControlError> {
@@ -2280,6 +2346,599 @@ async fn remove_provider_key_never_retries_or_changes_open_cutoff_or_model_roles
     assert_eq!(
         common::model_roles_setting(&store).as_ref(),
         Some(&expected_override)
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_key_command_resolves_every_matching_cutoff_atomically_and_repeat_is_status_only()
+{
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session_missing = entity(810);
+    let session_rejected = entity(811);
+    let session_zai = entity(812);
+    let session_contextless = entity(813);
+    for (session, dir_name, created_at_ms) in [
+        (&session_missing, "session-missing", 1_700_000_000_000),
+        (&session_rejected, "session-rejected", 1_700_000_000_100),
+        (&session_zai, "session-zai", 1_700_000_000_200),
+        (
+            &session_contextless,
+            "session-contextless",
+            1_700_000_000_300,
+        ),
+    ] {
+        open_session(&store, session, dir_name, SessionKind::Mind, created_at_ms);
+    }
+
+    let cutoff_missing = new_turn_cutoff_id();
+    seed_open_auth_cutoff(
+        &store,
+        &session_missing,
+        &cutoff_missing,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_rejected = new_turn_cutoff_id();
+    seed_open_auth_cutoff(
+        &store,
+        &session_rejected,
+        &cutoff_rejected,
+        CutoffKind::AuthRejected,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_100,
+    );
+    let cutoff_zai = new_turn_cutoff_id();
+    let card_zai = seed_open_auth_cutoff(
+        &store,
+        &session_zai,
+        &cutoff_zai,
+        CutoffKind::AuthMissing,
+        Provider::Zai,
+        ModelRole::SpecialCircumstances,
+        1_700_000_000_200,
+    );
+    // A cut-off without role/provider context never matches key recovery.
+    store
+        .open_turn_cutoff(OpenTurnCutoffInput {
+            session_id: session_contextless.clone(),
+            project_id: None,
+            task_id: None,
+            drone_id: None,
+            kind: CutoffKind::AuthMissing,
+            stop_reason: "error".to_string(),
+            error_status: None,
+            error_id: None,
+            retryable: None,
+            failed_message_id: None,
+            card_id: None,
+            role: None,
+            provider: None,
+            created_at_ms: 1_700_000_000_300,
+        })
+        .expect("open contextless cutoff");
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    keychain
+        .store("deepseek", &Secret::new("notarealmultirecoverykey"))
+        .expect("store deepseek key");
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.push(Ok(200));
+    let control = RecordingControl::observing(store.clone());
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    let response = post_command(
+        server.port,
+        "cmd-multi-verify",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(
+        json(&response)["result"]["content"]["verification"],
+        json!("verified")
+    );
+
+    // One atomic commit resolved both matching cut-offs; each matched Session
+    // received exactly one retry and no retry ran while its cut-off was still
+    // open.
+    assert_eq!(
+        control.calls(),
+        vec![
+            format!("retry:{session_missing}"),
+            format!("retry:{session_rejected}")
+        ]
+    );
+    assert_eq!(control.resolved_before_retry(), vec![true, true]);
+    for (cutoff_id, session) in [
+        (&cutoff_missing, &session_missing),
+        (&cutoff_rejected, &session_rejected),
+    ] {
+        let cutoff = store
+            .get_turn_cutoff(cutoff_id)
+            .expect("lookup")
+            .expect("cutoff row");
+        assert_eq!(cutoff.status, TurnCutoffStatus::Resolved);
+        assert!(cutoff.resolved_at.is_some());
+        let after = json(&get_json(server.port, "/api/snapshot"));
+        assert_eq!(snapshot_session(&after, session)["paused"], json!(false));
+    }
+    let zai_after = store
+        .get_turn_cutoff(&cutoff_zai)
+        .expect("lookup")
+        .expect("zai cutoff");
+    assert_eq!(zai_after.status, TurnCutoffStatus::Open);
+    assert_eq!(zai_after.kind, CutoffKind::AuthMissing);
+    assert_eq!(zai_after.card_id.as_deref(), Some(card_zai.as_str()));
+    let contextless = store
+        .get_open_turn_cutoff(&session_contextless)
+        .expect("contextless lookup")
+        .expect("contextless cutoff");
+    assert_eq!(contextless.kind, CutoffKind::AuthMissing);
+
+    let events = event_types(&store);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == EVENT_TURN_CUTOFF_RESOLVED)
+            .count(),
+        2
+    );
+    assert_eq!(
+        events[events.len() - 3..],
+        [
+            EVENT_PROVIDER_STATUS_CHANGED.to_string(),
+            EVENT_TURN_CUTOFF_RESOLVED.to_string(),
+            EVENT_TURN_CUTOFF_RESOLVED.to_string(),
+        ],
+        "provider status event must precede cutoff recovery events"
+    );
+
+    // A fresh repeat finds no matching open cut-off: a status-only commit with
+    // no extra retries and no extra cutoff events.
+    let seq_before_repeat = store.snapshot().expect("snapshot").seq;
+    let events_before_repeat = event_types(&store);
+    let repeat = post_command(
+        server.port,
+        "cmd-multi-verify-repeat",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(repeat.status, 200);
+    assert_eq!(json(&repeat)["result"], json(&response)["result"]);
+    assert_eq!(control.calls().len(), 2);
+    assert_eq!(control.resolved_before_retry(), vec![true, true]);
+    assert_eq!(
+        store.snapshot().expect("snapshot").seq,
+        seq_before_repeat + 1
+    );
+    let events_after_repeat = event_types(&store);
+    assert_eq!(events_after_repeat.len(), events_before_repeat.len() + 1);
+    assert_eq!(
+        events_after_repeat[events_after_repeat.len() - 1],
+        EVENT_PROVIDER_STATUS_CHANGED.to_string()
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_key_command_matches_cutoffs_through_current_model_role_resolution() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session_default = entity(820);
+    let session_repinned = entity(821);
+    open_session(
+        &store,
+        &session_default,
+        "session-default",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    open_session(
+        &store,
+        &session_repinned,
+        "session-repinned",
+        SessionKind::Mind,
+        1_700_000_000_100,
+    );
+
+    // Mind now resolves to zai, so a deepseek-tagged mind cut-off stops
+    // matching deepseek recovery while a zai-tagged one still matches.
+    let override_json =
+        r#"{"mind":{"provider":"zai","modelId":"glm-5.3-flashx","thinkingLevel":"high"}}"#;
+    store
+        .set_setting("model_roles", override_json, 1_700_000_000_050)
+        .expect("set model roles");
+    let expected_override: Value = serde_json::from_str(override_json).expect("override json");
+
+    let cutoff_default = new_turn_cutoff_id();
+    seed_open_auth_cutoff(
+        &store,
+        &session_default,
+        &cutoff_default,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_repinned = new_turn_cutoff_id();
+    seed_open_auth_cutoff(
+        &store,
+        &session_repinned,
+        &cutoff_repinned,
+        CutoffKind::AuthMissing,
+        Provider::Zai,
+        ModelRole::Mind,
+        1_700_000_000_100,
+    );
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    keychain
+        .store("deepseek", &Secret::new("notarealrolematchingkey"))
+        .expect("store deepseek key");
+    keychain
+        .store("zai", &Secret::new("notarealzairolematchingkey"))
+        .expect("store zai key");
+    let transport = Arc::new(ScriptedTransport::new());
+    let control = RecordingControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    let deepseek = post_command(
+        server.port,
+        "cmd-role-deepseek",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(
+        deepseek.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&deepseek.body)
+    );
+    assert_eq!(
+        json(&deepseek)["result"]["content"]["verification"],
+        json!("verified")
+    );
+    assert!(
+        control.calls().is_empty(),
+        "deepseek must not match when mind resolves to zai"
+    );
+    for cutoff_id in [&cutoff_default, &cutoff_repinned] {
+        let cutoff = store
+            .get_turn_cutoff(cutoff_id)
+            .expect("lookup")
+            .expect("cutoff row");
+        assert_eq!(cutoff.status, TurnCutoffStatus::Open);
+    }
+
+    let zai = post_command(
+        server.port,
+        "cmd-role-zai",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Zai,
+        }),
+    );
+    assert_eq!(
+        zai.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&zai.body)
+    );
+    assert_eq!(
+        json(&zai)["result"]["content"]["verification"],
+        json!("verified")
+    );
+    assert_eq!(control.calls(), vec![format!("retry:{session_repinned}")]);
+    let repinned_after = store
+        .get_turn_cutoff(&cutoff_repinned)
+        .expect("lookup")
+        .expect("repinned cutoff");
+    assert_eq!(repinned_after.status, TurnCutoffStatus::Resolved);
+    let default_after = store
+        .get_turn_cutoff(&cutoff_default)
+        .expect("lookup")
+        .expect("default cutoff");
+    assert_eq!(default_after.status, TurnCutoffStatus::Open);
+    assert_eq!(
+        common::model_roles_setting(&store).as_ref(),
+        Some(&expected_override)
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_key_command_resolves_all_matching_cutoffs_when_post_commit_retry_fails() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let logs_dir = home.join("logs");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session_a = entity(830);
+    let session_b = entity(831);
+    open_session(
+        &store,
+        &session_a,
+        "session-a",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    open_session(
+        &store,
+        &session_b,
+        "session-b",
+        SessionKind::Mind,
+        1_700_000_000_100,
+    );
+    let cutoff_a = new_turn_cutoff_id();
+    seed_open_auth_cutoff(
+        &store,
+        &session_a,
+        &cutoff_a,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_b = new_turn_cutoff_id();
+    seed_open_auth_cutoff(
+        &store,
+        &session_b,
+        &cutoff_b,
+        CutoffKind::AuthRejected,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_100,
+    );
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    keychain
+        .store("deepseek", &Secret::new("notarealfailingretrykey"))
+        .expect("store deepseek key");
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.push(Ok(200));
+    let control = FailingRetryControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    // The post-commit retry refusal is logged sanitized, never surfaced as a
+    // command failure: the committed verification result still returns.
+    let response = post_command(
+        server.port,
+        "cmd-failing-retry-verify",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert_eq!(
+        json(&response)["result"]["content"]["verification"],
+        json!("verified")
+    );
+
+    // Every matching cut-off resolved in the committed transaction even though
+    // both post-commit retry commands were refused.
+    assert_eq!(
+        control.calls(),
+        vec![format!("retry:{session_a}"), format!("retry:{session_b}")]
+    );
+    for cutoff_id in [&cutoff_a, &cutoff_b] {
+        let cutoff = store
+            .get_turn_cutoff(cutoff_id)
+            .expect("lookup")
+            .expect("cutoff row");
+        assert_eq!(cutoff.status, TurnCutoffStatus::Resolved);
+    }
+    for session in [&session_a, &session_b] {
+        let snapshot = json(&get_json(server.port, "/api/snapshot"));
+        assert_eq!(snapshot_session(&snapshot, session)["paused"], json!(false));
+    }
+
+    let mut records = Vec::new();
+    for (_name, path) in common::log_file_entries(&logs_dir) {
+        let text = std::fs::read_to_string(&path).expect("read log file");
+        records.extend(common::parse_structured_log_lines(&text, "hub log"));
+    }
+    let recovery_errors: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["event"] == json!("turn_cutoff_recovery_error"))
+        .collect();
+    assert_eq!(recovery_errors.len(), 1, "records: {records:?}");
+    assert_eq!(recovery_errors[0]["provider"], json!("deepseek"));
+    assert_eq!(
+        recovery_errors[0]["reason"],
+        json!("turn retry control failed")
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_rejected_key_command_revises_card_again_without_duplicate_cards() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let store = Store::open(&home.join("hub.db")).expect("open store");
+    let session = entity(840);
+    open_session(
+        &store,
+        &session,
+        "session-repeat-rejected",
+        SessionKind::Mind,
+        1_700_000_000_000,
+    );
+    let cutoff_id = new_turn_cutoff_id();
+    let card_id = seed_open_auth_cutoff(
+        &store,
+        &session,
+        &cutoff_id,
+        CutoffKind::AuthMissing,
+        Provider::Deepseek,
+        ModelRole::Mind,
+        1_700_000_000_000,
+    );
+
+    let keychain = Arc::new(MemoryKeychain::new());
+    keychain
+        .store("deepseek", &Secret::new("notarealrepeatrejectedkey"))
+        .expect("store deepseek key");
+    let transport = Arc::new(ScriptedTransport::new());
+    transport.push(Ok(401));
+    transport.push(Ok(401));
+    let control = RecordingControl::new();
+    let server = start_hub_with_retry_control(
+        home,
+        store.clone(),
+        Arc::clone(&keychain) as Arc<dyn Keychain + Send + Sync>,
+        Arc::clone(&transport),
+        Some(Arc::clone(&control) as Arc<dyn TurnRetryControl>),
+    )
+    .await;
+
+    let first = post_command(
+        server.port,
+        "cmd-repeat-rejected-1",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(
+        first.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&first.body)
+    );
+    assert_eq!(
+        json(&first)["result"]["content"]["verification"],
+        json!("rejected")
+    );
+    assert!(control.calls().is_empty(), "rejected never retries");
+    let cutoff_after_first = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(cutoff_after_first.kind, CutoffKind::AuthRejected);
+    assert_eq!(cutoff_after_first.status, TurnCutoffStatus::Open);
+    assert_eq!(
+        cutoff_after_first.card_id.as_deref(),
+        Some(card_id.as_str())
+    );
+    let card_after_first = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    assert_eq!(card_after_first.status, CardStatus::Open);
+    let revision_first = store
+        .card_revision(&card_id, &card_after_first.current_revision_id)
+        .expect("lookup")
+        .expect("first revised revision");
+    assert_eq!(revision_first.revision_number, 2);
+    assert_auth_rejected_wording(&store, &card_id);
+
+    // A second rejected verification revises the same open Card again instead
+    // of authoring a duplicate Card.
+    let second = post_command(
+        server.port,
+        "cmd-repeat-rejected-2",
+        Command::VerifyProviderKey(tessik_contract::VerifyProviderKey {
+            provider: Provider::Deepseek,
+        }),
+    );
+    assert_eq!(
+        second.status,
+        200,
+        "body: {:?}",
+        String::from_utf8_lossy(&second.body)
+    );
+    assert_eq!(
+        json(&second)["result"]["content"]["verification"],
+        json!("rejected")
+    );
+    assert!(control.calls().is_empty());
+    let cutoff_after_second = store
+        .get_turn_cutoff(&cutoff_id)
+        .expect("lookup")
+        .expect("cutoff row");
+    assert_eq!(cutoff_after_second.kind, CutoffKind::AuthRejected);
+    assert_eq!(
+        cutoff_after_second.card_id.as_deref(),
+        Some(card_id.as_str())
+    );
+    let card_after_second = store
+        .card_by_id(&card_id)
+        .expect("lookup")
+        .expect("card row");
+    assert_ne!(
+        card_after_second.current_revision_id,
+        card_after_first.current_revision_id
+    );
+    let revision_second = store
+        .card_revision(&card_id, &card_after_second.current_revision_id)
+        .expect("lookup")
+        .expect("second revised revision");
+    assert_eq!(revision_second.revision_number, 3);
+    assert_eq!(
+        store.snapshot().expect("snapshot").cards.len(),
+        1,
+        "a repeated rejection never authors a duplicate Card"
+    );
+    let events = event_types(&store);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == EVENT_CARD_REVISED)
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| *event == EVENT_CARD_CREATED)
+            .count(),
+        1
     );
 
     server.stop().await;
