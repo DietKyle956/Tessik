@@ -437,6 +437,20 @@ sent to the configured `UsageRecorder` at most once per Session and message
 id, or buffered in pending usage when no recorder is configured; a failed
 recorder call leaves the key unrecorded so a replay can retry.
 
+The Hub's usage ingestion seam (`crates/tessik-hub/src/usage.rs`) provides
+the `UsageRecorder` implementation for OMP Sessions: `HubUsageRecorder`
+binds one resolved Session attribution, and `UsageIngestionService`
+attributes every fact to the resolved Session role and model; provider and
+model hints reported by the adapter never override it. Under its commit and
+publish lock the service commits the idempotent `usage_events` row together
+with its `usage_recorded` event through `Store::record_usage`, then
+publishes only the events that call committed; a duplicate
+`(session_id, message_id)` observation commits and publishes nothing, and
+store errors propagate so a replay can retry. Project, Task, and Drone
+scope is recorded when the caller has it; strict global ordering with
+command events is deferred until a Session runtime shares the Hub command
+lock.
+
 The Session event stream is consumed with `next_event` or `subscribe`.
 `subscribe` always returns the current `session_snapshot` as its first payload
 and then delegates to `next_event`. `next_event` never spawns; a Prepared
