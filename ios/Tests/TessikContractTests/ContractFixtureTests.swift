@@ -217,6 +217,47 @@ final class ContractFixtureTests: XCTestCase {
         assertFixtureBytes(encoded, equalsFixture: subMindText)
     }
 
+    func testSubMindAnswerFixturesRoundTrip() throws {
+        let answeredText = try loadFixture("sub_mind_answer_answered.json")
+        let answered = try decodeSubMindAnswer(answeredText)
+        XCTAssertEqual(answered.value, "allow")
+        XCTAssertEqual(answered.outcome, .answered)
+        XCTAssertNil(answered.reason)
+        let answeredEncoded = try encodeSubMindAnswerJSON(answered)
+        XCTAssertFalse(answeredEncoded.contains("reason"))
+        assertFixtureBytes(answeredEncoded, equalsFixture: answeredText)
+
+        let abstainedText = try loadFixture("sub_mind_answer_abstained.json")
+        let abstained = try decodeSubMindAnswer(abstainedText)
+        XCTAssertEqual(abstained.value, "abstain")
+        XCTAssertEqual(abstained.outcome, .abstained)
+        XCTAssertEqual(abstained.reason, .providerUnavailable)
+        assertFixtureBytes(try encodeSubMindAnswerJSON(abstained), equalsFixture: abstainedText)
+
+        let failedText = try loadFixture("sub_mind_answer_failed.json")
+        let failed = try decodeSubMindAnswer(failedText)
+        XCTAssertEqual(failed.value, "abstain")
+        XCTAssertEqual(failed.outcome, .failed)
+        XCTAssertEqual(failed.reason, .schema)
+        assertFixtureBytes(try encodeSubMindAnswerJSON(failed), equalsFixture: failedText)
+
+        let reasonFixtures: [(String, SubMindReason)] = [
+            ("sub_mind_answer_no_model.json", .noModel),
+            ("sub_mind_answer_timeout.json", .timeout),
+            ("sub_mind_answer_rate_limited.json", .rateLimited),
+            ("sub_mind_answer_key_rejected.json", .keyRejected),
+            ("sub_mind_answer_aborted.json", .aborted),
+        ]
+        for (name, reason) in reasonFixtures {
+            let text = try loadFixture(name)
+            let answer = try decodeSubMindAnswer(text)
+            XCTAssertEqual(answer.value, "abstain")
+            XCTAssertEqual(answer.outcome, .abstained)
+            XCTAssertEqual(answer.reason, reason)
+            assertFixtureBytes(try encodeSubMindAnswerJSON(answer), equalsFixture: text)
+        }
+    }
+
     func testModelRoleAssignmentsFixtureRoundTrip() throws {
         let text = try loadFixture("model_role_assignments.json")
         let assignments = try decodeModelRoleAssignments(text)

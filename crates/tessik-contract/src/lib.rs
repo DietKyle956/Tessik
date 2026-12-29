@@ -41,6 +41,8 @@ mod roles;
 pub use roles::*;
 mod session;
 pub use session::*;
+mod sub_mind;
+pub use sub_mind::*;
 
 fn decode_frame_value<T, E>(value: serde_json::Value) -> Result<T, E>
 where

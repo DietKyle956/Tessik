@@ -78,6 +78,7 @@ import {
   decodeSettings,
   decodeSnapshot,
   decodeStreamFrame,
+  decodeSubMindAnswer,
   decodeSubscribeStreamFrame,
   decodeThinkingLevel,
   decodeToolOrigin,
@@ -144,6 +145,7 @@ import {
   encodeSessionStatusState,
   encodeSnapshot,
   encodeStreamFrame,
+  encodeSubMindAnswer,
   encodeSubscribeStreamFrame,
   encodeThinkingLevel,
   encodeToolOrigin,
@@ -1030,6 +1032,78 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "sub_mind_answer_answered.json",
+    "sub-mind-answer",
+    decodeSubMindAnswer,
+    encodeSubMindAnswer,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "sub_mind_answer_abstained.json",
+    "sub-mind-answer",
+    decodeSubMindAnswer,
+    encodeSubMindAnswer,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "sub_mind_answer_failed.json",
+    "sub-mind-answer",
+    decodeSubMindAnswer,
+    encodeSubMindAnswer,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "sub_mind_answer_no_model.json",
+    "sub-mind-answer",
+    decodeSubMindAnswer,
+    encodeSubMindAnswer,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "sub_mind_answer_timeout.json",
+    "sub-mind-answer",
+    decodeSubMindAnswer,
+    encodeSubMindAnswer,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "sub_mind_answer_rate_limited.json",
+    "sub-mind-answer",
+    decodeSubMindAnswer,
+    encodeSubMindAnswer,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "sub_mind_answer_key_rejected.json",
+    "sub-mind-answer",
+    decodeSubMindAnswer,
+    encodeSubMindAnswer,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "sub_mind_answer_aborted.json",
+    "sub-mind-answer",
+    decodeSubMindAnswer,
+    encodeSubMindAnswer,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
     "snapshot.json",
     "snapshot",
     decodeSnapshot,
@@ -1541,7 +1615,7 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 116 fixture files and every contract category", () => {
+  test("cover all 124 fixture files and every contract category", () => {
     const names = FIXTURES.map((fixture) => fixture.name).sort();
     expect(names).toEqual([
       "answer_card_command.json",
@@ -1644,6 +1718,14 @@ describe("canonical fixtures", () => {
       "session_user_message.json",
       "set_role_override_command.json",
       "snapshot.json",
+      "sub_mind_answer_aborted.json",
+      "sub_mind_answer_abstained.json",
+      "sub_mind_answer_answered.json",
+      "sub_mind_answer_failed.json",
+      "sub_mind_answer_key_rejected.json",
+      "sub_mind_answer_no_model.json",
+      "sub_mind_answer_rate_limited.json",
+      "sub_mind_answer_timeout.json",
       "turn_cutoff.json",
       "turn_cutoff_dismissed_event.json",
       "turn_cutoff_opened_event.json",
@@ -1769,6 +1851,14 @@ describe("canonical fixtures", () => {
       "session",
       "session",
       "snapshot",
+      "sub-mind-answer",
+      "sub-mind-answer",
+      "sub-mind-answer",
+      "sub-mind-answer",
+      "sub-mind-answer",
+      "sub-mind-answer",
+      "sub-mind-answer",
+      "sub-mind-answer",
       "turn-cutoff",
       "wake",
       "wake",

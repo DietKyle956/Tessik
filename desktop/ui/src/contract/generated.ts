@@ -1830,6 +1830,62 @@ export interface SessionSnapshotPayload {
 	pendingTools: SessionPendingTool[];
 }
 
+/** Outcome of one bounded Sub-Mind call (ADR 0005). */
+export enum SubMindOutcome {
+	/** The model returned an answer from the closed option set. */
+	Answered = "answered",
+	/** The model abstained using the question's declared abstention option. */
+	Abstained = "abstained",
+	/** The call failed; `reason` carries the typed machine reason. */
+	Failed = "failed",
+}
+
+/**
+ * Typed machine reason for a Sub-Mind abstention or failure (ADR 0005).
+ * 
+ * Wire labels are exactly the ADR 0005 set: `no-model`,
+ * `provider_unavailable`, `timeout`, `rate_limited`, `key-rejected`,
+ * `schema`, and `aborted`. The hyphenated labels keep their explicit serde
+ * renames because snake_case renaming would produce underscores.
+ */
+export enum SubMindReason {
+	/** No Sub-Mind model is configured. */
+	NoModel = "no-model",
+	/** The configured provider could not serve the call. */
+	ProviderUnavailable = "provider_unavailable",
+	/** The call exceeded its bounded time budget. */
+	Timeout = "timeout",
+	/** The provider rate-limited the call. */
+	RateLimited = "rate_limited",
+	/** The provider rejected the configured key. */
+	KeyRejected = "key-rejected",
+	/** The answer did not match the question's declared schema. */
+	Schema = "schema",
+	/** The call was aborted before completion. */
+	Aborted = "aborted",
+}
+
+/**
+ * One bounded Sub-Mind answer (ADR 0005).
+ * 
+ * `value` always carries the answered or abstained option; a failed call
+ * returns the question's declared abstention with the typed reason.
+ * `reason` carries the typed machine reason for an abstention or failure
+ * and is absent when the model answered. Unknown JSON fields are ignored
+ * on decode.
+ */
+export interface SubMindAnswer {
+	/**
+	 * Answered or abstained option value; a failed call carries the
+	 * question's declared abstention.
+	 */
+	value: string;
+	/** Outcome of the one-shot call. */
+	outcome: SubMindOutcome;
+	/** Typed machine reason for an abstention or failure; absent when answered. */
+	reason?: SubMindReason;
+}
+
 /**
  * Closed typed bridge envelope union.
  * 
@@ -2381,6 +2437,42 @@ export function decodeStreamTopicKind(input: unknown): StreamTopicKind {
 
 export function encodeStreamTopicKind(value: StreamTopicKind): string {
 	return canonicalJson(decodeStreamTopicKindValue(value, "StreamTopicKind")) + "\n";
+}
+
+const SUB_MIND_OUTCOME_WIRE_VALUES: ReadonlySet<string> = new Set(["answered", "abstained", "failed"]);
+
+function decodeSubMindOutcomeValue(input: unknown, path: string): SubMindOutcome {
+	const value = expectString(input, path);
+	if (!SUB_MIND_OUTCOME_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown SubMindOutcome value ${JSON.stringify(value)}`);
+	}
+	return value as SubMindOutcome;
+}
+
+export function decodeSubMindOutcome(input: unknown): SubMindOutcome {
+	return decodeSubMindOutcomeValue(parseJsonInput(input), "SubMindOutcome");
+}
+
+export function encodeSubMindOutcome(value: SubMindOutcome): string {
+	return canonicalJson(decodeSubMindOutcomeValue(value, "SubMindOutcome")) + "\n";
+}
+
+const SUB_MIND_REASON_WIRE_VALUES: ReadonlySet<string> = new Set(["no-model", "provider_unavailable", "timeout", "rate_limited", "key-rejected", "schema", "aborted"]);
+
+function decodeSubMindReasonValue(input: unknown, path: string): SubMindReason {
+	const value = expectString(input, path);
+	if (!SUB_MIND_REASON_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown SubMindReason value ${JSON.stringify(value)}`);
+	}
+	return value as SubMindReason;
+}
+
+export function decodeSubMindReason(input: unknown): SubMindReason {
+	return decodeSubMindReasonValue(parseJsonInput(input), "SubMindReason");
+}
+
+export function encodeSubMindReason(value: SubMindReason): string {
+	return canonicalJson(decodeSubMindReasonValue(value, "SubMindReason")) + "\n";
 }
 
 const THINKING_LEVEL_WIRE_VALUES: ReadonlySet<string> = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
@@ -5156,6 +5248,28 @@ function decodeStreamTopicWireValue(input: unknown, path: string): StreamTopicWi
 	const raw1 = value["sessionId"];
 	result["sessionId"] = expectString(raw1, fieldPath(path, "sessionId"));
 	return result as unknown as StreamTopicWire;
+}
+
+export function decodeSubMindAnswer(input: unknown): SubMindAnswer {
+	return decodeSubMindAnswerValue(parseJsonInput(input), "SubMindAnswer");
+}
+
+export function encodeSubMindAnswer(value: SubMindAnswer): string {
+	return canonicalJson(decodeSubMindAnswerValue(value, "SubMindAnswer")) + "\n";
+}
+
+function decodeSubMindAnswerValue(input: unknown, path: string): SubMindAnswer {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["value"];
+	result["value"] = expectString(raw0, fieldPath(path, "value"));
+	const raw1 = value["outcome"];
+	result["outcome"] = decodeSubMindOutcomeValue(raw1, fieldPath(path, "outcome"));
+	const raw2 = value["reason"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["reason"] = decodeSubMindReasonValue(raw2, fieldPath(path, "reason"));
+	}
+	return result as unknown as SubMindAnswer;
 }
 
 export function decodeSubscribeStreamFrame(input: unknown): SubscribeStreamFrame {

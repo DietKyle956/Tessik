@@ -56,13 +56,14 @@ use tessik_contract::{
     SessionStatusState, SessionSteeringUpdated, SessionTextBlock, SessionThinkingBlock,
     SessionToolCallFinished, SessionToolCallStarted, SessionTruncationMarker, SessionTurnFailed,
     SessionUsage, SessionUserMessage, SetRoleOverride, Settings, Snapshot, StreamFrame,
-    StreamTopic, StreamTopicKind, SubscribeStreamFrame, ThinkingLevel, ToolOrigin, TurnCutoff,
-    TurnCutoffDismissedEvent, TurnCutoffDismissedPayload, TurnCutoffOpenedEvent,
-    TurnCutoffOpenedPayload, TurnCutoffResolvedEvent, TurnCutoffResolvedPayload, TurnCutoffStatus,
-    UnsubscribeStreamFrame, VerifyProviderKey, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE,
-    WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame,
-    WithdrawCard, bridge_direction, parse_bridge_envelope_strict, parse_protocol_major,
-    protocol_major_matches, validate_bridge_envelope,
+    StreamTopic, StreamTopicKind, SubMindAnswer, SubMindOutcome, SubMindReason,
+    SubscribeStreamFrame, ThinkingLevel, ToolOrigin, TurnCutoff, TurnCutoffDismissedEvent,
+    TurnCutoffDismissedPayload, TurnCutoffOpenedEvent, TurnCutoffOpenedPayload,
+    TurnCutoffResolvedEvent, TurnCutoffResolvedPayload, TurnCutoffStatus, UnsubscribeStreamFrame,
+    VerifyProviderKey, WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED,
+    Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard,
+    bridge_direction, parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
+    validate_bridge_envelope,
 };
 use typeshare::U53;
 
@@ -368,6 +369,191 @@ fn role_assignment_sub_mind_fixture_round_trips_and_matches_literals() {
     let encoded = serde_json::to_string(&assignment).expect("assignment must encode");
     assert_eq!(encoded, r#"{"provider":"local_jev","modelId":"jev-1.14"}"#);
     assert!(!encoded.contains("thinkingLevel"));
+}
+
+#[test]
+fn sub_mind_answer_answered_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_answered.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "allow".to_string(),
+            outcome: SubMindOutcome::Answered,
+            reason: None,
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(encoded, r#"{"value":"allow","outcome":"answered"}"#);
+    assert!(!encoded.contains("reason"));
+}
+
+#[test]
+fn sub_mind_answer_abstained_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_abstained.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::ProviderUnavailable),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"provider_unavailable"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_failed_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_failed.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Failed,
+            reason: Some(SubMindReason::Schema),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"failed","reason":"schema"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_no_model_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_no_model.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::NoModel),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"no-model"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_timeout_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_timeout.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::Timeout),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"timeout"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_rate_limited_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_rate_limited.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::RateLimited),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"rate_limited"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_key_rejected_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_key_rejected.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::KeyRejected),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"key-rejected"}"#
+    );
+}
+
+#[test]
+fn sub_mind_answer_aborted_fixture_round_trips_and_matches_literals() {
+    let answer: SubMindAnswer = assert_canonical_round_trip("sub_mind_answer_aborted.json");
+    assert_eq!(
+        answer,
+        SubMindAnswer {
+            value: "abstain".to_string(),
+            outcome: SubMindOutcome::Abstained,
+            reason: Some(SubMindReason::Aborted),
+        }
+    );
+    let encoded = serde_json::to_string(&answer).expect("answer must encode");
+    assert_eq!(
+        encoded,
+        r#"{"value":"abstain","outcome":"abstained","reason":"aborted"}"#
+    );
+}
+
+#[test]
+fn sub_mind_enums_map_between_variant_and_wire_string() {
+    let outcomes = [
+        (SubMindOutcome::Answered, "answered"),
+        (SubMindOutcome::Abstained, "abstained"),
+        (SubMindOutcome::Failed, "failed"),
+    ];
+    for (variant, wire) in outcomes {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(SubMindOutcome::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<SubMindOutcome>(), Ok(variant));
+        let value = serde_json::to_value(variant).expect("outcome must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: SubMindOutcome =
+            serde_json::from_value(value).expect("outcome must deserialize");
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(SubMindOutcome::parse("future_outcome"), None);
+    assert!("future_outcome".parse::<SubMindOutcome>().is_err());
+
+    let reasons = [
+        (SubMindReason::NoModel, "no-model"),
+        (SubMindReason::ProviderUnavailable, "provider_unavailable"),
+        (SubMindReason::Timeout, "timeout"),
+        (SubMindReason::RateLimited, "rate_limited"),
+        (SubMindReason::KeyRejected, "key-rejected"),
+        (SubMindReason::Schema, "schema"),
+        (SubMindReason::Aborted, "aborted"),
+    ];
+    for (variant, wire) in reasons {
+        assert_eq!(variant.as_str(), wire);
+        assert_eq!(SubMindReason::parse(wire), Some(variant));
+        assert_eq!(wire.parse::<SubMindReason>(), Ok(variant));
+        let value = serde_json::to_value(variant).expect("reason must serialize");
+        assert_eq!(value, serde_json::Value::String(wire.to_string()));
+        let decoded: SubMindReason =
+            serde_json::from_value(value).expect("reason must deserialize");
+        assert_eq!(decoded, variant);
+    }
+    assert_eq!(SubMindReason::parse("future_reason"), None);
+    assert!("future_reason".parse::<SubMindReason>().is_err());
 }
 
 #[test]
