@@ -285,7 +285,8 @@ fn provider_conflict_card_offers_other_provider_when_configured() {
         (Provider::Deepseek, Provider::Zai),
         (Provider::Zai, Provider::Deepseek),
     ] {
-        let authoring = provider_conflict_card_authoring(&conflict_input(provider, true));
+        let authoring = provider_conflict_card_authoring(&conflict_input(provider, true))
+            .expect("chat providers author a provider-conflict Card");
         assert_eq!(authoring.title, "The review needs a different provider");
         assert_eq!(
             authoring.body,
@@ -327,9 +328,11 @@ fn provider_conflict_card_offers_other_provider_when_configured() {
 }
 
 #[test]
-fn provider_conflict_card_offers_open_settings_when_other_provider_unavailable() {
-    // The other chat provider exists but its key is not configured.
-    let unconfigured = provider_conflict_card_authoring(&conflict_input(Provider::Deepseek, false));
+fn provider_conflict_card_offers_open_settings_when_other_provider_unconfigured() {
+    // The other chat provider exists but its key is not configured, so the
+    // Card routes the Citizen to Settings to add that key.
+    let unconfigured = provider_conflict_card_authoring(&conflict_input(Provider::Deepseek, false))
+        .expect("chat provider authors a provider-conflict Card");
     assert_eq!(unconfigured.title, "The review needs a different provider");
     assert_eq!(
         unconfigured.body,
@@ -346,29 +349,36 @@ fn provider_conflict_card_offers_open_settings_when_other_provider_unavailable()
             open_settings(Provider::Zai),
         )]
     );
+}
 
-    // local JEV has no other chat provider at all.
-    let local = provider_conflict_card_authoring(&conflict_input(Provider::LocalJev, true));
-    assert_eq!(
-        local.body,
-        "Tessik can't start this review because the review and the reviewed Drone both use \
-         local JEV, and a review must run on a provider other than the reviewed Drone's. Open \
-         Settings to choose a different provider for this review."
-    );
-    assert_eq!(
-        local.actions,
-        vec![expected_action(
-            "action_open_settings",
-            "Open Settings",
-            true,
-            open_settings(Provider::LocalJev),
-        )]
-    );
+#[test]
+fn provider_conflict_card_refuses_non_chat_provider() {
+    // local JEV has no other chat provider, and Card effect planning refuses
+    // `OpenProviderSettings` for non-chat providers, so authoring must fail
+    // closed with a typed error instead of emitting an unanswerable Card.
+    for other_provider_configured in [true, false] {
+        let error = provider_conflict_card_authoring(&conflict_input(
+            Provider::LocalJev,
+            other_provider_configured,
+        ))
+        .expect_err("non-chat providers must be refused");
+        assert_eq!(error.provider, Provider::LocalJev);
+        assert_eq!(error.code(), "provider_conflict_non_chat_provider");
+        assert_eq!(
+            error.message(),
+            "provider-conflict recovery requires a chat provider"
+        );
+        let rendered = error.to_string();
+        assert_eq!(rendered, error.message());
+        let as_error: Box<dyn std::error::Error> = Box::new(error);
+        assert_eq!(as_error.to_string(), error.message());
+    }
 }
 
 #[test]
 fn provider_conflict_card_populates_scope_and_stays_pure() {
-    let authoring = provider_conflict_card_authoring(&conflict_input(Provider::Zai, true));
+    let authoring = provider_conflict_card_authoring(&conflict_input(Provider::Zai, true))
+        .expect("chat provider authors a provider-conflict Card");
     assert_eq!(authoring.project_id.as_deref(), Some(PROJECT_ID));
     assert_eq!(authoring.task_id.as_deref(), Some(TASK_ID));
     assert_eq!(authoring.drone_id.as_deref(), Some(DRONE_ID));
@@ -382,7 +392,8 @@ fn provider_conflict_card_populates_scope_and_stays_pure() {
         drone_id: None,
         special_circumstances_provider: Provider::Deepseek,
         other_provider_configured: false,
-    });
+    })
+    .expect("chat provider authors a provider-conflict Card");
     assert!(minimal.project_id.is_none());
     assert!(minimal.task_id.is_none());
     assert!(minimal.drone_id.is_none());
@@ -390,7 +401,8 @@ fn provider_conflict_card_populates_scope_and_stays_pure() {
 
     // The builder is pure: repeated calls with the same facts agree.
     assert_eq!(
-        provider_conflict_card_authoring(&conflict_input(Provider::Zai, true)),
+        provider_conflict_card_authoring(&conflict_input(Provider::Zai, true))
+            .expect("chat provider authors a provider-conflict Card"),
         authoring
     );
 

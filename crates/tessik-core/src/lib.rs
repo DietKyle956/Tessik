@@ -38,7 +38,7 @@ pub use provider_keys::{
     verification_for_transport_failure,
 };
 pub use recovery_card::{
-    ProviderConflictCardInput, RecoveryCardInput, other_chat_provider,
+    ProviderConflictCardError, ProviderConflictCardInput, RecoveryCardInput, other_chat_provider,
     provider_conflict_card_authoring, provider_display_name, recovery_card_authoring,
 };
 pub use redaction::{REDACTED, Redactor, redact_and_cap, redact_patterns};

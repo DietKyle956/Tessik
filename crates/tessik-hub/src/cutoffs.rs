@@ -27,13 +27,12 @@ use tessik_contract::{
 };
 use tessik_core::keychain::Keychain;
 use tessik_core::{
-    CardAuthorScope, CardIds, CardRevisionChange, CutoffFields,
-    ProviderConflictCardInput as CoreProviderConflictCardInput, ProviderKeyState,
-    RecoveryCardInput, RecoveryPath, RetryPlan, RetryState, classify_pre_request_key_state,
-    classify_turn_cutoff, new_card_ids, new_card_revision_id, new_turn_cutoff_id,
-    other_chat_provider, parse_model_role_overrides, plan_retry, provider_conflict_card_authoring,
-    provider_key_account, recovery_card_authoring, recovery_path, resolve_session_target,
-    reviewer_provider_conflict,
+    CardAuthorScope, CardIds, CardRevisionChange, CutoffFields, ProviderConflictCardError,
+    ProviderConflictCardInput, ProviderKeyState, RecoveryCardInput, RecoveryPath, RetryPlan,
+    RetryState, classify_pre_request_key_state, classify_turn_cutoff, new_card_ids,
+    new_card_revision_id, new_turn_cutoff_id, other_chat_provider, parse_model_role_overrides,
+    plan_retry, provider_conflict_card_authoring, provider_key_account, recovery_card_authoring,
+    recovery_path, resolve_session_target, reviewer_provider_conflict,
 };
 use tessik_store::{
     AuthRejectionCardChange, AuthRejectionInput, CardOutcome, OpenTurnCutoff, OpenTurnCutoffInput,
@@ -279,6 +278,10 @@ pub enum TurnCutoffError {
     RetryControl(TurnRetryControlError),
     /// The store refused the operation.
     Store(StoreError),
+    /// The Special Circumstances provider has no other chat provider, so no
+    /// answerable provider-conflict Card exists. Nothing was written or
+    /// published.
+    ProviderConflictCard(ProviderConflictCardError),
 }
 
 impl TurnCutoffError {
@@ -292,6 +295,7 @@ impl TurnCutoffError {
             Self::TaskFailed => "turn cutoff task failed",
             Self::RetryControl(_) => "turn retry control failed",
             Self::Store(_) => "store operation failed",
+            Self::ProviderConflictCard(_) => "provider-conflict recovery requires a chat provider",
         }
     }
 }
@@ -307,6 +311,7 @@ impl std::error::Error for TurnCutoffError {
         match self {
             Self::Store(error) => Some(error),
             Self::RetryControl(error) => Some(error),
+            Self::ProviderConflictCard(error) => Some(error),
             Self::Conflict
             | Self::UnsupportedProvider
             | Self::MalformedStoredSettings
@@ -1038,8 +1043,11 @@ impl TurnCutoffService {
     /// injected keychain seam exactly like the recovery Cards, builds the
     /// host Card authoring through the pure core builder, and commits and
     /// publishes the single `card_created` event under the shared command
-    /// lock. The review never started, so no `turn_cutoffs` row, Session,
-    /// Drone, Task, or role-override mutation occurs and the Card carries no
+    /// lock. A non-chat Special Circumstances provider (local JEV) has no
+    /// other chat provider to move the review to, so emission fails closed
+    /// with [`TurnCutoffError::ProviderConflictCard`] and writes nothing.
+    /// The review never started, so no `turn_cutoffs` row, Session, Drone,
+    /// Task, or role-override mutation occurs and the Card carries no
     /// cutoff id.
     pub async fn emit_provider_conflict_card(
         &self,
@@ -1062,13 +1070,14 @@ impl TurnCutoffService {
         let other_provider_configured = emitter
             .other_provider_configured(special_circumstances_provider)
             .await;
-        let authoring = provider_conflict_card_authoring(&CoreProviderConflictCardInput {
+        let authoring = provider_conflict_card_authoring(&ProviderConflictCardInput {
             project_id: project_id.as_deref(),
             task_id: task_id.as_deref(),
             drone_id: drone_id.as_deref(),
             special_circumstances_provider,
             other_provider_configured,
-        });
+        })
+        .map_err(TurnCutoffError::ProviderConflictCard)?;
         let ids = new_card_ids();
         let store = self.store.clone();
         let outcome = commit_and_publish(&self.publisher, &self.command_lock, move || {

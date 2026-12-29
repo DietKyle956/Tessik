@@ -136,7 +136,8 @@ override only, transitions no cut-off, and never starts a Drone. The
 other-provider action is offered only when the other chat provider's key is
 configured; otherwise the Card opens provider settings for that provider
 instead, falling back to the conflicting provider only when no other chat
-provider exists. Drone dispatch gating for this path remains reserved.
+provider exists. Drone dispatch is gated by this pure decision, so a
+conflicting review is refused before any Drone starts.
 
 ### Evidence
 

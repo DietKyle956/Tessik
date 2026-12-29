@@ -15,8 +15,8 @@ use tessik_contract::{
     EVENT_CARD_CREATED, ModelRole, Provider,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
-use tessik_core::{MemoryKeychain, Secret};
-use tessik_hub::cutoffs::{ProviderConflictCardRequest, TurnCutoffService};
+use tessik_core::{MemoryKeychain, ProviderConflictCardError, Secret};
+use tessik_hub::cutoffs::{ProviderConflictCardRequest, TurnCutoffError, TurnCutoffService};
 use tessik_hub::publisher::EventPublisher;
 use tessik_store::{EventsQuery, Store};
 
@@ -288,44 +288,37 @@ async fn conflict_with_unavailable_keychain_opens_provider_settings() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_jev_conflict_falls_back_to_own_provider_settings() {
-    // local_jev has no other chat provider, so the Card opens Settings for
-    // the conflicting provider itself.
+async fn local_jev_conflict_is_refused_without_emitting_a_card() {
+    // local_jev is not a chat provider: there is no other chat provider to
+    // move the review to, and Card effect planning refuses
+    // `OpenProviderSettings` for non-chat providers. Emission must fail
+    // closed with a typed error instead of committing an unanswerable Card.
     let (_directory, store) = test_home();
     let keychain: Arc<dyn Keychain + Send + Sync> = Arc::new(MemoryKeychain::new());
     let publisher = EventPublisher::new(16);
     let mut subscriber = publisher.subscribe();
     let service = TurnCutoffService::new(store.clone(), publisher.clone(), Some(keychain));
 
-    let outcome = service
+    let error = service
         .emit_provider_conflict_card(request(Provider::LocalJev, Provider::LocalJev))
         .await
-        .expect("conflict emits a Card")
-        .expect("conflicting providers produce a Card outcome");
-
-    assert_eq!(
-        subscriber
-            .try_recv()
-            .expect("published card_created event")
-            .event_type,
-        EVENT_CARD_CREATED
+        .expect_err("non-chat providers must be refused");
+    assert!(
+        matches!(
+            error,
+            TurnCutoffError::ProviderConflictCard(ProviderConflictCardError {
+                provider: Provider::LocalJev
+            })
+        ),
+        "unexpected: {error:?}"
     );
+
     assert_no_publish(&mut subscriber);
-
-    let card = store
-        .card_by_id(&outcome.card.id)
-        .expect("card lookup")
-        .expect("card row");
-    assert_eq!(
-        card.actions[0].effect,
-        Some(CardEffect::OpenProviderSettings(
-            CardEffectOpenProviderSettings {
-                provider: Provider::LocalJev,
-            }
-        ))
+    assert!(
+        store.snapshot().expect("snapshot").cards.is_empty(),
+        "refused conflict must not store a Card"
     );
-
-    assert_eq!(event_types(&store), vec![EVENT_CARD_CREATED.to_string()]);
+    assert!(event_types(&store).is_empty());
     assert_review_never_started(&store);
 }
 

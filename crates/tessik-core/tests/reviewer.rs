@@ -11,6 +11,10 @@ fn conflict(provider: Provider) -> ReviewerProviderConflict {
 
 const ALL_PROVIDERS: [Provider; 3] = [Provider::Deepseek, Provider::Zai, Provider::LocalJev];
 
+/// The exact human-readable refusal message mandated for a provider conflict.
+const CONFLICT_MESSAGE: &str =
+    "special circumstances review requires a provider other than the reviewed Drone's";
+
 #[test]
 fn equal_providers_are_refused_with_stable_code_for_every_provider() {
     for provider in ALL_PROVIDERS {
@@ -45,38 +49,23 @@ fn different_provider_pairs_pass() {
 }
 
 #[test]
-fn conflict_is_a_typed_error_with_human_readable_display() {
-    let error: Box<dyn std::error::Error> = Box::new(conflict(Provider::Zai));
-    let rendered = error.to_string();
-    assert!(
-        !rendered.is_empty(),
-        "conflict must render a human-readable message"
+fn conflict_has_exact_stable_code_and_message() {
+    let error = conflict(Provider::Zai);
+    assert_eq!(
+        error.code(),
+        "reviewer_provider_conflict",
+        "the machine-readable refusal code is stable contract text"
     );
-    assert!(
-        !ReviewerProviderConflict {
-            provider: Provider::Zai
-        }
-        .to_string()
-        .is_empty()
+    assert_eq!(error.message(), CONFLICT_MESSAGE);
+    assert_eq!(
+        error.to_string(),
+        CONFLICT_MESSAGE,
+        "Display renders the exact message"
     );
-}
-
-#[test]
-fn decision_is_pure_and_does_not_mutate_any_state() {
-    // The decision takes only explicit provider values: no DB, Session, or
-    // ambient state participates. Repeated calls yield identical outcomes.
-    for _ in 0..3 {
-        assert_eq!(
-            reviewer_provider_conflict(Provider::Deepseek, Provider::Zai),
-            Ok(())
-        );
-        assert_eq!(
-            reviewer_provider_conflict(Provider::Zai, Provider::Zai),
-            Err(conflict(Provider::Zai))
-        );
-        assert_eq!(
-            reviewer_provider_conflict(Provider::LocalJev, Provider::LocalJev),
-            Err(conflict(Provider::LocalJev))
-        );
-    }
+    let as_error: Box<dyn std::error::Error> = Box::new(conflict(Provider::Deepseek));
+    assert_eq!(
+        as_error.to_string(),
+        CONFLICT_MESSAGE,
+        "the std Error surface renders the exact message"
+    );
 }

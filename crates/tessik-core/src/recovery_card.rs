@@ -152,67 +152,98 @@ pub struct ProviderConflictCardInput<'a> {
     pub other_provider_configured: bool,
 }
 
+/// Refusal to author the Special Circumstances provider-conflict Card for a
+/// non-chat provider.
+///
+/// The Card's only fix is moving the review to another chat provider, so a
+/// Special Circumstances provider without one (local JEV) has no answerable
+/// recovery: Card effect planning refuses `OpenProviderSettings` for
+/// non-chat providers. Authoring fails closed with this typed error instead
+/// of emitting a Card whose action could never succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderConflictCardError {
+    /// The non-chat provider the Card was requested for.
+    pub provider: Provider,
+}
+
+impl ProviderConflictCardError {
+    /// Stable machine-readable refusal code.
+    pub fn code(self) -> &'static str {
+        "provider_conflict_non_chat_provider"
+    }
+
+    /// Human-readable, payload-free message for this refusal.
+    pub fn message(&self) -> &'static str {
+        "provider-conflict recovery requires a chat provider"
+    }
+}
+
+impl std::fmt::Display for ProviderConflictCardError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ProviderConflictCardError {}
+
 /// Build the host-authored Special Circumstances provider-conflict Card.
 ///
 /// The Card explains that the review must run on a provider other than the
 /// reviewed Drone's and offers the one-step fix (ADR 0005): when the other
 /// chat provider is configured it re-pins the review role with a
 /// `use_other_provider` action carrying no cutoff id (no paused turn to
-/// retry); otherwise it opens Settings: the other chat provider whose key is
-/// missing when one exists, so the Citizen can add that key, or the
-/// conflicting provider when no other chat provider exists. The builder
-/// performs no I/O and never reads or writes the Record.
-pub fn provider_conflict_card_authoring(input: &ProviderConflictCardInput<'_>) -> CardAuthoring {
+/// retry); otherwise it opens Settings for the other chat provider whose key
+/// is missing, so the Citizen can add that key. A Special Circumstances
+/// provider without another chat provider (local JEV) is refused with
+/// [`ProviderConflictCardError`]: no answerable Card exists for it because
+/// Card effect planning refuses `OpenProviderSettings` for non-chat
+/// providers. The builder performs no I/O and never reads or writes the
+/// Record.
+pub fn provider_conflict_card_authoring(
+    input: &ProviderConflictCardInput<'_>,
+) -> Result<CardAuthoring, ProviderConflictCardError> {
+    // Fail closed up front: only a chat provider has the other chat provider
+    // the one-step fix needs, and a non-chat provider would otherwise yield
+    // an `OpenProviderSettings` action that effect planning always refuses.
+    let Some(other) = other_chat_provider(input.special_circumstances_provider) else {
+        return Err(ProviderConflictCardError {
+            provider: input.special_circumstances_provider,
+        });
+    };
     let provider = provider_display_name(input.special_circumstances_provider);
-    let (body, resolution) = match (
-        other_chat_provider(input.special_circumstances_provider),
-        input.other_provider_configured,
-    ) {
-        (Some(other), true) => {
-            let other_name = provider_display_name(other);
-            (
-                format!(
-                    "Tessik can't start this review because the review and the reviewed Drone \
-                         both use {provider}, and a review must run on a provider other than the \
-                         reviewed Drone's. Use {other_name} for this review instead."
-                ),
-                action(
-                    "action_use_other_provider",
-                    &format!("Use {other_name}"),
-                    true,
-                    CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
-                        target_role: ModelRole::SpecialCircumstances,
-                        provider: other,
-                        cutoff_id: None,
-                    }),
-                ),
-            )
-        }
-        (Some(other), false) => {
-            // The Citizen adds the other provider's key in Settings so the
-            // review can move to it.
-            let other_name = provider_display_name(other);
-            (
-                format!(
-                    "Tessik can't start this review because the review and the reviewed Drone \
-                         both use {provider}, and a review must run on a provider other than the \
-                         reviewed Drone's. Open Settings to add the {other_name} key."
-                ),
-                open_settings_action(other, &format!("Add {other_name} key")),
-            )
-        }
-        (None, _) => (
+    let other_name = provider_display_name(other);
+    let (body, resolution) = if input.other_provider_configured {
+        (
             format!(
                 "Tessik can't start this review because the review and the reviewed Drone \
                      both use {provider}, and a review must run on a provider other than the \
-                     reviewed Drone's. Open Settings to choose a different provider for this \
-                     review."
+                     reviewed Drone's. Use {other_name} for this review instead."
             ),
-            open_settings_action(input.special_circumstances_provider, "Open Settings"),
-        ),
+            action(
+                "action_use_other_provider",
+                &format!("Use {other_name}"),
+                true,
+                CardEffect::UseOtherProvider(CardEffectUseOtherProvider {
+                    target_role: ModelRole::SpecialCircumstances,
+                    provider: other,
+                    cutoff_id: None,
+                }),
+            ),
+        )
+    } else {
+        // The Citizen adds the other provider's key in Settings so the
+        // review can move to it.
+        (
+            format!(
+                "Tessik can't start this review because the review and the reviewed Drone \
+                     both use {provider}, and a review must run on a provider other than the \
+                     reviewed Drone's. Open Settings to add the {other_name} key."
+            ),
+            open_settings_action(other, &format!("Add {other_name} key")),
+        )
     };
 
-    CardAuthoring {
+    Ok(CardAuthoring {
         project_id: input.project_id.map(str::to_string),
         task_id: input.task_id.map(str::to_string),
         drone_id: input.drone_id.map(str::to_string),
@@ -222,7 +253,7 @@ pub fn provider_conflict_card_authoring(input: &ProviderConflictCardInput<'_>) -
         body,
         actions: vec![resolution],
         evidence: None,
-    }
+    })
 }
 
 fn retry_action(cutoff_id: &str) -> CardActionAuthoring {
