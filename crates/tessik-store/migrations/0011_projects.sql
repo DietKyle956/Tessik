@@ -36,7 +36,7 @@ CREATE TABLE projects (
     CHECK ((curved_base_url IS NULL) = (curved_project_key IS NULL)),
     -- The personal Project is locked (ADR 0012): reserved PERSONAL key,
     -- local_merge autonomy, and no Curved binding. Commands refuse changes
-    -- with typed personal_project_locked refusals; these CHECKs keep
+    -- with typed personal_project_locked refusals; these CHECKS keep
     -- drifted rows impossible. Its default repository is assigned lazily
     -- by TES-28, so default_repo_id is deliberately not constrained here.
     CHECK (
