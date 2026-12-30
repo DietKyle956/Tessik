@@ -23,7 +23,8 @@ use tempfile::TempDir;
 #[cfg(unix)]
 use tessik_contract::PROTOCOL_VERSION;
 use tessik_contract::{
-    ActorKind, EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet,
+    ActorKind, EVENT_HUB_NAME_SET, EVENT_PROJECT_CREATED, EventActor, EventPayload, EventRefs,
+    HubNameSet,
 };
 use tessik_store::{NewEvent, SUPPORTED_SCHEMA_VERSION, Store};
 
@@ -855,7 +856,6 @@ fn assert_snapshot(
         "cards",
         "devices",
         "drones",
-        "projects",
         "sessions",
         "standingDirections",
         "tasks",
@@ -867,6 +867,18 @@ fn assert_snapshot(
             response.body_text()
         );
     }
+    // The startup seed projects exactly one locked Personal Project (ADR 0012).
+    let projects = raw["projects"]
+        .as_array()
+        .unwrap_or_else(|| panic!("projects must be an array: {}", response.body_text()));
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0]["key"], json!("PERSONAL"));
+    assert_eq!(projects[0]["name"], json!("Personal"));
+    assert_eq!(projects[0]["kind"], json!("personal"));
+    assert_eq!(projects[0]["autonomy"], json!("local_merge"));
+    assert_eq!(projects[0]["defaultRepoId"], Value::Null);
+    assert_eq!(projects[0]["curvedBaseUrl"], Value::Null);
+    assert_eq!(projects[0]["curvedProjectKey"], Value::Null);
     let record_id = raw["recordId"]
         .as_str()
         .unwrap_or_else(|| {
@@ -905,11 +917,37 @@ fn assert_events(info: &HubInfo, expected: &[(u64, &str)]) {
         .unwrap_or_else(|| panic!("events must be an array: {}", response.body_text()));
     assert_eq!(
         raw_events.len(),
-        expected.len(),
+        expected.len() + 1,
         "unexpected events payload: {}",
         response.body_text()
     );
-    for (index, (expected_seq, expected_name)) in expected.iter().enumerate() {
+    // Index 0 is always the startup personal-project seed event; its project
+    // id is generated, so only its safe facts are asserted here.
+    let seed_event = &raw_events[0];
+    assert_eq!(seed_event["seq"], json!(1));
+    assert_eq!(seed_event["type"], json!(EVENT_PROJECT_CREATED));
+    assert_eq!(seed_event["actor"], json!({ "kind": "host" }));
+    assert!(
+        seed_event["refs"]["projectId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_eq!(
+        seed_event["payload"],
+        json!({
+            "key": "PERSONAL",
+            "name": "Personal",
+            "kind": "personal",
+            "autonomy": "local_merge",
+        })
+    );
+    assert!(
+        seed_event["createdAt"].is_string(),
+        "createdAt must be a string: {}",
+        response.body_text()
+    );
+    for (offset, (expected_seq, expected_name)) in expected.iter().enumerate() {
+        let index = offset + 1;
         let raw_event = &raw_events[index];
         assert_eq!(raw_event["seq"], json!(*expected_seq));
         assert_eq!(raw_event["type"], json!(EVENT_HUB_NAME_SET));
@@ -1022,7 +1060,7 @@ fn clean_shutdown_marker_written_then_cleared_on_restart() {
         "restart with clean marker must write hub.json"
     );
     assert_meta(&restart_info, "Tessik");
-    assert_snapshot(&restart_info, "Tessik", None, 0, None);
+    assert_snapshot(&restart_info, "Tessik", None, 1, None);
     assert_events(&restart_info, &[]);
 
     // Killing the restarted Hub must leave the marker clear: startup cleared
@@ -1052,13 +1090,13 @@ fn unclean_shutdown_runs_integrity_check_and_resumes_with_state() {
 
     let (guard, info) = spawn_hub(sandbox.command(), home);
     assert_meta(&info, "Tessik");
-    let record_id = assert_snapshot(&info, "Tessik", None, 0, None);
+    let record_id = assert_snapshot(&info, "Tessik", None, 1, None);
 
     let response = post_command(&info, true, COMMAND_RECOVER_BODY);
     assert_command_success(&response, COMMAND_ID_RECOVER, "Recovered", &info.token);
     assert_meta(&info, "Recovered");
-    assert_snapshot(&info, "Recovered", Some("Recovered"), 1, Some(&record_id));
-    assert_events(&info, &[(1, "Recovered")]);
+    assert_snapshot(&info, "Recovered", Some("Recovered"), 2, Some(&record_id));
+    assert_events(&info, &[(2, "Recovered")]);
 
     // SIGKILL leaves no clean-shutdown marker. The next startup must run the
     // integrity check and resume service with committed state intact.
@@ -1079,10 +1117,10 @@ fn unclean_shutdown_runs_integrity_check_and_resumes_with_state() {
         &restart_info,
         "Recovered",
         Some("Recovered"),
-        1,
+        2,
         Some(&record_id),
     );
-    assert_events(&restart_info, &[(1, "Recovered")]);
+    assert_events(&restart_info, &[(2, "Recovered")]);
 
     let output = shutdown_process(restart_guard);
     assert_eq!(
@@ -1184,13 +1222,13 @@ fn committed_events_and_receipts_survive_crash_and_restart() {
 
     let (guard, info) = spawn_hub(sandbox.command(), home);
     assert_meta(&info, "Tessik");
-    let record_id = assert_snapshot(&info, "Tessik", None, 0, None);
+    let record_id = assert_snapshot(&info, "Tessik", None, 1, None);
 
     let mutate = post_command(&info, true, COMMAND_CRASH_BODY);
     let original_body = assert_command_success(&mutate, COMMAND_ID_CRASH, "CrashSafe", &info.token);
     assert_meta(&info, "CrashSafe");
-    assert_snapshot(&info, "CrashSafe", Some("CrashSafe"), 1, Some(&record_id));
-    assert_events(&info, &[(1, "CrashSafe")]);
+    assert_snapshot(&info, "CrashSafe", Some("CrashSafe"), 2, Some(&record_id));
+    assert_events(&info, &[(2, "CrashSafe")]);
 
     let output = kill_process(guard);
     assert!(
@@ -1209,10 +1247,10 @@ fn committed_events_and_receipts_survive_crash_and_restart() {
         &restart_info,
         "CrashSafe",
         Some("CrashSafe"),
-        1,
+        2,
         Some(&record_id),
     );
-    assert_events(&restart_info, &[(1, "CrashSafe")]);
+    assert_events(&restart_info, &[(2, "CrashSafe")]);
 
     // Resending the same commandId returns the durable receipt and writes no
     // new event or sequence increment.
@@ -1228,10 +1266,10 @@ fn committed_events_and_receipts_survive_crash_and_restart() {
         &restart_info,
         "CrashSafe",
         Some("CrashSafe"),
-        1,
+        2,
         Some(&record_id),
     );
-    assert_events(&restart_info, &[(1, "CrashSafe")]);
+    assert_events(&restart_info, &[(2, "CrashSafe")]);
 
     let output = shutdown_process(restart_guard);
     assert_eq!(

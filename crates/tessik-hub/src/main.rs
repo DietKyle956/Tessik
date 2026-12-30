@@ -75,6 +75,12 @@ async fn run_locked(
     let hub_db = home::prepare_hub_db(home)?;
     let store = tessik_store::Store::open(&hub_db).map_err(map_store_open_error)?;
     home::enforce_hub_db_modes(home)?;
+    // Seed the single personal Project exactly once (ADR 0002 startup
+    // order, ADR 0012): the row and its host `project_created` event share
+    // one writer transaction, and restarts replay as a no-op.
+    store
+        .ensure_personal_project(now_epoch_ms())
+        .map_err(|err| HubError::Store(format!("seeding personal project: {err}")))?;
 
     let artifacts = ArtifactStore::new(home.to_path_buf(), store.clone());
     artifacts.cleanup_orphan_temp_files()?;

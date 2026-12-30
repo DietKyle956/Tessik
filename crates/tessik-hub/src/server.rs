@@ -27,28 +27,33 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tessik_contract::{
     AnswerCard, Card, CardAnswer, CardEffect, CardMessage, CardMessagesResponse, CardRevision,
-    CardSnapshot, ClearRoleOverride, Command, CommandRequest, CommandResponse, CommandResult,
-    ErrorBody, ErrorCode, ErrorEnvelope, Event, EventsResponse, HubNameSet, MarkCardRead,
-    MetaResponse, ModelRole, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider,
-    RemoveProviderKey, ReplyToCard, RoleAssignment, Sequence, SetRoleOverride, Settings, Snapshot,
-    TurnCutoff, VerifyProviderKey, WithdrawCard, protocol_major_matches,
+    CardSnapshot, ClearProjectCurvedBinding, ClearRoleOverride, Command, CommandRequest,
+    CommandResponse, CommandResult, CreateProject, ErrorBody, ErrorCode, ErrorDetails,
+    ErrorEnvelope, Event, EventsResponse, HubNameSet, MarkCardRead, MetaResponse, ModelRole,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ProjectKind, ProjectsResponse, Provider,
+    RemoveProviderKey, ReplyToCard, RoleAssignment, Sequence, SetProjectCurvedBinding,
+    SetRoleOverride, Settings, Snapshot, TurnCutoff, UpdateProject, VerifyProviderKey,
+    WithdrawCard, protocol_major_matches,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
     Artifact, CardActionSource, CardEffectExecutionPlan, CardEffectHostFacts,
     DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT, MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT,
-    MAX_HTTP_BODY_BYTES, PreparedNewSession, Secret, SessionRecord, SessionTarget,
-    VerificationRequest, VerificationTransportFailure, card_effect_cutoff_id,
+    MAX_HTTP_BODY_BYTES, PreparedNewSession, ProjectValidationError, Secret, SessionRecord,
+    SessionTarget, VerificationRequest, VerificationTransportFailure, card_effect_cutoff_id,
     default_role_assignment, normalize_effect_error_message, parse_model_role_overrides,
-    provider_key_account, repin_role_assignment, resolve_model_roles, validate_command_id,
-    validate_hub_name, validate_provider_key, validate_role_override, validate_role_override_role,
-    verification_for_result,
+    provider_key_account, repin_role_assignment, resolve_model_roles,
+    validate_clear_curved_binding, validate_command_id, validate_create_project, validate_hub_name,
+    validate_provider_key, validate_role_override, validate_role_override_role,
+    validate_set_curved_binding, validate_update_project, verification_for_result,
 };
 use tessik_store::{
     AnswerCardInput, AnswerCardPreparation, CardAnswerOutcome, CardMessagesQuery,
-    ClearRoleOverrideInput, EventsQuery, MarkCardReadInput, ProviderKeyRecoveryInput,
-    ProviderKeyStatusInput, ProviderKeyStatusOutcome, ReplyCardInput, SetRoleOverrideInput, Store,
-    StoreError, StoredCard, StoredCardMessage, StoredCardRevision, StoredEvent, WithdrawCardInput,
+    ClearProjectCurvedBindingInput, ClearRoleOverrideInput, CreateProjectInput, EventsQuery,
+    MarkCardReadInput, ProviderKeyRecoveryInput, ProviderKeyStatusInput, ProviderKeyStatusOutcome,
+    ReplyCardInput, SetProjectCurvedBindingInput, SetRoleOverrideInput, Store, StoreError,
+    StoredCard, StoredCardMessage, StoredCardRevision, StoredEvent, UpdateProjectInput,
+    WithdrawCardInput,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -184,6 +189,8 @@ pub async fn serve(
         .route("/api/meta", get(meta))
         .route("/api/snapshot", get(snapshot))
         .route("/api/events", get(events))
+        .route("/api/projects", get(projects))
+        .route("/api/projects/{projectId}", get(project_detail))
         .route("/api/cards/{cardId}", get(card_detail))
         .route(
             "/api/cards/{cardId}/revisions/{revisionId}",
@@ -295,7 +302,7 @@ async fn snapshot(
         record_id: data.record_id,
         seq,
         hub_name: effective_hub_name(&state.boot_hub_name, &settings),
-        projects: Vec::new(),
+        projects: data.projects,
         tasks: Vec::new(),
         drones: Vec::new(),
         sessions: data.sessions,
@@ -336,6 +343,37 @@ async fn events(
     }
 
     Json(EventsResponse { events }).into_response()
+}
+
+/// Authenticated full Project list ordered by the store. Projects carry no
+/// secrets; tokens never live on a Project row (ADR 0012).
+async fn projects(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+) -> Response {
+    let store = state.store.clone();
+    let listed = match tokio::task::spawn_blocking(move || store.list_projects()).await {
+        Ok(Ok(projects)) => projects,
+        _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
+    };
+    Json(ProjectsResponse { projects: listed }).into_response()
+}
+
+/// One Project by identifier; unknown ids return the uniform `not_found`
+/// envelope with no internal detail.
+async fn project_detail(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    Path(project_id): Path<String>,
+) -> Response {
+    let store = state.store.clone();
+    let project = match tokio::task::spawn_blocking(move || store.project_by_id(&project_id)).await
+    {
+        Ok(Ok(Some(project))) => project,
+        Ok(Ok(None)) => return error_response(ErrorCode::NotFound, "not found", &request_id),
+        _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
+    };
+    Json(project).into_response()
 }
 
 async fn card_detail(
@@ -702,6 +740,21 @@ fn effective_hub_name(boot_hub_name: &str, settings: &Settings) -> String {
         .unwrap_or_else(|| boot_hub_name.to_string())
 }
 
+/// Command failure carrying the stable contract code, a sanitized
+/// payload-free message, and optional safe structured details for domain
+/// refusals such as the personal Project lock (ADR 0012). Details hold only
+/// safe field tokens; they never echo user input, paths, bodies, prompts, or
+/// secrets (CODING_STANDARDS). Tuple fields keep the `(code, message)` shape
+/// of the historical error channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandError(pub ErrorCode, pub String, pub Option<Box<ErrorDetails>>);
+
+impl From<(ErrorCode, String)> for CommandError {
+    fn from((code, message): (ErrorCode, String)) -> Self {
+        Self(code, message, None)
+    }
+}
+
 async fn commands(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
@@ -720,14 +773,14 @@ async fn commands(
 
     match execute_command(&state, request).await {
         Ok(response) => Json(response).into_response(),
-        Err((code, message)) => error_response(code, &message, &request_id),
+        Err(error) => error_response_with_details(&error, &request_id),
     }
 }
 
 async fn execute_command(
     state: &AppState,
     request: CommandRequest,
-) -> Result<CommandResponse, (ErrorCode, String)> {
+) -> Result<CommandResponse, CommandError> {
     let command_id = request.command_id;
     validate_command_id(&command_id)
         .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
@@ -774,6 +827,44 @@ async fn execute_command(
         | Command::VerifyProviderKey(VerifyProviderKey { provider }) => {
             validate_provider_key_provider(*provider)?;
         }
+        // Project validation runs before the command lock so typed refusals
+        // (including the personal-project lock and its refused-setting token)
+        // are deterministic. The store revalidates inside its atomic writer
+        // transaction, so this pre-pass never weakens a commit-time check;
+        // an unknown project id falls through to the store's not_found.
+        Command::CreateProject(CreateProject {
+            key,
+            name,
+            autonomy,
+        }) => {
+            validate_create_project(key, name, autonomy.as_deref())
+                .map_err(project_validation_failure)?;
+        }
+        Command::UpdateProject(UpdateProject {
+            project_id,
+            name,
+            autonomy,
+        }) => {
+            if let Some(kind) = project_kind_for(state, project_id).await {
+                validate_update_project(kind, name.as_deref(), autonomy.as_deref())
+                    .map_err(project_validation_failure)?;
+            }
+        }
+        Command::SetProjectCurvedBinding(SetProjectCurvedBinding {
+            project_id,
+            curved_base_url,
+            curved_project_key,
+        }) => {
+            if let Some(kind) = project_kind_for(state, project_id).await {
+                validate_set_curved_binding(kind, curved_base_url, curved_project_key)
+                    .map_err(project_validation_failure)?;
+            }
+        }
+        Command::ClearProjectCurvedBinding(ClearProjectCurvedBinding { project_id }) => {
+            if let Some(kind) = project_kind_for(state, project_id).await {
+                validate_clear_curved_binding(kind).map_err(project_validation_failure)?;
+            }
+        }
     }
 
     let payload_hash = payload_hash(&request.command)
@@ -787,13 +878,19 @@ async fn execute_command(
             let key = std::mem::take(&mut payload.key);
             let secret = Secret::new(key);
             drop(payload);
-            execute_save_provider_key(state, command_id, payload_hash, provider, secret).await
+            execute_save_provider_key(state, command_id, payload_hash, provider, secret)
+                .await
+                .map_err(CommandError::from)
         }
         Command::RemoveProviderKey(RemoveProviderKey { provider }) => {
-            execute_remove_provider_key(state, command_id, payload_hash, provider).await
+            execute_remove_provider_key(state, command_id, payload_hash, provider)
+                .await
+                .map_err(CommandError::from)
         }
         Command::VerifyProviderKey(VerifyProviderKey { provider }) => {
-            execute_verify_provider_key(state, command_id, payload_hash, provider).await
+            execute_verify_provider_key(state, command_id, payload_hash, provider)
+                .await
+                .map_err(CommandError::from)
         }
         // Answer-card preparation probes the keychain and prepares host effects
         // outside the global command lock; only the atomic store commit and event
@@ -802,17 +899,16 @@ async fn execute_command(
             card_id,
             action_id,
             answers,
-        }) => {
-            execute_answer_card(
-                state,
-                command_id,
-                payload_hash,
-                card_id,
-                action_id,
-                answers.unwrap_or_default(),
-            )
-            .await
-        }
+        }) => execute_answer_card(
+            state,
+            command_id,
+            payload_hash,
+            card_id,
+            action_id,
+            answers.unwrap_or_default(),
+        )
+        .await
+        .map_err(CommandError::from),
         command => {
             // Held across commit and publication so concurrent commands broadcast in
             // ascending sequence order, keeping WebSocket live handoff gap-free.
@@ -824,6 +920,7 @@ async fn execute_command(
                 Command::SetHubName(HubNameSet { hub_name }) => {
                     execute_set_hub_name(state, command_id, payload_hash, hub_name, created_at_ms)
                         .await
+                        .map_err(CommandError::from)
                 }
                 Command::SetRoleOverride(_) => {
                     let (role, assignment) = validated_role_override
@@ -837,6 +934,7 @@ async fn execute_command(
                         created_at_ms,
                     )
                     .await
+                    .map_err(CommandError::from)
                 }
                 Command::ClearRoleOverride(_) => {
                     let role = validated_clear_role
@@ -849,31 +947,93 @@ async fn execute_command(
                         created_at_ms,
                     )
                     .await
+                    .map_err(CommandError::from)
                 }
                 Command::WithdrawCard(WithdrawCard { card_id }) => {
                     execute_withdraw_card(state, command_id, payload_hash, card_id, created_at_ms)
                         .await
+                        .map_err(CommandError::from)
                 }
-                Command::ReplyToCard(ReplyToCard { card_id, body }) => {
-                    execute_reply_to_card(
-                        state,
-                        command_id,
-                        payload_hash,
-                        card_id,
-                        body,
-                        created_at_ms,
-                    )
-                    .await
-                }
+                Command::ReplyToCard(ReplyToCard { card_id, body }) => execute_reply_to_card(
+                    state,
+                    command_id,
+                    payload_hash,
+                    card_id,
+                    body,
+                    created_at_ms,
+                )
+                .await
+                .map_err(CommandError::from),
                 Command::MarkCardRead(MarkCardRead { card_id }) => {
                     execute_mark_card_read(state, command_id, payload_hash, card_id, created_at_ms)
                         .await
+                        .map_err(CommandError::from)
                 }
                 Command::AnswerCard(_)
                 | Command::SaveProviderKey(_)
                 | Command::RemoveProviderKey(_)
-                | Command::VerifyProviderKey(_) => {
-                    Err((ErrorCode::Internal, "internal error".to_string()))
+                | Command::VerifyProviderKey(_) => Err(CommandError(
+                    ErrorCode::Internal,
+                    "internal error".to_string(),
+                    None,
+                )),
+                Command::CreateProject(CreateProject {
+                    key,
+                    name,
+                    autonomy,
+                }) => {
+                    execute_create_project(
+                        state,
+                        command_id,
+                        payload_hash,
+                        key,
+                        name,
+                        autonomy,
+                        created_at_ms,
+                    )
+                    .await
+                }
+                Command::UpdateProject(UpdateProject {
+                    project_id,
+                    name,
+                    autonomy,
+                }) => {
+                    execute_update_project(
+                        state,
+                        command_id,
+                        payload_hash,
+                        project_id,
+                        name,
+                        autonomy,
+                        created_at_ms,
+                    )
+                    .await
+                }
+                Command::SetProjectCurvedBinding(SetProjectCurvedBinding {
+                    project_id,
+                    curved_base_url,
+                    curved_project_key,
+                }) => {
+                    execute_set_project_curved_binding(
+                        state,
+                        command_id,
+                        payload_hash,
+                        project_id,
+                        curved_base_url,
+                        curved_project_key,
+                        created_at_ms,
+                    )
+                    .await
+                }
+                Command::ClearProjectCurvedBinding(ClearProjectCurvedBinding { project_id }) => {
+                    execute_clear_project_curved_binding(
+                        state,
+                        command_id,
+                        payload_hash,
+                        project_id,
+                        created_at_ms,
+                    )
+                    .await
                 }
             }
         }
@@ -1785,6 +1945,224 @@ async fn execute_mark_card_read(
     })
 }
 
+/// Maps a `tessik-core` Project validation refusal onto the command error
+/// surface, keeping the stable code, sanitized message, and safe structured
+/// field details together.
+fn project_validation_failure(error: ProjectValidationError) -> CommandError {
+    let details = error.details().map(Box::new);
+    let message = match &error {
+        // Keep the personal-project lock byte-identical to the store-mapped
+        // path and the contract fixture; the refused setting travels in the
+        // structured field detail instead of the message.
+        ProjectValidationError::PersonalProjectLocked { .. } => PROJECT_LOCKED_MESSAGE.to_string(),
+        other => other.message(),
+    };
+    CommandError(error.code(), message, details)
+}
+
+/// Resolves the stored Project kind for hub-side pre-validation so typed
+/// refusals are deterministic before the command lock. Unknown ids and store
+/// failures return `None`, leaving the atomic store transaction as the
+/// authoritative checker whose not_found or typed refusal still applies.
+async fn project_kind_for(state: &AppState, project_id: &str) -> Option<ProjectKind> {
+    let store = state.store.clone();
+    let lookup_id = project_id.to_string();
+    match tokio::task::spawn_blocking(move || store.project_by_id(&lookup_id)).await {
+        Ok(Ok(Some(project))) => Some(project.kind),
+        _ => None,
+    }
+}
+
+/// Message for Project store conflicts. A reused command id with a different
+/// payload and a duplicate Project key both surface as [`StoreError::Conflict`]
+/// from the atomic writer transaction, so one neutral sanitized message covers
+/// both without leaking which check fired.
+const PROJECT_COMMAND_CONFLICT_MESSAGE: &str = "project command conflicts with current state";
+/// Safe static message for the personal Project lock refusal; the refused
+/// setting travels in the structured field detail instead of the message.
+const PROJECT_LOCKED_MESSAGE: &str = "personal project is locked";
+
+/// Maps a Project store refusal onto the contract surface: the personal
+/// Project lock keeps its dedicated code plus the machine-readable token of
+/// the refused setting, unknown Projects stay `not_found`, atomic conflicts
+/// stay `conflict`, and every other store refusal is a sanitized invalid
+/// command whose message already comes from `tessik-core`. Nothing here
+/// echoes user input or internal paths.
+fn map_project_store_error(error: StoreError) -> CommandError {
+    match error {
+        StoreError::PersonalProjectLocked { field } => CommandError(
+            ErrorCode::PersonalProjectLocked,
+            PROJECT_LOCKED_MESSAGE.to_string(),
+            Some(Box::new(ErrorDetails {
+                field: Some(field.to_string()),
+                ..ErrorDetails::default()
+            })),
+        ),
+        StoreError::NotFound => CommandError(ErrorCode::NotFound, "not found".to_string(), None),
+        StoreError::Conflict => CommandError(
+            ErrorCode::Conflict,
+            PROJECT_COMMAND_CONFLICT_MESSAGE.to_string(),
+            None,
+        ),
+        StoreError::InvalidInput(message) => CommandError(ErrorCode::InvalidCommand, message, None),
+        _ => CommandError(ErrorCode::Internal, "internal error".to_string(), None),
+    }
+}
+
+/// Commits one validated `create_project` command through the store writer;
+/// receipt replay, key uniqueness, the row, its durable `project_created`
+/// event, and the receipt share one transaction.
+async fn execute_create_project(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    key: String,
+    name: String,
+    autonomy: Option<String>,
+    created_at_ms: i64,
+) -> Result<CommandResponse, CommandError> {
+    let store = state.store.clone();
+    let input = CreateProjectInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        key,
+        name,
+        autonomy,
+        created_at_ms,
+    };
+    let outcome = match tokio::task::spawn_blocking(move || store.create_project(input)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => return Err(map_project_store_error(error)),
+        Err(_) => {
+            return Err(CommandError(
+                ErrorCode::Internal,
+                "internal error".to_string(),
+                None,
+            ));
+        }
+    };
+    publish_committed_events(state, outcome.committed_events)?;
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+/// Commits one `update_project` command; the store rechecks the stored kind
+/// so the personal-project lock outranks payload errors atomically.
+async fn execute_update_project(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    project_id: String,
+    name: Option<String>,
+    autonomy: Option<String>,
+    created_at_ms: i64,
+) -> Result<CommandResponse, CommandError> {
+    let store = state.store.clone();
+    let input = UpdateProjectInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        project_id,
+        name,
+        autonomy,
+        created_at_ms,
+    };
+    let outcome = match tokio::task::spawn_blocking(move || store.update_project(input)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => return Err(map_project_store_error(error)),
+        Err(_) => {
+            return Err(CommandError(
+                ErrorCode::Internal,
+                "internal error".to_string(),
+                None,
+            ));
+        }
+    };
+    publish_committed_events(state, outcome.committed_events)?;
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+/// Commits one `set_project_curved_binding` command; the raw base URL is
+/// normalized to its HTTPS origin by core validation inside the store.
+async fn execute_set_project_curved_binding(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    project_id: String,
+    curved_base_url: String,
+    curved_project_key: String,
+    created_at_ms: i64,
+) -> Result<CommandResponse, CommandError> {
+    let store = state.store.clone();
+    let input = SetProjectCurvedBindingInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        project_id,
+        curved_base_url,
+        curved_project_key,
+        created_at_ms,
+    };
+    let outcome =
+        match tokio::task::spawn_blocking(move || store.set_project_curved_binding(input)).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => return Err(map_project_store_error(error)),
+            Err(_) => {
+                return Err(CommandError(
+                    ErrorCode::Internal,
+                    "internal error".to_string(),
+                    None,
+                ));
+            }
+        };
+    publish_committed_events(state, outcome.committed_events)?;
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+/// Commits one `clear_project_curved_binding` command; clearing an unbound
+/// Project stays an idempotent success storing only the receipt.
+async fn execute_clear_project_curved_binding(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    project_id: String,
+    created_at_ms: i64,
+) -> Result<CommandResponse, CommandError> {
+    let store = state.store.clone();
+    let input = ClearProjectCurvedBindingInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        project_id,
+        created_at_ms,
+    };
+    let outcome = match tokio::task::spawn_blocking(move || {
+        store.clear_project_curved_binding(input)
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => return Err(map_project_store_error(error)),
+        Err(_) => {
+            return Err(CommandError(
+                ErrorCode::Internal,
+                "internal error".to_string(),
+                None,
+            ));
+        }
+    };
+    publish_committed_events(state, outcome.committed_events)?;
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
 fn publish_committed_events(
     state: &AppState,
     committed_events: Vec<StoredEvent>,
@@ -2313,6 +2691,25 @@ fn error_response(code: ErrorCode, message: &str, request_id: &RequestId) -> Res
             message: message.to_string(),
             request_id: Some(request_id.as_str().to_string()),
             retryable: false,
+            details: None,
+        },
+    };
+    (status, Json(envelope)).into_response()
+}
+
+/// Renders a [`CommandError`] envelope with its optional safe structured
+/// details. Used where domain refusals carry field tokens, such as the
+/// personal Project lock.
+fn error_response_with_details(error: &CommandError, request_id: &RequestId) -> Response {
+    let CommandError(code, message, details) = error;
+    let status = status_for_code(code);
+    let envelope = ErrorEnvelope {
+        error: ErrorBody {
+            code: code.clone(),
+            message: message.clone(),
+            request_id: Some(request_id.as_str().to_string()),
+            retryable: false,
+            details: details.as_deref().cloned(),
         },
     };
     (status, Json(envelope)).into_response()
@@ -2334,6 +2731,7 @@ fn status_for_code(code: &ErrorCode) -> StatusCode {
         ErrorCode::RuntimeUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::KeychainUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::KeychainFailure => StatusCode::INTERNAL_SERVER_ERROR,
+        ErrorCode::PersonalProjectLocked => StatusCode::CONFLICT,
     }
 }
 
@@ -4498,7 +4896,10 @@ mod tests {
         let error = execute_command(&state, command.clone())
             .await
             .expect_err("publish failure surfaces after commit");
-        assert_eq!(error, (ErrorCode::Internal, "internal error".to_string()));
+        assert_eq!(
+            error,
+            CommandError(ErrorCode::Internal, "internal error".to_string(), None)
+        );
         assert_eq!(
             store
                 .card_resolution(&card_id)

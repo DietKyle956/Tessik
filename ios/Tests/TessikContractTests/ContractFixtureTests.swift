@@ -131,6 +131,7 @@ final class ContractFixtureTests: XCTestCase {
             "runtime_unavailable",
             "keychain_unavailable",
             "keychain_failure",
+            "personal_project_locked",
         ]
 
         for rawValue in rawValues {
@@ -347,6 +348,31 @@ final class ContractFixtureTests: XCTestCase {
             XCTAssertEqual(try encodeProviderJSON(provider), "\"\(wire)\"\n")
             XCTAssertEqual(try decodeProvider("\"\(wire)\""), provider)
         }
+
+        let kinds: [(ProjectKind, String)] = [
+            (.personal, "personal"),
+            (.standard, "standard"),
+        ]
+        for (kind, wire) in kinds {
+            XCTAssertEqual(kind.rawValue, wire)
+            XCTAssertEqual(try encodeProjectKindJSON(kind), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeProjectKind("\"\(wire)\""), kind)
+        }
+        XCTAssertNil(ProjectKind(rawValue: "future_kind"))
+        XCTAssertThrowsError(try decodeProjectKind(#""future_kind""#))
+
+        let autonomyLevels: [(AutonomyLevel, String)] = [
+            (.ask, "ask"),
+            (.localMerge, "local_merge"),
+            (.openPr, "open_pr"),
+        ]
+        for (level, wire) in autonomyLevels {
+            XCTAssertEqual(level.rawValue, wire)
+            XCTAssertEqual(try encodeAutonomyLevelJSON(level), "\"\(wire)\"\n")
+            XCTAssertEqual(try decodeAutonomyLevel("\"\(wire)\""), level)
+        }
+        XCTAssertNil(AutonomyLevel(rawValue: "future_level"))
+        XCTAssertThrowsError(try decodeAutonomyLevel(#""future_level""#))
     }
 
     func testEventsFixtureRoundTrip() throws {
@@ -397,7 +423,9 @@ final class ContractFixtureTests: XCTestCase {
         case .setHubName(let payload):
             XCTAssertEqual(payload.hubName, "Studio")
         case .answerCard, .withdrawCard, .replyToCard, .markCardRead, .setRoleOverride,
-            .clearRoleOverride, .saveProviderKey, .removeProviderKey, .verifyProviderKey:
+            .clearRoleOverride, .saveProviderKey, .removeProviderKey, .verifyProviderKey,
+            .createProject, .updateProject, .setProjectCurvedBinding,
+            .clearProjectCurvedBinding:
             XCTFail("expected set_hub_name command fixture")
         }
 
@@ -461,7 +489,8 @@ final class ContractFixtureTests: XCTestCase {
             XCTAssertEqual(payload.hubName, "Studio")
         case .cardAnswered, .cardWithdrawn, .cardReplied, .cardRead, .roleOverrideSet,
             .roleOverrideCleared, .providerKeySaved, .providerKeyRemoved,
-            .providerKeyVerified:
+            .providerKeyVerified, .projectCreated, .projectUpdated,
+            .projectCurvedBindingChanged:
             XCTFail("expected hub_name_set result fixture")
         }
 
@@ -806,6 +835,279 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertEqual(event.payload.verification, .unverified)
 
         assertFixtureBytes(try encodeProviderStatusChangedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testProjectsResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("projects_response.json")
+        let response = try decodeProjectsResponse(fixtureText)
+
+        XCTAssertEqual(response.projects.count, 3)
+
+        let personal = try XCTUnwrap(response.projects.first)
+        XCTAssertEqual(personal.id, "0190d8f0-0000-7000-8000-000000000001")
+        XCTAssertEqual(personal.key, "PERSONAL")
+        XCTAssertEqual(personal.name, "Personal")
+        XCTAssertEqual(personal.kind, .personal)
+        XCTAssertEqual(personal.autonomy, .localMerge)
+        XCTAssertNil(personal.defaultRepoId)
+        XCTAssertEqual(personal.createdAt, "2026-12-30T09:00:00.000Z")
+        XCTAssertEqual(personal.updatedAt, "2026-12-30T09:00:00.000Z")
+        XCTAssertNil(personal.curvedBaseUrl)
+        XCTAssertNil(personal.curvedProjectKey)
+
+        let acme = response.projects[1]
+        XCTAssertEqual(acme.id, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(acme.key, "ACME")
+        XCTAssertEqual(acme.name, "Acme Operations")
+        XCTAssertEqual(acme.kind, .standard)
+        XCTAssertEqual(acme.autonomy, .openPr)
+
+        let beta = response.projects[2]
+        XCTAssertEqual(beta.id, "0190d8f0-0000-7000-8000-000000000006")
+        XCTAssertEqual(beta.key, "BETA")
+        XCTAssertEqual(beta.name, "Beta Program")
+        XCTAssertEqual(beta.kind, .standard)
+        XCTAssertEqual(beta.autonomy, .localMerge)
+        XCTAssertEqual(beta.curvedBaseUrl, "https://tracker.example.com")
+        XCTAssertEqual(beta.curvedProjectKey, "TES")
+
+        assertFixtureBytes(try encodeProjectsResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testProjectSnapshotFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("project_snapshot.json")
+        let snapshot = try decodeProjectSnapshot(fixtureText)
+
+        XCTAssertEqual(snapshot.id, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(snapshot.key, "ACME")
+        XCTAssertEqual(snapshot.name, "Acme Operations")
+        XCTAssertEqual(snapshot.kind, .standard)
+        XCTAssertEqual(snapshot.autonomy, .openPr)
+        XCTAssertNil(snapshot.defaultRepoId)
+        XCTAssertEqual(snapshot.createdAt, "2026-12-30T09:00:00.000Z")
+        XCTAssertEqual(snapshot.updatedAt, "2026-12-30T09:00:00.000Z")
+        XCTAssertNil(snapshot.curvedBaseUrl)
+        XCTAssertNil(snapshot.curvedProjectKey)
+
+        assertFixtureBytes(try encodeProjectSnapshotJSON(snapshot), equalsFixture: fixtureText)
+    }
+
+    func testCreateProjectCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("create_project_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .createProject(let payload) = request.command else {
+            XCTFail("expected create_project command")
+            return
+        }
+        XCTAssertEqual(payload.key, "ACME")
+        XCTAssertEqual(payload.name, "Acme Operations")
+        XCTAssertEqual(payload.autonomy, "open_pr")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testUpdateProjectCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("update_project_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .updateProject(let payload) = request.command else {
+            XCTFail("expected update_project command")
+            return
+        }
+        XCTAssertEqual(payload.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(payload.name, "Acme Refined")
+        XCTAssertEqual(payload.autonomy, "ask")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testSetProjectCurvedBindingCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("set_project_curved_binding_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .setProjectCurvedBinding(let payload) = request.command else {
+            XCTFail("expected set_project_curved_binding command")
+            return
+        }
+        XCTAssertEqual(payload.projectId, "0190d8f0-0000-7000-8000-000000000006")
+        XCTAssertEqual(payload.curvedBaseUrl, "https://tracker.example.com")
+        XCTAssertEqual(payload.curvedProjectKey, "TES")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testClearProjectCurvedBindingCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("clear_project_curved_binding_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .clearProjectCurvedBinding(let payload) = request.command else {
+            XCTFail("expected clear_project_curved_binding command")
+            return
+        }
+        XCTAssertEqual(payload.projectId, "0190d8f0-0000-7000-8000-000000000006")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testProjectCreatedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("project_created_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .projectCreated(let project) = response.result else {
+            XCTFail("expected project_created result")
+            return
+        }
+        XCTAssertEqual(project.id, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(project.key, "ACME")
+        XCTAssertEqual(project.name, "Acme Operations")
+        XCTAssertEqual(project.kind, .standard)
+        XCTAssertEqual(project.autonomy, .openPr)
+        XCTAssertNil(project.defaultRepoId)
+        XCTAssertEqual(project.createdAt, "2026-12-30T09:00:00.000Z")
+        XCTAssertEqual(project.updatedAt, "2026-12-30T09:00:00.000Z")
+        XCTAssertNil(project.curvedBaseUrl)
+        XCTAssertNil(project.curvedProjectKey)
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testProjectUpdatedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("project_updated_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .projectUpdated(let project) = response.result else {
+            XCTFail("expected project_updated result")
+            return
+        }
+        XCTAssertEqual(project.id, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(project.key, "ACME")
+        XCTAssertEqual(project.name, "Acme Refined")
+        XCTAssertEqual(project.kind, .standard)
+        XCTAssertEqual(project.autonomy, .ask)
+        XCTAssertEqual(project.updatedAt, "2026-12-30T09:05:00.000Z")
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testProjectCurvedBindingChangedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("project_curved_binding_changed_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        XCTAssertEqual(response.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .projectCurvedBindingChanged(let project) = response.result else {
+            XCTFail("expected project_curved_binding_changed result")
+            return
+        }
+        XCTAssertEqual(project.id, "0190d8f0-0000-7000-8000-000000000006")
+        XCTAssertEqual(project.key, "BETA")
+        XCTAssertEqual(project.name, "Beta Program")
+        XCTAssertEqual(project.kind, .standard)
+        XCTAssertEqual(project.autonomy, .localMerge)
+        XCTAssertEqual(project.curvedBaseUrl, "https://tracker.example.com")
+        XCTAssertEqual(project.curvedProjectKey, "TES")
+        XCTAssertEqual(project.updatedAt, "2026-12-30T09:10:00.000Z")
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testProjectCreatedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("project_created_event.json")
+        let event = try decodeProjectCreatedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 7)
+        XCTAssertEqual(event.type, "project_created")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-30T09:00:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertNil(event.refs.taskId)
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertNil(event.refs.sessionId)
+        XCTAssertEqual(event.payload.key, "ACME")
+        XCTAssertEqual(event.payload.name, "Acme Operations")
+        XCTAssertEqual(event.payload.kind, .standard)
+        XCTAssertEqual(event.payload.autonomy, .openPr)
+
+        assertFixtureBytes(try encodeProjectCreatedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testProjectUpdatedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("project_updated_event.json")
+        let event = try decodeProjectUpdatedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 8)
+        XCTAssertEqual(event.type, "project_updated")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-30T09:05:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.payload.key, "ACME")
+        XCTAssertEqual(event.payload.name, "Acme Refined")
+        XCTAssertEqual(event.payload.autonomy, .ask)
+
+        assertFixtureBytes(try encodeProjectUpdatedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testProjectCurvedBindingChangedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("project_curved_binding_changed_event.json")
+        let event = try decodeProjectCurvedBindingChangedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 9)
+        XCTAssertEqual(event.type, "project_curved_binding_changed")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-30T09:10:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000006")
+        XCTAssertEqual(event.payload.key, "BETA")
+        XCTAssertEqual(event.payload.curvedBaseUrl, "https://tracker.example.com")
+        XCTAssertEqual(event.payload.curvedProjectKey, "TES")
+
+        assertFixtureBytes(
+            try encodeProjectCurvedBindingChangedEventJSON(event),
+            equalsFixture: fixtureText
+        )
+    }
+
+    func testProjectCurvedBindingClearedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("project_curved_binding_cleared_event.json")
+        let event = try decodeProjectCurvedBindingChangedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 10)
+        XCTAssertEqual(event.type, "project_curved_binding_changed")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-30T09:15:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000006")
+        XCTAssertEqual(event.payload.key, "BETA")
+        XCTAssertNil(event.payload.curvedBaseUrl)
+        XCTAssertNil(event.payload.curvedProjectKey)
+
+        let encoded = try encodeProjectCurvedBindingChangedEventJSON(event)
+        XCTAssertFalse(encoded.contains("curvedBaseUrl"))
+        XCTAssertFalse(encoded.contains("curvedProjectKey"))
+        assertFixtureBytes(encoded, equalsFixture: fixtureText)
+    }
+
+    func testPersonalProjectLockedErrorFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("error_personal_project_locked.json")
+        let envelope = try decodeErrorEnvelope(fixtureText)
+
+        XCTAssertEqual(envelope.error.code, .personalProjectLocked)
+        XCTAssertEqual(envelope.error.code.rawValue, "personal_project_locked")
+        XCTAssertEqual(envelope.error.message, "personal project is locked")
+        XCTAssertNil(envelope.error.requestId)
+        XCTAssertFalse(envelope.error.retryable)
+        XCTAssertEqual(envelope.error.details?.field, "autonomy")
+        XCTAssertNil(envelope.error.details?.repoId)
+        XCTAssertNil(envelope.error.details?.branch)
+        XCTAssertNil(envelope.error.details?.path)
+        XCTAssertNil(envelope.error.details?.verification)
+
+        assertFixtureBytes(try encodeErrorEnvelopeJSON(envelope), equalsFixture: fixtureText)
     }
 
     func testSessionRenewedEventFixtureRoundTrip() throws {
@@ -1304,28 +1606,55 @@ final class ContractFixtureTests: XCTestCase {
             root["settings"] = settings
         }
 
-        // Placeholder snapshot entries have no wire fields yet, so unknown
-        // fields are ignored but the entry itself still round-trips as {}.
-        let fixtureText = try loadFixture("snapshot.json")
-        var root = try XCTUnwrap(
-            try JSONSerialization.jsonObject(with: Data(fixtureText.utf8)) as? [String: Any]
+        // Real ProjectSnapshot entries keep their full wire shape while
+        // unknown fields inside the entry are ignored.
+        let projectFixture = try loadFixture("project_snapshot.json")
+        var projectEntry = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(projectFixture.utf8)) as? [String: Any]
         )
-        root["projects"] = [["futureProjectField": true]]
-        let mutatedData = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
-        let mutatedText = try XCTUnwrap(String(data: mutatedData, encoding: .utf8))
+        projectEntry["futureProjectField"] = true
+        let mutatedProjectText = try XCTUnwrap(
+            String(
+                data: try JSONSerialization.data(
+                    withJSONObject: projectEntry,
+                    options: [.sortedKeys]
+                ),
+                encoding: .utf8
+            )
+        )
 
-        let snapshot = try decodeSnapshot(mutatedText)
-        XCTAssertEqual(snapshot.projects.count, 1)
-        let projectJSON = try encodeProjectSnapshotJSON(snapshot.projects[0])
-        XCTAssertEqual(projectJSON, "{}\n")
+        let mutatedEntry = try decodeProjectSnapshot(mutatedProjectText)
+        XCTAssertEqual(mutatedEntry.key, "ACME")
+        let encodedEntry = try encodeProjectSnapshotJSON(mutatedEntry)
+        XCTAssertFalse(encodedEntry.contains("futureProjectField"))
+        assertFixtureBytes(encodedEntry, equalsFixture: projectFixture)
 
-        let encoded = try encodeSnapshotJSON(snapshot)
+        // The snapshot envelope carries the same real projection.
+        let expectedEntry = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(projectFixture.utf8)) as? [String: Any]
+        )
+        let withProjects = try mutateFixture("snapshot.json") { root in
+            var projects = try XCTUnwrap(root["projects"] as? [[String: Any]])
+            projects.append(expectedEntry)
+            root["projects"] = projects
+        }
+        let snapshotWithProjects = try decodeSnapshot(withProjects)
+        XCTAssertEqual(snapshotWithProjects.projects.count, 1)
+        let encodedSnapshot = try encodeSnapshotJSON(snapshotWithProjects)
         let encodedObject = try XCTUnwrap(
-            try JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: Any]
+            try JSONSerialization.jsonObject(with: Data(encodedSnapshot.utf8)) as? [String: Any]
         )
-        let projects = try XCTUnwrap(encodedObject["projects"] as? [[String: Any]])
-        XCTAssertEqual(projects.count, 1)
-        XCTAssertTrue(projects[0].isEmpty)
+        let encodedProjects = try XCTUnwrap(encodedObject["projects"] as? [[String: Any]])
+        XCTAssertEqual(encodedProjects.count, 1)
+        let encodedProjectsData = try JSONSerialization.data(
+            withJSONObject: encodedProjects,
+            options: [.sortedKeys]
+        )
+        let expectedProjectsData = try JSONSerialization.data(
+            withJSONObject: [expectedEntry],
+            options: [.sortedKeys]
+        )
+        XCTAssertEqual(encodedProjectsData, expectedProjectsData)
     }
 
     func testEventsUnknownFieldsIgnored() throws {
@@ -1545,6 +1874,136 @@ final class ContractFixtureTests: XCTestCase {
                 payload["futurePayloadField"] = true
                 root["payload"] = payload
             }
+        }
+    }
+
+    func testProjectCommandFixturesIgnoreUnknownFields() throws {
+        for fixture in [
+            "create_project_command.json",
+            "update_project_command.json",
+            "set_project_curved_binding_command.json",
+            "clear_project_curved_binding_command.json",
+        ] {
+            try assertUnknownFieldsIgnored(
+                fixture: fixture,
+                decode: { try decodeCommandRequest($0) },
+                encode: { try encodeCommandRequestJSON($0) }
+            ) { root in
+                root["futureRequestField"] = true
+                var command = try XCTUnwrap(root["command"] as? [String: Any])
+                command["futureCommandField"] = "ignored"
+                var content = try XCTUnwrap(command["content"] as? [String: Any])
+                content["futureContentField"] = 1
+                command["content"] = content
+                root["command"] = command
+            }
+        }
+    }
+
+    func testProjectResponseFixturesIgnoreUnknownFields() throws {
+        for fixture in [
+            "project_created_response.json",
+            "project_updated_response.json",
+            "project_curved_binding_changed_response.json",
+        ] {
+            try assertUnknownFieldsIgnored(
+                fixture: fixture,
+                decode: { try decodeCommandResponse($0) },
+                encode: { try encodeCommandResponseJSON($0) }
+            ) { root in
+                root["futureResponseField"] = true
+                var result = try XCTUnwrap(root["result"] as? [String: Any])
+                result["futureResultField"] = true
+                var content = try XCTUnwrap(result["content"] as? [String: Any])
+                content["futureContentField"] = true
+                result["content"] = content
+                root["result"] = result
+            }
+        }
+    }
+
+    func testProjectEventFixturesIgnoreUnknownFields() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "project_created_event.json",
+            decode: { try decodeProjectCreatedEvent($0) },
+            encode: { try encodeProjectCreatedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var actor = try XCTUnwrap(root["actor"] as? [String: Any])
+            actor["futureActorField"] = true
+            root["actor"] = actor
+            var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+            refs["futureRefId"] = "ignored"
+            root["refs"] = refs
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "project_updated_event.json",
+            decode: { try decodeProjectUpdatedEvent($0) },
+            encode: { try encodeProjectUpdatedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+
+        for fixture in [
+            "project_curved_binding_changed_event.json",
+            "project_curved_binding_cleared_event.json",
+        ] {
+            try assertUnknownFieldsIgnored(
+                fixture: fixture,
+                decode: { try decodeProjectCurvedBindingChangedEvent($0) },
+                encode: { try encodeProjectCurvedBindingChangedEventJSON($0) }
+            ) { root in
+                root["futureEventField"] = true
+                var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+                payload["futurePayloadField"] = true
+                root["payload"] = payload
+            }
+        }
+    }
+
+    func testProjectSnapshotAndListFixturesIgnoreUnknownFields() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "project_snapshot.json",
+            decode: { try decodeProjectSnapshot($0) },
+            encode: { try encodeProjectSnapshotJSON($0) }
+        ) { root in
+            root["futureProjectField"] = true
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "projects_response.json",
+            decode: { try decodeProjectsResponse($0) },
+            encode: { try encodeProjectsResponseJSON($0) }
+        ) { root in
+            root["futureEnvelopeField"] = true
+            var projects = try XCTUnwrap(root["projects"] as? [[String: Any]])
+            var project = try XCTUnwrap(projects.first)
+            project["futureProjectField"] = true
+            projects[0] = project
+            root["projects"] = projects
+        }
+    }
+
+    func testPersonalProjectLockedErrorIgnoresUnknownFields() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "error_personal_project_locked.json",
+            decode: { try decodeErrorEnvelope($0) },
+            encode: { try encodeErrorEnvelopeJSON($0) }
+        ) { root in
+            root["futureEnvelopeField"] = true
+            var error = try XCTUnwrap(root["error"] as? [String: Any])
+            error["futureErrorField"] = true
+            var details = try XCTUnwrap(error["details"] as? [String: Any])
+            details["futureDetailField"] = true
+            error["details"] = details
+            root["error"] = error
         }
     }
 

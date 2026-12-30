@@ -52,6 +52,12 @@ public struct StreamTopicWire: Codable {
 /// requires a non-empty session entity id.
 public typealias StreamTopic = StreamTopicWire
 
+/// Immutable uppercase Project identifier wire alias.
+/// 
+/// The grammar `^[A-Z][A-Z0-9]{1,9}$` and the reserved `PERSONAL` key are
+/// enforced by `tessik-core` validation, not by a newtype wire rejection.
+public typealias ProjectKey = String
+
 /// One named answer or draft control value carried over the bridge.
 public struct BridgeControlValue: Codable {
 	public let name: String
@@ -1798,6 +1804,39 @@ public struct MetaResponse: Codable {
 	}
 }
 
+/// Last recorded verification result for a provider key (ADR 0005).
+public enum ProviderVerification: String, Codable {
+	/// Provider accepted the saved key.
+	case verified
+	/// Provider rejected the saved key.
+	case rejected
+	/// Key verification was not conclusive.
+	case unverified
+}
+
+/// Safe structured context carried beside a domain refusal's code and message.
+/// 
+/// Fields hold only safe structured identifiers such as repository IDs, branch
+/// names, repo-relative project file paths, or request field names; they never
+/// carry internal paths, bodies, prompts, tokens, or secrets (ADR 0003,
+/// CODING_STANDARDS). Every field is optional and omitted from serialization
+/// when unset so legacy error payloads remain byte-identical.
+public struct ErrorDetails: Codable {
+	public let repoId: EntityId?
+	public let branch: String?
+	public let path: String?
+	public let field: String?
+	public let verification: ProviderVerification?
+
+	public init(repoId: EntityId?, branch: String?, path: String?, field: String?, verification: ProviderVerification?) {
+		self.repoId = repoId
+		self.branch = branch
+		self.path = path
+		self.field = field
+		self.verification = verification
+	}
+}
+
 /// Stable contract error codes. New codes are additive within a major
 /// version; clients treat an unknown code as a generic error.
 public enum ErrorCode: String, Codable {
@@ -1815,6 +1854,7 @@ public enum ErrorCode: String, Codable {
 	case runtimeUnavailable = "runtime_unavailable"
 	case keychainUnavailable = "keychain_unavailable"
 	case keychainFailure = "keychain_failure"
+	case personalProjectLocked = "personal_project_locked"
 }
 
 /// Error detail carried inside [`ErrorEnvelope`].
@@ -1823,12 +1863,16 @@ public struct ErrorBody: Codable {
 	public let message: String
 	public let requestId: String?
 	public let retryable: Bool
+	/// Optional safe structured details for domain refusals; absent entirely
+	/// when unused so existing error payloads stay byte-identical.
+	public let details: ErrorDetails?
 
-	public init(code: ErrorCode, message: String, requestId: String?, retryable: Bool) {
+	public init(code: ErrorCode, message: String, requestId: String?, retryable: Bool, details: ErrorDetails?) {
 		self.code = code
 		self.message = message
 		self.requestId = requestId
 		self.retryable = retryable
+		self.details = details
 	}
 }
 
@@ -1909,16 +1953,6 @@ public struct ModelRoleOverrides: Codable {
 	}
 }
 
-/// Last recorded verification result for a provider key (ADR 0005).
-public enum ProviderVerification: String, Codable {
-	/// Provider accepted the saved key.
-	case verified
-	/// Provider rejected the saved key.
-	case rejected
-	/// Key verification was not conclusive.
-	case unverified
-}
-
 /// View-safe provider key status (ADR 0005).
 /// 
 /// Key values never appear on the wire; `configured` is derived from keychain
@@ -1955,14 +1989,6 @@ public struct Settings: Codable {
 		self.modelRoleOverrides = modelRoleOverrides
 		self.providerStatus = providerStatus
 	}
-}
-
-/// Placeholder snapshot entity for a project.
-/// 
-/// Populated by the project subsystem specification without changing the
-/// snapshot envelope.
-public struct ProjectSnapshot: Codable {
-	public init() {}
 }
 
 /// Placeholder snapshot entity for a task.
@@ -2035,6 +2061,99 @@ public struct DeviceSnapshot: Codable {
 /// changing the snapshot envelope.
 public struct StandingDirectionSnapshot: Codable {
 	public init() {}
+}
+
+/// Whether a Project is the single locked personal workspace or a standard
+/// Project that owns repositories, delivery settings, and bindings.
+public enum ProjectKind: String, Codable {
+	/// The seeded, locked personal Project whose key is fixed `PERSONAL`.
+	case personal
+	/// A Citizen-created Project with configurable delivery settings.
+	case standard
+}
+
+/// Project-scoped delivery grant deciding which merges and promotions wait
+/// for a Citizen Card (ADR 0012).
+/// 
+/// Prose spellings (`ask`, `local-merge`, `open-pr`) are documentation
+/// vocabulary; the wire accepts only the canonical snake_case values below.
+/// `tessik-core` owns any prose tolerance and the `open_pr` default.
+public enum AutonomyLevel: String, Codable {
+	/// Every feature merge and promotion waits for a consent Card.
+	case ask
+	/// Accepted work merges locally without a pull request.
+	case localMerge = "local_merge"
+	/// Accepted work opens or updates a pull request; the default level.
+	case openPr = "open_pr"
+}
+
+/// Snapshot projection of a Project exposing its non-secret facts.
+/// 
+/// Mirrors the [`Project`] read shape so Views render Projects without a
+/// second fetch; Repository summaries extend this projection separately with
+/// the repository subsystem specification without changing the snapshot
+/// envelope.
+public struct ProjectSnapshot: Codable {
+	/// Stable UUIDv7 identifier.
+	public let id: EntityId
+	/// Immutable uppercase key matching the Project-key grammar.
+	public let key: ProjectKey
+	/// Human-readable display name.
+	public let name: String
+	/// Locked personal kind or standard kind.
+	public let kind: ProjectKind
+	/// Project-scoped delivery grant.
+	public let autonomy: AutonomyLevel
+	/// Nullable default Repository reference.
+	public let defaultRepoId: EntityId?
+	/// RFC3339 UTC creation timestamp.
+	public let createdAt: Timestamp
+	/// RFC3339 UTC last-update timestamp.
+	public let updatedAt: Timestamp
+	/// HTTPS Curved origin normalized to its origin form, or `null`.
+	public let curvedBaseUrl: String?
+	/// Curved project key matching the Project-key grammar, or `null`.
+	public let curvedProjectKey: ProjectKey?
+
+	public init(id: EntityId, key: ProjectKey, name: String, kind: ProjectKind, autonomy: AutonomyLevel, defaultRepoId: EntityId?, createdAt: Timestamp, updatedAt: Timestamp, curvedBaseUrl: String?, curvedProjectKey: ProjectKey?) {
+		self.id = id
+		self.key = key
+		self.name = name
+		self.kind = kind
+		self.autonomy = autonomy
+		self.defaultRepoId = defaultRepoId
+		self.createdAt = createdAt
+		self.updatedAt = updatedAt
+		self.curvedBaseUrl = curvedBaseUrl
+		self.curvedProjectKey = curvedProjectKey
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.id, forKey: ContractWireCodingKey("id"))
+		try container.encode(self.key, forKey: ContractWireCodingKey("key"))
+		try container.encode(self.name, forKey: ContractWireCodingKey("name"))
+		try container.encode(self.kind, forKey: ContractWireCodingKey("kind"))
+		try container.encode(self.autonomy, forKey: ContractWireCodingKey("autonomy"))
+		if let value = self.defaultRepoId {
+			try container.encode(value, forKey: ContractWireCodingKey("defaultRepoId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("defaultRepoId"))
+		}
+		try container.encode(self.createdAt, forKey: ContractWireCodingKey("createdAt"))
+		try container.encode(self.updatedAt, forKey: ContractWireCodingKey("updatedAt"))
+		if let value = self.curvedBaseUrl {
+			try container.encode(value, forKey: ContractWireCodingKey("curvedBaseUrl"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("curvedBaseUrl"))
+		}
+		if let value = self.curvedProjectKey {
+			try container.encode(value, forKey: ContractWireCodingKey("curvedProjectKey"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("curvedProjectKey"))
+		}
+	}
+
 }
 
 /// Authenticated full-state snapshot at a record sequence number.
@@ -2236,6 +2355,10 @@ public enum Command: Codable {
 	case saveProviderKey(SaveProviderKey)
 	case removeProviderKey(RemoveProviderKey)
 	case verifyProviderKey(VerifyProviderKey)
+	case createProject(CreateProject)
+	case updateProject(UpdateProject)
+	case setProjectCurvedBinding(SetProjectCurvedBinding)
+	case clearProjectCurvedBinding(ClearProjectCurvedBinding)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case setHubName = "set_hub_name",
@@ -2247,7 +2370,11 @@ public enum Command: Codable {
 			clearRoleOverride = "clear_role_override",
 			saveProviderKey = "save_provider_key",
 			removeProviderKey = "remove_provider_key",
-			verifyProviderKey = "verify_provider_key"
+			verifyProviderKey = "verify_provider_key",
+			createProject = "create_project",
+			updateProject = "update_project",
+			setProjectCurvedBinding = "set_project_curved_binding",
+			clearProjectCurvedBinding = "clear_project_curved_binding"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -2308,6 +2435,26 @@ public enum Command: Codable {
 					self = .verifyProviderKey(content)
 					return
 				}
+			case .createProject:
+				if let content = try? container.decode(CreateProject.self, forKey: .content) {
+					self = .createProject(content)
+					return
+				}
+			case .updateProject:
+				if let content = try? container.decode(UpdateProject.self, forKey: .content) {
+					self = .updateProject(content)
+					return
+				}
+			case .setProjectCurvedBinding:
+				if let content = try? container.decode(SetProjectCurvedBinding.self, forKey: .content) {
+					self = .setProjectCurvedBinding(content)
+					return
+				}
+			case .clearProjectCurvedBinding:
+				if let content = try? container.decode(ClearProjectCurvedBinding.self, forKey: .content) {
+					self = .clearProjectCurvedBinding(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(Command.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for Command"))
@@ -2345,6 +2492,18 @@ public enum Command: Codable {
 			try container.encode(content, forKey: .content)
 		case .verifyProviderKey(let content):
 			try container.encode(CodingKeys.verifyProviderKey, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .createProject(let content):
+			try container.encode(CodingKeys.createProject, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .updateProject(let content):
+			try container.encode(CodingKeys.updateProject, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .setProjectCurvedBinding(let content):
+			try container.encode(CodingKeys.setProjectCurvedBinding, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .clearProjectCurvedBinding(let content):
+			try container.encode(CodingKeys.clearProjectCurvedBinding, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -2455,6 +2614,9 @@ public enum CommandResult: Codable {
 	case providerKeySaved(ProviderStatus)
 	case providerKeyRemoved(ProviderStatus)
 	case providerKeyVerified(ProviderStatus)
+	case projectCreated(Project)
+	case projectUpdated(Project)
+	case projectCurvedBindingChanged(Project)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case hubNameSet = "hub_name_set",
@@ -2466,7 +2628,10 @@ public enum CommandResult: Codable {
 			roleOverrideCleared = "role_override_cleared",
 			providerKeySaved = "provider_key_saved",
 			providerKeyRemoved = "provider_key_removed",
-			providerKeyVerified = "provider_key_verified"
+			providerKeyVerified = "provider_key_verified",
+			projectCreated = "project_created",
+			projectUpdated = "project_updated",
+			projectCurvedBindingChanged = "project_curved_binding_changed"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -2527,6 +2692,21 @@ public enum CommandResult: Codable {
 					self = .providerKeyVerified(content)
 					return
 				}
+			case .projectCreated:
+				if let content = try? container.decode(Project.self, forKey: .content) {
+					self = .projectCreated(content)
+					return
+				}
+			case .projectUpdated:
+				if let content = try? container.decode(Project.self, forKey: .content) {
+					self = .projectUpdated(content)
+					return
+				}
+			case .projectCurvedBindingChanged:
+				if let content = try? container.decode(Project.self, forKey: .content) {
+					self = .projectCurvedBindingChanged(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(CommandResult.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for CommandResult"))
@@ -2564,6 +2744,15 @@ public enum CommandResult: Codable {
 			try container.encode(content, forKey: .content)
 		case .providerKeyVerified(let content):
 			try container.encode(CodingKeys.providerKeyVerified, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .projectCreated(let content):
+			try container.encode(CodingKeys.projectCreated, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .projectUpdated(let content):
+			try container.encode(CodingKeys.projectUpdated, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .projectCurvedBindingChanged(let content):
+			try container.encode(CodingKeys.projectCurvedBindingChanged, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -2703,6 +2892,291 @@ public struct ProviderStatusChangedEvent: Codable {
 	public let payload: ProviderStatusChangedPayload
 
 	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: ProviderStatusChangedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// One Project row as exposed to authenticated reads and command results.
+/// 
+/// `key` is immutable once created and never reused. The personal Project is
+/// locked to `kind: personal` and `autonomy: local_merge`; commands refuse
+/// changes to its key, kind, autonomy, Curved binding, and default repository
+/// with typed `personal_project_locked` refusals. `curvedBaseUrl` and
+/// `curvedProjectKey` are `null` while the Project is unbound; tokens never
+/// live on this row.
+public struct Project: Codable {
+	/// Stable UUIDv7 identifier.
+	public let id: EntityId
+	/// Immutable uppercase key matching the Project-key grammar.
+	public let key: ProjectKey
+	/// Human-readable display name.
+	public let name: String
+	/// Locked personal kind or standard kind.
+	public let kind: ProjectKind
+	/// Project-scoped delivery grant; defaults to `open_pr`.
+	public let autonomy: AutonomyLevel
+	/// Nullable default Repository reference; at most one per Project.
+	public let defaultRepoId: EntityId?
+	/// RFC3339 UTC creation timestamp.
+	public let createdAt: Timestamp
+	/// RFC3339 UTC last-update timestamp.
+	public let updatedAt: Timestamp
+	/// HTTPS Curved origin normalized to its origin form, or `null`.
+	public let curvedBaseUrl: String?
+	/// Curved project key matching the Project-key grammar, or `null`.
+	public let curvedProjectKey: ProjectKey?
+
+	public init(id: EntityId, key: ProjectKey, name: String, kind: ProjectKind, autonomy: AutonomyLevel, defaultRepoId: EntityId?, createdAt: Timestamp, updatedAt: Timestamp, curvedBaseUrl: String?, curvedProjectKey: ProjectKey?) {
+		self.id = id
+		self.key = key
+		self.name = name
+		self.kind = kind
+		self.autonomy = autonomy
+		self.defaultRepoId = defaultRepoId
+		self.createdAt = createdAt
+		self.updatedAt = updatedAt
+		self.curvedBaseUrl = curvedBaseUrl
+		self.curvedProjectKey = curvedProjectKey
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.id, forKey: ContractWireCodingKey("id"))
+		try container.encode(self.key, forKey: ContractWireCodingKey("key"))
+		try container.encode(self.name, forKey: ContractWireCodingKey("name"))
+		try container.encode(self.kind, forKey: ContractWireCodingKey("kind"))
+		try container.encode(self.autonomy, forKey: ContractWireCodingKey("autonomy"))
+		if let value = self.defaultRepoId {
+			try container.encode(value, forKey: ContractWireCodingKey("defaultRepoId"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("defaultRepoId"))
+		}
+		try container.encode(self.createdAt, forKey: ContractWireCodingKey("createdAt"))
+		try container.encode(self.updatedAt, forKey: ContractWireCodingKey("updatedAt"))
+		if let value = self.curvedBaseUrl {
+			try container.encode(value, forKey: ContractWireCodingKey("curvedBaseUrl"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("curvedBaseUrl"))
+		}
+		if let value = self.curvedProjectKey {
+			try container.encode(value, forKey: ContractWireCodingKey("curvedProjectKey"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("curvedProjectKey"))
+		}
+	}
+
+}
+
+/// Authenticated full Project list returned by the projects read endpoint.
+public struct ProjectsResponse: Codable {
+	/// Every visible Project, ordered by the store.
+	public let projects: [Project]
+
+	public init(projects: [Project]) {
+		self.projects = projects
+	}
+}
+
+/// Payload for creating a standard Project.
+/// 
+/// Wire fields stay raw strings so `tessik-core` validation returns typed
+/// refusals for bad keys, names, and autonomy levels. The personal Project
+/// is seeded once at startup and never created through this command, so the
+/// payload carries no kind field; repository selection arrives with the
+/// repository subsystem specification.
+public struct CreateProject: Codable {
+	/// Raw uppercase Project key candidate; grammar enforced by core.
+	public let key: ProjectKey
+	/// Display name; bounds enforced by core.
+	public let name: String
+	/// Raw autonomy spelling; absent selects the `open_pr` default.
+	public let autonomy: String?
+
+	public init(key: ProjectKey, name: String, autonomy: String?) {
+		self.key = key
+		self.name = name
+		self.autonomy = autonomy
+	}
+}
+
+/// Payload for updating a Project's mutable settings.
+/// 
+/// Key and kind are immutable and never appear here; default-repository and
+/// repository changes belong to the repository subsystem specification.
+public struct UpdateProject: Codable {
+	/// Target Project identifier.
+	public let projectId: EntityId
+	/// Replacement display name; bounds enforced by core.
+	public let name: String?
+	/// Replacement autonomy spelling; core accepts wire and prose forms.
+	public let autonomy: String?
+
+	public init(projectId: EntityId, name: String?, autonomy: String?) {
+		self.projectId = projectId
+		self.name = name
+		self.autonomy = autonomy
+	}
+}
+
+/// Payload for setting a Project's Curved binding.
+/// 
+/// `curvedBaseUrl` stays a raw string; core requires an HTTPS URL and
+/// normalizes it to its origin form before storage.
+public struct SetProjectCurvedBinding: Codable {
+	/// Target Project identifier.
+	public let projectId: EntityId
+	/// Raw HTTPS base URL; core normalizes it to an origin.
+	public let curvedBaseUrl: String
+	/// Curved project key matching the Project-key grammar.
+	public let curvedProjectKey: ProjectKey
+
+	public init(projectId: EntityId, curvedBaseUrl: String, curvedProjectKey: ProjectKey) {
+		self.projectId = projectId
+		self.curvedBaseUrl = curvedBaseUrl
+		self.curvedProjectKey = curvedProjectKey
+	}
+}
+
+/// Payload for clearing a Project's Curved binding.
+public struct ClearProjectCurvedBinding: Codable {
+	/// Target Project identifier.
+	public let projectId: EntityId
+
+	public init(projectId: EntityId) {
+		self.projectId = projectId
+	}
+}
+
+/// Payload for the durable `project_created` event.
+/// 
+/// Carries the creation facts only; the Project reference travels in the
+/// event's entity refs. The startup seed emits `kind: personal`; commands
+/// only create standard Projects. This timeline-only setup event stays out
+/// of Activity.
+public struct ProjectCreatedPayload: Codable {
+	/// Immutable key of the created Project.
+	public let key: ProjectKey
+	/// Display name of the created Project.
+	public let name: String
+	/// Kind of the created Project.
+	public let kind: ProjectKind
+	/// Autonomy the Project started with.
+	public let autonomy: AutonomyLevel
+
+	public init(key: ProjectKey, name: String, kind: ProjectKind, autonomy: AutonomyLevel) {
+		self.key = key
+		self.name = name
+		self.kind = kind
+		self.autonomy = autonomy
+	}
+}
+
+/// Wire shape of the durable `project_created` event.
+/// 
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields; this specialized type makes the event schema explicit for clients
+/// and fixtures.
+public struct ProjectCreatedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: ProjectCreatedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: ProjectCreatedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Payload for the durable `project_updated` event.
+/// 
+/// Carries the current name and autonomy after the mutation plus the
+/// immutable key for readability; references travel in the event's entity
+/// refs. This timeline-only setup event stays out of Activity.
+public struct ProjectUpdatedPayload: Codable {
+	/// Immutable key of the updated Project.
+	public let key: ProjectKey
+	/// Current display name after the update.
+	public let name: String
+	/// Current autonomy after the update.
+	public let autonomy: AutonomyLevel
+
+	public init(key: ProjectKey, name: String, autonomy: AutonomyLevel) {
+		self.key = key
+		self.name = name
+		self.autonomy = autonomy
+	}
+}
+
+/// Wire shape of the durable `project_updated` event.
+/// 
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields; this specialized type makes the event schema explicit for clients
+/// and fixtures.
+public struct ProjectUpdatedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: ProjectUpdatedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: ProjectUpdatedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Payload for the durable `project_curved_binding_changed` event.
+/// 
+/// A set binding carries both binding values; a cleared binding omits them,
+/// matching the cleared `model_role_changed` convention. References travel
+/// in the event's entity refs. This timeline-only setup event stays out of
+/// Activity.
+public struct ProjectCurvedBindingChangedPayload: Codable {
+	/// Immutable key of the affected Project.
+	public let key: ProjectKey
+	/// Normalized HTTPS origin when bound.
+	public let curvedBaseUrl: String?
+	/// Curved project key when bound.
+	public let curvedProjectKey: ProjectKey?
+
+	public init(key: ProjectKey, curvedBaseUrl: String?, curvedProjectKey: ProjectKey?) {
+		self.key = key
+		self.curvedBaseUrl = curvedBaseUrl
+		self.curvedProjectKey = curvedProjectKey
+	}
+}
+
+/// Wire shape of the durable `project_curved_binding_changed` event.
+/// 
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields; this specialized type makes the event schema explicit for clients
+/// and fixtures.
+public struct ProjectCurvedBindingChangedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: ProjectCurvedBindingChangedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: ProjectCurvedBindingChangedPayload) {
 		self.seq = seq
 		self.type = type
 		self.actor = actor
@@ -3870,6 +4344,22 @@ public func encodeActorKindJSON(_ value: ActorKind) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeAutonomyLevel(_ data: Data) throws -> AutonomyLevel {
+	try ContractWire.decode(AutonomyLevel.self, from: data)
+}
+
+public func decodeAutonomyLevel(_ json: String) throws -> AutonomyLevel {
+	try ContractWire.decode(AutonomyLevel.self, from: json)
+}
+
+public func encodeAutonomyLevel(_ value: AutonomyLevel) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeAutonomyLevelJSON(_ value: AutonomyLevel) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeBridgeOpenerKind(_ data: Data) throws -> BridgeOpenerKind {
 	try ContractWire.decode(BridgeOpenerKind.self, from: data)
 }
@@ -4043,6 +4533,22 @@ public func encodeNoticeLevel(_ value: NoticeLevel) throws -> Data {
 }
 
 public func encodeNoticeLevelJSON(_ value: NoticeLevel) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProjectKind(_ data: Data) throws -> ProjectKind {
+	try ContractWire.decode(ProjectKind.self, from: data)
+}
+
+public func decodeProjectKind(_ json: String) throws -> ProjectKind {
+	try ContractWire.decode(ProjectKind.self, from: json)
+}
+
+public func encodeProjectKind(_ value: ProjectKind) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectKindJSON(_ value: ProjectKind) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -5246,6 +5752,22 @@ public func encodeCheckFactJSON(_ value: CheckFact) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeClearProjectCurvedBinding(_ data: Data) throws -> ClearProjectCurvedBinding {
+	try ContractWire.decode(ClearProjectCurvedBinding.self, from: data)
+}
+
+public func decodeClearProjectCurvedBinding(_ json: String) throws -> ClearProjectCurvedBinding {
+	try ContractWire.decode(ClearProjectCurvedBinding.self, from: json)
+}
+
+public func encodeClearProjectCurvedBinding(_ value: ClearProjectCurvedBinding) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeClearProjectCurvedBindingJSON(_ value: ClearProjectCurvedBinding) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeClearRoleOverride(_ data: Data) throws -> ClearRoleOverride {
 	try ContractWire.decode(ClearRoleOverride.self, from: data)
 }
@@ -5294,6 +5816,22 @@ public func encodeCommandResponseJSON(_ value: CommandResponse) throws -> String
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeCreateProject(_ data: Data) throws -> CreateProject {
+	try ContractWire.decode(CreateProject.self, from: data)
+}
+
+public func decodeCreateProject(_ json: String) throws -> CreateProject {
+	try ContractWire.decode(CreateProject.self, from: json)
+}
+
+public func encodeCreateProject(_ value: CreateProject) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCreateProjectJSON(_ value: CreateProject) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeDeviceSnapshot(_ data: Data) throws -> DeviceSnapshot {
 	try ContractWire.decode(DeviceSnapshot.self, from: data)
 }
@@ -5339,6 +5877,22 @@ public func encodeErrorBody(_ value: ErrorBody) throws -> Data {
 }
 
 public func encodeErrorBodyJSON(_ value: ErrorBody) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeErrorDetails(_ data: Data) throws -> ErrorDetails {
+	try ContractWire.decode(ErrorDetails.self, from: data)
+}
+
+public func decodeErrorDetails(_ json: String) throws -> ErrorDetails {
+	try ContractWire.decode(ErrorDetails.self, from: json)
+}
+
+public func encodeErrorDetails(_ value: ErrorDetails) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeErrorDetailsJSON(_ value: ErrorDetails) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -5614,6 +6168,86 @@ public func encodeModelRoleOverridesJSON(_ value: ModelRoleOverrides) throws -> 
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeProject(_ data: Data) throws -> Project {
+	try ContractWire.decode(Project.self, from: data)
+}
+
+public func decodeProject(_ json: String) throws -> Project {
+	try ContractWire.decode(Project.self, from: json)
+}
+
+public func encodeProject(_ value: Project) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectJSON(_ value: Project) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProjectCreatedEvent(_ data: Data) throws -> ProjectCreatedEvent {
+	try ContractWire.decode(ProjectCreatedEvent.self, from: data)
+}
+
+public func decodeProjectCreatedEvent(_ json: String) throws -> ProjectCreatedEvent {
+	try ContractWire.decode(ProjectCreatedEvent.self, from: json)
+}
+
+public func encodeProjectCreatedEvent(_ value: ProjectCreatedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectCreatedEventJSON(_ value: ProjectCreatedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProjectCreatedPayload(_ data: Data) throws -> ProjectCreatedPayload {
+	try ContractWire.decode(ProjectCreatedPayload.self, from: data)
+}
+
+public func decodeProjectCreatedPayload(_ json: String) throws -> ProjectCreatedPayload {
+	try ContractWire.decode(ProjectCreatedPayload.self, from: json)
+}
+
+public func encodeProjectCreatedPayload(_ value: ProjectCreatedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectCreatedPayloadJSON(_ value: ProjectCreatedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProjectCurvedBindingChangedEvent(_ data: Data) throws -> ProjectCurvedBindingChangedEvent {
+	try ContractWire.decode(ProjectCurvedBindingChangedEvent.self, from: data)
+}
+
+public func decodeProjectCurvedBindingChangedEvent(_ json: String) throws -> ProjectCurvedBindingChangedEvent {
+	try ContractWire.decode(ProjectCurvedBindingChangedEvent.self, from: json)
+}
+
+public func encodeProjectCurvedBindingChangedEvent(_ value: ProjectCurvedBindingChangedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectCurvedBindingChangedEventJSON(_ value: ProjectCurvedBindingChangedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProjectCurvedBindingChangedPayload(_ data: Data) throws -> ProjectCurvedBindingChangedPayload {
+	try ContractWire.decode(ProjectCurvedBindingChangedPayload.self, from: data)
+}
+
+public func decodeProjectCurvedBindingChangedPayload(_ json: String) throws -> ProjectCurvedBindingChangedPayload {
+	try ContractWire.decode(ProjectCurvedBindingChangedPayload.self, from: json)
+}
+
+public func encodeProjectCurvedBindingChangedPayload(_ value: ProjectCurvedBindingChangedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectCurvedBindingChangedPayloadJSON(_ value: ProjectCurvedBindingChangedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeProjectSnapshot(_ data: Data) throws -> ProjectSnapshot {
 	try ContractWire.decode(ProjectSnapshot.self, from: data)
 }
@@ -5627,6 +6261,54 @@ public func encodeProjectSnapshot(_ value: ProjectSnapshot) throws -> Data {
 }
 
 public func encodeProjectSnapshotJSON(_ value: ProjectSnapshot) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProjectUpdatedEvent(_ data: Data) throws -> ProjectUpdatedEvent {
+	try ContractWire.decode(ProjectUpdatedEvent.self, from: data)
+}
+
+public func decodeProjectUpdatedEvent(_ json: String) throws -> ProjectUpdatedEvent {
+	try ContractWire.decode(ProjectUpdatedEvent.self, from: json)
+}
+
+public func encodeProjectUpdatedEvent(_ value: ProjectUpdatedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectUpdatedEventJSON(_ value: ProjectUpdatedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProjectUpdatedPayload(_ data: Data) throws -> ProjectUpdatedPayload {
+	try ContractWire.decode(ProjectUpdatedPayload.self, from: data)
+}
+
+public func decodeProjectUpdatedPayload(_ json: String) throws -> ProjectUpdatedPayload {
+	try ContractWire.decode(ProjectUpdatedPayload.self, from: json)
+}
+
+public func encodeProjectUpdatedPayload(_ value: ProjectUpdatedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectUpdatedPayloadJSON(_ value: ProjectUpdatedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProjectsResponse(_ data: Data) throws -> ProjectsResponse {
+	try ContractWire.decode(ProjectsResponse.self, from: data)
+}
+
+public func decodeProjectsResponse(_ json: String) throws -> ProjectsResponse {
+	try ContractWire.decode(ProjectsResponse.self, from: json)
+}
+
+public func encodeProjectsResponse(_ value: ProjectsResponse) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectsResponseJSON(_ value: ProjectsResponse) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -6142,6 +6824,22 @@ public func encodeSessionUserMessageJSON(_ value: SessionUserMessage) throws -> 
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeSetProjectCurvedBinding(_ data: Data) throws -> SetProjectCurvedBinding {
+	try ContractWire.decode(SetProjectCurvedBinding.self, from: data)
+}
+
+public func decodeSetProjectCurvedBinding(_ json: String) throws -> SetProjectCurvedBinding {
+	try ContractWire.decode(SetProjectCurvedBinding.self, from: json)
+}
+
+public func encodeSetProjectCurvedBinding(_ value: SetProjectCurvedBinding) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSetProjectCurvedBindingJSON(_ value: SetProjectCurvedBinding) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeSetRoleOverride(_ data: Data) throws -> SetRoleOverride {
 	try ContractWire.decode(SetRoleOverride.self, from: data)
 }
@@ -6414,6 +7112,22 @@ public func encodeUnsubscribeStreamFrameJSON(_ value: UnsubscribeStreamFrame) th
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeUpdateProject(_ data: Data) throws -> UpdateProject {
+	try ContractWire.decode(UpdateProject.self, from: data)
+}
+
+public func decodeUpdateProject(_ json: String) throws -> UpdateProject {
+	try ContractWire.decode(UpdateProject.self, from: json)
+}
+
+public func encodeUpdateProject(_ value: UpdateProject) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeUpdateProjectJSON(_ value: UpdateProject) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeUsageRecordedEvent(_ data: Data) throws -> UsageRecordedEvent {
 	try ContractWire.decode(UsageRecordedEvent.self, from: data)
 }
@@ -6643,12 +7357,14 @@ public struct GenericErrorBody: Codable {
 	public let message: String
 	public let requestId: String?
 	public let retryable: Bool
+	public let details: ErrorDetails?
 
-	public init(code: String, message: String, requestId: String?, retryable: Bool) {
+	public init(code: String, message: String, requestId: String?, retryable: Bool, details: ErrorDetails?) {
 		self.code = code
 		self.message = message
 		self.requestId = requestId
 		self.retryable = retryable
+		self.details = details
 	}
 }
 
@@ -6699,6 +7415,9 @@ public enum ContractEventOutcome {
 	case cardWithdrawn(CardWithdrawnEvent)
 	case hubNameSet(HubNameSetEvent)
 	case modelRoleChanged(ModelRoleChangedEvent)
+	case projectCreated(ProjectCreatedEvent)
+	case projectCurvedBindingChanged(ProjectCurvedBindingChangedEvent)
+	case projectUpdated(ProjectUpdatedEvent)
 	case providerStatusChanged(ProviderStatusChangedEvent)
 	case sessionRenewed(SessionRenewedEvent)
 	case turnCutoffDismissed(TurnCutoffDismissedEvent)
@@ -6725,6 +7444,12 @@ public enum ContractEventOutcome {
 			return "hub_name_set"
 		case .modelRoleChanged:
 			return "model_role_changed"
+		case .projectCreated:
+			return "project_created"
+		case .projectCurvedBindingChanged:
+			return "project_curved_binding_changed"
+		case .projectUpdated:
+			return "project_updated"
 		case .providerStatusChanged:
 			return "provider_status_changed"
 		case .sessionRenewed:
@@ -6815,6 +7540,27 @@ public func dispatchEventObject(_ object: [String: Any]) -> ContractEventOutcome
 			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
 		}
 		return .modelRoleChanged(event)
+	case "project_created":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(ProjectCreatedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .projectCreated(event)
+	case "project_curved_binding_changed":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(ProjectCurvedBindingChangedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .projectCurvedBindingChanged(event)
+	case "project_updated":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(ProjectUpdatedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .projectUpdated(event)
 	case "provider_status_changed":
 		guard let eventData = ContractWire.data(from: object),
 			let event = try? ContractWire.decode(ProviderStatusChangedEvent.self, from: eventData)
@@ -7034,6 +7780,26 @@ public func dispatchCommand(_ data: Data) -> ContractCommandOutcome {
 			return .failure(reason: "command_decode_failed:\(tag)")
 		}
 		return .command(decoded)
+	case "create_project":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "update_project":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "set_project_curved_binding":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "clear_project_curved_binding":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
 	default:
 		return .failure(reason: "unknown_command_type:\(tag)")
 	}
@@ -7102,6 +7868,21 @@ public func dispatchCommandResult(_ data: Data) -> ContractCommandResultOutcome 
 		}
 		return .result(decoded)
 	case "provider_key_verified":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "project_created":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "project_updated":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "project_curved_binding_changed":
 		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
 			return .failure(reason: "commandResult_decode_failed:\(tag)")
 		}

@@ -17,13 +17,14 @@ use tessik_contract::{
     CardEffectRetryTurn, CardMessagesResponse, CardResolutionResult, CardRevision, CardStatus,
     CommandResponse, CommandResult, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ,
     EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
+    EVENT_PROJECT_CREATED, EVENT_PROJECT_CURVED_BINDING_CHANGED, EVENT_PROJECT_UPDATED,
     EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, ErrorCode,
     ErrorEnvelope, Event, EventsResponse, FRAME_SANDBOX, MetaResponse, PROTOCOL_VERSION, Snapshot,
     TurnCutoffStatus,
 };
 use tessik_core::{
     CardAuthorScope, CardRevisionChange, FRAME_BRIDGE_SCRIPT, FRAME_BRIDGE_SHA256,
-    csp_sha256_source, is_activity_visible_event, parent_app_csp,
+    PERSONAL_PROJECT_KEY, csp_sha256_source, is_activity_visible_event, parent_app_csp,
 };
 use tessik_hub::config::DEFAULT_HUB_NAME;
 use tessik_store::{EventsQuery, Store, StoreError};
@@ -2042,6 +2043,11 @@ fn expected_payload_keys(event_type: &str) -> Option<&'static [&'static str]> {
         EVENT_CARD_REPLIED => Some(&["cardId", "messageId", "status"]),
         EVENT_CARD_READ => Some(&["cardId", "status"]),
         EVENT_HUB_NAME_SET => Some(&["hubName"]),
+        EVENT_PROJECT_CREATED => Some(&["autonomy", "key", "kind", "name"]),
+        EVENT_PROJECT_UPDATED => Some(&["autonomy", "key", "name"]),
+        // A bound Curved binding additionally carries its two binding fields;
+        // the cleared shape carries only `key` (validated in the event loop).
+        EVENT_PROJECT_CURVED_BINDING_CHANGED => Some(&["key"]),
         EVENT_TURN_CUTOFF_OPENED => Some(&[
             "cardId",
             "cutoffId",
@@ -2089,8 +2095,11 @@ fn check_events_compact_and_filters(harness: &mut Harness) -> Result<(), String>
         let expected_keys = expected_payload_keys(&event.event_type)
             .ok_or_else(|| format!("unexpected event type {:?}", event.event_type))?;
         let actual_keys: Vec<&str> = event.payload.fields.keys().map(String::as_str).collect();
+        // A bound Curved binding adds its two optional fields to the base keys.
+        let bound_binding_keys = event.event_type == EVENT_PROJECT_CURVED_BINDING_CHANGED
+            && actual_keys == ["curvedBaseUrl", "curvedProjectKey", "key"];
         ensure(
-            actual_keys == expected_keys,
+            actual_keys == expected_keys || bound_binding_keys,
             format!(
                 "event {} payload keys {:?} do not match expected {:?}",
                 event.event_type, actual_keys, expected_keys
@@ -2199,6 +2208,18 @@ fn check_events_compact_and_filters(harness: &mut Harness) -> Result<(), String>
                 )?;
             }
             EVENT_HUB_NAME_SET => {}
+            EVENT_PROJECT_CREATED => {
+                // Boot seeds the single personal Project exactly once
+                // (ADR 0012); its creation facts are fixed.
+                ensure(
+                    payload_str(event, "key", &context)? == PERSONAL_PROJECT_KEY
+                        && payload_str(event, "name", &context)? == "Personal"
+                        && payload_str(event, "kind", &context)? == "personal"
+                        && payload_str(event, "autonomy", &context)? == "local_merge",
+                    format!("{context}: personal project seed payload mismatch"),
+                )?;
+            }
+            EVENT_PROJECT_UPDATED | EVENT_PROJECT_CURVED_BINDING_CHANGED => {}
             EVENT_TURN_CUTOFF_OPENED => {
                 ensure(
                     payload_str(event, "cutoffId", &context)? == host_effect_cutoff_id()
@@ -2234,6 +2255,7 @@ fn check_events_compact_and_filters(harness: &mut Harness) -> Result<(), String>
         (EVENT_CARD_REPLIED.to_string(), 2),
         (EVENT_CARD_READ.to_string(), 1),
         (EVENT_HUB_NAME_SET.to_string(), 1),
+        (EVENT_PROJECT_CREATED.to_string(), 1),
         (EVENT_TURN_CUTOFF_OPENED.to_string(), 1),
     ]);
     ensure(
@@ -2345,7 +2367,13 @@ fn check_activity_visibility(harness: &mut Harness) -> Result<(), String> {
             | EVENT_CARD_ANSWERED
             | EVENT_CARD_WITHDRAWN
             | EVENT_TURN_CUTOFF_OPENED => true,
-            EVENT_CARD_REVISED | EVENT_CARD_REPLIED | EVENT_CARD_READ | EVENT_HUB_NAME_SET => false,
+            EVENT_CARD_REVISED
+            | EVENT_CARD_REPLIED
+            | EVENT_CARD_READ
+            | EVENT_HUB_NAME_SET
+            | EVENT_PROJECT_CREATED
+            | EVENT_PROJECT_UPDATED
+            | EVENT_PROJECT_CURVED_BINDING_CHANGED => false,
             other => {
                 return Err(format!(
                     "unexpected event type in Activity check: {other:?}"
@@ -2825,6 +2853,18 @@ mod tests {
         assert_eq!(
             expected_payload_keys(EVENT_HUB_NAME_SET),
             Some(&["hubName"][..])
+        );
+        assert_eq!(
+            expected_payload_keys(EVENT_PROJECT_CREATED),
+            Some(&["autonomy", "key", "kind", "name"][..])
+        );
+        assert_eq!(
+            expected_payload_keys(EVENT_PROJECT_UPDATED),
+            Some(&["autonomy", "key", "name"][..])
+        );
+        assert_eq!(
+            expected_payload_keys(EVENT_PROJECT_CURVED_BINDING_CHANGED),
+            Some(&["key"][..])
         );
         assert_eq!(expected_payload_keys("unknown_event"), None);
     }

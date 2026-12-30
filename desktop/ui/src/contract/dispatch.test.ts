@@ -14,6 +14,9 @@ import {
   decodeHelloFrame,
   decodeHubNameSetEvent,
   decodeModelRoleChangedEvent,
+  decodeProjectCreatedEvent,
+  decodeProjectCurvedBindingChangedEvent,
+  decodeProjectUpdatedEvent,
   decodeResyncRequiredFrame,
   decodeSessionRenewedEvent,
   decodeStreamFrame,
@@ -142,6 +145,55 @@ describe("server frame dispatch", () => {
     expect(eventOutcome.event.payload.provider).toBe("zai");
     expect(eventOutcome.event.payload.modelId).toBe("glm-5.3-flashx");
     expect(eventOutcome.event.payload.thinkingLevel).toBe("high");
+  });
+
+  test("event frame wrapping project_created fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("project_created_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("project_created");
+    expect(eventOutcome.event).toEqual(decodeProjectCreatedEvent(event));
+    expect(eventOutcome.event.seq).toBe(7);
+    expect(eventOutcome.event.payload.key).toBe("ACME");
+    expect(eventOutcome.event.refs.projectId).toBe(
+      "0190d8f0-0000-7000-8000-000000000003",
+    );
+  });
+
+  test("event frame wrapping project_updated fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject("project_updated_event.json");
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("project_updated");
+    expect(eventOutcome.event).toEqual(decodeProjectUpdatedEvent(event));
+    expect(eventOutcome.event.seq).toBe(8);
+    expect(eventOutcome.event.payload.name).toBe("Acme Refined");
+  });
+
+  test("event frame wrapping project_curved_binding_changed fixture dispatches to typed event", async () => {
+    const event = await readFixtureObject(
+      "project_curved_binding_changed_event.json",
+    );
+    const frameInput = { kind: "event", event };
+    const outcome = expectKind(dispatchServerFrame(frameInput), "event");
+    expect(outcome.frame).toEqual(decodeEventFrame(frameInput));
+    expect(outcome.frame.kind).toBe("event");
+
+    const eventOutcome = expectKind(outcome.event, "event");
+    expect(eventOutcome.eventType).toBe("project_curved_binding_changed");
+    expect(eventOutcome.event).toEqual(
+      decodeProjectCurvedBindingChangedEvent(event),
+    );
+    expect(eventOutcome.event.seq).toBe(9);
+    expect(eventOutcome.event.payload.curvedProjectKey).toBe("TES");
   });
 
   test("event frame wrapping session_renewed fixture dispatches to typed event", async () => {
@@ -422,6 +474,92 @@ describe("event dispatch", () => {
     expect(outcome.event).toEqual(decodeModelRoleChangedEvent(raw));
     expect(outcome.event.seq).toBe(2);
     expect(outcome.event.payload).toEqual({ role: "mind" });
+  });
+
+  test("project_created_event fixture dispatches as typed project_created event", async () => {
+    const raw = await readFixture("project_created_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("project_created");
+    expect(outcome.event).toEqual(decodeProjectCreatedEvent(raw));
+    expect(outcome.event.seq).toBe(7);
+    expect(outcome.event.type).toBe("project_created");
+    expect(outcome.event.actor.kind).toBe("host");
+    expect(outcome.event.createdAt).toBe("2026-12-30T09:00:00.000Z");
+    expect(outcome.event.refs.projectId).toBe(
+      "0190d8f0-0000-7000-8000-000000000003",
+    );
+    expect(outcome.event.payload).toEqual({
+      autonomy: "open_pr",
+      key: "ACME",
+      kind: "standard",
+      name: "Acme Operations",
+    });
+  });
+
+  test("project_updated_event fixture dispatches as typed project_updated event", async () => {
+    const raw = await readFixture("project_updated_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("project_updated");
+    expect(outcome.event).toEqual(decodeProjectUpdatedEvent(raw));
+    expect(outcome.event.seq).toBe(8);
+    expect(outcome.event.refs.projectId).toBe(
+      "0190d8f0-0000-7000-8000-000000000003",
+    );
+    expect(outcome.event.payload).toEqual({
+      autonomy: "ask",
+      key: "ACME",
+      name: "Acme Refined",
+    });
+  });
+
+  test("project_curved_binding_changed_event fixture dispatches as typed bound event", async () => {
+    const raw = await readFixture("project_curved_binding_changed_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("project_curved_binding_changed");
+    expect(outcome.event).toEqual(decodeProjectCurvedBindingChangedEvent(raw));
+    expect(outcome.event.seq).toBe(9);
+    expect(outcome.event.refs.projectId).toBe(
+      "0190d8f0-0000-7000-8000-000000000006",
+    );
+    expect(outcome.event.payload).toEqual({
+      curvedBaseUrl: "https://tracker.example.com",
+      curvedProjectKey: "TES",
+      key: "BETA",
+    });
+  });
+
+  test("project_curved_binding_cleared_event fixture dispatches as typed cleared event", async () => {
+    const raw = await readFixture("project_curved_binding_cleared_event.json");
+    const outcome = expectKind(dispatchEvent(raw), "event");
+    expect(outcome.eventType).toBe("project_curved_binding_changed");
+    expect(outcome.event).toEqual(decodeProjectCurvedBindingChangedEvent(raw));
+    expect(outcome.event.seq).toBe(10);
+    expect(outcome.event.payload).toEqual({ key: "BETA" });
+    expect(outcome.event.payload).not.toHaveProperty("curvedBaseUrl");
+    expect(outcome.event.payload).not.toHaveProperty("curvedProjectKey");
+  });
+
+  test("project_created event with unknown payload kind requests snapshot resync", async () => {
+    const event = await readFixtureObject("project_created_event.json");
+    objectAt(event, "payload").kind = "future_kind";
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("project_updated event missing payload field requests snapshot resync", async () => {
+    const event = await readFixtureObject("project_updated_event.json");
+    delete objectAt(event, "payload").name;
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
+  });
+
+  test("project_curved_binding_cleared event missing payload key requests snapshot resync", async () => {
+    const event = await readFixtureObject(
+      "project_curved_binding_cleared_event.json",
+    );
+    delete objectAt(event, "payload").key;
+    const outcome = expectKind(dispatchEvent(event), "snapshot_resync");
+    expect(outcome.reason).toContain("event_payload_decode_failed");
   });
 
   test("session_renewed_event fixture dispatches as typed session_renewed event", async () => {
@@ -828,6 +966,20 @@ describe("error dispatch", () => {
     expect("requestId" in outcome.error).toBe(false);
   });
 
+  test("error_personal_project_locked fixture body dispatches as typed error with details", async () => {
+    const envelope = await readFixtureObject(
+      "error_personal_project_locked.json",
+    );
+    const body = objectAt(envelope, "error");
+    const outcome = expectKind(dispatchError(body), "error");
+    expect(outcome.error).toEqual(decodeErrorBody(body));
+    expect(outcome.error.code).toBe("personal_project_locked");
+    expect(outcome.error.message).toBe("personal project is locked");
+    expect(outcome.error.retryable).toBe(false);
+    expect("requestId" in outcome.error).toBe(false);
+    expect(outcome.error.details).toEqual({ field: "autonomy" });
+  });
+
   test("unknown error code falls back to generic error preserving fields", () => {
     const outcome = expectKind(
       dispatchError({
@@ -998,6 +1150,127 @@ describe("command and result dispatch", () => {
       throw new Error("expected role_override_cleared result");
     }
     expect(outcome.result.content).toEqual({ role: "mind" });
+  });
+
+  test("create_project command fixture dispatches as typed create_project command", async () => {
+    const request = await readFixtureObject("create_project_command.json");
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("create_project");
+    if (outcome.command.type !== "create_project") {
+      throw new Error("expected create_project command");
+    }
+    expect(outcome.command.content).toEqual({
+      autonomy: "open_pr",
+      key: "ACME",
+      name: "Acme Operations",
+    });
+  });
+
+  test("update_project command fixture dispatches as typed update_project command", async () => {
+    const request = await readFixtureObject("update_project_command.json");
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("update_project");
+    if (outcome.command.type !== "update_project") {
+      throw new Error("expected update_project command");
+    }
+    expect(outcome.command.content).toEqual({
+      autonomy: "ask",
+      name: "Acme Refined",
+      projectId: "0190d8f0-0000-7000-8000-000000000003",
+    });
+  });
+
+  test("set_project_curved_binding command fixture dispatches as typed set_project_curved_binding command", async () => {
+    const request = await readFixtureObject(
+      "set_project_curved_binding_command.json",
+    );
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("set_project_curved_binding");
+    if (outcome.command.type !== "set_project_curved_binding") {
+      throw new Error("expected set_project_curved_binding command");
+    }
+    expect(outcome.command.content).toEqual({
+      curvedBaseUrl: "https://tracker.example.com",
+      curvedProjectKey: "TES",
+      projectId: "0190d8f0-0000-7000-8000-000000000006",
+    });
+  });
+
+  test("clear_project_curved_binding command fixture dispatches as typed clear_project_curved_binding command", async () => {
+    const request = await readFixtureObject(
+      "clear_project_curved_binding_command.json",
+    );
+    const command = objectAt(request, "command");
+    const outcome = expectKind(dispatchCommand(command), "command");
+    expect(outcome.command).toEqual(decodeCommand(command));
+    expect(outcome.command.type).toBe("clear_project_curved_binding");
+    if (outcome.command.type !== "clear_project_curved_binding") {
+      throw new Error("expected clear_project_curved_binding command");
+    }
+    expect(outcome.command.content).toEqual({
+      projectId: "0190d8f0-0000-7000-8000-000000000006",
+    });
+  });
+
+  test("project_created_response fixture result dispatches as typed project_created result", async () => {
+    const response = await readFixtureObject("project_created_response.json");
+    const result = objectAt(response, "result");
+    const outcome = expectKind(dispatchCommandResult(result), "result");
+    expect(outcome.result).toEqual(decodeCommandResult(result));
+    expect(outcome.result.type).toBe("project_created");
+    if (outcome.result.type !== "project_created") {
+      throw new Error("expected project_created result");
+    }
+    expect(outcome.result.content).toEqual({
+      autonomy: "open_pr",
+      createdAt: "2026-12-30T09:00:00.000Z",
+      curvedBaseUrl: null,
+      curvedProjectKey: null,
+      defaultRepoId: null,
+      id: "0190d8f0-0000-7000-8000-000000000003",
+      key: "ACME",
+      kind: "standard",
+      name: "Acme Operations",
+      updatedAt: "2026-12-30T09:00:00.000Z",
+    });
+  });
+
+  test("project_updated_response fixture result dispatches as typed project_updated result", async () => {
+    const response = await readFixtureObject("project_updated_response.json");
+    const result = objectAt(response, "result");
+    const outcome = expectKind(dispatchCommandResult(result), "result");
+    expect(outcome.result).toEqual(decodeCommandResult(result));
+    expect(outcome.result.type).toBe("project_updated");
+    if (outcome.result.type !== "project_updated") {
+      throw new Error("expected project_updated result");
+    }
+    expect(outcome.result.content.name).toBe("Acme Refined");
+    expect(outcome.result.content.autonomy).toBe("ask");
+    expect(outcome.result.content.updatedAt).toBe("2026-12-30T09:05:00.000Z");
+  });
+
+  test("project_curved_binding_changed_response fixture result dispatches as typed bound result", async () => {
+    const response = await readFixtureObject(
+      "project_curved_binding_changed_response.json",
+    );
+    const result = objectAt(response, "result");
+    const outcome = expectKind(dispatchCommandResult(result), "result");
+    expect(outcome.result).toEqual(decodeCommandResult(result));
+    expect(outcome.result.type).toBe("project_curved_binding_changed");
+    if (outcome.result.type !== "project_curved_binding_changed") {
+      throw new Error("expected project_curved_binding_changed result");
+    }
+    expect(outcome.result.content.key).toBe("BETA");
+    expect(outcome.result.content.curvedBaseUrl).toBe(
+      "https://tracker.example.com",
+    );
+    expect(outcome.result.content.curvedProjectKey).toBe("TES");
   });
 
   test("answer_card command fixture dispatches as typed answer_card command", async () => {
@@ -1216,6 +1489,27 @@ describe("command and result dispatch", () => {
       reason: "command_decode_failed",
     },
     {
+      label: "create_project command missing content",
+      input: { type: "create_project" },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "create_project command with wrong key type",
+      input: { type: "create_project", content: { key: 42, name: "Acme" } },
+      reason: "command_decode_failed",
+    },
+    {
+      label: "set_project_curved_binding command missing curvedProjectKey",
+      input: {
+        type: "set_project_curved_binding",
+        content: {
+          curvedBaseUrl: "https://tracker.example.com",
+          projectId: "0190d8f0-0000-7000-8000-000000000006",
+        },
+      },
+      reason: "command_decode_failed",
+    },
+    {
       label: "malformed command JSON",
       input: "{nope",
       reason: "invalid_json",
@@ -1316,6 +1610,27 @@ describe("command and result dispatch", () => {
       input: {
         type: "role_override_cleared",
         content: { role: "future_role" },
+      },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "project_created result missing content",
+      input: { type: "project_created" },
+      reason: "commandResult_decode_failed",
+    },
+    {
+      label: "project_updated result with unknown kind",
+      input: {
+        type: "project_updated",
+        content: {
+          autonomy: "open_pr",
+          createdAt: "2026-12-30T09:00:00.000Z",
+          id: "0190d8f0-0000-7000-8000-000000000003",
+          key: "ACME",
+          kind: "future_kind",
+          name: "Acme Operations",
+          updatedAt: "2026-12-30T09:00:00.000Z",
+        },
       },
       reason: "commandResult_decode_failed",
     },

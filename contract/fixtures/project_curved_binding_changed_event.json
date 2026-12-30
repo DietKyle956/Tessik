@@ -1,0 +1,1 @@
+{"actor":{"kind":"host"},"createdAt":"2026-12-30T09:10:00.000Z","payload":{"curvedBaseUrl":"https://tracker.example.com","curvedProjectKey":"TES","key":"BETA"},"refs":{"cardId":null,"droneId":null,"projectId":"0190d8f0-0000-7000-8000-000000000006","sessionId":null,"taskId":null},"seq":9,"type":"project_curved_binding_changed"}

@@ -446,8 +446,8 @@ fn invalid_usage_is_typed_lists_card_answer_and_sends_no_requests() {
             "args {args:?}: unexpected stderr: {stderr}"
         );
         assert!(
-            stderr.ends_with(" | card answer <card_id> <action_id>\n"),
-            "args {args:?}: usage must list card answer last: {stderr}"
+            stderr.ends_with(" | project clear-curved-binding <project_id>\n",),
+            "args {args:?}: usage must list every command through the project surface: {stderr}"
         );
         assert!(!stderr.contains("card_usage_token"));
     }

@@ -78,6 +78,8 @@ The implemented routes are:
 | `GET` | `/api/meta` | None | Returns `MetaResponse {protocolVersion, hubName}`. `hubName` is the stored `hub_name` setting when present, otherwise the configured boot name. Carries no Record data or secrets. |
 | `GET` | `/api/snapshot` | Bearer | Returns one contract `Snapshot` from a single consistent read transaction. |
 | `GET` | `/api/events` | Bearer | Returns durable Events filtered and paged by query parameters. |
+| `GET` | `/api/projects` | Bearer | Returns every visible Project as `ProjectsResponse`, ordered by the store. |
+| `GET` | `/api/projects/{projectId}` | Bearer | Returns one `Project`; unknown ids are `not_found`. |
 | `GET` | `/api/cards/{cardId}` | Bearer | Returns the Card detail with current state, actions, evidence, and revision reference; unknown ids are `not_found`. |
 | `GET` | `/api/cards/{cardId}/revisions/{revisionId}` | Bearer | Returns one immutable Card revision body; unknown pairs are `not_found`. |
 | `GET` | `/api/cards/{cardId}/messages` | Bearer | Returns one ordered page of immutable Card thread messages. |
@@ -94,9 +96,14 @@ route.
 `GET /api/snapshot` returns `Snapshot`: `protocolVersion`, the stable random
 `recordId` of the Record, the current `seq` at the read point, the effective
 `hubName`, the stored `settings`, the current Cards as `CardSnapshot` values
-with their revision references and evidence snapshots, and the current
-Sessions as `SessionSnapshot` values. Projects, Tasks, Drones, Devices, and
-Standing Directions remain empty collections in the current snapshot shape.
+with their revision references and evidence snapshots, the current Sessions as
+`SessionSnapshot` values, and the current Projects as `ProjectSnapshot` values
+carrying only non-secret facts. Tasks, Drones, Devices, and Standing Directions
+remain empty collections in the current snapshot shape. Every fresh or
+restarted Hub seeds exactly one locked Personal Project before serving, so a
+boot snapshot already carries that single Project entry alongside its
+`project_created` seed Event at `seq` 1; restarts neither duplicate the row
+nor re-emit the event.
 Each `SessionSnapshot` is `{id, kind, paused, openCutoff}` projected from the
 store's Session rows left-joined with each Session's open `turn_cutoffs` row:
 `paused` is true exactly when `openCutoff` is non-null, and `openCutoff` is
@@ -352,6 +359,17 @@ The implemented commands are:
 - `withdraw_card` with `{cardId}` withdraws a Card.
 - `reply_to_card` with `{cardId, body}` appends an immutable reply.
 - `mark_card_read` with `{cardId}` sets read state once.
+- `create_project` with `{key, name, autonomy?}` creates one standard Project
+  and returns `project_created {project}`; see [Projects](#projects) for the
+  validation, refusal, and Personal-seed semantics.
+- `update_project` with `{projectId, name?, autonomy?}` mutates the display
+  name and autonomy and returns `project_updated {project}`.
+- `set_project_curved_binding` with `{projectId, curvedBaseUrl,
+  curvedProjectKey}` binds the Curved instance, normalizing the base URL to
+  its HTTPS origin, and returns
+  `project_curved_binding_changed {project}`.
+- `clear_project_curved_binding` with `{projectId}` clears the binding;
+  clearing an unbound Project is an idempotent success without an event.
 
 Role override commands validate before acquiring the command lock or writing
 anything. Validation failures return `400` `invalid_command` with the
@@ -606,6 +624,66 @@ runtime wiring. Verification-triggered auth cut-off recovery runs through the
 provider key command path described under [Turn cut-offs](#turn-cut-offs),
 not through Card effect execution.
 
+### Projects
+
+Every Hub startup seeds exactly one Personal Project before serving
+([ADR 0012](../adr/0012-projects-delivery-and-github-forge.md)): key
+`PERSONAL`, name `Personal`, kind `personal`, autonomy `local_merge`, no Curved
+binding, and a null default repository. The row and its host `project_created`
+event share one writer transaction, and the seed is idempotent: a restart
+finds the existing row and writes nothing. Tokens never live on a Project
+row, and no Project response, snapshot entry, event payload, or error message
+carries secrets.
+
+Authenticated reads serve the same facts: `GET /api/projects` returns every
+visible Project as `ProjectsResponse {projects}`, ordered by creation time
+then id, and `GET /api/projects/{projectId}` returns one `Project`; an
+unknown id returns the uniform `not_found` envelope. Each Project is
+`{id, key, name, kind, autonomy, defaultRepoId, createdAt, updatedAt,
+curvedBaseUrl, curvedProjectKey}` with nullable entity fields encoded as
+explicit `null`.
+
+The four Project commands validate through `tessik-core` before the command
+lock and revalidate inside their atomic writer transaction, so a refusal
+never depends on which layer observes it first:
+
+- `create_project` with `{key, name, autonomy?}` creates one standard
+  Project (`kind: standard`) and commits the row, its durable
+  `project_created` event, and the receipt together. An absent `autonomy`
+  selects the `open_pr` default; the key grammar `^[A-Z][A-Z0-9]{1,9}$`
+  applies and the reserved `PERSONAL` key is refused because commands only
+  create standard Projects. A key that already exists returns `409`
+  `conflict` with the static message `project command conflicts with current
+  state`.
+- `update_project` with `{projectId, name?, autonomy?}` mutates the display
+  name and autonomy and emits `project_updated`. An update carrying no
+  mutable field is refused with `invalid_command`; key and kind are immutable
+  and never appear in the payload.
+- `set_project_curved_binding` with `{projectId, curvedBaseUrl,
+  curvedProjectKey}` normalizes the raw base URL to its HTTPS origin form
+  (lowercased host, default port dropped; userinfo, deeper paths, queries,
+  and fragments are refused) and emits
+  `project_curved_binding_changed`; rebinding replaces an existing binding.
+- `clear_project_curved_binding` with `{projectId}` clears the binding and
+  emits the cleared event with null binding fields. Clearing an unbound
+  Project is an idempotent success: it stores the receipt and returns the
+  current row without writing an event.
+
+Refusals are typed and atomic. Validation failures return `400`
+`invalid_command` with a payload-free `tessik-core` message and safe
+structured `details.field` tokens (`key`, `name`, `autonomy`, `curvedBaseUrl`,
+`curvedProjectKey`); an unknown Project id returns `404` `not_found`. The
+locked Personal Project refuses enumerated mutations - autonomy changes and
+Curved binding set/clear - with `409` `personal_project_locked`, the static
+message `personal project is locked`, and `details.field` naming the refused
+setting (`autonomy` or `curvedBinding`); its display name stays editable
+within the same bounds. Refusals write no receipt, row change, or event, so a
+refused command id remains usable with a valid payload. Committed Project
+commands publish their durable events under the command lock like every other
+command; the timeline event types are `project_created`, `project_updated`,
+and `project_curved_binding_changed`, each referencing the Project in its
+entity refs.
+
 ### Artifacts over HTTP
 
 `GET /api/artifacts/{artifactId}` validates the id as non-empty, at most 128
@@ -760,9 +838,11 @@ HTTP status mapping, version, and client compatibility rules are owned by
 add `400` for `unsupported_topic` and `subscription_limit`, `416`
 `range_not_satisfiable` for artifact range failures, `503`
 `runtime_unavailable` when the OMP runtime is unavailable, `503`
-`keychain_unavailable` when the OS keychain seam is unavailable, and `500`
+`keychain_unavailable` when the OS keychain seam is unavailable, `500`
 `keychain_failure` for other keychain failures (static messages, never key
-values). Error messages never include internal paths, SQL, tokens, query
-strings, or secrets. Generated
+values), and `409` `personal_project_locked` for locked personal Project
+mutations (a static message plus a safe `details.field` token naming the
+refused setting). Error messages never include internal paths, SQL, tokens,
+query strings, or secrets. Generated
 TypeScript and Swift contract types come from `xtask gen` as described in
 [Workspace architecture](workspace.md).

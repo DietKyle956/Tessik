@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tessik_contract::{
-    ACTIVITY_VISIBLE_EVENT_TYPES, ActorKind, AnswerCard, AssistantBlock,
+    ACTIVITY_VISIBLE_EVENT_TYPES, ActorKind, AnswerCard, AssistantBlock, AutonomyLevel,
     BRIDGE_ACTION_ID_MAX_BYTES, BRIDGE_COLLECT_TIMEOUT_MS, BRIDGE_CONTROL_NAME_MAX_BYTES,
     BRIDGE_DOCUMENT_ID_MAX_BYTES, BRIDGE_DRAFT_MAX_CHARS, BRIDGE_FIND_COUNT_MAX,
     BRIDGE_FIND_MARKS_MAX, BRIDGE_FIND_OFFSET_MAX, BRIDGE_FIND_PAGE_INDEX_MAX,
@@ -33,33 +33,38 @@ use tessik_contract::{
     CardRepliedPayload, CardRepliedWakePayload, CardResolution, CardResolutionResult,
     CardRevisedEvent, CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn,
     CardWithdrawnEvent, CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus,
-    ClearRoleOverride, ClientFrame, ClientFrameKind, Command, CommandRequest, CommandResponse,
-    CommandResult, CutoffKind, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ,
-    EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET,
-    EVENT_MODEL_ROLE_CHANGED, EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED,
-    EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED,
-    EVENT_USAGE_RECORDED, ErrorBody, ErrorCode, ErrorEnvelope, ErrorFrame, Event, EventActor,
-    EventFrame, EventPayload, EventRefs, EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC,
-    FRAME_CSP_FONT_SRC, FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC,
-    FRAME_FONTS_ORIGIN, FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN,
-    FRAME_SANDBOX, HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead, MetaResponse, ModelRole,
+    ClearProjectCurvedBinding, ClearRoleOverride, ClientFrame, ClientFrameKind, Command,
+    CommandRequest, CommandResponse, CommandResult, CreateProject, CutoffKind, EVENT_CARD_ANSWERED,
+    EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED,
+    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED, EVENT_PROJECT_CREATED,
+    EVENT_PROJECT_CURVED_BINDING_CHANGED, EVENT_PROJECT_UPDATED, EVENT_PROVIDER_STATUS_CHANGED,
+    EVENT_SESSION_RENEWED, EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED,
+    EVENT_TURN_CUTOFF_RESOLVED, EVENT_USAGE_RECORDED, ErrorBody, ErrorCode, ErrorDetails,
+    ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs,
+    EventsResponse, FRAME_CSP_BASE_URI, FRAME_CSP_DEFAULT_SRC, FRAME_CSP_FONT_SRC,
+    FRAME_CSP_FORM_ACTION, FRAME_CSP_IMG_SRC, FRAME_CSP_STYLE_SRC, FRAME_FONTS_ORIGIN,
+    FRAME_PARENT_FRAME_SRC, FRAME_PATH_TOKEN_BYTES, FRAME_RUNTIME_ORIGIN, FRAME_SANDBOX,
+    HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead, MetaResponse, ModelRole,
     ModelRoleAssignments, ModelRoleChangedEvent, ModelRoleChangedPayload, ModelRoleOverrides,
-    NoticeLevel, PROTOCOL_VERSION, Provider, ProviderStatus, ProviderStatusChangedEvent,
-    ProviderStatusChangedPayload, ProviderVerification, RemoveProviderKey, ReplyToCard,
-    ResyncReason, ResyncRequiredFrame, RoleAssignment, RoleOverrideCleared, RoleOverrideSet,
-    SESSION_ARGUMENTS_JSON_MAX_BYTES, SESSION_ERROR_MESSAGE_MAX_BYTES,
-    SESSION_RESULT_JSON_MAX_BYTES, SaveProviderKey, Sequence, ServerFrame, ServerFrameKind,
-    SessionActiveMessage, SessionAssistantMessage, SessionContextCompacted, SessionDelta,
-    SessionEvent, SessionKind, SessionModelChanged, SessionNotice, SessionPendingTool,
-    SessionProcessExited, SessionRenewedEvent, SessionRenewedPayload, SessionRenewedReason,
-    SessionRenewedResumeFailure, SessionSnapshot, SessionSnapshotPayload, SessionStatusPayload,
-    SessionStatusState, SessionSteeringUpdated, SessionTextBlock, SessionThinkingBlock,
-    SessionToolCallFinished, SessionToolCallStarted, SessionTruncationMarker, SessionTurnFailed,
-    SessionUsage, SessionUserMessage, SetRoleOverride, Settings, Snapshot, StreamFrame,
-    StreamTopic, StreamTopicKind, SubMindAnswer, SubMindOutcome, SubMindReason,
-    SubscribeStreamFrame, ThinkingLevel, ToolOrigin, TurnCutoff, TurnCutoffDismissedEvent,
-    TurnCutoffDismissedPayload, TurnCutoffOpenedEvent, TurnCutoffOpenedPayload,
-    TurnCutoffResolvedEvent, TurnCutoffResolvedPayload, TurnCutoffStatus, UnsubscribeStreamFrame,
+    NoticeLevel, PROTOCOL_VERSION, Project, ProjectCreatedEvent, ProjectCreatedPayload,
+    ProjectCurvedBindingChangedEvent, ProjectCurvedBindingChangedPayload, ProjectKind,
+    ProjectSnapshot, ProjectUpdatedEvent, ProjectUpdatedPayload, ProjectsResponse, Provider,
+    ProviderStatus, ProviderStatusChangedEvent, ProviderStatusChangedPayload, ProviderVerification,
+    RemoveProviderKey, ReplyToCard, ResyncReason, ResyncRequiredFrame, RoleAssignment,
+    RoleOverrideCleared, RoleOverrideSet, SESSION_ARGUMENTS_JSON_MAX_BYTES,
+    SESSION_ERROR_MESSAGE_MAX_BYTES, SESSION_RESULT_JSON_MAX_BYTES, SaveProviderKey, Sequence,
+    ServerFrame, ServerFrameKind, SessionActiveMessage, SessionAssistantMessage,
+    SessionContextCompacted, SessionDelta, SessionEvent, SessionKind, SessionModelChanged,
+    SessionNotice, SessionPendingTool, SessionProcessExited, SessionRenewedEvent,
+    SessionRenewedPayload, SessionRenewedReason, SessionRenewedResumeFailure, SessionSnapshot,
+    SessionSnapshotPayload, SessionStatusPayload, SessionStatusState, SessionSteeringUpdated,
+    SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted,
+    SessionTruncationMarker, SessionTurnFailed, SessionUsage, SessionUserMessage,
+    SetProjectCurvedBinding, SetRoleOverride, Settings, Snapshot, StreamFrame, StreamTopic,
+    StreamTopicKind, SubMindAnswer, SubMindOutcome, SubMindReason, SubscribeStreamFrame,
+    ThinkingLevel, ToolOrigin, TurnCutoff, TurnCutoffDismissedEvent, TurnCutoffDismissedPayload,
+    TurnCutoffOpenedEvent, TurnCutoffOpenedPayload, TurnCutoffResolvedEvent,
+    TurnCutoffResolvedPayload, TurnCutoffStatus, UnsubscribeStreamFrame, UpdateProject,
     UsageRecordedEvent, UsageRecordedPayload, VerifyProviderKey, WS_CLOSE_FORBIDDEN,
     WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
     WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
@@ -168,6 +173,7 @@ fn error_fixture_round_trips_and_matches_literals() {
                 message: "command is invalid".to_string(),
                 request_id: Some("0190d8f0-0000-7000-8000-000000000000".to_string()),
                 retryable: false,
+                details: None,
             },
         }
     );
@@ -184,6 +190,7 @@ fn error_without_request_id_fixture_round_trips_and_matches_literals() {
                 message: "too many requests".to_string(),
                 request_id: None,
                 retryable: true,
+                details: None,
             },
         }
     );
@@ -215,6 +222,7 @@ fn unknown_json_fields_are_ignored_on_decode() {
                 message: "already exists".to_string(),
                 request_id: Some("0190d8f0-0000-7000-8000-000000000000".to_string()),
                 retryable: false,
+                details: None,
             },
         }
     );
@@ -237,6 +245,7 @@ fn every_error_code_maps_between_variant_and_wire_string() {
         (ErrorCode::RuntimeUnavailable, "runtime_unavailable"),
         (ErrorCode::KeychainUnavailable, "keychain_unavailable"),
         (ErrorCode::KeychainFailure, "keychain_failure"),
+        (ErrorCode::PersonalProjectLocked, "personal_project_locked"),
     ];
 
     for (code, wire) in table {
@@ -1973,6 +1982,7 @@ fn ws_frames_tolerate_unknown_fields_on_decode() {
                 message: "protocol version incompatible".to_string(),
                 request_id: Some("0190d8f0-0000-7000-8000-000000000000".to_string()),
                 retryable: false,
+                details: None,
             },
             kind: ServerFrameKind::Error,
         })
@@ -3184,9 +3194,52 @@ fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
         }
     }
 
+    // Wire-decodable Project command envelopes whose raw contents
+    // `tessik-core` validation refuses; semantic refusals are asserted in
+    // `crates/tessik-core/tests/projects.rs`.
+    let project_core_refused = [
+        "project_key_empty.json",
+        "project_key_too_short.json",
+        "project_key_too_long.json",
+        "project_key_lowercase.json",
+        "project_key_digit_first.json",
+        "project_key_hyphen.json",
+        "project_key_reserved_personal.json",
+        "project_name_empty.json",
+        "project_autonomy_unknown.json",
+        "project_set_curved_binding_http_url.json",
+        "project_set_curved_binding_bad_key.json",
+        "project_set_curved_binding_userinfo.json",
+    ];
+
+    for name in project_core_refused {
+        let raw = read_invalid_fixture(name);
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{name} must still be valid JSON: {error}"));
+        let request: CommandRequest = serde_json::from_str(&raw)
+            .unwrap_or_else(|error| panic!("{name} must decode as a command envelope: {error}"));
+        // Raw-string payloads carry the offending value verbatim to core, so
+        // the re-encoded command must equal the fixture's subtree exactly.
+        assert_eq!(
+            serde_json::to_value(&request.command).expect("command must encode"),
+            value["command"],
+            "{name} command subtree must survive decode unchanged"
+        );
+        match (
+            &request.command,
+            name.starts_with("project_set_curved_binding"),
+        ) {
+            (Command::CreateProject(_), false) | (Command::UpdateProject(_), false) => {}
+            (Command::SetProjectCurvedBinding(_), true)
+            | (Command::ClearProjectCurvedBinding(_), true) => {}
+            (other, _) => panic!("{name} decoded to unexpected command family: {other:?}"),
+        }
+    }
+
     let expected: BTreeSet<String> = schema_refused
         .iter()
         .chain(core_refused.iter())
+        .chain(project_core_refused.iter())
         .map(|name| (*name).to_string())
         .collect();
     let actual = invalid_fixture_names();
@@ -7559,5 +7612,506 @@ fn usage_recorded_wire_types_tolerate_unknown_fields_on_decode() {
     assert_eq!(
         decoded,
         decode_fixture::<UsageRecordedEvent>("usage_recorded_event.json")
+    );
+}
+
+// ---- TES-91 project contract slice -------------------------------------
+
+const PROJECT_ID_PERSONAL: &str = "0190d8f0-0000-7000-8000-000000000001";
+const PROJECT_ID_ACME: &str = "0190d8f0-0000-7000-8000-000000000003";
+const PROJECT_ID_BETA: &str = "0190d8f0-0000-7000-8000-000000000006";
+const PROJECT_TIMESTAMP: &str = "2026-12-30T09:00:00.000Z";
+
+#[test]
+fn projects_response_fixture_round_trips_and_matches_literals() {
+    let response: ProjectsResponse = assert_canonical_round_trip("projects_response.json");
+    assert_eq!(response.projects.len(), 3);
+
+    let personal = &response.projects[0];
+    assert_eq!(personal.id, PROJECT_ID_PERSONAL);
+    assert_eq!(personal.key, "PERSONAL");
+    assert_eq!(personal.name, "Personal");
+    assert_eq!(personal.kind, ProjectKind::Personal);
+    assert_eq!(personal.autonomy, AutonomyLevel::LocalMerge);
+    assert_eq!(personal.default_repo_id, None);
+    assert_eq!(personal.created_at, PROJECT_TIMESTAMP);
+    assert_eq!(personal.updated_at, PROJECT_TIMESTAMP);
+    assert_eq!(personal.curved_base_url, None);
+    assert_eq!(personal.curved_project_key, None);
+
+    let acme = &response.projects[1];
+    assert_eq!(acme.id, PROJECT_ID_ACME);
+    assert_eq!(acme.key, "ACME");
+    assert_eq!(acme.name, "Acme Operations");
+    assert_eq!(acme.kind, ProjectKind::Standard);
+    assert_eq!(acme.autonomy, AutonomyLevel::OpenPr);
+    assert_eq!(acme.default_repo_id, None);
+    assert_eq!(acme.curved_base_url, None);
+    assert_eq!(acme.curved_project_key, None);
+
+    let beta = &response.projects[2];
+    assert_eq!(beta.id, PROJECT_ID_BETA);
+    assert_eq!(beta.key, "BETA");
+    assert_eq!(beta.kind, ProjectKind::Standard);
+    assert_eq!(beta.autonomy, AutonomyLevel::LocalMerge);
+    assert_eq!(
+        beta.curved_base_url.as_deref(),
+        Some("https://tracker.example.com")
+    );
+    assert_eq!(beta.curved_project_key.as_deref(), Some("TES"));
+}
+
+#[test]
+fn project_snapshot_fixture_round_trips_and_matches_literals() {
+    let snapshot: ProjectSnapshot = assert_canonical_round_trip("project_snapshot.json");
+    assert_eq!(snapshot.id, PROJECT_ID_ACME);
+    assert_eq!(snapshot.key, "ACME");
+    assert_eq!(snapshot.name, "Acme Operations");
+    assert_eq!(snapshot.kind, ProjectKind::Standard);
+    assert_eq!(snapshot.autonomy, AutonomyLevel::OpenPr);
+    assert_eq!(snapshot.default_repo_id, None);
+    assert_eq!(snapshot.created_at, PROJECT_TIMESTAMP);
+    assert_eq!(snapshot.updated_at, PROJECT_TIMESTAMP);
+    assert_eq!(snapshot.curved_base_url, None);
+    assert_eq!(snapshot.curved_project_key, None);
+}
+
+#[test]
+fn project_kind_and_autonomy_wire_values_match_documented_values() {
+    let kinds = [
+        (ProjectKind::Personal, "personal"),
+        (ProjectKind::Standard, "standard"),
+    ];
+    for (kind, wire) in kinds {
+        assert_eq!(kind.as_str(), wire);
+        assert_eq!(
+            serde_json::to_value(kind).expect("kind must serialize"),
+            serde_json::Value::String(wire.to_string())
+        );
+        assert_eq!(ProjectKind::parse(wire), Some(kind));
+        assert_eq!(
+            serde_json::from_value::<ProjectKind>(serde_json::Value::String(wire.to_string()))
+                .expect("kind must deserialize"),
+            kind
+        );
+    }
+
+    let autonomy = [
+        (AutonomyLevel::Ask, "ask"),
+        (AutonomyLevel::LocalMerge, "local_merge"),
+        (AutonomyLevel::OpenPr, "open_pr"),
+    ];
+    for (level, wire) in autonomy {
+        assert_eq!(level.as_str(), wire);
+        assert_eq!(
+            serde_json::to_value(level).expect("autonomy must serialize"),
+            serde_json::Value::String(wire.to_string())
+        );
+        assert_eq!(AutonomyLevel::parse(wire), Some(level));
+        assert_eq!(
+            serde_json::from_value::<AutonomyLevel>(serde_json::Value::String(wire.to_string()))
+                .expect("autonomy must deserialize"),
+            level
+        );
+    }
+
+    // The ADR default is `open-pr`; the contract parse stays wire-strict so
+    // prose tolerance lives in `tessik-core` validation.
+    assert_eq!(AutonomyLevel::default(), AutonomyLevel::OpenPr);
+    assert_eq!(AutonomyLevel::parse("open-pr"), None);
+    assert_eq!(AutonomyLevel::parse("LOCAL_MERGE"), None);
+}
+
+#[test]
+fn project_wire_types_tolerate_unknown_fields_on_decode() {
+    let mut value = fixture_value("projects_response.json");
+    value["futureResponseField"] = serde_json::json!(true);
+    value["projects"][0]["futureProjectField"] = serde_json::json!("ignored");
+    let decoded: ProjectsResponse =
+        serde_json::from_value(value).expect("unknown project fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<ProjectsResponse>("projects_response.json")
+    );
+
+    let mut snapshot_value = fixture_value("project_snapshot.json");
+    snapshot_value["futureSnapshotField"] = serde_json::json!(true);
+    let snapshot: ProjectSnapshot =
+        serde_json::from_value(snapshot_value).expect("unknown snapshot fields must decode");
+    assert_eq!(
+        snapshot,
+        decode_fixture::<ProjectSnapshot>("project_snapshot.json")
+    );
+}
+
+#[test]
+fn error_personal_project_locked_fixture_round_trips_and_matches_literals() {
+    let envelope: ErrorEnvelope = assert_canonical_round_trip("error_personal_project_locked.json");
+    assert_eq!(
+        envelope.error.code,
+        ErrorCode::PersonalProjectLocked,
+        "additive personal lock code must map to its wire string"
+    );
+    assert_eq!(envelope.error.message, "personal project is locked");
+    assert_eq!(envelope.error.request_id, None);
+    assert!(!envelope.error.retryable);
+    assert_eq!(
+        envelope.error.details,
+        Some(ErrorDetails {
+            field: Some("autonomy".to_string()),
+            ..ErrorDetails::default()
+        })
+    );
+}
+
+#[test]
+fn error_body_details_are_omitted_when_absent() {
+    // Existing error fixtures stay byte-identical: an absent `details` never
+    // serializes, and decoding without the key yields `None`.
+    let raw = read_fixture("error.json");
+    let trimmed = raw.strip_suffix('\n').expect("fixture ends with newline");
+    let envelope: ErrorEnvelope = serde_json::from_str(trimmed).expect("error fixture must decode");
+    assert_eq!(envelope.error.details, None);
+    let encoded = serde_json::to_string(&envelope).expect("envelope must encode");
+    assert_eq!(encoded, trimmed, "error.json round-trip must stay exact");
+    assert!(!encoded.contains("details"));
+
+    let bare = ErrorBody {
+        code: ErrorCode::Conflict,
+        message: "already exists".to_string(),
+        request_id: None,
+        retryable: false,
+        details: None,
+    };
+    let encoded = serde_json::to_value(&bare).expect("body must encode");
+    assert_eq!(
+        serde_json::to_string(&encoded).expect("body must encode"),
+        r#"{"code":"conflict","message":"already exists","retryable":false}"#
+    );
+}
+
+#[test]
+fn error_details_carry_only_safe_optional_fields() {
+    let full = ErrorDetails {
+        repo_id: Some("0190d8f0-0000-7000-8000-000000000005".to_string()),
+        branch: Some("working".to_string()),
+        path: Some(".tessik/project.json".to_string()),
+        field: Some("checks".to_string()),
+        verification: Some(ProviderVerification::Rejected),
+    };
+    assert_eq!(
+        serde_json::to_string(&full).expect("details must encode"),
+        r#"{"repoId":"0190d8f0-0000-7000-8000-000000000005","branch":"working","path":".tessik/project.json","field":"checks","verification":"rejected"}"#
+    );
+
+    let mut value = fixture_value("error_personal_project_locked.json");
+    value["error"]["details"]["futureDetailField"] = serde_json::json!(true);
+    let decoded: ErrorEnvelope =
+        serde_json::from_value(value).expect("unknown detail fields must decode");
+    assert_eq!(
+        decoded.error.details,
+        Some(ErrorDetails {
+            field: Some("autonomy".to_string()),
+            ..ErrorDetails::default()
+        })
+    );
+}
+
+#[test]
+fn create_project_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("create_project_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::CreateProject(CreateProject {
+            key: "ACME".to_string(),
+            name: "Acme Operations".to_string(),
+            autonomy: Some("open_pr".to_string()),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"create_project","content":{"key":"ACME","name":"Acme Operations","autonomy":"open_pr"}}"#
+    );
+
+    // An omitted autonomy stays absent on the wire so core applies its default.
+    let minimal = CreateProject {
+        key: "OK".to_string(),
+        name: "Ok".to_string(),
+        autonomy: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&minimal).expect("payload must encode"),
+        serde_json::json!({"key": "OK", "name": "Ok"})
+    );
+}
+
+#[test]
+fn update_project_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("update_project_command.json");
+    assert_eq!(
+        request.command,
+        Command::UpdateProject(UpdateProject {
+            project_id: "0190d8f0-0000-7000-8000-000000000003".to_string(),
+            name: Some("Acme Refined".to_string()),
+            autonomy: Some("ask".to_string()),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"update_project","content":{"projectId":"0190d8f0-0000-7000-8000-000000000003","name":"Acme Refined","autonomy":"ask"}}"#
+    );
+}
+
+#[test]
+fn set_project_curved_binding_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest =
+        assert_canonical_round_trip("set_project_curved_binding_command.json");
+    assert_eq!(
+        request.command,
+        Command::SetProjectCurvedBinding(SetProjectCurvedBinding {
+            project_id: "0190d8f0-0000-7000-8000-000000000006".to_string(),
+            curved_base_url: "https://tracker.example.com".to_string(),
+            curved_project_key: "TES".to_string(),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"set_project_curved_binding","content":{"projectId":"0190d8f0-0000-7000-8000-000000000006","curvedBaseUrl":"https://tracker.example.com","curvedProjectKey":"TES"}}"#
+    );
+}
+
+#[test]
+fn clear_project_curved_binding_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest =
+        assert_canonical_round_trip("clear_project_curved_binding_command.json");
+    assert_eq!(
+        request.command,
+        Command::ClearProjectCurvedBinding(ClearProjectCurvedBinding {
+            project_id: "0190d8f0-0000-7000-8000-000000000006".to_string(),
+        })
+    );
+    assert_eq!(
+        serde_json::to_string(&request.command).expect("command must encode"),
+        r#"{"type":"clear_project_curved_binding","content":{"projectId":"0190d8f0-0000-7000-8000-000000000006"}}"#
+    );
+}
+
+#[test]
+fn project_created_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("project_created_response.json");
+    assert_eq!(response.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        response.result,
+        CommandResult::ProjectCreated(Project {
+            id: "0190d8f0-0000-7000-8000-000000000003".to_string(),
+            key: "ACME".to_string(),
+            name: "Acme Operations".to_string(),
+            kind: ProjectKind::Standard,
+            autonomy: AutonomyLevel::OpenPr,
+            default_repo_id: None,
+            created_at: "2026-12-30T09:00:00.000Z".to_string(),
+            updated_at: "2026-12-30T09:00:00.000Z".to_string(),
+            curved_base_url: None,
+            curved_project_key: None,
+        })
+    );
+    let encoded = serde_json::to_value(&response.result).expect("result must encode");
+    assert_eq!(encoded["type"], serde_json::json!("project_created"));
+}
+
+#[test]
+fn project_updated_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("project_updated_response.json");
+    assert_eq!(
+        response.result,
+        CommandResult::ProjectUpdated(Project {
+            id: "0190d8f0-0000-7000-8000-000000000003".to_string(),
+            key: "ACME".to_string(),
+            name: "Acme Refined".to_string(),
+            kind: ProjectKind::Standard,
+            autonomy: AutonomyLevel::Ask,
+            default_repo_id: None,
+            created_at: "2026-12-30T09:00:00.000Z".to_string(),
+            updated_at: "2026-12-30T09:05:00.000Z".to_string(),
+            curved_base_url: None,
+            curved_project_key: None,
+        })
+    );
+    let encoded = serde_json::to_value(&response.result).expect("result must encode");
+    assert_eq!(encoded["type"], serde_json::json!("project_updated"));
+}
+
+#[test]
+fn project_curved_binding_changed_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse =
+        assert_canonical_round_trip("project_curved_binding_changed_response.json");
+    assert_eq!(
+        response.result,
+        CommandResult::ProjectCurvedBindingChanged(Project {
+            id: "0190d8f0-0000-7000-8000-000000000006".to_string(),
+            key: "BETA".to_string(),
+            name: "Beta Program".to_string(),
+            kind: ProjectKind::Standard,
+            autonomy: AutonomyLevel::LocalMerge,
+            default_repo_id: None,
+            created_at: "2026-12-30T09:00:00.000Z".to_string(),
+            updated_at: "2026-12-30T09:10:00.000Z".to_string(),
+            curved_base_url: Some("https://tracker.example.com".to_string()),
+            curved_project_key: Some("TES".to_string()),
+        })
+    );
+    let encoded = serde_json::to_value(&response.result).expect("result must encode");
+    assert_eq!(
+        encoded["type"],
+        serde_json::json!("project_curved_binding_changed")
+    );
+}
+
+#[test]
+fn project_created_event_fixture_round_trips_and_matches_literals() {
+    let event: ProjectCreatedEvent = assert_canonical_round_trip("project_created_event.json");
+    assert_eq!(event.seq, sequence(7));
+    assert_eq!(event.event_type, EVENT_PROJECT_CREATED);
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(
+        event.payload,
+        ProjectCreatedPayload {
+            key: "ACME".to_string(),
+            name: "Acme Operations".to_string(),
+            kind: ProjectKind::Standard,
+            autonomy: AutonomyLevel::OpenPr,
+        }
+    );
+    assert_eq!(
+        event.refs.project_id.as_deref(),
+        Some("0190d8f0-0000-7000-8000-000000000003")
+    );
+
+    // The generic envelope carries the same flat payload fields; the
+    // constructor mirrors the fixture exactly.
+    let generic: Event = decode_fixture("project_created_event.json");
+    assert_eq!(generic.event_type, EVENT_PROJECT_CREATED);
+    assert_eq!(
+        generic.payload,
+        EventPayload::from_project_created(&event.payload),
+        "constructor must mirror the fixture payload"
+    );
+}
+
+#[test]
+fn project_updated_event_fixture_round_trips_and_matches_literals() {
+    let event: ProjectUpdatedEvent = assert_canonical_round_trip("project_updated_event.json");
+    assert_eq!(event.seq, sequence(8));
+    assert_eq!(event.event_type, EVENT_PROJECT_UPDATED);
+    assert_eq!(
+        event.payload,
+        ProjectUpdatedPayload {
+            key: "ACME".to_string(),
+            name: "Acme Refined".to_string(),
+            autonomy: AutonomyLevel::Ask,
+        }
+    );
+    let generic: Event = decode_fixture("project_updated_event.json");
+    assert_eq!(
+        generic.payload,
+        EventPayload::from_project_updated(&event.payload),
+        "constructor must mirror the fixture payload"
+    );
+}
+
+#[test]
+fn project_curved_binding_changed_event_fixtures_round_trip_and_document_both_shapes() {
+    let set: ProjectCurvedBindingChangedEvent =
+        assert_canonical_round_trip("project_curved_binding_changed_event.json");
+    assert_eq!(set.seq, sequence(9));
+    assert_eq!(set.event_type, EVENT_PROJECT_CURVED_BINDING_CHANGED);
+    assert_eq!(
+        set.payload,
+        ProjectCurvedBindingChangedPayload {
+            key: "BETA".to_string(),
+            curved_base_url: Some("https://tracker.example.com".to_string()),
+            curved_project_key: Some("TES".to_string()),
+        }
+    );
+
+    // A cleared binding omits both binding keys, matching the cleared
+    // `model_role_changed` convention.
+    let cleared: ProjectCurvedBindingChangedEvent =
+        assert_canonical_round_trip("project_curved_binding_cleared_event.json");
+    assert_eq!(cleared.seq, sequence(10));
+    assert_eq!(cleared.event_type, EVENT_PROJECT_CURVED_BINDING_CHANGED);
+    assert_eq!(cleared.payload.key, "BETA");
+    assert_eq!(cleared.payload.curved_base_url, None);
+    assert_eq!(cleared.payload.curved_project_key, None);
+
+    let set_generic: Event = decode_fixture("project_curved_binding_changed_event.json");
+    assert_eq!(
+        set_generic.payload,
+        EventPayload::from_project_curved_binding_changed(&set.payload)
+    );
+    let cleared_generic: Event = decode_fixture("project_curved_binding_cleared_event.json");
+    assert_eq!(
+        cleared_generic.payload,
+        EventPayload::from_project_curved_binding_changed(&cleared.payload)
+    );
+    assert_eq!(
+        cleared_generic.payload.fields.len(),
+        1,
+        "cleared payload carries only the key"
+    );
+}
+
+#[test]
+fn project_events_stay_out_of_activity_visible_types() {
+    for event_type in [
+        EVENT_PROJECT_CREATED,
+        EVENT_PROJECT_UPDATED,
+        EVENT_PROJECT_CURVED_BINDING_CHANGED,
+    ] {
+        assert!(
+            !ACTIVITY_VISIBLE_EVENT_TYPES.contains(&event_type),
+            "{event_type} is a timeline-only setup event and must stay out of Activity"
+        );
+    }
+}
+
+#[test]
+fn project_command_result_and_event_wire_types_tolerate_unknown_fields_on_decode() {
+    let request: CommandRequest = serde_json::from_str(
+        r#"{"command":{"content":{"autonomy":"open_pr","futureField":true,"key":"ACME","name":"Acme Operations"},"type":"create_project"},"commandId":"0190d8f0-0000-7000-8000-000000000000","extraTop":1}"#,
+    )
+    .expect("unknown fields must be ignored");
+    assert_eq!(
+        request.command,
+        Command::CreateProject(CreateProject {
+            key: "ACME".to_string(),
+            name: "Acme Operations".to_string(),
+            autonomy: Some("open_pr".to_string()),
+        })
+    );
+
+    let response: CommandResponse = serde_json::from_str(
+        r#"{"commandId":"0190d8f0-0000-7000-8000-000000000000","result":{"content":{"autonomy":"open_pr","createdAt":"2026-12-30T09:00:00.000Z","curvedBaseUrl":null,"curvedProjectKey":null,"defaultRepoId":null,"futureField":1,"id":"0190d8f0-0000-7000-8000-000000000003","key":"ACME","kind":"standard","name":"Acme Operations","updatedAt":"2026-12-30T09:00:00.000Z"},"type":"project_created"}}"#,
+    )
+    .expect("unknown fields must be ignored");
+    assert!(matches!(response.result, CommandResult::ProjectCreated(_)));
+
+    let event: Event = serde_json::from_str(
+        r#"{"actor":{"kind":"host","futureActor":true},"createdAt":"2026-12-30T09:00:00.000Z","payload":{"autonomy":"open_pr","futurePayload":1,"key":"ACME","kind":"standard","name":"Acme Operations"},"refs":{"cardId":null,"droneId":null,"projectId":"0190d8f0-0000-7000-8000-000000000003","sessionId":null,"taskId":null},"seq":7,"type":"project_created"}"#,
+    )
+    .expect("unknown fields must be ignored");
+    assert_eq!(
+        event
+            .payload
+            .fields
+            .get("key")
+            .and_then(serde_json::Value::as_str),
+        Some("ACME")
     );
 }

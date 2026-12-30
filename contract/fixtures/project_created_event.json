@@ -1,0 +1,1 @@
+{"actor":{"kind":"host"},"createdAt":"2026-12-30T09:00:00.000Z","payload":{"autonomy":"open_pr","key":"ACME","kind":"standard","name":"Acme Operations"},"refs":{"cardId":null,"droneId":null,"projectId":"0190d8f0-0000-7000-8000-000000000003","sessionId":null,"taskId":null},"seq":7,"type":"project_created"}
