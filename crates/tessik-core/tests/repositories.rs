@@ -19,6 +19,11 @@ use tessik_core::{
 
 const PROJECT_ID: &str = "0190d8f0-0000-7000-8000-000000000003";
 const REPO_ID: &str = "0190d8f0-0000-7000-8000-000000000310";
+// `Path::is_absolute` requires a drive prefix on Windows and a leading slash
+// on Unix, so valid local-path fixtures must be absolute on every platform.
+#[cfg(windows)]
+const LOCAL_PATH: &str = r"C:\citizen\projects\acme-app";
+#[cfg(not(windows))]
 const LOCAL_PATH: &str = "/home/citizen/projects/acme-app";
 
 fn check(name: &str, command: &str) -> RepoCheck {

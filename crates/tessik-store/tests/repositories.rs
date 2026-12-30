@@ -16,6 +16,12 @@ const CREATED_AT_MS: i64 = 1_700_000_000_000;
 const UPDATED_AT_MS: i64 = 1_700_000_005_000;
 const UPDATED_AT_RFC3339: &str = "2023-11-14T22:13:25.000Z";
 const LATER_AT_MS: i64 = 1_700_000_010_000;
+// `Path::is_absolute` requires a drive prefix on Windows and a leading slash
+// on Unix, so valid local-path fixtures must be absolute on every platform.
+#[cfg(windows)]
+const LOCAL_PATH: &str = r"C:\citizen\projects\acme-app";
+#[cfg(not(windows))]
+const LOCAL_PATH: &str = "/home/citizen/projects/acme-app";
 
 const REPOSITORY_COLUMNS: &[&str] = &[
     "id",
@@ -117,7 +123,7 @@ fn local_repository_input(
         kind: RepositoryKind::Local,
         github_slug: None,
         github_remote_url: None,
-        local_path: Some("/home/citizen/acme-app".to_string()),
+        local_path: Some(LOCAL_PATH.to_string()),
         integration_branch: None,
         release_branch: None,
         checks: None,
@@ -210,7 +216,7 @@ fn create_repository_commits_row_policies_event_receipt_snapshot_and_replays() {
             kind: RepositoryKind::Local,
             github_slug: None,
             github_remote_url: None,
-            local_path: Some("/home/citizen/projects/acme-app".to_string()),
+            local_path: Some(LOCAL_PATH.to_string()),
             integration_branch: None,
             release_branch: Some("main".to_string()),
             checks: Some(checks.clone()),
@@ -225,10 +231,7 @@ fn create_repository_commits_row_policies_event_receipt_snapshot_and_replays() {
     assert_eq!(repository.kind, RepositoryKind::Local);
     assert_eq!(repository.github_slug, None);
     assert_eq!(repository.github_remote_url, None);
-    assert_eq!(
-        repository.local_path.as_deref(),
-        Some("/home/citizen/projects/acme-app")
-    );
+    assert_eq!(repository.local_path.as_deref(), Some(LOCAL_PATH));
     // An absent integration branch selects the working default.
     assert_eq!(repository.integration_branch, "working");
     assert_eq!(repository.release_branch.as_deref(), Some("main"));
@@ -406,7 +409,7 @@ fn create_repository_commits_row_policies_event_receipt_snapshot_and_replays() {
             kind: RepositoryKind::Local,
             github_slug: None,
             github_remote_url: None,
-            local_path: Some("/home/citizen/projects/acme-app".to_string()),
+            local_path: Some(LOCAL_PATH.to_string()),
             integration_branch: None,
             release_branch: Some("main".to_string()),
             checks: Some(checks),
@@ -673,7 +676,7 @@ fn update_repository_replaces_policies_event_receipt_and_keeps_immutable_fields(
             kind: RepositoryKind::Local,
             github_slug: None,
             github_remote_url: None,
-            local_path: Some("/home/citizen/projects/acme-app".to_string()),
+            local_path: Some(LOCAL_PATH.to_string()),
             integration_branch: Some("working".to_string()),
             release_branch: Some("main".to_string()),
             checks: Some(vec![RepoCheck {
@@ -729,7 +732,7 @@ fn update_repository_replaces_policies_event_receipt_and_keeps_immutable_fields(
     assert_eq!(repository.kind, RepositoryKind::Local);
     assert_eq!(
         repository.local_path.as_deref(),
-        Some("/home/citizen/projects/acme-app"),
+        Some(LOCAL_PATH),
         "local path is immutable"
     );
     assert_eq!(repository.github_slug, None);
@@ -1815,7 +1818,7 @@ fn forced_event_failure_rolls_back_repository_writes() {
             kind: RepositoryKind::Local,
             github_slug: None,
             github_remote_url: None,
-            local_path: Some("/home/citizen/projects/acme-app".to_string()),
+            local_path: Some(LOCAL_PATH.to_string()),
             integration_branch: None,
             release_branch: None,
             checks: Some(vec![RepoCheck {
@@ -1857,7 +1860,7 @@ fn forced_event_failure_rolls_back_repository_writes() {
             kind: RepositoryKind::Local,
             github_slug: None,
             github_remote_url: None,
-            local_path: Some("/home/citizen/projects/acme-app".to_string()),
+            local_path: Some(LOCAL_PATH.to_string()),
             integration_branch: None,
             release_branch: None,
             checks: Some(vec![RepoCheck {

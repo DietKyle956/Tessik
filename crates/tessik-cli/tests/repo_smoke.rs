@@ -26,6 +26,12 @@ const PERSONAL_ID: &str = "0190d8f0-0000-7000-8000-000000000001";
 const ACME_ID: &str = "0190d8f0-0000-7000-8000-000000000003";
 const REPO_ID: &str = "0190d8f0-0000-7000-8000-000000000310";
 const GITHUB_REPO_ID: &str = "0190d8f0-0000-7000-8000-000000000311";
+// `Path::is_absolute` requires a drive prefix on Windows and a leading slash
+// on Unix, so valid local-path fixtures must be absolute on every platform.
+#[cfg(windows)]
+const LOCAL_PATH: &str = r"C:\citizen\projects\acme-app";
+#[cfg(not(windows))]
+const LOCAL_PATH: &str = "/home/citizen/projects/acme-app";
 
 struct Sandbox {
     _dir: TempDir,
@@ -507,7 +513,7 @@ fn local_repo_json(id: &str) -> Value {
         "projectId": ACME_ID,
         "name": "acme-app",
         "kind": "local",
-        "localPath": "/home/citizen/projects/acme-app",
+        "localPath": LOCAL_PATH,
         "integrationBranch": "working",
         "releaseBranch": null,
         "checks": [{"name": "unit", "command": "cargo test -p acme-core"}],
@@ -571,7 +577,7 @@ fn local_repository_block(id: &str) -> String {
         "local",
         None,
         None,
-        Some("/home/citizen/projects/acme-app"),
+        Some(LOCAL_PATH),
         "working",
         None,
         r#"[{"name":"unit","command":"cargo test -p acme-core"}]"#,
@@ -716,13 +722,7 @@ fn repo_add_without_options_posts_minimal_local_create_payload() {
     write_hub_json_for(&sandbox, &server.base_url(), &marker);
 
     let upper_project_id = ACME_ID.to_ascii_uppercase();
-    let output = sandbox.run(&[
-        "repo",
-        "add",
-        &upper_project_id,
-        "acme-app",
-        "/home/citizen/projects/acme-app",
-    ]);
+    let output = sandbox.run(&["repo", "add", &upper_project_id, "acme-app", LOCAL_PATH]);
     let stdout = stdout_of(&output);
     let stderr = stderr_of(&output);
     assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
@@ -757,7 +757,7 @@ fn repo_add_without_options_posts_minimal_local_create_payload() {
                     "projectId": ACME_ID,
                     "name": "acme-app",
                     "kind": "local",
-                    "localPath": "/home/citizen/projects/acme-app"
+                    "localPath": LOCAL_PATH
                 }
             }
         })
@@ -773,7 +773,7 @@ fn repo_add_with_options_posts_exact_create_payload() {
         "projectId": ACME_ID,
         "name": "acme-app",
         "kind": "local",
-        "localPath": "/home/citizen/projects/acme-app",
+        "localPath": LOCAL_PATH,
         "integrationBranch": "main",
         "releaseBranch": "release",
         "checks": [
@@ -787,14 +787,7 @@ fn repo_add_with_options_posts_exact_create_payload() {
     write_hub_json_for(&sandbox, &server.base_url(), "add_options_token");
 
     let options = r#"{"integrationBranch":"main","releaseBranch":"release","checks":[{"name":"unit","command":"cargo test"},{"name":"lint","command":"cargo clippy"}],"githubRequiredChecks":["CI / build"],"riskyPaths":[".github/workflows/**"]}"#;
-    let output = sandbox.run(&[
-        "repo",
-        "add",
-        ACME_ID,
-        "acme-app",
-        "/home/citizen/projects/acme-app",
-        options,
-    ]);
+    let output = sandbox.run(&["repo", "add", ACME_ID, "acme-app", LOCAL_PATH, options]);
     let stdout = stdout_of(&output);
     let stderr = stderr_of(&output);
     assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
@@ -808,7 +801,7 @@ fn repo_add_with_options_posts_exact_create_payload() {
             "local",
             None,
             None,
-            Some("/home/citizen/projects/acme-app"),
+            Some(LOCAL_PATH),
             "main",
             Some("release"),
             r#"[{"name":"unit","command":"cargo test"},{"name":"lint","command":"cargo clippy"}]"#,
@@ -836,7 +829,7 @@ fn repo_add_with_options_posts_exact_create_payload() {
                     "projectId": ACME_ID,
                     "name": "acme-app",
                     "kind": "local",
-                    "localPath": "/home/citizen/projects/acme-app",
+                    "localPath": LOCAL_PATH,
                     "integrationBranch": "main",
                     "releaseBranch": "release",
                     "checks": [
@@ -865,30 +858,23 @@ fn repo_add_rejects_malformed_ids_and_options_without_requests() {
 
     let unknown_marker = "OPTIONS_ARGV_SECRET_MARKER";
     let cases: Vec<Vec<&str>> = vec![
-        vec!["repo", "add", "bad-id", "acme-app", "/tmp/acme-app"],
+        vec!["repo", "add", "bad-id", "acme-app", LOCAL_PATH],
         vec![
             "repo",
             "add",
             ACME_ID,
             "acme-app",
-            "/tmp/acme-app",
+            LOCAL_PATH,
             "{not json OPTIONS_ARGV_SECRET_MARKER",
         ],
-        vec!["repo", "add", ACME_ID, "acme-app", "/tmp/acme-app", "[]"],
+        vec!["repo", "add", ACME_ID, "acme-app", LOCAL_PATH, "[]"],
+        vec!["repo", "add", ACME_ID, "acme-app", LOCAL_PATH, "\"text\""],
         vec![
             "repo",
             "add",
             ACME_ID,
             "acme-app",
-            "/tmp/acme-app",
-            "\"text\"",
-        ],
-        vec![
-            "repo",
-            "add",
-            ACME_ID,
-            "acme-app",
-            "/tmp/acme-app",
+            LOCAL_PATH,
             r#"{"unknown":"OPTIONS_ARGV_SECRET_MARKER"}"#,
         ],
         vec![
@@ -896,7 +882,7 @@ fn repo_add_rejects_malformed_ids_and_options_without_requests() {
             "add",
             ACME_ID,
             "acme-app",
-            "/tmp/acme-app",
+            LOCAL_PATH,
             r#"{"integrationBranch":5}"#,
         ],
         vec![
@@ -904,7 +890,7 @@ fn repo_add_rejects_malformed_ids_and_options_without_requests() {
             "add",
             ACME_ID,
             "acme-app",
-            "/tmp/acme-app",
+            LOCAL_PATH,
             r#"{"releaseBranch":5}"#,
         ],
         vec![
@@ -912,7 +898,7 @@ fn repo_add_rejects_malformed_ids_and_options_without_requests() {
             "add",
             ACME_ID,
             "acme-app",
-            "/tmp/acme-app",
+            LOCAL_PATH,
             r#"{"checks":"nope"}"#,
         ],
         vec![
@@ -920,7 +906,7 @@ fn repo_add_rejects_malformed_ids_and_options_without_requests() {
             "add",
             ACME_ID,
             "acme-app",
-            "/tmp/acme-app",
+            LOCAL_PATH,
             r#"{"checks":[{"name":"unit"}]}"#,
         ],
         vec![
@@ -928,7 +914,7 @@ fn repo_add_rejects_malformed_ids_and_options_without_requests() {
             "add",
             ACME_ID,
             "acme-app",
-            "/tmp/acme-app",
+            LOCAL_PATH,
             r#"{"checks":[{"name":"unit","command":"x","extra":"OPTIONS_ARGV_SECRET_MARKER"}]}"#,
         ],
         vec![
@@ -936,7 +922,7 @@ fn repo_add_rejects_malformed_ids_and_options_without_requests() {
             "add",
             ACME_ID,
             "acme-app",
-            "/tmp/acme-app",
+            LOCAL_PATH,
             r#"{"githubRequiredChecks":[1]}"#,
         ],
         vec![
@@ -944,7 +930,7 @@ fn repo_add_rejects_malformed_ids_and_options_without_requests() {
             "add",
             ACME_ID,
             "acme-app",
-            "/tmp/acme-app",
+            LOCAL_PATH,
             r#"{"riskyPaths":"src/**"}"#,
         ],
     ];
@@ -993,7 +979,7 @@ fn repo_show_fetches_detail_by_canonical_id_and_prints_local_path() {
     assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
     assert_eq!(stderr, "");
     assert_eq!(stdout, local_repository_block(REPO_ID));
-    assert!(stdout.contains("localPath: /home/citizen/projects/acme-app\n"));
+    assert!(stdout.contains(&format!("localPath: {LOCAL_PATH}\n")));
     assert!(!stdout.contains(&marker), "stdout leaked token");
 
     let github_output = sandbox.run(&["repo", "show", GITHUB_REPO_ID]);
@@ -1040,7 +1026,7 @@ fn repo_update_posts_full_replacement_payload_with_explicit_null_release_branch(
         "projectId": ACME_ID,
         "name": "acme-app-renamed",
         "kind": "local",
-        "localPath": "/home/citizen/projects/acme-app",
+        "localPath": LOCAL_PATH,
         "integrationBranch": "main",
         "releaseBranch": null,
         "checks": [{"name": "ci", "command": "cargo test --all"}],
@@ -1066,7 +1052,7 @@ fn repo_update_posts_full_replacement_payload_with_explicit_null_release_branch(
             "local",
             None,
             None,
-            Some("/home/citizen/projects/acme-app"),
+            Some(LOCAL_PATH),
             "main",
             None,
             r#"[{"name":"ci","command":"cargo test --all"}]"#,

@@ -2190,6 +2190,8 @@ fn repository_commands_refuse_empty_ids_with_typed_invalid_command() {
     let project_id = create_standard_project(&info, "ACME", "Acme");
     let baseline_events = fetch_events(&info, "");
     let baseline_repositories = fetch_repositories_value(&info);
+    let temp_repo = sandbox.root().join("repo");
+    let temp_repo_path = temp_repo.to_str().expect("utf8 temp repo path");
     let cases = [
         (
             create_repository_command(
@@ -2198,7 +2200,7 @@ fn repository_commands_refuse_empty_ids_with_typed_invalid_command() {
                     "projectId": "",
                     "name": "repo",
                     "kind": "local",
-                    "localPath": "/tmp/repo"
+                    "localPath": temp_repo_path
                 }),
             ),
             "project id must not be empty",
