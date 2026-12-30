@@ -122,6 +122,7 @@ fn opens_with_required_schema_indexes_and_pragmas() {
         "sessions",
         "turn_cutoffs",
         "usage_events",
+        "projects",
     ] {
         let count: i64 = conn
             .query_row(
@@ -164,7 +165,7 @@ fn opens_with_required_schema_indexes_and_pragmas() {
     assert_eq!(fk.3, "RESTRICT");
     assert_eq!(fk.4, "RESTRICT");
 
-    let expected_indexes: [(&str, &str, &[&str]); 16] = [
+    let expected_indexes: [(&str, &str, &[&str]); 17] = [
         ("idx_events_project_seq", "events", &["project_id", "seq"]),
         ("idx_events_task_seq", "events", &["task_id", "seq"]),
         ("idx_events_drone_seq", "events", &["drone_id", "seq"]),
@@ -209,6 +210,7 @@ fn opens_with_required_schema_indexes_and_pragmas() {
             "turn_cutoffs",
             &["session_id"],
         ),
+        ("idx_projects_one_personal", "projects", &["kind"]),
     ];
     for (index_name, table_name, expected_columns) in expected_indexes {
         let owner_table: Option<String> = conn

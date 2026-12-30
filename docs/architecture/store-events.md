@@ -8,7 +8,8 @@ receipt. This page describes the implemented persistence, event, artifact, and
 Session ledger behavior. Decisions live in
 [ADR 0002](../adr/0002-state-model-and-persistence.md),
 [ADR 0001](../adr/0001-workspace-and-process-architecture.md),
-[ADR 0003](../adr/0003-hub-view-contract.md), and
+[ADR 0003](../adr/0003-hub-view-contract.md),
+[ADR 0012](../adr/0012-projects-delivery-and-github-forge.md), and
 [ADR 0004](../adr/0004-omp-runtime-adapter-contract.md); vocabulary lives in
 the [Glossary](../../GLOSSARY.md). Card semantics are described in
 [Cards and frames](cards-frames.md).
@@ -57,7 +58,7 @@ changed at runtime.
    `clean_shutdown` marker, reporting whether the marker was present.
 5. The read pool and writer thread start.
 
-`SUPPORTED_SCHEMA_VERSION` is 10. A clean shutdown is recorded by
+`SUPPORTED_SCHEMA_VERSION` is 11. A clean shutdown is recorded by
 `close_clean`, which marks `clean_shutdown` in `meta`, stops the writer thread,
 and closes the read pool; repeated calls succeed. Dropping the last store
 handle sends a shutdown command to the writer.
@@ -79,6 +80,7 @@ registered by version:
 | 8 | `0008_turn_cutoffs.sql` | `turn_cutoffs` ledger and one-open-per-Session index |
 | 9 | `0009_turn_cutoff_context.sql` | nullable `turn_cutoffs.role`/`provider` context columns |
 | 10 | `0010_usage_events.sql` | `usage_events` ledger, role/shape/provider checks, and one-row-per-message partial index |
+| 11 | `0011_projects.sql` | `projects` ledger, key grammar/uniqueness checks, personal-lock and Curved-binding checks, one-personal partial unique index |
 
 Schema conventions are implemented in SQL: TEXT ids and statuses with `CHECK`
 constraints, UTC epoch millisecond timestamps, JSON TEXT validated with
@@ -107,8 +109,10 @@ looks up the `command_id`:
 
 Receipts are written for the Hub commands `set_hub_name`, `set_role_override`,
 `clear_role_override`, `save_provider_key`, `remove_provider_key`,
-`verify_provider_key`, `answer_card`, `withdraw_card`, `reply_to_card`, and
-`mark_card_read`. Shared authoring methods (`emit_card`, `revise_card`,
+`verify_provider_key`, `answer_card`, `withdraw_card`, `reply_to_card`,
+`mark_card_read`, `create_project`, `update_project`,
+`set_project_curved_binding`, and `clear_project_curved_binding`. Shared
+authoring methods (`emit_card`, `revise_card`,
 authoring `withdraw_card`, and `author_reply_card`) do not record command
 receipts.
 
@@ -191,13 +195,16 @@ does not recover. `model_roles` is never modified by provider key commands.
 
 `Store::snapshot` performs one read transaction and returns the `record_id`,
 the current maximum event `seq` (zero when no events exist), all `settings`
-as parsed JSON keyed by key, all current Cards without bodies, and the Session
-projection. Each Session projection entry carries the Session `id`, `kind`,
-derived `paused`, and `openCutoff` from the left join of `sessions` with its
-open `turn_cutoffs` row (`paused` is true exactly when an open row exists, and
-`openCutoff` is that typed row). Session rows are ordered by creation time and
-id; no Session rows yields an empty list. The Hub serializes this snapshot as
-the protocol snapshot; it never rebuilds state from events.
+as parsed JSON keyed by key, all current Cards without bodies, the Session
+projection, and the Projects projection. Each Session projection entry
+carries the Session `id`, `kind`, derived `paused`, and `openCutoff` from the
+left join of `sessions` with its open `turn_cutoffs` row (`paused` is true
+exactly when an open row exists, and `openCutoff` is that typed row). Session
+rows are ordered by creation time and id; no Session rows yields an empty
+list. Each Projects projection entry mirrors the contract `ProjectSnapshot`
+shape (non-secret facts only), ordered by creation time and id; no Project
+rows yields an empty list. The Hub serializes this snapshot as the protocol
+snapshot; it never rebuilds state from events.
 
 ## Durable events
 
@@ -236,6 +243,13 @@ carries the row's attribution and measured facts (`usageId`, role, provider,
 model, token counts, optional message id, purpose, reasoning and context
 counts, and nullable costs); Session, Project, Task, and Drone scope travel in
 the event's entity refs.
+The durable `project_created`, `project_updated`, and
+`project_curved_binding_changed` events are also quiet timeline-only setup
+events: they use the Host actor with `projectId` in the entity refs and carry
+compact facts only (the key, name, kind, and autonomy for creation; the
+post-change name and autonomy for updates; the normalized origin and Curved
+key when binding, or neither field when clearing). They never appear in
+Activity.
 
 `Store::events` reads events in ascending `seq` order with optional
 `after_seq`, `before_seq`, and reference filters and a limit. The Hub's
@@ -461,6 +475,72 @@ emitting events; an unknown pair returns `None`, and malformed references are
 refused with `InvalidInput` through the core domain rule before the read runs.
 There is no pruning or quota polling, and V1 emits no Sub-Mind usage rows from
 the runtime.
+
+## Projects
+
+The `projects` table stores one row per Project (ADR 0012): UUIDv7 `id`, an
+immutable uppercase `key` (2-10 characters, first character a letter, unique
+per store), display `name`, locked-or-`standard` `kind`, Project-scoped
+`autonomy` (`ask`, `local_merge`, or `open_pr`), nullable `default_repo_id`
+(a plain id reference until the repositories table lands with TES-92),
+timestamps, and the optional Curved binding (`curved_base_url`,
+`curved_project_key`). SQL checks close the key and Curved-project-key
+grammars, the non-empty name, the `kind` and `autonomy` vocabularies,
+timestamp sanity, and the atomic binding pair (normalized HTTPS origin
+form plus a valid Curved key, set together or cleared together). The
+personal lock is enforced in schema:
+the `personal` kind admits only the fixed PERSONAL key with `local_merge`
+autonomy and no binding, and no standard Project may ever claim the reserved
+PERSONAL key. A partial unique index on `kind` where `kind = 'personal'`
+allows exactly one personal row; `default_repo_id` stays unconstrained
+because TES-28 assigns it lazily. Tokens never live on this row (ADR 0011);
+the Curved credential stays in the OS keychain. Scope references stay plain
+ids matching `events` and `cards`, so no foreign keys exist yet.
+
+`Store::ensure_personal_project` seeds that single personal Project exactly
+once (ADR 0002 startup order): the first call commits the locked PERSONAL
+row with `name: Personal`, `kind: personal`, `local_merge` autonomy, no
+default repository, no binding, and its host `project_created` event in one
+writer transaction; repeated calls and restarts return the stored row with no
+duplicate row, receipt, or event. The seed records no command receipt; it is
+not a View command.
+
+The four Project commands validate through `crates/tessik-core/src/project.rs`
+and commit state, durable event, and receipt in one writer transaction:
+
+- `create_project` validates key grammar and the PERSONAL reservation, name
+  non-emptiness, and the canonical autonomy wire vocabulary; an absent
+  autonomy selects the `open_pr` default. A key that already exists in
+  another row is a `Conflict` that
+  writes nothing, and every refusal leaves no row, receipt, or event behind.
+  The result carries the full created Project and commits the quiet
+  `project_created` event.
+- `update_project` mutates only `name` and `autonomy`; key and kind are
+  immutable through the payload shape, and default-repository changes belong
+  to the repository subsystem specification (TES-92). An update carrying
+  neither mutable field is refused with `InvalidInput`, an unknown id with
+  `NotFound`. The event carries the post-change values.
+- `set_project_curved_binding` normalizes the raw base URL to its HTTPS
+  origin form (lowercased host, default port dropped) before storage and
+  replaces any existing binding. Invalid URLs or keys refuse atomically with
+  nothing written.
+- `clear_project_curved_binding` nulls both binding columns. Clearing an
+  unbound Project stays an idempotent success: the receipt is stored and the
+  current row returned, but no event or row change occurs (matching the
+  cleared-role-override convention).
+
+The update and both binding mutations refuse a command timestamp older than
+the row's creation or current `updated_at` with `InvalidInput`: `updated_at`
+never moves backwards.
+
+Mutations targeting the locked personal Project refuse with the typed
+`StoreError::PersonalProjectLocked` carrying the refused-setting token
+(`autonomy` or `curvedBinding`) and write no receipt, state, or event; the
+display name remains editable under the same non-empty rule. Reads:
+`list_projects` returns every Project ordered by creation time then id;
+`project_by_id` resolves one row through the read-only pool (`None` when
+absent, `InvalidInput` for an empty id). Malformed stored rows map to
+`Corrupt`.
 
 ## Retention and cleanup
 

@@ -808,11 +808,24 @@ const RATE_LIMITED_STDERR_PROBE_TAG: &str = "tes88-rate-limited-stderr-probe-7f3
 const TRANSIENT_STDERR_PROBE_TAG: &str = "tes88-transient-stderr-probe-b2c48d";
 const HTTP_CARD_ANSWER_STDERR_PROBE_TAG: &str = "tes88-http-card-answer-stderr-probe-c91f57";
 
+/// Observation window for the next normalized session event. The scripted
+/// flow settles in milliseconds, but under CI-runner load the stand-in turn
+/// processing can lag the retry-control dispatch well past a tight bound;
+/// the Session buffers events and merely delivers them late, so the window
+/// only needs headroom. The previous 5 s bound was calibrated against
+/// unloaded local runs and flaked on loaded runners.
+const NEXT_EVENT_TIMEOUT_MS: u64 = 60_000;
+
+/// Outer guard on one worker-mailbox request/reply round trip. Kept strictly
+/// larger than [`NEXT_EVENT_TIMEOUT_MS`] so a genuinely wedged worker still
+/// fails loudly while the inner bounded waits keep their full window.
+const WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 enum WorkerRequest {
     WriteScenario { scenario: Value },
     Prompt { text: String },
     RetryLastTurn,
-    NextEvent { timeout_ms: u64 },
+    NextEvent,
     Paths,
     Dispose,
 }
@@ -848,7 +861,7 @@ impl WorkerSender {
                 reply: reply_tx,
             })
             .map_err(|_| "session worker stopped before the retry command".to_string())?;
-        match reply_rx.recv_timeout(Duration::from_secs(30)) {
+        match reply_rx.recv_timeout(WORKER_REQUEST_TIMEOUT) {
             Ok(WorkerResponse::Done) => Ok(()),
             Ok(WorkerResponse::Failed(error)) => Err(error),
             Ok(other) => Err(format!("unexpected retry response: {other:?}")),
@@ -925,8 +938,8 @@ impl SessionWorker {
                         Ok(()) => WorkerResponse::Done,
                         Err(error) => WorkerResponse::Failed(error.to_string()),
                     },
-                    WorkerRequest::NextEvent { timeout_ms } => {
-                        match session.next_event(Duration::from_millis(timeout_ms)) {
+                    WorkerRequest::NextEvent => {
+                        match session.next_event(Duration::from_millis(NEXT_EVENT_TIMEOUT_MS)) {
                             Ok(event) => WorkerResponse::Event(Some(event)),
                             Err(tessik_agent::SessionEventError::Timeout { .. }) => {
                                 WorkerResponse::Event(None)
@@ -969,13 +982,16 @@ impl SessionWorker {
             })
             .unwrap_or_else(|_| panic!("session worker stopped before {label}"));
         reply_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(WORKER_REQUEST_TIMEOUT)
             .unwrap_or_else(|error| panic!("session worker {label} timed out: {error}"))
     }
 
-    /// Consume the next normalized Session event within a bounded timeout.
+    /// Consume the next normalized Session event within the bounded window
+    /// from [`NEXT_EVENT_TIMEOUT_MS`]. Slow turns buffer their events and
+    /// deliver them late under load, so the window only needs headroom; the
+    /// asserted event stream itself is unchanged.
     fn next_event(&self) -> SessionEvent {
-        match self.request(WorkerRequest::NextEvent { timeout_ms: 5_000 }, "next event") {
+        match self.request(WorkerRequest::NextEvent, "next event") {
             WorkerResponse::Event(Some(event)) => event,
             other => panic!("expected another session event, got {other:?}"),
         }

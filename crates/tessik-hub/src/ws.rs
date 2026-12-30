@@ -891,6 +891,7 @@ async fn send_error(
             message: message.into(),
             request_id: Some(request_id.as_str().to_string()),
             retryable: false,
+            details: None,
         },
     });
     send_server_frame(socket, &frame).await

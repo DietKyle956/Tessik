@@ -98,6 +98,66 @@ final class DispatchTests: XCTestCase {
         XCTAssertEqual(event.payload.thinkingLevel, .high)
     }
 
+    func testDispatchServerProjectCreatedEventFrame() throws {
+        let frameJSON = try eventFrameJSON(eventFixture: "project_created_event.json")
+        guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
+            XCTFail("expected event outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "event")
+        XCTAssertEqual(frame.event.seq, 7)
+        XCTAssertEqual(frame.event.type, "project_created")
+
+        guard case .projectCreated(let event) = outcome else {
+            XCTFail("expected project_created event outcome")
+            return
+        }
+        XCTAssertEqual(event.payload.key, "ACME")
+        XCTAssertEqual(event.payload.kind, .standard)
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+    }
+
+    func testDispatchServerProjectUpdatedEventFrame() throws {
+        let frameJSON = try eventFrameJSON(eventFixture: "project_updated_event.json")
+        guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
+            XCTFail("expected event outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "event")
+        XCTAssertEqual(frame.event.seq, 8)
+        XCTAssertEqual(frame.event.type, "project_updated")
+
+        guard case .projectUpdated(let event) = outcome else {
+            XCTFail("expected project_updated event outcome")
+            return
+        }
+        XCTAssertEqual(event.payload.name, "Acme Refined")
+        XCTAssertEqual(event.payload.autonomy, .ask)
+    }
+
+    func testDispatchServerProjectCurvedBindingChangedEventFrame() throws {
+        let frameJSON = try eventFrameJSON(
+            eventFixture: "project_curved_binding_changed_event.json"
+        )
+        guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
+            XCTFail("expected event outcome")
+            return
+        }
+
+        XCTAssertEqual(frame.kind.rawValue, "event")
+        XCTAssertEqual(frame.event.seq, 9)
+        XCTAssertEqual(frame.event.type, "project_curved_binding_changed")
+
+        guard case .projectCurvedBindingChanged(let event) = outcome else {
+            XCTFail("expected project_curved_binding_changed event outcome")
+            return
+        }
+        XCTAssertEqual(event.payload.key, "BETA")
+        XCTAssertEqual(event.payload.curvedProjectKey, "TES")
+    }
+
     func testDispatchServerSessionRenewedEventFrame() throws {
         let frameJSON = try eventFrameJSON(eventFixture: "session_renewed_event.json")
         guard case .event(let frame, let outcome) = dispatchServerFrame(json: frameJSON) else {
@@ -377,6 +437,105 @@ final class DispatchTests: XCTestCase {
         XCTAssertNil(event.payload.provider)
         XCTAssertNil(event.payload.modelId)
         XCTAssertNil(event.payload.thinkingLevel)
+    }
+
+    func testDispatchProjectCreatedEventFixture() throws {
+        let fixtureText = try loadFixture("project_created_event.json")
+        guard case .projectCreated(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected projectCreated outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 7)
+        XCTAssertEqual(event.type, "project_created")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-30T09:00:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertNil(event.refs.taskId)
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertNil(event.refs.sessionId)
+        XCTAssertEqual(event.payload.key, "ACME")
+        XCTAssertEqual(event.payload.name, "Acme Operations")
+        XCTAssertEqual(event.payload.kind, .standard)
+        XCTAssertEqual(event.payload.autonomy, .openPr)
+    }
+
+    func testDispatchProjectUpdatedEventFixture() throws {
+        let fixtureText = try loadFixture("project_updated_event.json")
+        guard case .projectUpdated(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected projectUpdated outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 8)
+        XCTAssertEqual(event.type, "project_updated")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.payload.key, "ACME")
+        XCTAssertEqual(event.payload.name, "Acme Refined")
+        XCTAssertEqual(event.payload.autonomy, .ask)
+    }
+
+    func testDispatchProjectCurvedBindingChangedEventFixture() throws {
+        let fixtureText = try loadFixture("project_curved_binding_changed_event.json")
+        guard case .projectCurvedBindingChanged(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected projectCurvedBindingChanged outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 9)
+        XCTAssertEqual(event.type, "project_curved_binding_changed")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000006")
+        XCTAssertEqual(event.payload.key, "BETA")
+        XCTAssertEqual(event.payload.curvedBaseUrl, "https://tracker.example.com")
+        XCTAssertEqual(event.payload.curvedProjectKey, "TES")
+    }
+
+    func testDispatchProjectCurvedBindingClearedEventFixture() throws {
+        let fixtureText = try loadFixture("project_curved_binding_cleared_event.json")
+        guard case .projectCurvedBindingChanged(let event) = dispatchEvent(json: fixtureText) else {
+            XCTFail("expected projectCurvedBindingChanged outcome")
+            return
+        }
+
+        XCTAssertEqual(event.seq, 10)
+        XCTAssertEqual(event.type, "project_curved_binding_changed")
+        XCTAssertEqual(event.payload.key, "BETA")
+        XCTAssertNil(event.payload.curvedBaseUrl)
+        XCTAssertNil(event.payload.curvedProjectKey)
+    }
+
+    func testDispatchMalformedProjectEventPayloadsRequestResync() throws {
+        let unknownKind = try mutatedFixture("project_created_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["kind"] = "future_kind"
+            root["payload"] = payload
+        }
+        guard case .snapshotResync(let reason) = dispatchEvent(json: unknownKind) else {
+            XCTFail("expected snapshotResync outcome for unknown project kind")
+            return
+        }
+        XCTAssertTrue(reason.contains("event_payload_decode_failed"))
+
+        let missingName = try mutatedFixture("project_updated_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload.removeValue(forKey: "name")
+            root["payload"] = payload
+        }
+        guard case .snapshotResync = dispatchEvent(json: missingName) else {
+            XCTFail("expected snapshotResync outcome for missing project_updated name")
+            return
+        }
+
+        let missingKey = try mutatedFixture("project_curved_binding_cleared_event.json") { root in
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload.removeValue(forKey: "key")
+            root["payload"] = payload
+        }
+        guard case .snapshotResync = dispatchEvent(json: missingKey) else {
+            XCTFail("expected snapshotResync outcome for missing cleared binding key")
+            return
+        }
     }
 
     func testDispatchMalformedModelRoleChangedEventPayloadRequestsResync() throws {
@@ -692,6 +851,40 @@ final class DispatchTests: XCTestCase {
         XCTAssertFalse(body.retryable)
     }
 
+    func testDispatchPersonalProjectLockedErrorReturnsTypedDetails() throws {
+        let fixtureText = try loadFixture("error_personal_project_locked.json")
+        let envelope = try decodeErrorEnvelope(fixtureText)
+        let bodyJSON = try encodeErrorBodyJSON(envelope.error)
+        guard case .typed(let body) = dispatchError(json: bodyJSON) else {
+            XCTFail("expected typed error outcome")
+            return
+        }
+
+        XCTAssertEqual(body.code, .personalProjectLocked)
+        XCTAssertEqual(body.message, "personal project is locked")
+        XCTAssertNil(body.requestId)
+        XCTAssertFalse(body.retryable)
+        XCTAssertEqual(body.details?.field, "autonomy")
+        XCTAssertNil(body.details?.repoId)
+    }
+
+    func testDispatchPersonalProjectLockedCurvedBindingErrorReturnsTypedDetails() throws {
+        let fixtureText = try loadFixture("error_personal_project_locked_curved_binding.json")
+        let envelope = try decodeErrorEnvelope(fixtureText)
+        let bodyJSON = try encodeErrorBodyJSON(envelope.error)
+        guard case .typed(let body) = dispatchError(json: bodyJSON) else {
+            XCTFail("expected typed error outcome")
+            return
+        }
+
+        XCTAssertEqual(body.code, .personalProjectLocked)
+        XCTAssertEqual(body.message, "personal project is locked")
+        XCTAssertNil(body.requestId)
+        XCTAssertFalse(body.retryable)
+        XCTAssertEqual(body.details?.field, "curvedBinding")
+        XCTAssertNil(body.details?.repoId)
+    }
+
     func testDispatchUnknownErrorCodeReturnsGenericFallback() {
         let errorJSON = #"{"code":"future_error_code","message":"something new","requestId":"0190d8f0-0000-7000-8000-000000000000","retryable":true}"#
         guard case .generic(let body) = dispatchError(json: errorJSON) else {
@@ -831,6 +1024,173 @@ final class DispatchTests: XCTestCase {
             return
         }
         XCTAssertEqual(payload.role, .mind)
+    }
+
+    func testDispatchCreateProjectCommandFixture() throws {
+        let fixtureText = try loadFixture("create_project_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+        let commandJSON = try encodeCommandJSON(request.command)
+
+        guard case .command(let command) = dispatchCommand(json: commandJSON) else {
+            XCTFail("expected command outcome")
+            return
+        }
+        guard case .createProject(let payload) = command else {
+            XCTFail("expected createProject command")
+            return
+        }
+        XCTAssertEqual(payload.key, "ACME")
+        XCTAssertEqual(payload.name, "Acme Operations")
+        XCTAssertEqual(payload.autonomy, "open_pr")
+    }
+
+    func testDispatchUpdateProjectCommandFixture() throws {
+        let fixtureText = try loadFixture("update_project_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+        let commandJSON = try encodeCommandJSON(request.command)
+
+        guard case .command(let command) = dispatchCommand(json: commandJSON) else {
+            XCTFail("expected command outcome")
+            return
+        }
+        guard case .updateProject(let payload) = command else {
+            XCTFail("expected updateProject command")
+            return
+        }
+        XCTAssertEqual(payload.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(payload.name, "Acme Refined")
+        XCTAssertEqual(payload.autonomy, "ask")
+    }
+
+    func testDispatchSetProjectCurvedBindingCommandFixture() throws {
+        let fixtureText = try loadFixture("set_project_curved_binding_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+        let commandJSON = try encodeCommandJSON(request.command)
+
+        guard case .command(let command) = dispatchCommand(json: commandJSON) else {
+            XCTFail("expected command outcome")
+            return
+        }
+        guard case .setProjectCurvedBinding(let payload) = command else {
+            XCTFail("expected setProjectCurvedBinding command")
+            return
+        }
+        XCTAssertEqual(payload.projectId, "0190d8f0-0000-7000-8000-000000000006")
+        XCTAssertEqual(payload.curvedBaseUrl, "https://tracker.example.com")
+        XCTAssertEqual(payload.curvedProjectKey, "TES")
+    }
+
+    func testDispatchClearProjectCurvedBindingCommandFixture() throws {
+        let fixtureText = try loadFixture("clear_project_curved_binding_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+        let commandJSON = try encodeCommandJSON(request.command)
+
+        guard case .command(let command) = dispatchCommand(json: commandJSON) else {
+            XCTFail("expected command outcome")
+            return
+        }
+        guard case .clearProjectCurvedBinding(let payload) = command else {
+            XCTFail("expected clearProjectCurvedBinding command")
+            return
+        }
+        XCTAssertEqual(payload.projectId, "0190d8f0-0000-7000-8000-000000000006")
+    }
+
+    func testDispatchProjectCreatedResultFixture() throws {
+        let fixtureText = try loadFixture("project_created_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+        let resultJSON = try encodeCommandResultJSON(response.result)
+
+        guard case .result(let result) = dispatchCommandResult(json: resultJSON) else {
+            XCTFail("expected command result outcome")
+            return
+        }
+        guard case .projectCreated(let project) = result else {
+            XCTFail("expected projectCreated result")
+            return
+        }
+        XCTAssertEqual(project.id, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(project.key, "ACME")
+        XCTAssertEqual(project.name, "Acme Operations")
+        XCTAssertEqual(project.kind, .standard)
+        XCTAssertEqual(project.autonomy, .openPr)
+        XCTAssertNil(project.defaultRepoId)
+        XCTAssertNil(project.curvedBaseUrl)
+        XCTAssertNil(project.curvedProjectKey)
+    }
+
+    func testDispatchProjectUpdatedResultFixture() throws {
+        let fixtureText = try loadFixture("project_updated_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+        let resultJSON = try encodeCommandResultJSON(response.result)
+
+        guard case .result(let result) = dispatchCommandResult(json: resultJSON) else {
+            XCTFail("expected command result outcome")
+            return
+        }
+        guard case .projectUpdated(let project) = result else {
+            XCTFail("expected projectUpdated result")
+            return
+        }
+        XCTAssertEqual(project.key, "ACME")
+        XCTAssertEqual(project.name, "Acme Refined")
+        XCTAssertEqual(project.autonomy, .ask)
+        XCTAssertEqual(project.updatedAt, "2026-12-30T09:05:00.000Z")
+    }
+
+    func testDispatchProjectCurvedBindingChangedResultFixture() throws {
+        let fixtureText = try loadFixture("project_curved_binding_changed_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+        let resultJSON = try encodeCommandResultJSON(response.result)
+
+        guard case .result(let result) = dispatchCommandResult(json: resultJSON) else {
+            XCTFail("expected command result outcome")
+            return
+        }
+        guard case .projectCurvedBindingChanged(let project) = result else {
+            XCTFail("expected projectCurvedBindingChanged result")
+            return
+        }
+        XCTAssertEqual(project.key, "BETA")
+        XCTAssertEqual(project.curvedBaseUrl, "https://tracker.example.com")
+        XCTAssertEqual(project.curvedProjectKey, "TES")
+    }
+
+    func testDispatchMalformedProjectCommandAndResultPayloadsFail() {
+        guard case .failure = dispatchCommand(
+            json: #"{"type":"create_project"}"#
+        ) else {
+            XCTFail("expected failure outcome for missing create_project content")
+            return
+        }
+
+        guard case .failure = dispatchCommand(
+            json: #"{"type":"create_project","content":{"key":42,"name":"Acme Operations"}}"#
+        ) else {
+            XCTFail("expected failure outcome for wrong create_project key type")
+            return
+        }
+
+        guard case .failure = dispatchCommand(
+            json: #"{"type":"set_project_curved_binding","content":{"curvedBaseUrl":"https://tracker.example.com","projectId":"0190d8f0-0000-7000-8000-000000000006"}}"#
+        ) else {
+            XCTFail("expected failure outcome for missing set_project_curved_binding curvedProjectKey")
+            return
+        }
+
+        guard case .failure = dispatchCommandResult(
+            json: #"{"type":"project_created"}"#
+        ) else {
+            XCTFail("expected failure outcome for missing project_created content")
+            return
+        }
+
+        guard case .failure = dispatchCommandResult(
+            json: #"{"type":"project_updated","content":{"autonomy":"open_pr","createdAt":"2026-12-30T09:00:00.000Z","id":"0190d8f0-0000-7000-8000-000000000003","key":"ACME","kind":"future_kind","name":"Acme Operations","updatedAt":"2026-12-30T09:00:00.000Z"}}"#
+        ) else {
+            XCTFail("expected failure outcome for unknown project kind")
+            return
+        }
     }
 
     func testDispatchAnswerCardCommandFixture() throws {

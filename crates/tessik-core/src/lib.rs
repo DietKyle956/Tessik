@@ -18,6 +18,7 @@ mod frame;
 mod host_tool;
 pub mod keychain;
 pub mod model_roles;
+mod project;
 pub mod provider_keys;
 pub mod recovery_card;
 pub mod redaction;
@@ -94,6 +95,12 @@ pub use model_roles::{
     parse_model_role_overrides, repin_role_assignment, resolve_model_roles,
     validate_chat_assignment, validate_model_role_overrides, validate_role_assignment,
     validate_role_override, validate_role_override_role,
+};
+pub use project::{
+    PERSONAL_PROJECT_KEY, ProjectValidationError, ValidatedCurvedBinding, ValidatedNewProject,
+    ValidatedProjectUpdate, new_project_id, normalize_curved_base_url, parse_autonomy_level,
+    validate_clear_curved_binding, validate_create_project, validate_set_curved_binding,
+    validate_update_project,
 };
 pub use session::{
     OpenSessionRecord, RenewSessionCommittedEvent, RenewSessionOutcome, RenewSessionRecord,

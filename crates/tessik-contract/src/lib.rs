@@ -37,6 +37,8 @@ mod cutoff;
 pub use cutoff::*;
 mod frame;
 pub use frame::*;
+mod project;
+pub use project::*;
 mod roles;
 pub use roles::*;
 mod session;
@@ -160,6 +162,30 @@ pub enum ErrorCode {
     RuntimeUnavailable,
     KeychainUnavailable,
     KeychainFailure,
+    PersonalProjectLocked,
+}
+
+/// Safe structured context carried beside a domain refusal's code and message.
+///
+/// Fields hold only safe structured identifiers such as repository IDs, branch
+/// names, repo-relative project file paths, or request field names; they never
+/// carry internal paths, bodies, prompts, tokens, or secrets (ADR 0003,
+/// CODING_STANDARDS). Every field is optional and omitted from serialization
+/// when unset so legacy error payloads remain byte-identical.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<ProviderVerification>,
 }
 
 /// Error detail carried inside [`ErrorEnvelope`].
@@ -172,6 +198,10 @@ pub struct ErrorBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     pub retryable: bool,
+    /// Optional safe structured details for domain refusals; absent entirely
+    /// when unused so existing error payloads stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<ErrorDetails>,
 }
 
 /// Single error envelope used by HTTP errors and non-fatal WebSocket errors.
@@ -200,15 +230,6 @@ pub struct Settings {
     #[serde(default)]
     pub provider_status: Vec<ProviderStatus>,
 }
-
-/// Placeholder snapshot entity for a project.
-///
-/// Populated by the project subsystem specification without changing the
-/// snapshot envelope.
-#[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectSnapshot {}
 
 /// Placeholder snapshot entity for a task.
 ///
@@ -474,6 +495,79 @@ impl EventPayload {
             "verification".to_string(),
             serde_json::Value::String(payload.verification.as_str().to_string()),
         );
+        Self { fields }
+    }
+
+    /// Creates the payload for a `project_created` event.
+    ///
+    /// Creation facts only; the Project reference travels in the event's
+    /// entity refs. Setup events stay out of Activity.
+    pub fn from_project_created(payload: &ProjectCreatedPayload) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "key".to_string(),
+            serde_json::Value::String(payload.key.clone()),
+        );
+        fields.insert(
+            "name".to_string(),
+            serde_json::Value::String(payload.name.clone()),
+        );
+        fields.insert(
+            "kind".to_string(),
+            serde_json::Value::String(payload.kind.as_str().to_string()),
+        );
+        fields.insert(
+            "autonomy".to_string(),
+            serde_json::Value::String(payload.autonomy.as_str().to_string()),
+        );
+        Self { fields }
+    }
+
+    /// Creates the payload for a `project_updated` event.
+    ///
+    /// Carries the current mutable state plus the immutable key; references
+    /// travel in the event's entity refs.
+    pub fn from_project_updated(payload: &ProjectUpdatedPayload) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "key".to_string(),
+            serde_json::Value::String(payload.key.clone()),
+        );
+        fields.insert(
+            "name".to_string(),
+            serde_json::Value::String(payload.name.clone()),
+        );
+        fields.insert(
+            "autonomy".to_string(),
+            serde_json::Value::String(payload.autonomy.as_str().to_string()),
+        );
+        Self { fields }
+    }
+
+    /// Creates the payload for a `project_curved_binding_changed` event.
+    ///
+    /// A set binding carries both binding fields; a cleared binding omits
+    /// them. References travel in the event's entity refs.
+    pub fn from_project_curved_binding_changed(
+        payload: &ProjectCurvedBindingChangedPayload,
+    ) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "key".to_string(),
+            serde_json::Value::String(payload.key.clone()),
+        );
+        if let Some(curved_base_url) = &payload.curved_base_url {
+            fields.insert(
+                "curvedBaseUrl".to_string(),
+                serde_json::Value::String(curved_base_url.clone()),
+            );
+        }
+        if let Some(curved_project_key) = &payload.curved_project_key {
+            fields.insert(
+                "curvedProjectKey".to_string(),
+                serde_json::Value::String(curved_project_key.clone()),
+            );
+        }
         Self { fields }
     }
 
@@ -1079,6 +1173,10 @@ pub enum Command {
     SaveProviderKey(SaveProviderKey),
     RemoveProviderKey(RemoveProviderKey),
     VerifyProviderKey(VerifyProviderKey),
+    CreateProject(CreateProject),
+    UpdateProject(UpdateProject),
+    SetProjectCurvedBinding(SetProjectCurvedBinding),
+    ClearProjectCurvedBinding(ClearProjectCurvedBinding),
 }
 
 /// Payload for changing the Hub's displayed name.
@@ -1192,6 +1290,9 @@ pub enum CommandResult {
     ProviderKeySaved(ProviderStatus),
     ProviderKeyRemoved(ProviderStatus),
     ProviderKeyVerified(ProviderStatus),
+    ProjectCreated(Project),
+    ProjectUpdated(Project),
+    ProjectCurvedBindingChanged(Project),
 }
 
 /// Result of setting a per-role model override.

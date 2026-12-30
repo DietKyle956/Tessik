@@ -52,6 +52,14 @@ export interface StreamTopicWire {
  */
 export type StreamTopic = StreamTopicWire;
 
+/**
+ * Immutable uppercase Project identifier wire alias.
+ * 
+ * The grammar `^[A-Z][A-Z0-9]{1,9}$` and the reserved `PERSONAL` key are
+ * enforced by `tessik-core` validation, not by a newtype wire rejection.
+ */
+export type ProjectKey = string;
+
 /** One named answer or draft control value carried over the bridge. */
 export interface BridgeControlValue {
 	name: string;
@@ -924,6 +932,33 @@ export interface MetaResponse {
 	protocolVersion: string;
 }
 
+/** Last recorded verification result for a provider key (ADR 0005). */
+export enum ProviderVerification {
+	/** Provider accepted the saved key. */
+	Verified = "verified",
+	/** Provider rejected the saved key. */
+	Rejected = "rejected",
+	/** Key verification was not conclusive. */
+	Unverified = "unverified",
+}
+
+/**
+ * Safe structured context carried beside a domain refusal's code and message.
+ * 
+ * Fields hold only safe structured identifiers such as repository IDs, branch
+ * names, repo-relative project file paths, or request field names; they never
+ * carry internal paths, bodies, prompts, tokens, or secrets (ADR 0003,
+ * CODING_STANDARDS). Every field is optional and omitted from serialization
+ * when unset so legacy error payloads remain byte-identical.
+ */
+export interface ErrorDetails {
+	repoId?: EntityId;
+	branch?: string;
+	path?: string;
+	field?: string;
+	verification?: ProviderVerification;
+}
+
 /**
  * Stable contract error codes. New codes are additive within a major
  * version; clients treat an unknown code as a generic error.
@@ -943,6 +978,7 @@ export enum ErrorCode {
 	RuntimeUnavailable = "runtime_unavailable",
 	KeychainUnavailable = "keychain_unavailable",
 	KeychainFailure = "keychain_failure",
+	PersonalProjectLocked = "personal_project_locked",
 }
 
 /** Error detail carried inside [`ErrorEnvelope`]. */
@@ -951,6 +987,11 @@ export interface ErrorBody {
 	message: string;
 	requestId?: string;
 	retryable: boolean;
+	/**
+	 * Optional safe structured details for domain refusals; absent entirely
+	 * when unused so existing error payloads stay byte-identical.
+	 */
+	details?: ErrorDetails;
 }
 
 /** Single error envelope used by HTTP errors and non-fatal WebSocket errors. */
@@ -1008,16 +1049,6 @@ export interface ModelRoleOverrides {
 	specialCircumstances?: RoleAssignment;
 }
 
-/** Last recorded verification result for a provider key (ADR 0005). */
-export enum ProviderVerification {
-	/** Provider accepted the saved key. */
-	Verified = "verified",
-	/** Provider rejected the saved key. */
-	Rejected = "rejected",
-	/** Key verification was not conclusive. */
-	Unverified = "unverified",
-}
-
 /**
  * View-safe provider key status (ADR 0005).
  * 
@@ -1045,15 +1076,6 @@ export interface Settings {
 	modelRoles?: ModelRoleAssignments;
 	modelRoleOverrides?: ModelRoleOverrides;
 	providerStatus?: ProviderStatus[];
-}
-
-/**
- * Placeholder snapshot entity for a project.
- * 
- * Populated by the project subsystem specification without changing the
- * snapshot envelope.
- */
-export interface ProjectSnapshot {
 }
 
 /**
@@ -1112,6 +1134,66 @@ export interface DeviceSnapshot {
  * changing the snapshot envelope.
  */
 export interface StandingDirectionSnapshot {
+}
+
+/**
+ * Whether a Project is the single locked personal workspace or a standard
+ * Project that owns repositories, delivery settings, and bindings.
+ */
+export enum ProjectKind {
+	/** The seeded, locked personal Project whose key is fixed `PERSONAL`. */
+	Personal = "personal",
+	/** A Citizen-created Project with configurable delivery settings. */
+	Standard = "standard",
+}
+
+/**
+ * Project-scoped delivery grant deciding which merges and promotions wait
+ * for a Citizen Card (ADR 0012).
+ * 
+ * Prose spellings (`ask`, `local-merge`, `open-pr`) are documentation
+ * vocabulary; the wire accepts only the canonical snake_case values below,
+ * and `tessik-core` refuses any other raw payload spelling. The `open_pr`
+ * default is applied by `tessik-core` when the payload omits autonomy.
+ */
+export enum AutonomyLevel {
+	/** Every feature merge and promotion waits for a consent Card. */
+	Ask = "ask",
+	/** Accepted work merges locally without a pull request. */
+	LocalMerge = "local_merge",
+	/** Accepted work opens or updates a pull request; the default level. */
+	OpenPr = "open_pr",
+}
+
+/**
+ * Snapshot projection of a Project exposing its non-secret facts.
+ * 
+ * Mirrors the [`Project`] read shape so Views render Projects without a
+ * second fetch; Repository summaries extend this projection separately with
+ * the repository subsystem specification without changing the snapshot
+ * envelope.
+ */
+export interface ProjectSnapshot {
+	/** Stable UUIDv7 identifier. */
+	id: EntityId;
+	/** Immutable uppercase key matching the Project-key grammar. */
+	key: ProjectKey;
+	/** Human-readable display name. */
+	name: string;
+	/** Locked personal kind or standard kind. */
+	kind: ProjectKind;
+	/** Project-scoped delivery grant. */
+	autonomy: AutonomyLevel;
+	/** Nullable default Repository reference. */
+	defaultRepoId?: EntityId;
+	/** RFC3339 UTC creation timestamp. */
+	createdAt: Timestamp;
+	/** RFC3339 UTC last-update timestamp. */
+	updatedAt: Timestamp;
+	/** HTTPS Curved origin normalized to its origin form, or `null`. */
+	curvedBaseUrl?: string;
+	/** Curved project key matching the Project-key grammar, or `null`. */
+	curvedProjectKey?: ProjectKey;
 }
 
 /** Authenticated full-state snapshot at a record sequence number. */
@@ -1239,7 +1321,11 @@ export type Command =
 	| { type: "clear_role_override", content: ClearRoleOverride }
 	| { type: "save_provider_key", content: SaveProviderKey }
 	| { type: "remove_provider_key", content: RemoveProviderKey }
-	| { type: "verify_provider_key", content: VerifyProviderKey };
+	| { type: "verify_provider_key", content: VerifyProviderKey }
+	| { type: "create_project", content: CreateProject }
+	| { type: "update_project", content: UpdateProject }
+	| { type: "set_project_curved_binding", content: SetProjectCurvedBinding }
+	| { type: "clear_project_curved_binding", content: ClearProjectCurvedBinding };
 
 /**
  * Command request correlated with a caller-supplied idempotency id.
@@ -1320,7 +1406,10 @@ export type CommandResult =
 	| { type: "role_override_cleared", content: RoleOverrideCleared }
 	| { type: "provider_key_saved", content: ProviderStatus }
 	| { type: "provider_key_removed", content: ProviderStatus }
-	| { type: "provider_key_verified", content: ProviderStatus };
+	| { type: "provider_key_verified", content: ProviderStatus }
+	| { type: "project_created", content: Project }
+	| { type: "project_updated", content: Project }
+	| { type: "project_curved_binding_changed", content: Project };
 
 /** Command response correlated with the originating command id. */
 export interface CommandResponse {
@@ -1419,6 +1508,199 @@ export interface ProviderStatusChangedEvent {
 	createdAt: Timestamp;
 	refs: EventRefs;
 	payload: ProviderStatusChangedPayload;
+}
+
+/**
+ * One Project row as exposed to authenticated reads and command results.
+ * 
+ * `key` is immutable once created and never reused. The personal Project is
+ * locked to `kind: personal` and `autonomy: local_merge`; commands refuse
+ * changes to its key, kind, autonomy, Curved binding, and default repository
+ * with typed `personal_project_locked` refusals. `curvedBaseUrl` and
+ * `curvedProjectKey` are `null` while the Project is unbound; tokens never
+ * live on this row.
+ */
+export interface Project {
+	/** Stable UUIDv7 identifier. */
+	id: EntityId;
+	/** Immutable uppercase key matching the Project-key grammar. */
+	key: ProjectKey;
+	/** Human-readable display name. */
+	name: string;
+	/** Locked personal kind or standard kind. */
+	kind: ProjectKind;
+	/** Project-scoped delivery grant; defaults to `open_pr`. */
+	autonomy: AutonomyLevel;
+	/** Nullable default Repository reference; at most one per Project. */
+	defaultRepoId?: EntityId;
+	/** RFC3339 UTC creation timestamp. */
+	createdAt: Timestamp;
+	/** RFC3339 UTC last-update timestamp. */
+	updatedAt: Timestamp;
+	/** HTTPS Curved origin normalized to its origin form, or `null`. */
+	curvedBaseUrl?: string;
+	/** Curved project key matching the Project-key grammar, or `null`. */
+	curvedProjectKey?: ProjectKey;
+}
+
+/** Authenticated full Project list returned by the projects read endpoint. */
+export interface ProjectsResponse {
+	/** Every visible Project, ordered by the store. */
+	projects: Project[];
+}
+
+/**
+ * Payload for creating a standard Project.
+ * 
+ * Wire fields stay raw strings so `tessik-core` validation returns typed
+ * refusals for bad keys, names, and autonomy levels. The personal Project
+ * is seeded once at startup and never created through this command, so the
+ * payload carries no kind field; repository selection arrives with the
+ * repository subsystem specification.
+ */
+export interface CreateProject {
+	/** Raw uppercase Project key candidate; grammar enforced by core. */
+	key: ProjectKey;
+	/** Display name; non-emptiness enforced by core. */
+	name: string;
+	/** Raw autonomy spelling; absent selects the `open_pr` default. */
+	autonomy?: string;
+}
+
+/**
+ * Payload for updating a Project's mutable settings.
+ * 
+ * Key and kind are immutable and never appear here; default-repository and
+ * repository changes belong to the repository subsystem specification.
+ */
+export interface UpdateProject {
+	/** Target Project identifier. */
+	projectId: EntityId;
+	/** Replacement display name; non-emptiness enforced by core. */
+	name?: string;
+	/** Replacement autonomy spelling; only canonical wire forms decode. */
+	autonomy?: string;
+}
+
+/**
+ * Payload for setting a Project's Curved binding.
+ * 
+ * `curvedBaseUrl` stays a raw string; core requires an HTTPS URL and
+ * normalizes it to its origin form before storage.
+ */
+export interface SetProjectCurvedBinding {
+	/** Target Project identifier. */
+	projectId: EntityId;
+	/** Raw HTTPS base URL; core normalizes it to an origin. */
+	curvedBaseUrl: string;
+	/** Curved project key matching the Project-key grammar. */
+	curvedProjectKey: ProjectKey;
+}
+
+/** Payload for clearing a Project's Curved binding. */
+export interface ClearProjectCurvedBinding {
+	/** Target Project identifier. */
+	projectId: EntityId;
+}
+
+/**
+ * Payload for the durable `project_created` event.
+ * 
+ * Carries the creation facts only; the Project reference travels in the
+ * event's entity refs. The startup seed emits `kind: personal`; commands
+ * only create standard Projects. This timeline-only setup event stays out
+ * of Activity.
+ */
+export interface ProjectCreatedPayload {
+	/** Immutable key of the created Project. */
+	key: ProjectKey;
+	/** Display name of the created Project. */
+	name: string;
+	/** Kind of the created Project. */
+	kind: ProjectKind;
+	/** Autonomy the Project started with. */
+	autonomy: AutonomyLevel;
+}
+
+/**
+ * Wire shape of the durable `project_created` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields; this specialized type makes the event schema explicit for clients
+ * and fixtures.
+ */
+export interface ProjectCreatedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: ProjectCreatedPayload;
+}
+
+/**
+ * Payload for the durable `project_updated` event.
+ * 
+ * Carries the current name and autonomy after the mutation plus the
+ * immutable key for readability; references travel in the event's entity
+ * refs. This timeline-only setup event stays out of Activity.
+ */
+export interface ProjectUpdatedPayload {
+	/** Immutable key of the updated Project. */
+	key: ProjectKey;
+	/** Current display name after the update. */
+	name: string;
+	/** Current autonomy after the update. */
+	autonomy: AutonomyLevel;
+}
+
+/**
+ * Wire shape of the durable `project_updated` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields; this specialized type makes the event schema explicit for clients
+ * and fixtures.
+ */
+export interface ProjectUpdatedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: ProjectUpdatedPayload;
+}
+
+/**
+ * Payload for the durable `project_curved_binding_changed` event.
+ * 
+ * A set binding carries both binding values; a cleared binding omits them,
+ * matching the cleared `model_role_changed` convention. References travel
+ * in the event's entity refs. This timeline-only setup event stays out of
+ * Activity.
+ */
+export interface ProjectCurvedBindingChangedPayload {
+	/** Immutable key of the affected Project. */
+	key: ProjectKey;
+	/** Normalized HTTPS origin when bound. */
+	curvedBaseUrl?: string;
+	/** Curved project key when bound. */
+	curvedProjectKey?: ProjectKey;
+}
+
+/**
+ * Wire shape of the durable `project_curved_binding_changed` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields; this specialized type makes the event schema explicit for clients
+ * and fixtures.
+ */
+export interface ProjectCurvedBindingChangedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: ProjectCurvedBindingChangedPayload;
 }
 
 /** Why a Session was renewed under a new session id (ADR 0004). */
@@ -2143,6 +2425,24 @@ export function encodeActorKind(value: ActorKind): string {
 	return canonicalJson(decodeActorKindValue(value, "ActorKind")) + "\n";
 }
 
+const AUTONOMY_LEVEL_WIRE_VALUES: ReadonlySet<string> = new Set(["ask", "local_merge", "open_pr"]);
+
+function decodeAutonomyLevelValue(input: unknown, path: string): AutonomyLevel {
+	const value = expectString(input, path);
+	if (!AUTONOMY_LEVEL_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown AutonomyLevel value ${JSON.stringify(value)}`);
+	}
+	return value as AutonomyLevel;
+}
+
+export function decodeAutonomyLevel(input: unknown): AutonomyLevel {
+	return decodeAutonomyLevelValue(parseJsonInput(input), "AutonomyLevel");
+}
+
+export function encodeAutonomyLevel(value: AutonomyLevel): string {
+	return canonicalJson(decodeAutonomyLevelValue(value, "AutonomyLevel")) + "\n";
+}
+
 const BRIDGE_OPENER_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["artifact_viewer", "draft_insertion", "external_link"]);
 
 function decodeBridgeOpenerKindValue(input: unknown, path: string): BridgeOpenerKind {
@@ -2287,7 +2587,7 @@ export function encodeCutoffKind(value: CutoffKind): string {
 	return canonicalJson(decodeCutoffKindValue(value, "CutoffKind")) + "\n";
 }
 
-const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable", "keychain_unavailable", "keychain_failure"]);
+const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable", "keychain_unavailable", "keychain_failure", "personal_project_locked"]);
 
 function decodeErrorCodeValue(input: unknown, path: string): ErrorCode {
 	const value = expectString(input, path);
@@ -2339,6 +2639,24 @@ export function decodeNoticeLevel(input: unknown): NoticeLevel {
 
 export function encodeNoticeLevel(value: NoticeLevel): string {
 	return canonicalJson(decodeNoticeLevelValue(value, "NoticeLevel")) + "\n";
+}
+
+const PROJECT_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["personal", "standard"]);
+
+function decodeProjectKindValue(input: unknown, path: string): ProjectKind {
+	const value = expectString(input, path);
+	if (!PROJECT_KIND_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ProjectKind value ${JSON.stringify(value)}`);
+	}
+	return value as ProjectKind;
+}
+
+export function decodeProjectKind(input: unknown): ProjectKind {
+	return decodeProjectKindValue(parseJsonInput(input), "ProjectKind");
+}
+
+export function encodeProjectKind(value: ProjectKind): string {
+	return canonicalJson(decodeProjectKindValue(value, "ProjectKind")) + "\n";
 }
 
 const PROVIDER_WIRE_VALUES: ReadonlySet<string> = new Set(["deepseek", "zai", "local_jev"]);
@@ -2663,6 +2981,15 @@ export function decodeEntityId(input: unknown): EntityId {
 
 export function encodeEntityId(value: EntityId): string {
 	return canonicalJson(decodeEntityId(value)) + "\n";
+}
+
+export function decodeProjectKey(input: unknown): ProjectKey {
+	const value = parseJsonInput(input);
+	return expectString(value, "ProjectKey");
+}
+
+export function encodeProjectKey(value: ProjectKey): string {
+	return canonicalJson(decodeProjectKey(value)) + "\n";
 }
 
 export function decodeSequence(input: unknown): Sequence {
@@ -4017,6 +4344,22 @@ function decodeCheckFactValue(input: unknown, path: string): CheckFact {
 	return result as unknown as CheckFact;
 }
 
+export function decodeClearProjectCurvedBinding(input: unknown): ClearProjectCurvedBinding {
+	return decodeClearProjectCurvedBindingValue(parseJsonInput(input), "ClearProjectCurvedBinding");
+}
+
+export function encodeClearProjectCurvedBinding(value: ClearProjectCurvedBinding): string {
+	return canonicalJson(decodeClearProjectCurvedBindingValue(value, "ClearProjectCurvedBinding")) + "\n";
+}
+
+function decodeClearProjectCurvedBindingValue(input: unknown, path: string): ClearProjectCurvedBinding {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projectId"];
+	result["projectId"] = expectString(raw0, fieldPath(path, "projectId"));
+	return result as unknown as ClearProjectCurvedBinding;
+}
+
 export function decodeClearRoleOverride(input: unknown): ClearRoleOverride {
 	return decodeClearRoleOverrideValue(parseJsonInput(input), "ClearRoleOverride");
 }
@@ -4069,6 +4412,28 @@ function decodeCommandResponseValue(input: unknown, path: string): CommandRespon
 	return result as unknown as CommandResponse;
 }
 
+export function decodeCreateProject(input: unknown): CreateProject {
+	return decodeCreateProjectValue(parseJsonInput(input), "CreateProject");
+}
+
+export function encodeCreateProject(value: CreateProject): string {
+	return canonicalJson(decodeCreateProjectValue(value, "CreateProject")) + "\n";
+}
+
+function decodeCreateProjectValue(input: unknown, path: string): CreateProject {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["key"];
+	result["key"] = expectString(raw0, fieldPath(path, "key"));
+	const raw1 = value["name"];
+	result["name"] = expectString(raw1, fieldPath(path, "name"));
+	const raw2 = value["autonomy"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["autonomy"] = expectString(raw2, fieldPath(path, "autonomy"));
+	}
+	return result as unknown as CreateProject;
+}
+
 export function decodeDeviceSnapshot(input: unknown): DeviceSnapshot {
 	return decodeDeviceSnapshotValue(parseJsonInput(input), "DeviceSnapshot");
 }
@@ -4116,7 +4481,45 @@ function decodeErrorBodyValue(input: unknown, path: string): ErrorBody {
 	}
 	const raw3 = value["retryable"];
 	result["retryable"] = expectBoolean(raw3, fieldPath(path, "retryable"));
+	const raw4 = value["details"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["details"] = decodeErrorDetailsValue(raw4, fieldPath(path, "details"));
+	}
 	return result as unknown as ErrorBody;
+}
+
+export function decodeErrorDetails(input: unknown): ErrorDetails {
+	return decodeErrorDetailsValue(parseJsonInput(input), "ErrorDetails");
+}
+
+export function encodeErrorDetails(value: ErrorDetails): string {
+	return canonicalJson(decodeErrorDetailsValue(value, "ErrorDetails")) + "\n";
+}
+
+function decodeErrorDetailsValue(input: unknown, path: string): ErrorDetails {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["repoId"];
+	if (raw0 !== undefined && raw0 !== null) {
+		result["repoId"] = expectString(raw0, fieldPath(path, "repoId"));
+	}
+	const raw1 = value["branch"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["branch"] = expectString(raw1, fieldPath(path, "branch"));
+	}
+	const raw2 = value["path"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["path"] = expectString(raw2, fieldPath(path, "path"));
+	}
+	const raw3 = value["field"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["field"] = expectString(raw3, fieldPath(path, "field"));
+	}
+	const raw4 = value["verification"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["verification"] = decodeProviderVerificationValue(raw4, fieldPath(path, "verification"));
+	}
+	return result as unknown as ErrorDetails;
 }
 
 export function decodeErrorEnvelope(input: unknown): ErrorEnvelope {
@@ -4464,6 +4867,138 @@ function decodeModelRoleOverridesValue(input: unknown, path: string): ModelRoleO
 	return result as unknown as ModelRoleOverrides;
 }
 
+export function decodeProject(input: unknown): Project {
+	return decodeProjectValue(parseJsonInput(input), "Project");
+}
+
+export function encodeProject(value: Project): string {
+	return canonicalJson(decodeProjectValue(value, "Project")) + "\n";
+}
+
+function decodeProjectValue(input: unknown, path: string): Project {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["key"];
+	result["key"] = expectString(raw1, fieldPath(path, "key"));
+	const raw2 = value["name"];
+	result["name"] = expectString(raw2, fieldPath(path, "name"));
+	const raw3 = value["kind"];
+	result["kind"] = decodeProjectKindValue(raw3, fieldPath(path, "kind"));
+	const raw4 = value["autonomy"];
+	result["autonomy"] = decodeAutonomyLevelValue(raw4, fieldPath(path, "autonomy"));
+	const raw5 = value["defaultRepoId"];
+	result["defaultRepoId"] = raw5 === undefined || raw5 === null ? null : expectString(raw5, fieldPath(path, "defaultRepoId"));
+	const raw6 = value["createdAt"];
+	result["createdAt"] = expectString(raw6, fieldPath(path, "createdAt"));
+	const raw7 = value["updatedAt"];
+	result["updatedAt"] = expectString(raw7, fieldPath(path, "updatedAt"));
+	const raw8 = value["curvedBaseUrl"];
+	result["curvedBaseUrl"] = raw8 === undefined || raw8 === null ? null : expectString(raw8, fieldPath(path, "curvedBaseUrl"));
+	const raw9 = value["curvedProjectKey"];
+	result["curvedProjectKey"] = raw9 === undefined || raw9 === null ? null : expectString(raw9, fieldPath(path, "curvedProjectKey"));
+	return result as unknown as Project;
+}
+
+export function decodeProjectCreatedEvent(input: unknown): ProjectCreatedEvent {
+	return decodeProjectCreatedEventValue(parseJsonInput(input), "ProjectCreatedEvent");
+}
+
+export function encodeProjectCreatedEvent(value: ProjectCreatedEvent): string {
+	return canonicalJson(decodeProjectCreatedEventValue(value, "ProjectCreatedEvent")) + "\n";
+}
+
+function decodeProjectCreatedEventValue(input: unknown, path: string): ProjectCreatedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeProjectCreatedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as ProjectCreatedEvent;
+}
+
+export function decodeProjectCreatedPayload(input: unknown): ProjectCreatedPayload {
+	return decodeProjectCreatedPayloadValue(parseJsonInput(input), "ProjectCreatedPayload");
+}
+
+export function encodeProjectCreatedPayload(value: ProjectCreatedPayload): string {
+	return canonicalJson(decodeProjectCreatedPayloadValue(value, "ProjectCreatedPayload")) + "\n";
+}
+
+function decodeProjectCreatedPayloadValue(input: unknown, path: string): ProjectCreatedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["key"];
+	result["key"] = expectString(raw0, fieldPath(path, "key"));
+	const raw1 = value["name"];
+	result["name"] = expectString(raw1, fieldPath(path, "name"));
+	const raw2 = value["kind"];
+	result["kind"] = decodeProjectKindValue(raw2, fieldPath(path, "kind"));
+	const raw3 = value["autonomy"];
+	result["autonomy"] = decodeAutonomyLevelValue(raw3, fieldPath(path, "autonomy"));
+	return result as unknown as ProjectCreatedPayload;
+}
+
+export function decodeProjectCurvedBindingChangedEvent(input: unknown): ProjectCurvedBindingChangedEvent {
+	return decodeProjectCurvedBindingChangedEventValue(parseJsonInput(input), "ProjectCurvedBindingChangedEvent");
+}
+
+export function encodeProjectCurvedBindingChangedEvent(value: ProjectCurvedBindingChangedEvent): string {
+	return canonicalJson(decodeProjectCurvedBindingChangedEventValue(value, "ProjectCurvedBindingChangedEvent")) + "\n";
+}
+
+function decodeProjectCurvedBindingChangedEventValue(input: unknown, path: string): ProjectCurvedBindingChangedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeProjectCurvedBindingChangedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as ProjectCurvedBindingChangedEvent;
+}
+
+export function decodeProjectCurvedBindingChangedPayload(input: unknown): ProjectCurvedBindingChangedPayload {
+	return decodeProjectCurvedBindingChangedPayloadValue(parseJsonInput(input), "ProjectCurvedBindingChangedPayload");
+}
+
+export function encodeProjectCurvedBindingChangedPayload(value: ProjectCurvedBindingChangedPayload): string {
+	return canonicalJson(decodeProjectCurvedBindingChangedPayloadValue(value, "ProjectCurvedBindingChangedPayload")) + "\n";
+}
+
+function decodeProjectCurvedBindingChangedPayloadValue(input: unknown, path: string): ProjectCurvedBindingChangedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["key"];
+	result["key"] = expectString(raw0, fieldPath(path, "key"));
+	const raw1 = value["curvedBaseUrl"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["curvedBaseUrl"] = expectString(raw1, fieldPath(path, "curvedBaseUrl"));
+	}
+	const raw2 = value["curvedProjectKey"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["curvedProjectKey"] = expectString(raw2, fieldPath(path, "curvedProjectKey"));
+	}
+	return result as unknown as ProjectCurvedBindingChangedPayload;
+}
+
 export function decodeProjectSnapshot(input: unknown): ProjectSnapshot {
 	return decodeProjectSnapshotValue(parseJsonInput(input), "ProjectSnapshot");
 }
@@ -4474,7 +5009,90 @@ export function encodeProjectSnapshot(value: ProjectSnapshot): string {
 
 function decodeProjectSnapshotValue(input: unknown, path: string): ProjectSnapshot {
 	const value = expectRecord(input, path);
-	return {} as unknown as ProjectSnapshot;
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["key"];
+	result["key"] = expectString(raw1, fieldPath(path, "key"));
+	const raw2 = value["name"];
+	result["name"] = expectString(raw2, fieldPath(path, "name"));
+	const raw3 = value["kind"];
+	result["kind"] = decodeProjectKindValue(raw3, fieldPath(path, "kind"));
+	const raw4 = value["autonomy"];
+	result["autonomy"] = decodeAutonomyLevelValue(raw4, fieldPath(path, "autonomy"));
+	const raw5 = value["defaultRepoId"];
+	result["defaultRepoId"] = raw5 === undefined || raw5 === null ? null : expectString(raw5, fieldPath(path, "defaultRepoId"));
+	const raw6 = value["createdAt"];
+	result["createdAt"] = expectString(raw6, fieldPath(path, "createdAt"));
+	const raw7 = value["updatedAt"];
+	result["updatedAt"] = expectString(raw7, fieldPath(path, "updatedAt"));
+	const raw8 = value["curvedBaseUrl"];
+	result["curvedBaseUrl"] = raw8 === undefined || raw8 === null ? null : expectString(raw8, fieldPath(path, "curvedBaseUrl"));
+	const raw9 = value["curvedProjectKey"];
+	result["curvedProjectKey"] = raw9 === undefined || raw9 === null ? null : expectString(raw9, fieldPath(path, "curvedProjectKey"));
+	return result as unknown as ProjectSnapshot;
+}
+
+export function decodeProjectUpdatedEvent(input: unknown): ProjectUpdatedEvent {
+	return decodeProjectUpdatedEventValue(parseJsonInput(input), "ProjectUpdatedEvent");
+}
+
+export function encodeProjectUpdatedEvent(value: ProjectUpdatedEvent): string {
+	return canonicalJson(decodeProjectUpdatedEventValue(value, "ProjectUpdatedEvent")) + "\n";
+}
+
+function decodeProjectUpdatedEventValue(input: unknown, path: string): ProjectUpdatedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeProjectUpdatedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as ProjectUpdatedEvent;
+}
+
+export function decodeProjectUpdatedPayload(input: unknown): ProjectUpdatedPayload {
+	return decodeProjectUpdatedPayloadValue(parseJsonInput(input), "ProjectUpdatedPayload");
+}
+
+export function encodeProjectUpdatedPayload(value: ProjectUpdatedPayload): string {
+	return canonicalJson(decodeProjectUpdatedPayloadValue(value, "ProjectUpdatedPayload")) + "\n";
+}
+
+function decodeProjectUpdatedPayloadValue(input: unknown, path: string): ProjectUpdatedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["key"];
+	result["key"] = expectString(raw0, fieldPath(path, "key"));
+	const raw1 = value["name"];
+	result["name"] = expectString(raw1, fieldPath(path, "name"));
+	const raw2 = value["autonomy"];
+	result["autonomy"] = decodeAutonomyLevelValue(raw2, fieldPath(path, "autonomy"));
+	return result as unknown as ProjectUpdatedPayload;
+}
+
+export function decodeProjectsResponse(input: unknown): ProjectsResponse {
+	return decodeProjectsResponseValue(parseJsonInput(input), "ProjectsResponse");
+}
+
+export function encodeProjectsResponse(value: ProjectsResponse): string {
+	return canonicalJson(decodeProjectsResponseValue(value, "ProjectsResponse")) + "\n";
+}
+
+function decodeProjectsResponseValue(input: unknown, path: string): ProjectsResponse {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projects"];
+	result["projects"] = expectArray(raw0, fieldPath(path, "projects")).map((item, index) => decodeProjectValue(item, indexPath(fieldPath(path, "projects"), index)));
+	return result as unknown as ProjectsResponse;
 }
 
 export function decodeProviderStatus(input: unknown): ProviderStatus {
@@ -5171,6 +5789,26 @@ function decodeSessionUserMessageValue(input: unknown, path: string): SessionUse
 	return result as unknown as SessionUserMessage;
 }
 
+export function decodeSetProjectCurvedBinding(input: unknown): SetProjectCurvedBinding {
+	return decodeSetProjectCurvedBindingValue(parseJsonInput(input), "SetProjectCurvedBinding");
+}
+
+export function encodeSetProjectCurvedBinding(value: SetProjectCurvedBinding): string {
+	return canonicalJson(decodeSetProjectCurvedBindingValue(value, "SetProjectCurvedBinding")) + "\n";
+}
+
+function decodeSetProjectCurvedBindingValue(input: unknown, path: string): SetProjectCurvedBinding {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projectId"];
+	result["projectId"] = expectString(raw0, fieldPath(path, "projectId"));
+	const raw1 = value["curvedBaseUrl"];
+	result["curvedBaseUrl"] = expectString(raw1, fieldPath(path, "curvedBaseUrl"));
+	const raw2 = value["curvedProjectKey"];
+	result["curvedProjectKey"] = expectString(raw2, fieldPath(path, "curvedProjectKey"));
+	return result as unknown as SetProjectCurvedBinding;
+}
+
 export function decodeSetRoleOverride(input: unknown): SetRoleOverride {
 	return decodeSetRoleOverrideValue(parseJsonInput(input), "SetRoleOverride");
 }
@@ -5597,6 +6235,30 @@ function decodeUnsubscribeStreamFrameValue(input: unknown, path: string): Unsubs
 	return result as unknown as UnsubscribeStreamFrame;
 }
 
+export function decodeUpdateProject(input: unknown): UpdateProject {
+	return decodeUpdateProjectValue(parseJsonInput(input), "UpdateProject");
+}
+
+export function encodeUpdateProject(value: UpdateProject): string {
+	return canonicalJson(decodeUpdateProjectValue(value, "UpdateProject")) + "\n";
+}
+
+function decodeUpdateProjectValue(input: unknown, path: string): UpdateProject {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projectId"];
+	result["projectId"] = expectString(raw0, fieldPath(path, "projectId"));
+	const raw1 = value["name"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["name"] = expectString(raw1, fieldPath(path, "name"));
+	}
+	const raw2 = value["autonomy"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["autonomy"] = expectString(raw2, fieldPath(path, "autonomy"));
+	}
+	return result as unknown as UpdateProject;
+}
+
 export function decodeUsageRecordedEvent(input: unknown): UsageRecordedEvent {
 	return decodeUsageRecordedEventValue(parseJsonInput(input), "UsageRecordedEvent");
 }
@@ -6001,6 +6663,22 @@ function decodeCommandValue(input: unknown, path: string): Command {
 			const content = decodeVerifyProviderKeyValue(value["content"], fieldPath(path, "content"));
 			return { "type": "verify_provider_key", "content": content } as unknown as Command;
 		}
+		case "create_project": {
+			const content = decodeCreateProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "create_project", "content": content } as unknown as Command;
+		}
+		case "update_project": {
+			const content = decodeUpdateProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "update_project", "content": content } as unknown as Command;
+		}
+		case "set_project_curved_binding": {
+			const content = decodeSetProjectCurvedBindingValue(value["content"], fieldPath(path, "content"));
+			return { "type": "set_project_curved_binding", "content": content } as unknown as Command;
+		}
+		case "clear_project_curved_binding": {
+			const content = decodeClearProjectCurvedBindingValue(value["content"], fieldPath(path, "content"));
+			return { "type": "clear_project_curved_binding", "content": content } as unknown as Command;
+		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown Command tag ${JSON.stringify(tag)}`);
 	}
@@ -6057,6 +6735,18 @@ function decodeCommandResultValue(input: unknown, path: string): CommandResult {
 		case "provider_key_verified": {
 			const content = decodeProviderStatusValue(value["content"], fieldPath(path, "content"));
 			return { "type": "provider_key_verified", "content": content } as unknown as CommandResult;
+		}
+		case "project_created": {
+			const content = decodeProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "project_created", "content": content } as unknown as CommandResult;
+		}
+		case "project_updated": {
+			const content = decodeProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "project_updated", "content": content } as unknown as CommandResult;
+		}
+		case "project_curved_binding_changed": {
+			const content = decodeProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "project_curved_binding_changed", "content": content } as unknown as CommandResult;
 		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown CommandResult tag ${JSON.stringify(tag)}`);
@@ -6215,6 +6905,7 @@ export interface GenericErrorBody {
 	message: string;
 	requestId?: string;
 	retryable: boolean;
+	details?: ErrorDetails;
 }
 
 export type ErrorDispatchOutcome =
@@ -6280,6 +6971,9 @@ export type EventDispatchOutcome =
 	| { kind: "event"; eventType: "card_withdrawn"; event: CardWithdrawnEvent }
 	| { kind: "event"; eventType: "hub_name_set"; event: HubNameSetEvent }
 	| { kind: "event"; eventType: "model_role_changed"; event: ModelRoleChangedEvent }
+	| { kind: "event"; eventType: "project_created"; event: ProjectCreatedEvent }
+	| { kind: "event"; eventType: "project_curved_binding_changed"; event: ProjectCurvedBindingChangedEvent }
+	| { kind: "event"; eventType: "project_updated"; event: ProjectUpdatedEvent }
 	| { kind: "event"; eventType: "provider_status_changed"; event: ProviderStatusChangedEvent }
 	| { kind: "event"; eventType: "session_renewed"; event: SessionRenewedEvent }
 	| { kind: "event"; eventType: "turn_cutoff_dismissed"; event: TurnCutoffDismissedEvent }
@@ -6351,6 +7045,24 @@ export function dispatchEvent(input: unknown): EventDispatchOutcome {
 		case "model_role_changed":
 			try {
 				return { kind: "event", eventType: "model_role_changed", event: decodeModelRoleChangedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_created":
+			try {
+				return { kind: "event", eventType: "project_created", event: decodeProjectCreatedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_curved_binding_changed":
+			try {
+				return { kind: "event", eventType: "project_curved_binding_changed", event: decodeProjectCurvedBindingChangedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_updated":
+			try {
+				return { kind: "event", eventType: "project_updated", event: decodeProjectUpdatedEventValue(object, "Event") };
 			} catch (error) {
 				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
 			}
@@ -6558,6 +7270,30 @@ export function dispatchCommand(input: unknown): CommandDispatchOutcome {
 			} catch (error) {
 				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
 			}
+		case "create_project":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "update_project":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "set_project_curved_binding":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "clear_project_curved_binding":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
 		default:
 			return { kind: "failure", reason: `unknown_command_type:${String(tag)}` };
 	}
@@ -6640,6 +7376,24 @@ export function dispatchCommandResult(input: unknown): CommandResultDispatchOutc
 				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
 			}
 		case "provider_key_verified":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_created":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_updated":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_curved_binding_changed":
 			try {
 				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
 			} catch (error) {
