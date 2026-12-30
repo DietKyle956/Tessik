@@ -20,12 +20,11 @@ use nix::sys::signal::Signal;
 #[cfg(unix)]
 use serde_json::{Value, json};
 use tempfile::TempDir;
-#[cfg(unix)]
-use tessik_contract::PROTOCOL_VERSION;
 use tessik_contract::{
-    ActorKind, EVENT_HUB_NAME_SET, EVENT_PROJECT_CREATED, EventActor, EventPayload, EventRefs,
-    HubNameSet,
+    ActorKind, EVENT_HUB_NAME_SET, EventActor, EventPayload, EventRefs, HubNameSet,
 };
+#[cfg(unix)]
+use tessik_contract::{EVENT_PROJECT_CREATED, PROTOCOL_VERSION};
 use tessik_store::{NewEvent, SUPPORTED_SCHEMA_VERSION, Store};
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
