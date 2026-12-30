@@ -42,7 +42,7 @@ use tessik_core::{
     RenewSessionOutcome, RenewSessionRecord, SessionLedger, SessionLedgerError, SessionRecord,
     SessionRowStatus, build_new_session_renewal, card_actions_reference_cutoff,
     card_effect_cutoff_id, emit_card as core_emit_card, new_card_message_id,
-    new_card_resolution_id, new_turn_cutoff_id, new_usage_record_id, new_wake_id,
+    new_card_resolution_id, new_project_id, new_turn_cutoff_id, new_usage_record_id, new_wake_id,
     normalize_effect_error_message, parse_model_role_overrides, parse_session_kind,
     plan_card_answer, plan_card_author_reply, plan_card_effect, plan_card_withdraw,
     provider_key_account, provider_status_for, revise_card as core_revise_card, validate_artifact,
@@ -510,7 +510,7 @@ pub struct CreateProjectInput {
     /// Raw uppercase key candidate; core validates grammar and the
     /// PERSONAL reservation.
     pub key: String,
-    /// Display name; core validates bounds.
+    /// Display name; core enforces non-emptiness.
     pub name: String,
     /// Raw autonomy spelling; absent selects the `open_pr` default.
     pub autonomy: Option<String>,
@@ -523,9 +523,9 @@ pub struct UpdateProjectInput {
     pub command_id: String,
     pub payload_hash: String,
     pub project_id: String,
-    /// Replacement display name; core validates bounds.
+    /// Replacement display name; core enforces non-emptiness.
     pub name: Option<String>,
-    /// Replacement autonomy spelling; core accepts wire and prose forms.
+    /// Replacement autonomy spelling; only canonical wire forms are accepted.
     pub autonomy: Option<String>,
     pub created_at_ms: i64,
 }
@@ -6396,15 +6396,6 @@ fn renewal_committed_event(event: StoredEvent) -> RenewSessionCommittedEvent {
 /// Display name of the seeded personal Project (ADR 0012 fixtures).
 const PERSONAL_PROJECT_NAME: &str = "Personal";
 
-/// Generates a fresh Project identifier as a lowercase UUIDv7 string.
-///
-/// TES-91 keeps generation store-local because tessik-core shipped this
-/// wave without a project id generator; relocate it into the domain layer
-/// with the next core change (ADR 0002 schema conventions).
-fn new_project_id() -> String {
-    Uuid::now_v7().to_string()
-}
-
 /// Validates the command envelope shared by the row-targeting Project
 /// commands before the writer thread runs.
 fn validate_project_mutation(
@@ -6777,6 +6768,7 @@ fn update_project_command(
     }
     let raw = query_project_row(&tx, &input.project_id)?.ok_or(StoreError::NotFound)?;
     let created_at_ms = raw.created_at_ms;
+    let updated_at_ms = raw.updated_at_ms;
     let current = raw.into_project()?;
     let validated = validate_update_project(
         current.kind,
@@ -6784,9 +6776,11 @@ fn update_project_command(
         input.autonomy.as_deref(),
     )
     .map_err(map_project_validation_error)?;
-    if input.created_at_ms < created_at_ms {
+    // `updated_at` never moves backwards: refuse anything older than
+    // creation or the row's current update.
+    if input.created_at_ms < created_at_ms.max(updated_at_ms) {
         return Err(StoreError::InvalidInput(
-            "project timestamp precedes creation".to_string(),
+            "project timestamp precedes creation or last update".to_string(),
         ));
     }
     let name = validated.name.unwrap_or_else(|| current.name.clone());
@@ -6826,6 +6820,7 @@ fn set_project_curved_binding_command(
     }
     let raw = query_project_row(&tx, &input.project_id)?.ok_or(StoreError::NotFound)?;
     let created_at_ms = raw.created_at_ms;
+    let updated_at_ms = raw.updated_at_ms;
     let current = raw.into_project()?;
     let validated = validate_set_curved_binding(
         current.kind,
@@ -6833,9 +6828,11 @@ fn set_project_curved_binding_command(
         &input.curved_project_key,
     )
     .map_err(map_project_validation_error)?;
-    if input.created_at_ms < created_at_ms {
+    // `updated_at` never moves backwards: refuse anything older than
+    // creation or the row's current update.
+    if input.created_at_ms < created_at_ms.max(updated_at_ms) {
         return Err(StoreError::InvalidInput(
-            "project timestamp precedes creation".to_string(),
+            "project timestamp precedes creation or last update".to_string(),
         ));
     }
     tx.execute(
@@ -6881,11 +6878,14 @@ fn clear_project_curved_binding_command(
     }
     let raw = query_project_row(&tx, &input.project_id)?.ok_or(StoreError::NotFound)?;
     let created_at_ms = raw.created_at_ms;
+    let updated_at_ms = raw.updated_at_ms;
     let current = raw.into_project()?;
     validate_clear_curved_binding(current.kind).map_err(map_project_validation_error)?;
-    if input.created_at_ms < created_at_ms {
+    // `updated_at` never moves backwards: refuse anything older than
+    // creation or the row's current update.
+    if input.created_at_ms < created_at_ms.max(updated_at_ms) {
         return Err(StoreError::InvalidInput(
-            "project timestamp precedes creation".to_string(),
+            "project timestamp precedes creation or last update".to_string(),
         ));
     }
     if current.curved_base_url.is_none() && current.curved_project_key.is_none() {

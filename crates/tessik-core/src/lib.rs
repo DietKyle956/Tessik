@@ -97,8 +97,8 @@ pub use model_roles::{
     validate_role_override, validate_role_override_role,
 };
 pub use project::{
-    PERSONAL_PROJECT_KEY, PROJECT_NAME_MAX_CHARS, ProjectValidationError, ValidatedCurvedBinding,
-    ValidatedNewProject, ValidatedProjectUpdate, normalize_curved_base_url, parse_autonomy_level,
+    PERSONAL_PROJECT_KEY, ProjectValidationError, ValidatedCurvedBinding, ValidatedNewProject,
+    ValidatedProjectUpdate, new_project_id, normalize_curved_base_url, parse_autonomy_level,
     validate_clear_curved_binding, validate_create_project, validate_set_curved_binding,
     validate_update_project,
 };

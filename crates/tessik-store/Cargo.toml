@@ -14,7 +14,7 @@ tessik-core = { path = "../tessik-core" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1"
 time = { version = "0.3", features = ["formatting"] }
-uuid = { version = "1", features = ["v4", "v7"] }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"

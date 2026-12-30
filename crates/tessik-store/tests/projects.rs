@@ -539,18 +539,18 @@ fn create_project_commits_row_event_receipt_and_replays() {
         .expect("stored receipt");
     assert_eq!(receipt, outcome.result);
 
-    // Prose autonomy spellings normalize to the canonical wire value.
-    let prose = store
+    // Wire autonomy spellings parse to the canonical enum value.
+    let parsed = store
         .create_project(CreateProjectInput {
             command_id: "cmd-beta".to_string(),
             payload_hash: "hash-beta".to_string(),
             key: "BETA".to_string(),
             name: "Beta Program".to_string(),
-            autonomy: Some("local-merge".to_string()),
+            autonomy: Some("local_merge".to_string()),
             created_at_ms: UPDATED_AT_MS,
         })
-        .expect("prose autonomy create");
-    match &prose.result {
+        .expect("wire autonomy create");
+    match &parsed.result {
         CommandResult::ProjectCreated(created) => {
             assert_eq!(created.autonomy, AutonomyLevel::LocalMerge);
         }
@@ -629,7 +629,7 @@ fn create_project_refuses_invalid_payloads_and_duplicate_keys_writing_nothing() 
     let store = Store::open(&db).expect("open store");
     seed_personal(&store, CREATED_AT_MS);
 
-    let attempts: [(String, String, String, Option<String>); 9] = [
+    let attempts: [(String, String, String, Option<String>); 8] = [
         ("PERSONAL".into(), "Reserved".into(), "hash".into(), None),
         ("acme".into(), "Lower".into(), "hash".into(), None),
         ("A".into(), "Short".into(), "hash".into(), None),
@@ -637,7 +637,6 @@ fn create_project_refuses_invalid_payloads_and_duplicate_keys_writing_nothing() 
         ("AB-C".into(), "Hyphen".into(), "hash".into(), None),
         ("GAMMA".into(), String::new(), "hash".into(), None),
         ("GAMMA".into(), "   ".into(), "hash".into(), None),
-        ("GAMMA".into(), "x".repeat(201), "hash".into(), None),
         (
             "GAMMA".into(),
             "Auto".into(),
@@ -744,7 +743,7 @@ fn update_project_mutates_settings_with_event_receipt_and_lock_refusals() {
         Some(acme.id.as_str())
     );
 
-    // An autonomy update accepts wire and prose spellings.
+    // An autonomy update parses the canonical wire spelling.
     let reposed = store
         .update_project(UpdateProjectInput {
             command_id: "cmd-autonomy".to_string(),
@@ -822,7 +821,7 @@ fn update_project_mutates_settings_with_event_receipt_and_lock_refusals() {
             payload_hash: "hash-lock".to_string(),
             project_id: personal.id.clone(),
             name: None,
-            autonomy: Some("open-pr".to_string()),
+            autonomy: Some("open_pr".to_string()),
             created_at_ms: 1_700_000_020_000,
         })
         .expect_err("personal autonomy lock");
@@ -893,6 +892,89 @@ fn update_project_mutates_settings_with_event_receipt_and_lock_refusals() {
         .expect("replay rename");
     assert_eq!(replay.result, renamed.result);
     assert!(replay.committed_events.is_empty());
+    store.close_clean().expect("close clean");
+}
+
+#[test]
+fn project_mutations_refuse_timestamps_before_the_stored_update() {
+    let dir = tempdir().expect("tempdir");
+    let db = dir.path().join("hub.db");
+    let store = Store::open(&db).expect("open store");
+    seed_personal(&store, CREATED_AT_MS);
+    let acme = create_acme(&store, "cmd-acme", "hash-acme", UPDATED_AT_MS);
+
+    // Advance `updated_at` past creation with a real mutation.
+    let renamed = store
+        .update_project(UpdateProjectInput {
+            command_id: "cmd-rename".to_string(),
+            payload_hash: "hash-rename".to_string(),
+            project_id: acme.id.clone(),
+            name: Some("Acme Refined".to_string()),
+            autonomy: None,
+            created_at_ms: 1_700_000_010_000,
+        })
+        .expect("rename");
+    match &renamed.result {
+        CommandResult::ProjectUpdated(project) => {
+            assert_eq!(project.name, "Acme Refined");
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+    let events_after_rename = store.events(&events_query()).expect("events").len();
+
+    // A timestamp after creation but before the stored update is refused:
+    // `updated_at` never moves backwards, even when the incoming timestamp
+    // stays above `created_at`.
+    let backwards = store
+        .update_project(UpdateProjectInput {
+            command_id: "cmd-backwards".to_string(),
+            payload_hash: "hash-backwards".to_string(),
+            project_id: acme.id.clone(),
+            name: Some("Backwards".to_string()),
+            autonomy: None,
+            created_at_ms: 1_700_000_007_000,
+        })
+        .expect_err("backwards timestamp");
+    assert!(matches!(backwards, StoreError::InvalidInput(_)));
+    assert!(
+        store
+            .lookup_command_receipt("cmd-backwards", "hash-backwards")
+            .expect("receipt lookup")
+            .is_none()
+    );
+    let unchanged = store
+        .project_by_id(&acme.id)
+        .expect("read")
+        .expect("row present");
+    assert_eq!(unchanged.name, "Acme Refined");
+    assert_eq!(unchanged.updated_at, "2023-11-14T22:13:30.000Z");
+    assert_eq!(
+        store.events(&events_query()).expect("events").len(),
+        events_after_rename
+    );
+
+    // The binding commands share the same floor; the backwards clear is
+    // refused before the idempotent unbound-project branch can succeed.
+    let bind_backwards = store
+        .set_project_curved_binding(SetProjectCurvedBindingInput {
+            command_id: "cmd-bind-backwards".to_string(),
+            payload_hash: "hash-bind-backwards".to_string(),
+            project_id: acme.id.clone(),
+            curved_base_url: "https://tracker.example.com".to_string(),
+            curved_project_key: "TES".to_string(),
+            created_at_ms: 1_700_000_007_000,
+        })
+        .expect_err("backwards binding");
+    assert!(matches!(bind_backwards, StoreError::InvalidInput(_)));
+    let clear_backwards = store
+        .clear_project_curved_binding(ClearProjectCurvedBindingInput {
+            command_id: "cmd-clear-backwards".to_string(),
+            payload_hash: "hash-clear-backwards".to_string(),
+            project_id: acme.id.clone(),
+            created_at_ms: 1_700_000_007_000,
+        })
+        .expect_err("backwards clear");
+    assert!(matches!(clear_backwards, StoreError::InvalidInput(_)));
     store.close_clean().expect("close clean");
 }
 
@@ -977,12 +1059,15 @@ fn curved_binding_set_and_clear_with_normalization_idempotence_and_locks() {
 
     // Invalid URLs and keys are refused atomically with nothing written.
     let events_before = store.events(&events_query()).expect("events").len();
-    let invalid: [(String, String); 5] = [
+    let invalid: [(String, String); 6] = [
         ("http://tracker.example.com".into(), "TES".into()),
         ("https://user@tracker.example.com".into(), "TES".into()),
         ("https://tracker.example.com/a/b".into(), "TES".into()),
         ("https://tracker.example.com".into(), "tes".into()),
         ("https://tracker.example.com".into(), "TOOLONGKEY1".into()),
+        // Byte offset 8 lands inside a multi-byte character: the prefix cut
+        // must refuse with a typed error instead of panicking.
+        ("https:\u{1f600}".into(), "TES".into()),
     ];
     for (index, (base_url, project_key)) in invalid.into_iter().enumerate() {
         let command_id = format!("cmd-invalid-bind-{index}");

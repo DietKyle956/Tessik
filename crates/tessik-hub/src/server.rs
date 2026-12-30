@@ -49,11 +49,11 @@ use tessik_core::{
 };
 use tessik_store::{
     AnswerCardInput, AnswerCardPreparation, CardAnswerOutcome, CardMessagesQuery,
-    ClearProjectCurvedBindingInput, ClearRoleOverrideInput, CreateProjectInput, EventsQuery,
-    MarkCardReadInput, ProviderKeyRecoveryInput, ProviderKeyStatusInput, ProviderKeyStatusOutcome,
-    ReplyCardInput, SetProjectCurvedBindingInput, SetRoleOverrideInput, Store, StoreError,
-    StoredCard, StoredCardMessage, StoredCardRevision, StoredEvent, UpdateProjectInput,
-    WithdrawCardInput,
+    ClearProjectCurvedBindingInput, ClearRoleOverrideInput, CommandOutcome, CreateProjectInput,
+    EventsQuery, MarkCardReadInput, ProviderKeyRecoveryInput, ProviderKeyStatusInput,
+    ProviderKeyStatusOutcome, ReplyCardInput, SetProjectCurvedBindingInput, SetRoleOverrideInput,
+    Store, StoreError, StoredCard, StoredCardMessage, StoredCardRevision, StoredEvent,
+    UpdateProjectInput, WithdrawCardInput,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -1947,17 +1947,15 @@ async fn execute_mark_card_read(
 
 /// Maps a `tessik-core` Project validation refusal onto the command error
 /// surface, keeping the stable code, sanitized message, and safe structured
-/// field details together.
+/// field details together. The personal-project lock routes through the
+/// shared constructor so its static message stays byte-identical to the
+/// store-mapped path and the contract fixture; every other refusal carries
+/// the core message verbatim.
 fn project_validation_failure(error: ProjectValidationError) -> CommandError {
-    let details = error.details().map(Box::new);
-    let message = match &error {
-        // Keep the personal-project lock byte-identical to the store-mapped
-        // path and the contract fixture; the refused setting travels in the
-        // structured field detail instead of the message.
-        ProjectValidationError::PersonalProjectLocked { .. } => PROJECT_LOCKED_MESSAGE.to_string(),
-        other => other.message(),
-    };
-    CommandError(error.code(), message, details)
+    match &error {
+        ProjectValidationError::PersonalProjectLocked { field } => personal_project_locked(field),
+        other => CommandError(other.code(), other.message(), other.details().map(Box::new)),
+    }
 }
 
 /// Resolves the stored Project kind for hub-side pre-validation so typed
@@ -1982,6 +1980,23 @@ const PROJECT_COMMAND_CONFLICT_MESSAGE: &str = "project command conflicts with c
 /// setting travels in the structured field detail instead of the message.
 const PROJECT_LOCKED_MESSAGE: &str = "personal project is locked";
 
+/// Builds the personal-Project lock refusal shared by the hub-side
+/// pre-validation and the store-mapped path: the stable dedicated code, the
+/// static sanitized message byte-identical to the contract fixture, and the
+/// machine-readable token of the refused setting in `details.field`. The
+/// message cannot be derived from the underlying errors: `tessik-core`
+/// appends a per-field prose suffix the fixture does not allow.
+fn personal_project_locked(field: &str) -> CommandError {
+    CommandError(
+        ErrorCode::PersonalProjectLocked,
+        PROJECT_LOCKED_MESSAGE.to_string(),
+        Some(Box::new(ErrorDetails {
+            field: Some(field.to_string()),
+            ..ErrorDetails::default()
+        })),
+    )
+}
+
 /// Maps a Project store refusal onto the contract surface: the personal
 /// Project lock keeps its dedicated code plus the machine-readable token of
 /// the refused setting, unknown Projects stay `not_found`, atomic conflicts
@@ -1990,14 +2005,7 @@ const PROJECT_LOCKED_MESSAGE: &str = "personal project is locked";
 /// echoes user input or internal paths.
 fn map_project_store_error(error: StoreError) -> CommandError {
     match error {
-        StoreError::PersonalProjectLocked { field } => CommandError(
-            ErrorCode::PersonalProjectLocked,
-            PROJECT_LOCKED_MESSAGE.to_string(),
-            Some(Box::new(ErrorDetails {
-                field: Some(field.to_string()),
-                ..ErrorDetails::default()
-            })),
-        ),
+        StoreError::PersonalProjectLocked { field } => personal_project_locked(field),
         StoreError::NotFound => CommandError(ErrorCode::NotFound, "not found".to_string(), None),
         StoreError::Conflict => CommandError(
             ErrorCode::Conflict,
@@ -2007,6 +2015,35 @@ fn map_project_store_error(error: StoreError) -> CommandError {
         StoreError::InvalidInput(message) => CommandError(ErrorCode::InvalidCommand, message, None),
         _ => CommandError(ErrorCode::Internal, "internal error".to_string(), None),
     }
+}
+
+/// Runs one Project command's blocking store commit, maps a store refusal
+/// onto the contract surface via [`map_project_store_error`], and publishes
+/// the committed events. Receipt replay, key uniqueness, the row, its
+/// durable event, and the receipt all share the store writer's single
+/// transaction; callers only build their typed input.
+async fn commit_project_command(
+    state: &AppState,
+    command_id: String,
+    commit: impl FnOnce(Store) -> Result<CommandOutcome, StoreError> + Send + 'static,
+) -> Result<CommandResponse, CommandError> {
+    let store = state.store.clone();
+    let outcome = match tokio::task::spawn_blocking(move || commit(store)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => return Err(map_project_store_error(error)),
+        Err(_) => {
+            return Err(CommandError(
+                ErrorCode::Internal,
+                "internal error".to_string(),
+                None,
+            ));
+        }
+    };
+    publish_committed_events(state, outcome.committed_events)?;
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
 }
 
 /// Commits one validated `create_project` command through the store writer;
@@ -2021,7 +2058,6 @@ async fn execute_create_project(
     autonomy: Option<String>,
     created_at_ms: i64,
 ) -> Result<CommandResponse, CommandError> {
-    let store = state.store.clone();
     let input = CreateProjectInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -2030,22 +2066,7 @@ async fn execute_create_project(
         autonomy,
         created_at_ms,
     };
-    let outcome = match tokio::task::spawn_blocking(move || store.create_project(input)).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => return Err(map_project_store_error(error)),
-        Err(_) => {
-            return Err(CommandError(
-                ErrorCode::Internal,
-                "internal error".to_string(),
-                None,
-            ));
-        }
-    };
-    publish_committed_events(state, outcome.committed_events)?;
-    Ok(CommandResponse {
-        command_id,
-        result: outcome.result,
-    })
+    commit_project_command(state, command_id, move |store| store.create_project(input)).await
 }
 
 /// Commits one `update_project` command; the store rechecks the stored kind
@@ -2059,7 +2080,6 @@ async fn execute_update_project(
     autonomy: Option<String>,
     created_at_ms: i64,
 ) -> Result<CommandResponse, CommandError> {
-    let store = state.store.clone();
     let input = UpdateProjectInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -2068,22 +2088,7 @@ async fn execute_update_project(
         autonomy,
         created_at_ms,
     };
-    let outcome = match tokio::task::spawn_blocking(move || store.update_project(input)).await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => return Err(map_project_store_error(error)),
-        Err(_) => {
-            return Err(CommandError(
-                ErrorCode::Internal,
-                "internal error".to_string(),
-                None,
-            ));
-        }
-    };
-    publish_committed_events(state, outcome.committed_events)?;
-    Ok(CommandResponse {
-        command_id,
-        result: outcome.result,
-    })
+    commit_project_command(state, command_id, move |store| store.update_project(input)).await
 }
 
 /// Commits one `set_project_curved_binding` command; the raw base URL is
@@ -2097,7 +2102,6 @@ async fn execute_set_project_curved_binding(
     curved_project_key: String,
     created_at_ms: i64,
 ) -> Result<CommandResponse, CommandError> {
-    let store = state.store.clone();
     let input = SetProjectCurvedBindingInput {
         command_id: command_id.clone(),
         payload_hash,
@@ -2106,23 +2110,10 @@ async fn execute_set_project_curved_binding(
         curved_project_key,
         created_at_ms,
     };
-    let outcome =
-        match tokio::task::spawn_blocking(move || store.set_project_curved_binding(input)).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(error)) => return Err(map_project_store_error(error)),
-            Err(_) => {
-                return Err(CommandError(
-                    ErrorCode::Internal,
-                    "internal error".to_string(),
-                    None,
-                ));
-            }
-        };
-    publish_committed_events(state, outcome.committed_events)?;
-    Ok(CommandResponse {
-        command_id,
-        result: outcome.result,
+    commit_project_command(state, command_id, move |store| {
+        store.set_project_curved_binding(input)
     })
+    .await
 }
 
 /// Commits one `clear_project_curved_binding` command; clearing an unbound
@@ -2134,33 +2125,16 @@ async fn execute_clear_project_curved_binding(
     project_id: String,
     created_at_ms: i64,
 ) -> Result<CommandResponse, CommandError> {
-    let store = state.store.clone();
     let input = ClearProjectCurvedBindingInput {
         command_id: command_id.clone(),
         payload_hash,
         project_id,
         created_at_ms,
     };
-    let outcome = match tokio::task::spawn_blocking(move || {
+    commit_project_command(state, command_id, move |store| {
         store.clear_project_curved_binding(input)
     })
     .await
-    {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(error)) => return Err(map_project_store_error(error)),
-        Err(_) => {
-            return Err(CommandError(
-                ErrorCode::Internal,
-                "internal error".to_string(),
-                None,
-            ));
-        }
-    };
-    publish_committed_events(state, outcome.committed_events)?;
-    Ok(CommandResponse {
-        command_id,
-        result: outcome.result,
-    })
 }
 
 fn publish_committed_events(
@@ -2683,23 +2657,17 @@ async fn method_not_allowed(Extension(request_id): Extension<RequestId>) -> Resp
     error_response(ErrorCode::InvalidCommand, "method not allowed", &request_id)
 }
 
+/// Builds a plain command error envelope; the single-envelope builder is
+/// [`error_response_with_details`], which this delegates to with no details
+/// so detail-less envelopes stay byte-identical to the legacy shape.
 fn error_response(code: ErrorCode, message: &str, request_id: &RequestId) -> Response {
-    let status = status_for_code(&code);
-    let envelope = ErrorEnvelope {
-        error: ErrorBody {
-            code,
-            message: message.to_string(),
-            request_id: Some(request_id.as_str().to_string()),
-            retryable: false,
-            details: None,
-        },
-    };
-    (status, Json(envelope)).into_response()
+    error_response_with_details(&CommandError(code, message.to_string(), None), request_id)
 }
 
-/// Renders a [`CommandError`] envelope with its optional safe structured
-/// details. Used where domain refusals carry field tokens, such as the
-/// personal Project lock.
+/// Renders the one [`CommandError`] envelope surface with its optional safe
+/// structured details. Used directly where domain refusals carry field
+/// tokens, such as the personal Project lock, and by [`error_response`] for
+/// every other command error.
 fn error_response_with_details(error: &CommandError, request_id: &RequestId) -> Response {
     let CommandError(code, message, details) = error;
     let status = status_for_code(code);

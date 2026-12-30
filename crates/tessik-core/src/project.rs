@@ -1,8 +1,8 @@
 //! Pure Project validation (ADR 0012).
 //!
 //! Clock-free, filesystem-free, network-free validators for the Project
-//! command surface: key grammar and the PERSONAL reservation, name bounds,
-//! autonomy vocabulary parsing, Curved origin normalization, and the
+//! command surface: key grammar and the PERSONAL reservation, the non-empty
+//! name rule, canonical autonomy wire vocabulary, Curved origin normalization, and the
 //! personal-Project lock. Refusals carry stable contract error codes and
 //! safe structured field details; messages never echo user input or leak
 //! internals (CODING_STANDARDS). Store-level uniqueness checks (a key that
@@ -11,15 +11,15 @@
 use std::fmt;
 
 use tessik_contract::{AutonomyLevel, ErrorCode, ErrorDetails, ProjectKind};
+use uuid::Uuid;
 
 /// Reserved key of the seeded personal Project (ADR 0012).
 pub const PERSONAL_PROJECT_KEY: &str = "PERSONAL";
 
-/// Maximum character count of a Project display name.
-///
-/// ADR 0012 leaves the name unbounded in prose; this mirrors the card-title
-/// display-name convention so both human-facing labels share one bound.
-pub const PROJECT_NAME_MAX_CHARS: usize = 200;
+/// Generate a new Project identifier as a lowercase UUIDv7 string.
+pub fn new_project_id() -> String {
+    Uuid::now_v7().to_string()
+}
 
 /// Typed refusal from a Project validator.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,9 +32,7 @@ pub enum ProjectValidationError {
     KeyReservedPersonal,
     /// The name was empty or whitespace-only.
     NameEmpty,
-    /// The name exceeded [`PROJECT_NAME_MAX_CHARS`] characters.
-    NameTooLong,
-    /// The autonomy spelling matched neither wire nor prose vocabulary.
+    /// The autonomy spelling was not one of the canonical wire values.
     AutonomyUnknown,
     /// The Curved base URL was not an absolute HTTPS origin-form URL.
     CurvedBaseUrlInvalid,
@@ -62,7 +60,7 @@ impl ProjectValidationError {
     pub fn field(&self) -> Option<&'static str> {
         match self {
             Self::KeyEmpty | Self::KeyInvalid | Self::KeyReservedPersonal => Some("key"),
-            Self::NameEmpty | Self::NameTooLong => Some("name"),
+            Self::NameEmpty => Some("name"),
             Self::AutonomyUnknown => Some("autonomy"),
             Self::CurvedBaseUrlInvalid => Some("curvedBaseUrl"),
             Self::CurvedProjectKeyInvalid => Some("curvedProjectKey"),
@@ -92,9 +90,6 @@ impl ProjectValidationError {
                 format!("project key {PERSONAL_PROJECT_KEY} is reserved for the personal project")
             }
             Self::NameEmpty => "project name must not be empty".to_string(),
-            Self::NameTooLong => {
-                format!("project name must be at most {PROJECT_NAME_MAX_CHARS} characters")
-            }
             Self::AutonomyUnknown => {
                 "autonomy must be one of ask, local_merge, open_pr".to_string()
             }
@@ -127,7 +122,7 @@ impl std::error::Error for ProjectValidationError {}
 pub struct ValidatedNewProject {
     /// Grammar-checked, non-reserved uppercase key.
     pub key: String,
-    /// Bounded display name exactly as supplied.
+    /// Display name exactly as supplied.
     pub name: String,
     /// Parsed autonomy level including the `open_pr` default.
     pub autonomy: AutonomyLevel,
@@ -177,24 +172,21 @@ fn validate_name(name: &str) -> Result<(), ProjectValidationError> {
     if name.trim().is_empty() {
         return Err(ProjectValidationError::NameEmpty);
     }
-    if name.chars().count() > PROJECT_NAME_MAX_CHARS {
-        return Err(ProjectValidationError::NameTooLong);
-    }
     Ok(())
 }
 
 /// Parse the raw autonomy spelling from a command payload.
 ///
-/// Accepts the canonical wire values (`ask`, `local_merge`, `open_pr`) and
-/// their documented prose spellings (`ask`, `local-merge`, `open-pr`).
-/// Matching is exact and lowercase: case variants, padding, and other
-/// aliases are refused. An absent payload field selects
-/// [`AutonomyLevel::default`] at the caller.
+/// Accepts only the canonical wire values (`ask`, `local_merge`, `open_pr`).
+/// Prose spellings such as `local-merge` are documentation vocabulary and
+/// are refused here. Matching is exact and lowercase: case variants,
+/// padding, and any other spelling are refused. An absent payload field
+/// selects [`AutonomyLevel::default`] at the caller.
 pub fn parse_autonomy_level(raw: &str) -> Result<AutonomyLevel, ProjectValidationError> {
     match raw {
         "ask" => Ok(AutonomyLevel::Ask),
-        "local_merge" | "local-merge" => Ok(AutonomyLevel::LocalMerge),
-        "open_pr" | "open-pr" => Ok(AutonomyLevel::OpenPr),
+        "local_merge" => Ok(AutonomyLevel::LocalMerge),
+        "open_pr" => Ok(AutonomyLevel::OpenPr),
         _ => Err(ProjectValidationError::AutonomyUnknown),
     }
 }
@@ -236,7 +228,7 @@ pub fn validate_create_project(
 /// The personal Project refuses autonomy changes with a typed
 /// `personal_project_locked` refusal; the ADR 0012 enumeration lists
 /// key/kind/autonomy/binding/default-repo changes as refused while the
-/// display name stays editable within the same bounds. Key and kind are
+/// display name stays editable under the same non-empty rule. Key and kind are
 /// immutable and never appear in the payload; repository concerns belong to
 /// the repository subsystem specification. An update carrying no mutable
 /// field is refused rather than silently succeeding.
@@ -331,11 +323,13 @@ pub fn normalize_curved_base_url(raw: &str) -> Result<String, ProjectValidationE
 
 fn strip_https_prefix(value: &str) -> Option<&str> {
     const PREFIX: &str = "https://";
-    if value.len() < PREFIX.len() {
+    // A fixed-offset cut can land inside a multi-byte character; `get`
+    // refuses non-boundary offsets instead of panicking like `split_at`.
+    let head = value.get(..PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(PREFIX) {
         return None;
     }
-    let (head, rest) = value.split_at(PREFIX.len());
-    head.eq_ignore_ascii_case(PREFIX).then_some(rest)
+    value.get(PREFIX.len()..)
 }
 
 /// Validate a `set_project_curved_binding` payload against the Project's

@@ -980,6 +980,20 @@ describe("error dispatch", () => {
     expect(outcome.error.details).toEqual({ field: "autonomy" });
   });
 
+  test("error_personal_project_locked_curved_binding fixture body dispatches as typed error with details", async () => {
+    const envelope = await readFixtureObject(
+      "error_personal_project_locked_curved_binding.json",
+    );
+    const body = objectAt(envelope, "error");
+    const outcome = expectKind(dispatchError(body), "error");
+    expect(outcome.error).toEqual(decodeErrorBody(body));
+    expect(outcome.error.code).toBe("personal_project_locked");
+    expect(outcome.error.message).toBe("personal project is locked");
+    expect(outcome.error.retryable).toBe(false);
+    expect("requestId" in outcome.error).toBe(false);
+    expect(outcome.error.details).toEqual({ field: "curvedBinding" });
+  });
+
   test("unknown error code falls back to generic error preserving fields", () => {
     const outcome = expectKind(
       dispatchError({

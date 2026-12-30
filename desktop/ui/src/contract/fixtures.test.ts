@@ -1201,6 +1201,18 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "error_personal_project_locked_curved_binding.json",
+    "error",
+    decodeErrorEnvelope,
+    encodeErrorEnvelope,
+    (root) => {
+      addUnknownField(root);
+      const error = objectAt(root, "error");
+      addUnknownField(error, "unknownErrorField");
+      addUnknownField(objectAt(error, "details"), "unknownDetailField");
+    },
+  ),
+  defineFixture(
     "role_assignment.json",
     "role-assignment",
     decodeRoleAssignment,
@@ -1912,6 +1924,7 @@ describe("canonical fixtures", () => {
       "error",
       "error",
       "error",
+      "error",
       "event",
       "event",
       "event",
@@ -2396,6 +2409,17 @@ describe("canonical fixtures", () => {
       retryable: false,
     });
     expect(lockedError.error.requestId).toBeUndefined();
+
+    const lockedCurvedBindingError = decodeErrorEnvelope(
+      await readFixture("error_personal_project_locked_curved_binding.json"),
+    );
+    expect(lockedCurvedBindingError.error).toEqual({
+      code: "personal_project_locked",
+      details: { field: "curvedBinding" },
+      message: "personal project is locked",
+      retryable: false,
+    });
+    expect(lockedCurvedBindingError.error.requestId).toBeUndefined();
   });
 
   test("usage_recorded fixtures carry attribution and keep absent optionals distinct", async () => {

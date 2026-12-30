@@ -3207,6 +3207,8 @@ fn invalid_authoring_fixtures_are_split_between_schema_and_core_refusals() {
         "project_key_reserved_personal.json",
         "project_name_empty.json",
         "project_autonomy_unknown.json",
+        "project_autonomy_prose_alias.json",
+        "project_update_empty.json",
         "project_set_curved_binding_http_url.json",
         "project_set_curved_binding_bad_key.json",
         "project_set_curved_binding_userinfo.json",
@@ -7715,8 +7717,8 @@ fn project_kind_and_autonomy_wire_values_match_documented_values() {
         );
     }
 
-    // The ADR default is `open-pr`; the contract parse stays wire-strict so
-    // prose tolerance lives in `tessik-core` validation.
+    // The ADR default is `open-pr`; the contract parse stays wire-strict, so
+    // `tessik-core` refuses prose spellings on the command wire.
     assert_eq!(AutonomyLevel::default(), AutonomyLevel::OpenPr);
     assert_eq!(AutonomyLevel::parse("open-pr"), None);
     assert_eq!(AutonomyLevel::parse("LOCAL_MERGE"), None);
@@ -7759,6 +7761,25 @@ fn error_personal_project_locked_fixture_round_trips_and_matches_literals() {
         envelope.error.details,
         Some(ErrorDetails {
             field: Some("autonomy".to_string()),
+            ..ErrorDetails::default()
+        })
+    );
+}
+
+#[test]
+fn error_personal_project_locked_curved_binding_fixture_round_trips_and_matches_literals() {
+    // Both binding commands emit this identical lock body; the field token
+    // distinguishes it from the autonomy lock fixture above.
+    let envelope: ErrorEnvelope =
+        assert_canonical_round_trip("error_personal_project_locked_curved_binding.json");
+    assert_eq!(envelope.error.code, ErrorCode::PersonalProjectLocked);
+    assert_eq!(envelope.error.message, "personal project is locked");
+    assert_eq!(envelope.error.request_id, None);
+    assert!(!envelope.error.retryable);
+    assert_eq!(
+        envelope.error.details,
+        Some(ErrorDetails {
+            field: Some("curvedBinding".to_string()),
             ..ErrorDetails::default()
         })
     );

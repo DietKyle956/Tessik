@@ -1110,6 +1110,24 @@ final class ContractFixtureTests: XCTestCase {
         assertFixtureBytes(try encodeErrorEnvelopeJSON(envelope), equalsFixture: fixtureText)
     }
 
+    func testPersonalProjectLockedCurvedBindingErrorFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("error_personal_project_locked_curved_binding.json")
+        let envelope = try decodeErrorEnvelope(fixtureText)
+
+        XCTAssertEqual(envelope.error.code, .personalProjectLocked)
+        XCTAssertEqual(envelope.error.code.rawValue, "personal_project_locked")
+        XCTAssertEqual(envelope.error.message, "personal project is locked")
+        XCTAssertNil(envelope.error.requestId)
+        XCTAssertFalse(envelope.error.retryable)
+        XCTAssertEqual(envelope.error.details?.field, "curvedBinding")
+        XCTAssertNil(envelope.error.details?.repoId)
+        XCTAssertNil(envelope.error.details?.branch)
+        XCTAssertNil(envelope.error.details?.path)
+        XCTAssertNil(envelope.error.details?.verification)
+
+        assertFixtureBytes(try encodeErrorEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
     func testSessionRenewedEventFixtureRoundTrip() throws {
         let fixtureText = try loadFixture("session_renewed_event.json")
         let event = try decodeSessionRenewedEvent(fixtureText)
@@ -1994,6 +2012,22 @@ final class ContractFixtureTests: XCTestCase {
     func testPersonalProjectLockedErrorIgnoresUnknownFields() throws {
         try assertUnknownFieldsIgnored(
             fixture: "error_personal_project_locked.json",
+            decode: { try decodeErrorEnvelope($0) },
+            encode: { try encodeErrorEnvelopeJSON($0) }
+        ) { root in
+            root["futureEnvelopeField"] = true
+            var error = try XCTUnwrap(root["error"] as? [String: Any])
+            error["futureErrorField"] = true
+            var details = try XCTUnwrap(error["details"] as? [String: Any])
+            details["futureDetailField"] = true
+            error["details"] = details
+            root["error"] = error
+        }
+    }
+
+    func testPersonalProjectLockedCurvedBindingErrorIgnoresUnknownFields() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "error_personal_project_locked_curved_binding.json",
             decode: { try decodeErrorEnvelope($0) },
             encode: { try encodeErrorEnvelopeJSON($0) }
         ) { root in

@@ -485,9 +485,10 @@ per store), display `name`, locked-or-`standard` `kind`, Project-scoped
 (a plain id reference until the repositories table lands with TES-92),
 timestamps, and the optional Curved binding (`curved_base_url`,
 `curved_project_key`). SQL checks close the key and Curved-project-key
-grammars, the `kind` and `autonomy` vocabularies, timestamp sanity, and the
-atomic binding pair (normalized HTTPS origin form plus a valid Curved key,
-set together or cleared together). The personal lock is enforced in schema:
+grammars, the non-empty name, the `kind` and `autonomy` vocabularies,
+timestamp sanity, and the atomic binding pair (normalized HTTPS origin
+form plus a valid Curved key, set together or cleared together). The
+personal lock is enforced in schema:
 the `personal` kind admits only the fixed PERSONAL key with `local_merge`
 autonomy and no binding, and no standard Project may ever claim the reserved
 PERSONAL key. A partial unique index on `kind` where `kind = 'personal'`
@@ -508,8 +509,9 @@ The four Project commands validate through `crates/tessik-core/src/project.rs`
 and commit state, durable event, and receipt in one writer transaction:
 
 - `create_project` validates key grammar and the PERSONAL reservation, name
-  bounds, and autonomy vocabulary; an absent autonomy selects the `open_pr`
-  default. A key that already exists in another row is a `Conflict` that
+  non-emptiness, and the canonical autonomy wire vocabulary; an absent
+  autonomy selects the `open_pr` default. A key that already exists in
+  another row is a `Conflict` that
   writes nothing, and every refusal leaves no row, receipt, or event behind.
   The result carries the full created Project and commits the quiet
   `project_created` event.
@@ -517,8 +519,7 @@ and commit state, durable event, and receipt in one writer transaction:
   immutable through the payload shape, and default-repository changes belong
   to the repository subsystem specification (TES-92). An update carrying
   neither mutable field is refused with `InvalidInput`, an unknown id with
-  `NotFound`, and a timestamp older than creation with `InvalidInput`. The
-  event carries the post-change values.
+  `NotFound`. The event carries the post-change values.
 - `set_project_curved_binding` normalizes the raw base URL to its HTTPS
   origin form (lowercased host, default port dropped) before storage and
   replaces any existing binding. Invalid URLs or keys refuse atomically with
@@ -528,10 +529,14 @@ and commit state, durable event, and receipt in one writer transaction:
   current row returned, but no event or row change occurs (matching the
   cleared-role-override convention).
 
+The update and both binding mutations refuse a command timestamp older than
+the row's creation or current `updated_at` with `InvalidInput`: `updated_at`
+never moves backwards.
+
 Mutations targeting the locked personal Project refuse with the typed
 `StoreError::PersonalProjectLocked` carrying the refused-setting token
 (`autonomy` or `curvedBinding`) and write no receipt, state, or event; the
-display name remains editable within the same core bounds. Reads:
+display name remains editable under the same non-empty rule. Reads:
 `list_projects` returns every Project ordered by creation time then id;
 `project_by_id` resolves one row through the read-only pool (`None` when
 absent, `InvalidInput` for an empty id). Malformed stored rows map to

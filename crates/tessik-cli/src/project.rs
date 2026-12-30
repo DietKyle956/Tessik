@@ -32,7 +32,7 @@ pub(crate) fn run_create(
     name: &str,
     autonomy: Option<&str>,
 ) -> Result<String, CliError> {
-    // Key grammar, the PERSONAL reservation, name bounds, and autonomy
+    // Key grammar, the PERSONAL reservation, name non-emptiness, and autonomy
     // spelling are validated by the Hub with typed refusals; the CLI forwards
     // raw values so one validator owns the rules.
     let command = Command::CreateProject(CreateProject {

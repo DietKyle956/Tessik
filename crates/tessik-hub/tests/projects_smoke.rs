@@ -1149,7 +1149,6 @@ fn create_refusals_are_typed_atomic_and_leave_command_ids_usable() {
 
     const KEY_GRAMMAR: &str =
         "project key must be 2-10 uppercase letters or digits starting with a letter";
-    let long_name = "n".repeat(201);
     let cases: &[(&str, Value, &str, &str, Option<&str>)] = &[
         (
             "0190d8f0-0000-7000-8000-000000000b01",
@@ -1205,13 +1204,6 @@ fn create_refusals_are_typed_atomic_and_leave_command_ids_usable() {
             json!({"type": "create_project", "content": {"key": "ACME", "name": ""}}),
             "invalid_command",
             "project name must not be empty",
-            Some("name"),
-        ),
-        (
-            "0190d8f0-0000-7000-8000-000000000b09",
-            json!({"type": "create_project", "content": {"key": "ACME", "name": long_name}}),
-            "invalid_command",
-            "project name must be at most 200 characters",
             Some("name"),
         ),
         (
@@ -1275,6 +1267,85 @@ fn create_refusals_are_typed_atomic_and_leave_command_ids_usable() {
         Some(3)
     );
     assert_eq!(fetch_events(&info).len(), 3);
+}
+
+#[test]
+fn prose_autonomy_aliases_are_refused_without_receipt_state_or_event() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let (_guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+
+    assert_personal_seed_project(&info);
+
+    // Prose spellings are documentation vocabulary, not wire values: the
+    // create path refuses them as typed invalid_command refusals naming the
+    // refused setting in details.field.
+    const ALIASES: [&str; 2] = ["local-merge", "open-pr"];
+    for (index, alias) in ALIASES.iter().enumerate() {
+        let command_id = format!("0190d8f0-0000-7000-8000-000000000e0{index}");
+        let refused = post_command(
+            &info,
+            &create_project_command(&command_id, "FORGE", "Forge", Some(alias)),
+        );
+        assert_error_envelope(
+            &refused,
+            400,
+            "invalid_command",
+            "autonomy must be one of ask, local_merge, open_pr",
+            Some("autonomy"),
+            &info.token,
+        );
+    }
+
+    // Both refusals wrote nothing: only the seed row and seed event remain.
+    assert_eq!(
+        fetch_projects(&info)["projects"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(fetch_events(&info).len(), 1);
+
+    // No receipt was written either: a refused command id stays usable, and
+    // replaying one with the canonical wire value commits normally.
+    let accepted = post_command(
+        &info,
+        &create_project_command(
+            "0190d8f0-0000-7000-8000-000000000e00",
+            "FORGE",
+            "Forge",
+            Some("local_merge"),
+        ),
+    );
+    assert_eq!(accepted.status, 200, "body: {}", accepted.body_text());
+    assert_eq!(accepted.json()["result"]["type"], json!("project_created"));
+    let forge_id = assert_project_value(
+        &accepted.json()["result"]["content"],
+        "FORGE",
+        "Forge",
+        ProjectKind::Standard,
+        AutonomyLevel::LocalMerge,
+        "wire autonomy project after alias refusal",
+    );
+    assert_eq!(fetch_events(&info).len(), 2);
+
+    // The update path refuses the same prose spelling atomically.
+    let update_id = "0190d8f0-0000-7000-8000-000000000e02";
+    let update_refused = post_command(
+        &info,
+        &update_project_command(update_id, &forge_id, None, Some("open-pr")),
+    );
+    assert_error_envelope(
+        &update_refused,
+        400,
+        "invalid_command",
+        "autonomy must be one of ask, local_merge, open_pr",
+        Some("autonomy"),
+        &info.token,
+    );
+    assert_eq!(fetch_events(&info).len(), 2);
+    assert_eq!(
+        fetch_projects(&info)["projects"].as_array().map(Vec::len),
+        Some(2)
+    );
 }
 
 #[test]
@@ -1351,7 +1422,7 @@ fn personal_project_lock_refuses_with_structured_details_and_writes_nothing() {
     );
     assert_eq!(fetch_events(&info).len(), 1);
 
-    // The display name stays editable within the same bounds.
+    // The display name stays editable under the same non-empty rule.
     let rename_id = "0190d8f0-0000-7000-8000-000000000c04";
     let renamed = post_command(
         &info,
@@ -1384,17 +1455,18 @@ fn curved_binding_set_clear_normalizes_and_refuses_typed() {
     let create_id = "0190d8f0-0000-7000-8000-000000000d01";
     let created = post_command(
         &info,
-        &create_project_command(create_id, "FORGE", "Forge", Some("open-pr")),
+        &create_project_command(create_id, "FORGE", "Forge", Some("open_pr")),
     );
     assert_eq!(created.status, 200, "body: {}", created.body_text());
-    // Prose autonomy spellings are accepted and stored as wire values.
+    // The canonical wire spelling is stored verbatim; prose spellings such
+    // as `local-merge` are refused, asserted by the alias-refusal test.
     assert_project_value(
         &created.json()["result"]["content"],
         "FORGE",
         "Forge",
         ProjectKind::Standard,
         AutonomyLevel::OpenPr,
-        "prose autonomy project",
+        "wire autonomy project",
     );
     let forge_id = created.json()["result"]["content"]["id"]
         .as_str()

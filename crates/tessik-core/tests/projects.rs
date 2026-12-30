@@ -1,6 +1,6 @@
 //! Pure Project validation matrix per ADR 0012 and the TES-26 testing
-//! decisions: key grammar boundaries, name bounds, autonomy wire/prose
-//! vocabulary, Curved origin normalization, personal-lock refusals, and the
+//! decisions: key grammar boundaries, the non-empty name rule, canonical
+//! autonomy wire values, Curved origin normalization, personal-lock refusals, and the
 //! canonical invalid command fixtures consumed from the contract crate.
 
 use std::error::Error;
@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use tessik_contract::{AutonomyLevel, Command, CommandRequest, ErrorCode, ProjectKind};
 use tessik_core::{
-    PERSONAL_PROJECT_KEY, PROJECT_NAME_MAX_CHARS, ProjectValidationError, ValidatedCurvedBinding,
-    ValidatedNewProject, ValidatedProjectUpdate, normalize_curved_base_url, parse_autonomy_level,
+    PERSONAL_PROJECT_KEY, ProjectValidationError, ValidatedCurvedBinding, ValidatedNewProject,
+    ValidatedProjectUpdate, new_project_id, normalize_curved_base_url, parse_autonomy_level,
     validate_clear_curved_binding, validate_create_project, validate_set_curved_binding,
     validate_update_project,
 };
@@ -43,6 +43,32 @@ fn set_binding_from_fixture(name: &str) -> tessik_contract::SetProjectCurvedBind
     match request.command {
         Command::SetProjectCurvedBinding(payload) => payload,
         other => panic!("fixture {name} must carry set_project_curved_binding, got {other:?}"),
+    }
+}
+
+fn update_project_from_fixture(name: &str) -> tessik_contract::UpdateProject {
+    let raw = read_invalid_fixture(name);
+    let request: CommandRequest = serde_json::from_str(&raw)
+        .unwrap_or_else(|error| panic!("fixture {name} must decode: {error}"));
+    match request.command {
+        Command::UpdateProject(payload) => payload,
+        other => panic!("fixture {name} must carry update_project, got {other:?}"),
+    }
+}
+
+// --- Identifier generation --------------------------------------------------
+
+#[test]
+fn new_project_id_is_lowercase_uuid_v7() {
+    // Domain-layer identifier generation follows the same pattern as the
+    // other entities: lowercase UUIDv7 strings, unique across calls.
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..64 {
+        let id = new_project_id();
+        assert_eq!(id, id.to_ascii_lowercase());
+        let parsed = uuid::Uuid::parse_str(&id).expect("project id parses as a UUID");
+        assert_eq!(parsed.get_version_num(), 7);
+        assert!(seen.insert(id), "project ids must be unique");
     }
 }
 
@@ -179,15 +205,17 @@ fn key_errors_take_precedence_over_name_errors() {
     );
 }
 
-// --- Project name bounds -------------------------------------------------
+// --- Project name rule ---------------------------------------------------
 
 #[test]
-fn name_accepts_the_maximum_character_count() {
-    let name = "a".repeat(PROJECT_NAME_MAX_CHARS);
-    assert!(validate_create_project("ACME", &name, None).is_ok());
-    // Character counting, not byte counting: multi-byte scalars count once.
-    let accented = "\u{e9}".repeat(PROJECT_NAME_MAX_CHARS);
-    assert!(validate_create_project("ACME", &accented, None).is_ok());
+fn name_has_no_upper_bound() {
+    // ADR 0012 specifies no length bound on the display name; only the
+    // non-empty rule remains. Long names survive both create and update,
+    // including multi-byte scalars counted per character rather than byte.
+    let long = "a".repeat(4096);
+    assert!(validate_create_project("ACME", &long, None).is_ok());
+    let accented = "\u{e9}".repeat(4096);
+    assert!(validate_update_project(ProjectKind::Standard, Some(&accented), None).is_ok());
 }
 
 #[test]
@@ -199,20 +227,6 @@ fn name_rejects_empty_and_whitespace_only() {
     assert_eq!(
         validate_create_project("ACME", "   \t ", None),
         Err(ProjectValidationError::NameEmpty)
-    );
-}
-
-#[test]
-fn name_rejects_more_than_the_maximum_characters() {
-    let name = "a".repeat(PROJECT_NAME_MAX_CHARS + 1);
-    assert_eq!(
-        validate_create_project("ACME", &name, None),
-        Err(ProjectValidationError::NameTooLong)
-    );
-    let accented = "\u{e9}".repeat(PROJECT_NAME_MAX_CHARS + 1);
-    assert_eq!(
-        validate_create_project("ACME", &accented, None),
-        Err(ProjectValidationError::NameTooLong)
     );
 }
 
@@ -229,12 +243,17 @@ fn parse_autonomy_accepts_wire_values() {
 }
 
 #[test]
-fn parse_autonomy_accepts_prose_spellings() {
+fn parse_autonomy_rejects_prose_spellings() {
+    // Prose spellings are documentation vocabulary; the command wire accepts
+    // only the canonical snake_case values (ADR 0012).
     assert_eq!(
         parse_autonomy_level("local-merge"),
-        Ok(AutonomyLevel::LocalMerge)
+        Err(ProjectValidationError::AutonomyUnknown)
     );
-    assert_eq!(parse_autonomy_level("open-pr"), Ok(AutonomyLevel::OpenPr));
+    assert_eq!(
+        parse_autonomy_level("open-pr"),
+        Err(ProjectValidationError::AutonomyUnknown)
+    );
 }
 
 #[test]
@@ -254,7 +273,7 @@ fn parse_autonomy_rejects_everything_else() {
         assert_eq!(
             parse_autonomy_level(raw),
             Err(ProjectValidationError::AutonomyUnknown),
-            "autonomy {raw:?} is not in the wire or prose vocabulary"
+            "autonomy {raw:?} is not a canonical wire value"
         );
     }
 }
@@ -269,7 +288,7 @@ fn create_defaults_autonomy_to_open_pr_when_absent() {
 #[test]
 fn create_returns_the_parsed_autonomy() {
     let validated =
-        validate_create_project("ACME", "Acme", Some("local-merge")).expect("prose autonomy");
+        validate_create_project("ACME", "Acme", Some("local_merge")).expect("wire autonomy");
     assert_eq!(validated.autonomy, AutonomyLevel::LocalMerge);
     let validated = validate_create_project("ACME", "Acme", Some("ask")).expect("wire autonomy");
     assert_eq!(validated.autonomy, AutonomyLevel::Ask);
@@ -330,6 +349,20 @@ fn normalize_rejects_non_https_structures() {
             normalize_curved_base_url(raw),
             Err(ProjectValidationError::CurvedBaseUrlInvalid),
             "URL {raw:?} is not an absolute https origin"
+        );
+    }
+}
+
+#[test]
+fn normalize_refuses_multibyte_inputs_without_panicking() {
+    // Byte offset 8 lands inside a multi-byte character for these inputs:
+    // the prefix cut must refuse with a typed error instead of panicking on
+    // a non-boundary slice.
+    for raw in ["https:\u{1f600}", "https:/\u{e9}x", "HTTPS:/\u{1f600}"] {
+        assert_eq!(
+            normalize_curved_base_url(raw),
+            Err(ProjectValidationError::CurvedBaseUrlInvalid),
+            "multibyte input {raw:?} must be refused"
         );
     }
 }
@@ -532,7 +565,7 @@ fn update_validates_provided_fields() {
     let validated = validate_update_project(
         ProjectKind::Standard,
         Some("Acme Refined"),
-        Some("local-merge"),
+        Some("local_merge"),
     )
     .expect("valid update");
     assert_eq!(
@@ -556,7 +589,7 @@ fn update_validates_provided_fields() {
 
 #[test]
 fn refusals_map_to_stable_contract_codes() {
-    let cases: [(ProjectValidationError, ErrorCode); 8] = [
+    let cases: [(ProjectValidationError, ErrorCode); 7] = [
         (ProjectValidationError::KeyEmpty, ErrorCode::InvalidCommand),
         (
             ProjectValidationError::KeyInvalid,
@@ -567,10 +600,6 @@ fn refusals_map_to_stable_contract_codes() {
             ErrorCode::InvalidCommand,
         ),
         (ProjectValidationError::NameEmpty, ErrorCode::InvalidCommand),
-        (
-            ProjectValidationError::NameTooLong,
-            ErrorCode::InvalidCommand,
-        ),
         (
             ProjectValidationError::AutonomyUnknown,
             ErrorCode::InvalidCommand,
@@ -600,7 +629,7 @@ fn details_carry_safe_field_tokens() {
             ..tessik_contract::ErrorDetails::default()
         })
     );
-    assert_eq!(ProjectValidationError::NameTooLong.field(), Some("name"));
+    assert_eq!(ProjectValidationError::NameEmpty.field(), Some("name"));
     assert_eq!(
         ProjectValidationError::AutonomyUnknown.field(),
         Some("autonomy")
@@ -639,8 +668,8 @@ fn messages_are_stable_and_never_echo_input() {
         "project key must not be empty"
     );
     assert_eq!(
-        ProjectValidationError::NameTooLong.message(),
-        "project name must be at most 200 characters"
+        ProjectValidationError::NameEmpty.message(),
+        "project name must not be empty"
     );
     assert_eq!(
         ProjectValidationError::PersonalProjectLocked { field: "autonomy" }.message(),
@@ -695,6 +724,10 @@ fn invalid_create_fixtures_run_typed_refusals() {
             "project_autonomy_unknown.json",
             ProjectValidationError::AutonomyUnknown,
         ),
+        (
+            "project_autonomy_prose_alias.json",
+            ProjectValidationError::AutonomyUnknown,
+        ),
     ];
     for (name, expected) in cases {
         let payload = create_project_from_fixture(name);
@@ -704,6 +737,20 @@ fn invalid_create_fixtures_run_typed_refusals() {
             "fixture {name} must produce {expected}"
         );
     }
+}
+
+#[test]
+fn invalid_update_fixtures_run_typed_refusals() {
+    let payload = update_project_from_fixture("project_update_empty.json");
+    assert_eq!(
+        validate_update_project(
+            ProjectKind::Standard,
+            payload.name.as_deref(),
+            payload.autonomy.as_deref()
+        ),
+        Err(ProjectValidationError::UpdateRequiresField),
+        "fixture project_update_empty.json must produce UpdateRequiresField"
+    );
 }
 
 #[test]

@@ -2076,8 +2076,9 @@ public enum ProjectKind: String, Codable {
 /// for a Citizen Card (ADR 0012).
 /// 
 /// Prose spellings (`ask`, `local-merge`, `open-pr`) are documentation
-/// vocabulary; the wire accepts only the canonical snake_case values below.
-/// `tessik-core` owns any prose tolerance and the `open_pr` default.
+/// vocabulary; the wire accepts only the canonical snake_case values below,
+/// and `tessik-core` refuses any other raw payload spelling. The `open_pr`
+/// default is applied by `tessik-core` when the payload omits autonomy.
 public enum AutonomyLevel: String, Codable {
 	/// Every feature merge and promotion waits for a consent Card.
 	case ask
@@ -2992,7 +2993,7 @@ public struct ProjectsResponse: Codable {
 public struct CreateProject: Codable {
 	/// Raw uppercase Project key candidate; grammar enforced by core.
 	public let key: ProjectKey
-	/// Display name; bounds enforced by core.
+	/// Display name; non-emptiness enforced by core.
 	public let name: String
 	/// Raw autonomy spelling; absent selects the `open_pr` default.
 	public let autonomy: String?
@@ -3011,9 +3012,9 @@ public struct CreateProject: Codable {
 public struct UpdateProject: Codable {
 	/// Target Project identifier.
 	public let projectId: EntityId
-	/// Replacement display name; bounds enforced by core.
+	/// Replacement display name; non-emptiness enforced by core.
 	public let name: String?
-	/// Replacement autonomy spelling; core accepts wire and prose forms.
+	/// Replacement autonomy spelling; only canonical wire forms decode.
 	public let autonomy: String?
 
 	public init(projectId: EntityId, name: String?, autonomy: String?) {

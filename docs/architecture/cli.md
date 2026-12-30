@@ -397,7 +397,10 @@ All four Project writes use the same pre-auth protocol gate and authenticated
 1. Validate argument shapes. `<project_id>` arguments must parse as UUIDs;
    malformed ids are rejected with `invalid_usage` before any Hub request.
    Key, name, autonomy, and Curved values are forwarded raw so one validator
-   (`tessik-core`, run by the Hub) owns the rules.
+   (`tessik-core`, run by the Hub) owns the rules. An `<autonomy>` argument
+   therefore only passes when it is one of the canonical wire values `ask`,
+   `local_merge`, or `open_pr`; prose spellings such as `local-merge` fail
+   closed as `invalid_command` at the Hub.
 2. Resolve the home and read and validate `hub.json`.
 3. Send an unauthenticated `GET /api/meta`, require a 2xx response, decode the
    contract `MetaResponse`, and enforce the protocol major version check. A
@@ -424,7 +427,7 @@ On success every write prints the returned `Project` row with the same fact
 block as the reads. The Hub seeds the locked Personal Project once at startup;
 the CLI never creates it, and the `PERSONAL` key through `create` is refused.
 Domain refusals arrive with stable typed codes and safe structured details:
-key grammar and reservation, name bounds, autonomy spelling, and Curved
+key grammar and reservation, name non-emptiness, autonomy spelling, and Curved
 URL/key validation refusals surface as `invalid_command` with
 `[field=<setting>]`; enumerated mutations of the personal Project surface as
 `personal_project_locked` with `[field=autonomy]` or

@@ -665,9 +665,15 @@ never depends on which layer observes it first:
   and fragments are refused) and emits
   `project_curved_binding_changed`; rebinding replaces an existing binding.
 - `clear_project_curved_binding` with `{projectId}` clears the binding and
-  emits the cleared event with null binding fields. Clearing an unbound
+  emits the cleared event omitting both binding fields. Clearing an unbound
   Project is an idempotent success: it stores the receipt and returns the
   current row without writing an event.
+
+`autonomy` on both write commands accepts only the canonical wire values
+`ask`, `local_merge`, and `open_pr`; any other spelling - including prose
+aliases such as `local-merge` - is refused as `400` `invalid_command` with
+the message `autonomy must be one of ask, local_merge, open_pr` and
+`details.field` `autonomy`.
 
 Refusals are typed and atomic. Validation failures return `400`
 `invalid_command` with a payload-free `tessik-core` message and safe
@@ -677,7 +683,7 @@ locked Personal Project refuses enumerated mutations - autonomy changes and
 Curved binding set/clear - with `409` `personal_project_locked`, the static
 message `personal project is locked`, and `details.field` naming the refused
 setting (`autonomy` or `curvedBinding`); its display name stays editable
-within the same bounds. Refusals write no receipt, row change, or event, so a
+within the same non-empty rule. Refusals write no receipt, row change, or event, so a
 refused command id remains usable with a valid payload. Committed Project
 commands publish their durable events under the command lock like every other
 command; the timeline event types are `project_created`, `project_updated`,

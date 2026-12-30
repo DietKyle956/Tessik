@@ -868,6 +868,23 @@ final class DispatchTests: XCTestCase {
         XCTAssertNil(body.details?.repoId)
     }
 
+    func testDispatchPersonalProjectLockedCurvedBindingErrorReturnsTypedDetails() throws {
+        let fixtureText = try loadFixture("error_personal_project_locked_curved_binding.json")
+        let envelope = try decodeErrorEnvelope(fixtureText)
+        let bodyJSON = try encodeErrorBodyJSON(envelope.error)
+        guard case .typed(let body) = dispatchError(json: bodyJSON) else {
+            XCTFail("expected typed error outcome")
+            return
+        }
+
+        XCTAssertEqual(body.code, .personalProjectLocked)
+        XCTAssertEqual(body.message, "personal project is locked")
+        XCTAssertNil(body.requestId)
+        XCTAssertFalse(body.retryable)
+        XCTAssertEqual(body.details?.field, "curvedBinding")
+        XCTAssertNil(body.details?.repoId)
+    }
+
     func testDispatchUnknownErrorCodeReturnsGenericFallback() {
         let errorJSON = #"{"code":"future_error_code","message":"something new","requestId":"0190d8f0-0000-7000-8000-000000000000","retryable":true}"#
         guard case .generic(let body) = dispatchError(json: errorJSON) else {
