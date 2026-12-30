@@ -132,6 +132,7 @@ final class ContractFixtureTests: XCTestCase {
             "keychain_unavailable",
             "keychain_failure",
             "personal_project_locked",
+            "missing_branch",
         ]
 
         for rawValue in rawValues {
@@ -425,7 +426,8 @@ final class ContractFixtureTests: XCTestCase {
         case .answerCard, .withdrawCard, .replyToCard, .markCardRead, .setRoleOverride,
             .clearRoleOverride, .saveProviderKey, .removeProviderKey, .verifyProviderKey,
             .createProject, .updateProject, .setProjectCurvedBinding,
-            .clearProjectCurvedBinding:
+            .clearProjectCurvedBinding, .createRepository, .updateRepository,
+            .removeRepository, .setProjectDefaultRepo:
             XCTFail("expected set_hub_name command fixture")
         }
 
@@ -490,7 +492,8 @@ final class ContractFixtureTests: XCTestCase {
         case .cardAnswered, .cardWithdrawn, .cardReplied, .cardRead, .roleOverrideSet,
             .roleOverrideCleared, .providerKeySaved, .providerKeyRemoved,
             .providerKeyVerified, .projectCreated, .projectUpdated,
-            .projectCurvedBindingChanged:
+            .projectCurvedBindingChanged, .repositoryCreated, .repositoryUpdated,
+            .repositoryRemoved, .projectDefaultRepoChanged:
             XCTFail("expected hub_name_set result fixture")
         }
 
@@ -888,6 +891,7 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertEqual(snapshot.updatedAt, "2026-12-30T09:00:00.000Z")
         XCTAssertNil(snapshot.curvedBaseUrl)
         XCTAssertNil(snapshot.curvedProjectKey)
+        XCTAssertEqual(snapshot.repositories?.count, 0)
 
         assertFixtureBytes(try encodeProjectSnapshotJSON(snapshot), equalsFixture: fixtureText)
     }
@@ -4876,6 +4880,509 @@ final class ContractFixtureTests: XCTestCase {
             var payload = try XCTUnwrap(root["payload"] as? [String: Any])
             payload["futurePayloadField"] = true
             root["payload"] = payload
+        }
+    }
+
+    // MARK: - TES-92 repository contract slice
+
+    func testRepositoryFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("repository.json")
+        let repository = try decodeRepository(fixtureText)
+
+        XCTAssertEqual(repository.id, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(repository.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(repository.name, "acme-app")
+        XCTAssertEqual(repository.kind, .local)
+        XCTAssertNil(repository.githubSlug)
+        XCTAssertNil(repository.githubRemoteUrl)
+        XCTAssertEqual(repository.localPath, "/home/citizen/projects/acme-app")
+        XCTAssertEqual(repository.integrationBranch, "working")
+        XCTAssertNil(repository.releaseBranch)
+        XCTAssertEqual(repository.checks.count, 1)
+        XCTAssertEqual(repository.checks.first?.name, "unit")
+        XCTAssertEqual(repository.checks.first?.command, "cargo test -p acme-core")
+        XCTAssertEqual(repository.githubRequiredChecks, [])
+        XCTAssertEqual(
+            repository.riskyPaths,
+            [".github/workflows/**", "**/migrations/**"]
+        )
+
+        let encoded = try encodeRepositoryJSON(repository)
+        XCTAssertFalse(encoded.contains("githubSlug"))
+        XCTAssertFalse(encoded.contains("githubRemoteUrl"))
+        assertFixtureBytes(encoded, equalsFixture: fixtureText)
+    }
+
+    func testRepositoryDetailFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("repository_detail.json")
+        let detail = try decodeRepositoryDetail(fixtureText)
+
+        XCTAssertEqual(detail.id, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(detail.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(detail.name, "acme-app")
+        XCTAssertEqual(detail.kind, .local)
+        XCTAssertNil(detail.githubSlug)
+        XCTAssertNil(detail.githubRemoteUrl)
+        XCTAssertEqual(detail.localPath, "/home/citizen/projects/acme-app")
+        XCTAssertEqual(detail.integrationBranch, "working")
+        XCTAssertNil(detail.releaseBranch)
+        XCTAssertEqual(detail.checks.count, 1)
+        XCTAssertEqual(detail.githubRequiredChecks, [])
+        XCTAssertEqual(
+            detail.riskyPaths,
+            [".github/workflows/**", "**/migrations/**"]
+        )
+
+        assertFixtureBytes(try encodeRepositoryDetailJSON(detail), equalsFixture: fixtureText)
+    }
+
+    func testRepositoriesResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("repositories_response.json")
+        let response = try decodeRepositoriesResponse(fixtureText)
+
+        XCTAssertEqual(response.repositories.count, 2)
+        let local = response.repositories[0]
+        XCTAssertEqual(local.id, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(local.kind, .local)
+        XCTAssertEqual(local.localPath, "/home/citizen/projects/acme-app")
+        XCTAssertNil(local.releaseBranch)
+
+        let github = response.repositories[1]
+        XCTAssertEqual(github.id, "0190d8f0-0000-7000-8000-000000000311")
+        XCTAssertEqual(github.name, "acme-app-github")
+        XCTAssertEqual(github.kind, .github)
+        XCTAssertEqual(github.githubSlug, "acme/acme-app")
+        XCTAssertEqual(
+            github.githubRemoteUrl,
+            "https://github.com/acme/acme-app.git"
+        )
+        XCTAssertNil(github.localPath)
+        XCTAssertEqual(github.integrationBranch, "working")
+        XCTAssertEqual(github.releaseBranch, "main")
+        XCTAssertEqual(github.githubRequiredChecks, ["CI / build"])
+        XCTAssertEqual(github.riskyPaths, [".github/workflows/**"])
+
+        assertFixtureBytes(
+            try encodeRepositoriesResponseJSON(response),
+            equalsFixture: fixtureText
+        )
+    }
+
+    func testRepositoryKindWireValues() {
+        XCTAssertEqual(RepositoryKind.local.rawValue, "local")
+        XCTAssertEqual(RepositoryKind.github.rawValue, "github")
+        XCTAssertEqual(RepositoryKind(rawValue: "local"), .local)
+        XCTAssertEqual(RepositoryKind(rawValue: "github"), .github)
+        XCTAssertNil(RepositoryKind(rawValue: "remote"))
+    }
+
+    func testRepositorySummaryOmitsLocalPathAndAbsentGithubFields() throws {
+        let summary = RepositorySummary(
+            id: "0190d8f0-0000-7000-8000-000000000310",
+            projectId: "0190d8f0-0000-7000-8000-000000000003",
+            name: "acme-app",
+            kind: .local,
+            githubSlug: nil,
+            githubRemoteUrl: nil,
+            integrationBranch: "working",
+            releaseBranch: nil,
+            checks: [RepoCheck(name: "unit", command: "cargo test -p acme-core")],
+            githubRequiredChecks: [],
+            riskyPaths: [".github/workflows/**"]
+        )
+        let encoded = try encodeRepositorySummaryJSON(summary)
+        XCTAssertFalse(encoded.contains("localPath"))
+        XCTAssertFalse(encoded.contains("githubSlug"))
+        XCTAssertFalse(encoded.contains("githubRemoteUrl"))
+        XCTAssertTrue(encoded.contains("\"releaseBranch\":null"))
+    }
+
+    func testCreateRepositoryCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("create_repository_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        XCTAssertEqual(request.commandId, "0190d8f0-0000-7000-8000-000000000000")
+        guard case .createRepository(let payload) = request.command else {
+            XCTFail("expected create_repository command")
+            return
+        }
+        XCTAssertEqual(payload.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(payload.name, "acme-app")
+        XCTAssertEqual(payload.kind, .local)
+        XCTAssertNil(payload.githubSlug)
+        XCTAssertNil(payload.githubRemoteUrl)
+        XCTAssertEqual(payload.localPath, "/home/citizen/projects/acme-app")
+        XCTAssertEqual(payload.integrationBranch, "working")
+        XCTAssertNil(payload.releaseBranch)
+        XCTAssertEqual(payload.checks?.count, 1)
+        XCTAssertEqual(payload.checks?.first?.name, "unit")
+        XCTAssertEqual(payload.checks?.first?.command, "cargo test -p acme-core")
+        XCTAssertEqual(payload.githubRequiredChecks ?? [], [])
+        XCTAssertEqual(
+            payload.riskyPaths,
+            [".github/workflows/**", "**/migrations/**"]
+        )
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testUpdateRepositoryCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("update_repository_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        guard case .updateRepository(let payload) = request.command else {
+            XCTFail("expected update_repository command")
+            return
+        }
+        XCTAssertEqual(payload.repoId, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(payload.name, "acme-app-renamed")
+        XCTAssertEqual(payload.integrationBranch, "main")
+        XCTAssertNil(payload.releaseBranch)
+        XCTAssertEqual(payload.checks.count, 1)
+        XCTAssertEqual(payload.githubRequiredChecks, [])
+        XCTAssertEqual(
+            payload.riskyPaths,
+            [".github/workflows/**", "**/migrations/**"]
+        )
+
+        let encoded = try encodeCommandRequestJSON(request)
+        XCTAssertTrue(encoded.contains("\"releaseBranch\":null"))
+        assertFixtureBytes(encoded, equalsFixture: fixtureText)
+    }
+
+    func testRemoveRepositoryCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("remove_repository_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        guard case .removeRepository(let payload) = request.command else {
+            XCTFail("expected remove_repository command")
+            return
+        }
+        XCTAssertEqual(payload.repoId, "0190d8f0-0000-7000-8000-000000000310")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+    }
+
+    func testSetProjectDefaultRepoCommandFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("set_project_default_repo_command.json")
+        let request = try decodeCommandRequest(fixtureText)
+
+        guard case .setProjectDefaultRepo(let payload) = request.command else {
+            XCTFail("expected set_project_default_repo command")
+            return
+        }
+        XCTAssertEqual(payload.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(payload.repoId, "0190d8f0-0000-7000-8000-000000000310")
+
+        assertFixtureBytes(try encodeCommandRequestJSON(request), equalsFixture: fixtureText)
+
+        let clear = SetProjectDefaultRepo(
+            projectId: "0190d8f0-0000-7000-8000-000000000003",
+            repoId: nil
+        )
+        let encodedClear = try encodeCommandRequestJSON(
+            CommandRequest(commandId: "0190d8f0-0000-7000-8000-000000000000", command: .setProjectDefaultRepo(clear))
+        )
+        XCTAssertFalse(encodedClear.contains("repoId"))
+    }
+
+    func testRepositoryCreatedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("repository_created_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        guard case .repositoryCreated(let repository) = response.result else {
+            XCTFail("expected repository_created result")
+            return
+        }
+        XCTAssertEqual(repository.id, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(repository.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(repository.name, "acme-app")
+        XCTAssertEqual(repository.kind, .local)
+        XCTAssertEqual(repository.localPath, "/home/citizen/projects/acme-app")
+        XCTAssertEqual(repository.integrationBranch, "working")
+        XCTAssertNil(repository.releaseBranch)
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testRepositoryUpdatedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("repository_updated_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        guard case .repositoryUpdated(let repository) = response.result else {
+            XCTFail("expected repository_updated result")
+            return
+        }
+        XCTAssertEqual(repository.id, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(repository.name, "acme-app-renamed")
+        XCTAssertEqual(repository.integrationBranch, "main")
+        XCTAssertNil(repository.releaseBranch)
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testRepositoryRemovedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("repository_removed_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        guard case .repositoryRemoved(let repository) = response.result else {
+            XCTFail("expected repository_removed result")
+            return
+        }
+        XCTAssertEqual(repository.id, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(repository.name, "acme-app")
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testProjectDefaultRepoChangedResponseFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("project_default_repo_changed_response.json")
+        let response = try decodeCommandResponse(fixtureText)
+
+        guard case .projectDefaultRepoChanged(let project) = response.result else {
+            XCTFail("expected project_default_repo_changed result")
+            return
+        }
+        XCTAssertEqual(project.id, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(project.key, "ACME")
+        XCTAssertEqual(project.defaultRepoId, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(project.updatedAt, "2026-12-30T09:20:00.000Z")
+
+        assertFixtureBytes(try encodeCommandResponseJSON(response), equalsFixture: fixtureText)
+    }
+
+    func testProjectDefaultRepoChangedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("project_default_repo_changed_event.json")
+        let event = try decodeProjectDefaultRepoChangedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 11)
+        XCTAssertEqual(event.type, "project_default_repo_changed")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-30T09:20:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertNil(event.refs.repoId)
+        XCTAssertEqual(event.payload.key, "ACME")
+        XCTAssertEqual(event.payload.defaultRepoId, "0190d8f0-0000-7000-8000-000000000310")
+
+        assertFixtureBytes(
+            try encodeProjectDefaultRepoChangedEventJSON(event),
+            equalsFixture: fixtureText
+        )
+    }
+
+    func testRepositoryCreatedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("repository_created_event.json")
+        let event = try decodeRepositoryCreatedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 12)
+        XCTAssertEqual(event.type, "repository_created")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-30T09:00:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.refs.repoId, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(event.payload.name, "acme-app")
+        XCTAssertEqual(event.payload.kind, .local)
+        XCTAssertEqual(event.payload.integrationBranch, "working")
+        XCTAssertNil(event.payload.releaseBranch)
+
+        let encoded = try encodeRepositoryCreatedEventJSON(event)
+        XCTAssertFalse(encoded.contains("releaseBranch"))
+        assertFixtureBytes(encoded, equalsFixture: fixtureText)
+    }
+
+    func testRepositoryUpdatedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("repository_updated_event.json")
+        let event = try decodeRepositoryUpdatedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 13)
+        XCTAssertEqual(event.type, "repository_updated")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.refs.repoId, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(event.payload.name, "acme-app-renamed")
+        XCTAssertEqual(event.payload.integrationBranch, "main")
+        XCTAssertNil(event.payload.releaseBranch)
+
+        let encoded = try encodeRepositoryUpdatedEventJSON(event)
+        XCTAssertFalse(encoded.contains("releaseBranch"))
+        assertFixtureBytes(encoded, equalsFixture: fixtureText)
+    }
+
+    func testRepositoryRemovedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("repository_removed_event.json")
+        let event = try decodeRepositoryRemovedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 14)
+        XCTAssertEqual(event.type, "repository_removed")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.refs.repoId, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(event.payload.name, "acme-app")
+
+        assertFixtureBytes(
+            try encodeRepositoryRemovedEventJSON(event),
+            equalsFixture: fixtureText
+        )
+    }
+
+    func testMissingBranchErrorFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("error_missing_branch.json")
+        let envelope = try decodeErrorEnvelope(fixtureText)
+
+        XCTAssertEqual(envelope.error.code, .missingBranch)
+        XCTAssertEqual(envelope.error.code.rawValue, "missing_branch")
+        XCTAssertEqual(envelope.error.message, "branch does not exist")
+        XCTAssertNil(envelope.error.requestId)
+        XCTAssertFalse(envelope.error.retryable)
+        XCTAssertEqual(envelope.error.details?.repoId, "0190d8f0-0000-7000-8000-000000000310")
+        XCTAssertEqual(envelope.error.details?.branch, "release")
+        XCTAssertNil(envelope.error.details?.path)
+        XCTAssertNil(envelope.error.details?.field)
+        XCTAssertNil(envelope.error.details?.verification)
+
+        assertFixtureBytes(try encodeErrorEnvelopeJSON(envelope), equalsFixture: fixtureText)
+    }
+
+    func testRepositoryFixturesIgnoreUnknownFields() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "repository.json",
+            decode: { try decodeRepository($0) },
+            encode: { try encodeRepositoryJSON($0) }
+        ) { root in
+            root["futureRepositoryField"] = true
+            var checks = try XCTUnwrap(root["checks"] as? [[String: Any]])
+            var check = try XCTUnwrap(checks.first)
+            check["futureCheckField"] = true
+            checks[0] = check
+            root["checks"] = checks
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "repository_detail.json",
+            decode: { try decodeRepositoryDetail($0) },
+            encode: { try encodeRepositoryDetailJSON($0) }
+        ) { root in
+            root["futureRepositoryField"] = true
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "repositories_response.json",
+            decode: { try decodeRepositoriesResponse($0) },
+            encode: { try encodeRepositoriesResponseJSON($0) }
+        ) { root in
+            root["futureEnvelopeField"] = true
+            var repositories = try XCTUnwrap(root["repositories"] as? [[String: Any]])
+            var repository = try XCTUnwrap(repositories.first)
+            repository["futureRepositoryField"] = true
+            repositories[0] = repository
+            root["repositories"] = repositories
+        }
+    }
+
+    func testRepositoryCommandFixturesIgnoreUnknownFields() throws {
+        for fixture in [
+            "create_repository_command.json",
+            "update_repository_command.json",
+            "remove_repository_command.json",
+            "set_project_default_repo_command.json",
+        ] {
+            try assertUnknownFieldsIgnored(
+                fixture: fixture,
+                decode: { try decodeCommandRequest($0) },
+                encode: { try encodeCommandRequestJSON($0) }
+            ) { root in
+                root["futureEnvelopeField"] = true
+                var command = try XCTUnwrap(root["command"] as? [String: Any])
+                command["futureCommandField"] = true
+                var content = try XCTUnwrap(command["content"] as? [String: Any])
+                content["futureContentField"] = true
+                command["content"] = content
+                root["command"] = command
+            }
+        }
+    }
+
+    func testRepositoryResponseFixturesIgnoreUnknownFields() throws {
+        for fixture in [
+            "repository_created_response.json",
+            "repository_updated_response.json",
+            "repository_removed_response.json",
+            "project_default_repo_changed_response.json",
+        ] {
+            try assertUnknownFieldsIgnored(
+                fixture: fixture,
+                decode: { try decodeCommandResponse($0) },
+                encode: { try encodeCommandResponseJSON($0) }
+            ) { root in
+                root["futureEnvelopeField"] = true
+                var result = try XCTUnwrap(root["result"] as? [String: Any])
+                result["futureResultField"] = true
+                var content = try XCTUnwrap(result["content"] as? [String: Any])
+                content["futureContentField"] = true
+                result["content"] = content
+                root["result"] = result
+            }
+        }
+    }
+
+    func testRepositoryEventFixturesIgnoreUnknownFields() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "project_default_repo_changed_event.json",
+            decode: { try decodeProjectDefaultRepoChangedEvent($0) },
+            encode: { try encodeProjectDefaultRepoChangedEventJSON($0) }
+        ) { root in
+            try mutateRepositoryEvent(&root)
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "repository_created_event.json",
+            decode: { try decodeRepositoryCreatedEvent($0) },
+            encode: { try encodeRepositoryCreatedEventJSON($0) }
+        ) { root in
+            try mutateRepositoryEvent(&root)
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "repository_updated_event.json",
+            decode: { try decodeRepositoryUpdatedEvent($0) },
+            encode: { try encodeRepositoryUpdatedEventJSON($0) }
+        ) { root in
+            try mutateRepositoryEvent(&root)
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "repository_removed_event.json",
+            decode: { try decodeRepositoryRemovedEvent($0) },
+            encode: { try encodeRepositoryRemovedEventJSON($0) }
+        ) { root in
+            try mutateRepositoryEvent(&root)
+        }
+    }
+
+    private func mutateRepositoryEvent(_ root: inout [String: Any]) throws {
+        root["futureEventField"] = true
+        var actor = try XCTUnwrap(root["actor"] as? [String: Any])
+        actor["futureActorField"] = true
+        root["actor"] = actor
+        var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+        refs["futureRefId"] = "ignored"
+        root["refs"] = refs
+        var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+        payload["futurePayloadField"] = true
+        root["payload"] = payload
+    }
+
+    func testMissingBranchErrorIgnoresUnknownFields() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "error_missing_branch.json",
+            decode: { try decodeErrorEnvelope($0) },
+            encode: { try encodeErrorEnvelopeJSON($0) }
+        ) { root in
+            root["futureEnvelopeField"] = true
+            var error = try XCTUnwrap(root["error"] as? [String: Any])
+            error["futureErrorField"] = true
+            var details = try XCTUnwrap(error["details"] as? [String: Any])
+            details["futureDetailField"] = true
+            error["details"] = details
+            root["error"] = error
         }
     }
 }

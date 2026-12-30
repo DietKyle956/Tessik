@@ -851,6 +851,7 @@ async fn start_hub(directory: &TempDir, registry: Arc<SessionRoleRegistry>) -> (
         token: TOKEN.to_string(),
         dev_origin: None,
         store: store.clone(),
+        home: home.clone(),
         artifacts,
         logger,
         effect_handler: Arc::new(UnavailableHostEffectHandler),

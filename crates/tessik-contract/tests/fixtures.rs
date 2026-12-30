@@ -34,10 +34,12 @@ use tessik_contract::{
     CardRevisedEvent, CardRevisedPayload, CardRevision, CardSnapshot, CardStatus, CardWithdrawn,
     CardWithdrawnEvent, CardWithdrawnPayload, CheckFact, CheckSource, CheckStatus,
     ClearProjectCurvedBinding, ClearRoleOverride, ClientFrame, ClientFrameKind, Command,
-    CommandRequest, CommandResponse, CommandResult, CreateProject, CutoffKind, EVENT_CARD_ANSWERED,
-    EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED,
-    EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED, EVENT_PROJECT_CREATED,
-    EVENT_PROJECT_CURVED_BINDING_CHANGED, EVENT_PROJECT_UPDATED, EVENT_PROVIDER_STATUS_CHANGED,
+    CommandRequest, CommandResponse, CommandResult, CreateProject, CreateRepository, CutoffKind,
+    EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED,
+    EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED,
+    EVENT_PROJECT_CREATED, EVENT_PROJECT_CURVED_BINDING_CHANGED,
+    EVENT_PROJECT_DEFAULT_REPO_CHANGED, EVENT_PROJECT_UPDATED, EVENT_PROVIDER_STATUS_CHANGED,
+    EVENT_REPOSITORY_CREATED, EVENT_REPOSITORY_REMOVED, EVENT_REPOSITORY_UPDATED,
     EVENT_SESSION_RENEWED, EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED,
     EVENT_TURN_CUTOFF_RESOLVED, EVENT_USAGE_RECORDED, ErrorBody, ErrorCode, ErrorDetails,
     ErrorEnvelope, ErrorFrame, Event, EventActor, EventFrame, EventPayload, EventRefs,
@@ -47,10 +49,14 @@ use tessik_contract::{
     HelloFrame, HubNameSet, HubNameSetEvent, MarkCardRead, MetaResponse, ModelRole,
     ModelRoleAssignments, ModelRoleChangedEvent, ModelRoleChangedPayload, ModelRoleOverrides,
     NoticeLevel, PROTOCOL_VERSION, Project, ProjectCreatedEvent, ProjectCreatedPayload,
-    ProjectCurvedBindingChangedEvent, ProjectCurvedBindingChangedPayload, ProjectKind,
-    ProjectSnapshot, ProjectUpdatedEvent, ProjectUpdatedPayload, ProjectsResponse, Provider,
-    ProviderStatus, ProviderStatusChangedEvent, ProviderStatusChangedPayload, ProviderVerification,
-    RemoveProviderKey, ReplyToCard, ResyncReason, ResyncRequiredFrame, RoleAssignment,
+    ProjectCurvedBindingChangedEvent, ProjectCurvedBindingChangedPayload,
+    ProjectDefaultRepoChangedEvent, ProjectDefaultRepoChangedPayload, ProjectKind, ProjectSnapshot,
+    ProjectUpdatedEvent, ProjectUpdatedPayload, ProjectsResponse, Provider, ProviderStatus,
+    ProviderStatusChangedEvent, ProviderStatusChangedPayload, ProviderVerification,
+    RemoveProviderKey, RemoveRepository, ReplyToCard, RepoCheck, RepositoriesResponse, Repository,
+    RepositoryCreatedEvent, RepositoryCreatedPayload, RepositoryDetail, RepositoryKind,
+    RepositoryRemovedEvent, RepositoryRemovedPayload, RepositorySummary, RepositoryUpdatedEvent,
+    RepositoryUpdatedPayload, ResyncReason, ResyncRequiredFrame, RoleAssignment,
     RoleOverrideCleared, RoleOverrideSet, SESSION_ARGUMENTS_JSON_MAX_BYTES,
     SESSION_ERROR_MESSAGE_MAX_BYTES, SESSION_RESULT_JSON_MAX_BYTES, SaveProviderKey, Sequence,
     ServerFrame, ServerFrameKind, SessionActiveMessage, SessionAssistantMessage,
@@ -60,14 +66,14 @@ use tessik_contract::{
     SessionSnapshotPayload, SessionStatusPayload, SessionStatusState, SessionSteeringUpdated,
     SessionTextBlock, SessionThinkingBlock, SessionToolCallFinished, SessionToolCallStarted,
     SessionTruncationMarker, SessionTurnFailed, SessionUsage, SessionUserMessage,
-    SetProjectCurvedBinding, SetRoleOverride, Settings, Snapshot, StreamFrame, StreamTopic,
-    StreamTopicKind, SubMindAnswer, SubMindOutcome, SubMindReason, SubscribeStreamFrame,
-    ThinkingLevel, ToolOrigin, TurnCutoff, TurnCutoffDismissedEvent, TurnCutoffDismissedPayload,
-    TurnCutoffOpenedEvent, TurnCutoffOpenedPayload, TurnCutoffResolvedEvent,
-    TurnCutoffResolvedPayload, TurnCutoffStatus, UnsubscribeStreamFrame, UpdateProject,
-    UsageRecordedEvent, UsageRecordedPayload, VerifyProviderKey, WS_CLOSE_FORBIDDEN,
-    WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind, WakePayload,
-    WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
+    SetProjectCurvedBinding, SetProjectDefaultRepo, SetRoleOverride, Settings, Snapshot,
+    StreamFrame, StreamTopic, StreamTopicKind, SubMindAnswer, SubMindOutcome, SubMindReason,
+    SubscribeStreamFrame, ThinkingLevel, ToolOrigin, TurnCutoff, TurnCutoffDismissedEvent,
+    TurnCutoffDismissedPayload, TurnCutoffOpenedEvent, TurnCutoffOpenedPayload,
+    TurnCutoffResolvedEvent, TurnCutoffResolvedPayload, TurnCutoffStatus, UnsubscribeStreamFrame,
+    UpdateProject, UpdateRepository, UsageRecordedEvent, UsageRecordedPayload, VerifyProviderKey,
+    WS_CLOSE_FORBIDDEN, WS_CLOSE_PROTOCOL_INCOMPATIBLE, WS_CLOSE_UNAUTHORIZED, Wake, WakeKind,
+    WakePayload, WakeRecipient, WakeStatus, WelcomeFrame, WithdrawCard, bridge_direction,
     parse_bridge_envelope_strict, parse_protocol_major, protocol_major_matches,
     validate_bridge_envelope,
 };
@@ -246,6 +252,7 @@ fn every_error_code_maps_between_variant_and_wire_string() {
         (ErrorCode::KeychainUnavailable, "keychain_unavailable"),
         (ErrorCode::KeychainFailure, "keychain_failure"),
         (ErrorCode::PersonalProjectLocked, "personal_project_locked"),
+        (ErrorCode::MissingBranch, "missing_branch"),
     ];
 
     for (code, wire) in table {
@@ -7492,6 +7499,7 @@ fn usage_recorded_event_fixture_round_trips_and_matches_literals() {
             drone_id: Some("0190d8f0-0000-7000-8000-000000000005".to_string()),
             card_id: None,
             session_id: Some("0190d8f0-0000-7000-8000-000000000902".to_string()),
+            repo_id: None,
         }
     );
     assert_eq!(event.payload, full_usage_recorded_payload());
@@ -7676,6 +7684,7 @@ fn project_snapshot_fixture_round_trips_and_matches_literals() {
     assert_eq!(snapshot.updated_at, PROJECT_TIMESTAMP);
     assert_eq!(snapshot.curved_base_url, None);
     assert_eq!(snapshot.curved_project_key, None);
+    assert!(snapshot.repositories.is_empty());
 }
 
 #[test]
@@ -7783,6 +7792,24 @@ fn error_personal_project_locked_curved_binding_fixture_round_trips_and_matches_
             ..ErrorDetails::default()
         })
     );
+}
+
+#[test]
+fn error_missing_branch_fixture_round_trips_and_matches_literals() {
+    let envelope: ErrorEnvelope = assert_canonical_round_trip("error_missing_branch.json");
+    assert_eq!(envelope.error.code, ErrorCode::MissingBranch);
+    assert_eq!(envelope.error.message, "branch does not exist");
+    assert_eq!(envelope.error.request_id, None);
+    assert!(!envelope.error.retryable);
+    assert_eq!(
+        envelope.error.details,
+        Some(ErrorDetails {
+            repo_id: Some("0190d8f0-0000-7000-8000-000000000310".to_string()),
+            branch: Some("release".to_string()),
+            ..ErrorDetails::default()
+        })
+    );
+    assert_eq!(envelope.error.details.as_ref().unwrap().field, None);
 }
 
 #[test]
@@ -8094,6 +8121,10 @@ fn project_events_stay_out_of_activity_visible_types() {
         EVENT_PROJECT_CREATED,
         EVENT_PROJECT_UPDATED,
         EVENT_PROJECT_CURVED_BINDING_CHANGED,
+        EVENT_PROJECT_DEFAULT_REPO_CHANGED,
+        EVENT_REPOSITORY_CREATED,
+        EVENT_REPOSITORY_UPDATED,
+        EVENT_REPOSITORY_REMOVED,
     ] {
         assert!(
             !ACTIVITY_VISIBLE_EVENT_TYPES.contains(&event_type),
@@ -8134,5 +8165,508 @@ fn project_command_result_and_event_wire_types_tolerate_unknown_fields_on_decode
             .get("key")
             .and_then(serde_json::Value::as_str),
         Some("ACME")
+    );
+}
+
+// ---- TES-92 repository contract slice -----------------------------------
+
+const REPO_ID_LOCAL: &str = "0190d8f0-0000-7000-8000-000000000310";
+const REPO_ID_GITHUB: &str = "0190d8f0-0000-7000-8000-000000000311";
+const REPO_CHECK_COMMAND: &str = "cargo test -p acme-core";
+
+fn repo_check(name: &str) -> RepoCheck {
+    RepoCheck {
+        name: name.to_string(),
+        command: REPO_CHECK_COMMAND.to_string(),
+    }
+}
+
+fn local_repository_fixture() -> Repository {
+    Repository {
+        id: REPO_ID_LOCAL.to_string(),
+        project_id: PROJECT_ID_ACME.to_string(),
+        name: "acme-app".to_string(),
+        kind: RepositoryKind::Local,
+        github_slug: None,
+        github_remote_url: None,
+        local_path: Some("/home/citizen/projects/acme-app".to_string()),
+        integration_branch: "working".to_string(),
+        release_branch: None,
+        checks: vec![repo_check("unit")],
+        github_required_checks: vec![],
+        risky_paths: vec![
+            ".github/workflows/**".to_string(),
+            "**/migrations/**".to_string(),
+        ],
+    }
+}
+
+fn updated_repository_fixture() -> Repository {
+    Repository {
+        name: "acme-app-renamed".to_string(),
+        integration_branch: "main".to_string(),
+        ..local_repository_fixture()
+    }
+}
+
+#[test]
+fn repository_kind_wire_values_match_documented_values() {
+    let kinds = [
+        (RepositoryKind::Local, "local"),
+        (RepositoryKind::Github, "github"),
+    ];
+    for (kind, wire) in kinds {
+        assert_eq!(kind.as_str(), wire);
+        assert_eq!(kind.to_string(), wire);
+        assert_eq!(
+            serde_json::to_value(kind).expect("kind must serialize"),
+            serde_json::Value::String(wire.to_string())
+        );
+        assert_eq!(RepositoryKind::parse(wire), Some(kind));
+        assert_eq!(wire.parse::<RepositoryKind>(), Ok(kind));
+        assert_eq!(
+            serde_json::from_value::<RepositoryKind>(serde_json::Value::String(wire.to_string()))
+                .expect("kind must deserialize"),
+            kind
+        );
+    }
+    assert_eq!(RepositoryKind::parse("LOCAL"), None);
+    assert_eq!(RepositoryKind::parse("remote"), None);
+    assert!("unknown".parse::<RepositoryKind>().is_err());
+}
+
+#[test]
+fn repository_fixture_round_trips_and_matches_literals() {
+    let repository: Repository = assert_canonical_round_trip("repository.json");
+    assert_eq!(repository, local_repository_fixture());
+    let raw = fixture_value("repository.json");
+    assert!(
+        raw.get("githubSlug").is_none(),
+        "absent GitHub slug must be omitted"
+    );
+    assert!(
+        raw.get("githubRemoteUrl").is_none(),
+        "absent GitHub remote URL must be omitted"
+    );
+    assert_eq!(
+        raw["localPath"],
+        serde_json::json!("/home/citizen/projects/acme-app")
+    );
+    assert_eq!(raw["releaseBranch"], serde_json::Value::Null);
+}
+
+#[test]
+fn repository_detail_fixture_round_trips_and_matches_literals() {
+    let detail: RepositoryDetail = assert_canonical_round_trip("repository_detail.json");
+    let expected = local_repository_fixture();
+    assert_eq!(detail.id, expected.id);
+    assert_eq!(detail.project_id, expected.project_id);
+    assert_eq!(detail.name, expected.name);
+    assert_eq!(detail.kind, expected.kind);
+    assert_eq!(detail.github_slug, None);
+    assert_eq!(detail.github_remote_url, None);
+    assert_eq!(detail.local_path, expected.local_path);
+    assert_eq!(detail.integration_branch, expected.integration_branch);
+    assert_eq!(detail.release_branch, None);
+    assert_eq!(detail.checks, expected.checks);
+    assert_eq!(detail.github_required_checks, Vec::<String>::new());
+    assert_eq!(detail.risky_paths, expected.risky_paths);
+}
+
+#[test]
+fn repositories_response_fixture_round_trips_and_matches_literals() {
+    let response: RepositoriesResponse = assert_canonical_round_trip("repositories_response.json");
+    assert_eq!(response.repositories.len(), 2);
+    assert_eq!(response.repositories[0], local_repository_fixture());
+
+    let github = &response.repositories[1];
+    assert_eq!(github.id, REPO_ID_GITHUB);
+    assert_eq!(github.project_id, PROJECT_ID_ACME);
+    assert_eq!(github.name, "acme-app-github");
+    assert_eq!(github.kind, RepositoryKind::Github);
+    assert_eq!(github.github_slug.as_deref(), Some("acme/acme-app"));
+    assert_eq!(
+        github.github_remote_url.as_deref(),
+        Some("https://github.com/acme/acme-app.git")
+    );
+    assert_eq!(github.local_path, None);
+    assert_eq!(github.integration_branch, "working");
+    assert_eq!(github.release_branch.as_deref(), Some("main"));
+    assert_eq!(github.checks, vec![repo_check("unit")]);
+    assert_eq!(
+        github.github_required_checks,
+        vec!["CI / build".to_string()]
+    );
+    assert_eq!(github.risky_paths, vec![".github/workflows/**".to_string()]);
+}
+
+#[test]
+fn repository_summary_omits_local_path_and_optional_github_fields() {
+    let summary = RepositorySummary {
+        id: REPO_ID_LOCAL.to_string(),
+        project_id: PROJECT_ID_ACME.to_string(),
+        name: "acme-app".to_string(),
+        kind: RepositoryKind::Local,
+        github_slug: None,
+        github_remote_url: None,
+        integration_branch: "working".to_string(),
+        release_branch: None,
+        checks: vec![repo_check("unit")],
+        github_required_checks: vec![],
+        risky_paths: vec![".github/workflows/**".to_string()],
+    };
+    let value = serde_json::to_value(&summary).expect("summary must encode");
+    assert!(value.get("localPath").is_none());
+    assert!(value.get("githubSlug").is_none());
+    assert!(value.get("githubRemoteUrl").is_none());
+    assert_eq!(value["releaseBranch"], serde_json::Value::Null);
+    assert_eq!(value["integrationBranch"], "working");
+    assert_eq!(
+        value["riskyPaths"],
+        serde_json::json!([".github/workflows/**"])
+    );
+}
+
+#[test]
+fn create_repository_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("create_repository_command.json");
+    assert_eq!(request.command_id, "0190d8f0-0000-7000-8000-000000000000");
+    assert_eq!(
+        request.command,
+        Command::CreateRepository(CreateRepository {
+            project_id: PROJECT_ID_ACME.to_string(),
+            name: "acme-app".to_string(),
+            kind: RepositoryKind::Local,
+            github_slug: None,
+            github_remote_url: None,
+            local_path: Some("/home/citizen/projects/acme-app".to_string()),
+            integration_branch: Some("working".to_string()),
+            release_branch: None,
+            checks: Some(vec![repo_check("unit")]),
+            github_required_checks: Some(vec![]),
+            risky_paths: Some(vec![
+                ".github/workflows/**".to_string(),
+                "**/migrations/**".to_string(),
+            ]),
+        })
+    );
+
+    // Omitted optional fields stay absent on the wire so core applies its
+    // defaults and treats absent lists as empty.
+    let minimal = CreateRepository {
+        project_id: PROJECT_ID_ACME.to_string(),
+        name: "local-repo".to_string(),
+        kind: RepositoryKind::Local,
+        github_slug: None,
+        github_remote_url: None,
+        local_path: Some("/tmp/local-repo".to_string()),
+        integration_branch: None,
+        release_branch: None,
+        checks: None,
+        github_required_checks: None,
+        risky_paths: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&minimal).expect("payload must encode"),
+        serde_json::json!({
+            "projectId": PROJECT_ID_ACME,
+            "name": "local-repo",
+            "kind": "local",
+            "localPath": "/tmp/local-repo",
+        })
+    );
+}
+
+#[test]
+fn update_repository_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("update_repository_command.json");
+    assert_eq!(
+        request.command,
+        Command::UpdateRepository(UpdateRepository {
+            repo_id: REPO_ID_LOCAL.to_string(),
+            name: "acme-app-renamed".to_string(),
+            integration_branch: "main".to_string(),
+            release_branch: None,
+            checks: vec![repo_check("unit")],
+            github_required_checks: vec![],
+            risky_paths: vec![
+                ".github/workflows/**".to_string(),
+                "**/migrations/**".to_string(),
+            ],
+        })
+    );
+    let encoded = serde_json::to_value(&request.command).expect("command must encode");
+    assert_eq!(encoded["type"], "update_repository");
+    assert_eq!(encoded["content"]["releaseBranch"], serde_json::Value::Null);
+}
+
+#[test]
+fn remove_repository_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest = assert_canonical_round_trip("remove_repository_command.json");
+    assert_eq!(
+        request.command,
+        Command::RemoveRepository(RemoveRepository {
+            repo_id: REPO_ID_LOCAL.to_string(),
+        })
+    );
+    let encoded = serde_json::to_value(&request.command).expect("command must encode");
+    assert_eq!(encoded["type"], "remove_repository");
+}
+
+#[test]
+fn set_project_default_repo_command_fixture_round_trips_and_matches_literals() {
+    let request: CommandRequest =
+        assert_canonical_round_trip("set_project_default_repo_command.json");
+    assert_eq!(
+        request.command,
+        Command::SetProjectDefaultRepo(SetProjectDefaultRepo {
+            project_id: PROJECT_ID_ACME.to_string(),
+            repo_id: Some(REPO_ID_LOCAL.to_string()),
+        })
+    );
+    let encoded = serde_json::to_value(&request.command).expect("command must encode");
+    assert_eq!(encoded["type"], "set_project_default_repo");
+
+    // An absent repoId clears the Project default and stays off the wire.
+    let clear = SetProjectDefaultRepo {
+        project_id: PROJECT_ID_ACME.to_string(),
+        repo_id: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&clear).expect("payload must encode"),
+        serde_json::json!({ "projectId": PROJECT_ID_ACME })
+    );
+}
+
+#[test]
+fn repository_created_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("repository_created_response.json");
+    assert_eq!(
+        response.result,
+        CommandResult::RepositoryCreated(local_repository_fixture())
+    );
+    let encoded = serde_json::to_value(&response.result).expect("result must encode");
+    assert_eq!(encoded["type"], "repository_created");
+}
+
+#[test]
+fn repository_updated_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("repository_updated_response.json");
+    assert_eq!(
+        response.result,
+        CommandResult::RepositoryUpdated(updated_repository_fixture())
+    );
+    let encoded = serde_json::to_value(&response.result).expect("result must encode");
+    assert_eq!(encoded["type"], "repository_updated");
+}
+
+#[test]
+fn repository_removed_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse = assert_canonical_round_trip("repository_removed_response.json");
+    assert_eq!(
+        response.result,
+        CommandResult::RepositoryRemoved(local_repository_fixture())
+    );
+    let encoded = serde_json::to_value(&response.result).expect("result must encode");
+    assert_eq!(encoded["type"], "repository_removed");
+}
+
+#[test]
+fn project_default_repo_changed_response_fixture_round_trips_and_matches_literals() {
+    let response: CommandResponse =
+        assert_canonical_round_trip("project_default_repo_changed_response.json");
+    assert_eq!(
+        response.result,
+        CommandResult::ProjectDefaultRepoChanged(Project {
+            id: PROJECT_ID_ACME.to_string(),
+            key: "ACME".to_string(),
+            name: "Acme Operations".to_string(),
+            kind: ProjectKind::Standard,
+            autonomy: AutonomyLevel::OpenPr,
+            default_repo_id: Some(REPO_ID_LOCAL.to_string()),
+            created_at: PROJECT_TIMESTAMP.to_string(),
+            updated_at: "2026-12-30T09:20:00.000Z".to_string(),
+            curved_base_url: None,
+            curved_project_key: None,
+        })
+    );
+    let encoded = serde_json::to_value(&response.result).expect("result must encode");
+    assert_eq!(encoded["type"], "project_default_repo_changed");
+}
+
+#[test]
+fn project_default_repo_changed_event_fixture_round_trips_and_matches_literals() {
+    let event: ProjectDefaultRepoChangedEvent =
+        assert_canonical_round_trip("project_default_repo_changed_event.json");
+    assert_eq!(event.seq, sequence(11));
+    assert_eq!(event.event_type, EVENT_PROJECT_DEFAULT_REPO_CHANGED);
+    assert_eq!(
+        event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(event.created_at, "2026-12-30T09:20:00.000Z");
+    assert_eq!(
+        event.payload,
+        ProjectDefaultRepoChangedPayload {
+            key: "ACME".to_string(),
+            default_repo_id: Some(REPO_ID_LOCAL.to_string()),
+        }
+    );
+    assert_eq!(event.refs.project_id.as_deref(), Some(PROJECT_ID_ACME));
+    assert_eq!(event.refs.repo_id, None);
+    let raw = fixture_value("project_default_repo_changed_event.json");
+    assert!(raw["refs"].get("repoId").is_none());
+
+    let generic: Event = decode_fixture("project_default_repo_changed_event.json");
+    assert_eq!(
+        generic.payload,
+        EventPayload::from_project_default_repo_changed(&event.payload)
+    );
+
+    let cleared = ProjectDefaultRepoChangedPayload {
+        key: "ACME".to_string(),
+        default_repo_id: None,
+    };
+    let cleared_payload = EventPayload::from_project_default_repo_changed(&cleared);
+    assert_eq!(cleared_payload.fields.len(), 1);
+    assert_eq!(cleared_payload.fields.get("defaultRepoId"), None);
+    assert_eq!(
+        serde_json::to_value(&cleared).expect("cleared payload encodes"),
+        serde_json::json!({ "key": "ACME" })
+    );
+}
+
+#[test]
+fn repository_created_event_fixture_round_trips_and_matches_literals() {
+    let event: RepositoryCreatedEvent =
+        assert_canonical_round_trip("repository_created_event.json");
+    assert_eq!(event.seq, sequence(12));
+    assert_eq!(event.event_type, EVENT_REPOSITORY_CREATED);
+    assert_eq!(
+        event.payload,
+        RepositoryCreatedPayload {
+            name: "acme-app".to_string(),
+            kind: RepositoryKind::Local,
+            integration_branch: "working".to_string(),
+            release_branch: None,
+        }
+    );
+    assert_eq!(event.refs.project_id.as_deref(), Some(PROJECT_ID_ACME));
+    assert_eq!(event.refs.repo_id.as_deref(), Some(REPO_ID_LOCAL));
+    let raw = fixture_value("repository_created_event.json");
+    assert_eq!(raw["refs"]["repoId"], REPO_ID_LOCAL);
+
+    let generic: Event = decode_fixture("repository_created_event.json");
+    assert_eq!(
+        generic.payload,
+        EventPayload::from_repository_created(&event.payload)
+    );
+
+    let with_release = RepositoryCreatedPayload {
+        release_branch: Some("main".to_string()),
+        ..event.payload
+    };
+    let payload = EventPayload::from_repository_created(&with_release);
+    assert_eq!(
+        payload
+            .fields
+            .get("releaseBranch")
+            .and_then(serde_json::Value::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        serde_json::to_value(&with_release).expect("payload encodes")["releaseBranch"],
+        "main"
+    );
+}
+
+#[test]
+fn repository_updated_event_fixture_round_trips_and_matches_literals() {
+    let event: RepositoryUpdatedEvent =
+        assert_canonical_round_trip("repository_updated_event.json");
+    assert_eq!(event.seq, sequence(13));
+    assert_eq!(event.event_type, EVENT_REPOSITORY_UPDATED);
+    assert_eq!(
+        event.payload,
+        RepositoryUpdatedPayload {
+            name: "acme-app-renamed".to_string(),
+            integration_branch: "main".to_string(),
+            release_branch: None,
+        }
+    );
+    assert_eq!(event.refs.project_id.as_deref(), Some(PROJECT_ID_ACME));
+    assert_eq!(event.refs.repo_id.as_deref(), Some(REPO_ID_LOCAL));
+
+    let generic: Event = decode_fixture("repository_updated_event.json");
+    assert_eq!(
+        generic.payload,
+        EventPayload::from_repository_updated(&event.payload)
+    );
+    assert_eq!(generic.payload.fields.get("releaseBranch"), None);
+}
+
+#[test]
+fn repository_removed_event_fixture_round_trips_and_matches_literals() {
+    let event: RepositoryRemovedEvent =
+        assert_canonical_round_trip("repository_removed_event.json");
+    assert_eq!(event.seq, sequence(14));
+    assert_eq!(event.event_type, EVENT_REPOSITORY_REMOVED);
+    assert_eq!(
+        event.payload,
+        RepositoryRemovedPayload {
+            name: "acme-app".to_string(),
+        }
+    );
+    assert_eq!(event.refs.project_id.as_deref(), Some(PROJECT_ID_ACME));
+    assert_eq!(event.refs.repo_id.as_deref(), Some(REPO_ID_LOCAL));
+
+    let generic: Event = decode_fixture("repository_removed_event.json");
+    assert_eq!(
+        generic.payload,
+        EventPayload::from_repository_removed(&event.payload)
+    );
+}
+
+#[test]
+fn legacy_event_fixtures_keep_repo_id_absent() {
+    for name in [
+        "project_created_event.json",
+        "project_updated_event.json",
+        "project_curved_binding_changed_event.json",
+        "project_curved_binding_cleared_event.json",
+        "usage_recorded_event.json",
+    ] {
+        let value = fixture_value(name);
+        assert!(
+            value["refs"].get("repoId").is_none(),
+            "{name} must not gain a repoId ref key"
+        );
+    }
+}
+
+#[test]
+fn repository_wire_types_tolerate_unknown_fields_on_decode() {
+    let mut value = fixture_value("repositories_response.json");
+    value["futureResponseField"] = serde_json::json!(true);
+    value["repositories"][0]["futureRepoField"] = serde_json::json!("ignored");
+    value["repositories"][0]["checks"][0]["futureCheckField"] = serde_json::json!(1);
+    let decoded: RepositoriesResponse =
+        serde_json::from_value(value).expect("unknown repository fields must decode");
+    assert_eq!(
+        decoded,
+        decode_fixture::<RepositoriesResponse>("repositories_response.json")
+    );
+
+    let mut event_value = fixture_value("repository_created_event.json");
+    event_value["futureEventField"] = serde_json::json!(true);
+    event_value["refs"]["futureRefId"] = serde_json::json!("ignored");
+    event_value["payload"]["futurePayloadField"] = serde_json::json!(true);
+    let decoded_event: RepositoryCreatedEvent =
+        serde_json::from_value(event_value).expect("unknown repository event fields must decode");
+    assert_eq!(
+        decoded_event,
+        decode_fixture::<RepositoryCreatedEvent>("repository_created_event.json")
     );
 }

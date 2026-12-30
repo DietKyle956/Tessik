@@ -608,6 +608,38 @@ fn assert_project_value(
     id.to_string()
 }
 
+fn assert_snapshot_project_value(
+    value: &Value,
+    expected_key: &str,
+    expected_name: &str,
+    expected_kind: ProjectKind,
+    expected_autonomy: AutonomyLevel,
+    context: &str,
+) -> String {
+    let mut project_keys = PROJECT_KEYS.to_vec();
+    project_keys.push("repositories");
+    project_keys.sort_unstable();
+    assert_keys(value, &project_keys);
+    assert_eq!(
+        value["repositories"],
+        json!([]),
+        "{context} has no Repository summaries on a fresh Hub"
+    );
+    let mut without_repositories = value.clone();
+    without_repositories
+        .as_object_mut()
+        .expect("snapshot project object")
+        .remove("repositories");
+    assert_project_value(
+        &without_repositories,
+        expected_key,
+        expected_name,
+        expected_kind,
+        expected_autonomy,
+        context,
+    )
+}
+
 fn fetch_projects(info: &HubInfo) -> Value {
     let response = http_request(info.port, "GET", "/api/projects", &base_headers(info), &[]);
     assert_eq!(
@@ -908,7 +940,7 @@ fn fresh_boot_seeds_personal_project_exactly_once_across_restarts() {
         .as_array()
         .expect("snapshot projects array");
     assert_eq!(snapshot_projects.len(), 1);
-    assert_project_value(
+    assert_snapshot_project_value(
         &snapshot_projects[0],
         "PERSONAL",
         "Personal",

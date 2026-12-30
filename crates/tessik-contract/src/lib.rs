@@ -39,6 +39,8 @@ mod frame;
 pub use frame::*;
 mod project;
 pub use project::*;
+mod repository;
+pub use repository::*;
 mod roles;
 pub use roles::*;
 mod session;
@@ -163,6 +165,7 @@ pub enum ErrorCode {
     KeychainUnavailable,
     KeychainFailure,
     PersonalProjectLocked,
+    MissingBranch,
 }
 
 /// Safe structured context carried beside a domain refusal's code and message.
@@ -329,6 +332,10 @@ pub struct EventRefs {
     pub drone_id: Option<EntityId>,
     pub card_id: Option<EntityId>,
     pub session_id: Option<EntityId>,
+    /// Nullable Repository reference; omitted when absent so legacy event
+    /// payloads stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<EntityId>,
 }
 
 /// Arbitrary JSON object payload carried by an event.
@@ -568,6 +575,89 @@ impl EventPayload {
                 serde_json::Value::String(curved_project_key.clone()),
             );
         }
+        Self { fields }
+    }
+
+    /// Creates the payload for a `project_default_repo_changed` event.
+    ///
+    /// Carries the immutable key plus the new default Repository identifier;
+    /// a cleared default omits `defaultRepoId`. References travel in the
+    /// event's entity refs.
+    pub fn from_project_default_repo_changed(payload: &ProjectDefaultRepoChangedPayload) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "key".to_string(),
+            serde_json::Value::String(payload.key.clone()),
+        );
+        if let Some(default_repo_id) = &payload.default_repo_id {
+            fields.insert(
+                "defaultRepoId".to_string(),
+                serde_json::Value::String(default_repo_id.clone()),
+            );
+        }
+        Self { fields }
+    }
+
+    /// Creates the payload for a `repository_created` event.
+    ///
+    /// Creation facts only; Project and Repository references travel in the
+    /// event's entity refs.
+    pub fn from_repository_created(payload: &RepositoryCreatedPayload) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "name".to_string(),
+            serde_json::Value::String(payload.name.clone()),
+        );
+        fields.insert(
+            "kind".to_string(),
+            serde_json::Value::String(payload.kind.as_str().to_string()),
+        );
+        fields.insert(
+            "integrationBranch".to_string(),
+            serde_json::Value::String(payload.integration_branch.clone()),
+        );
+        if let Some(release_branch) = &payload.release_branch {
+            fields.insert(
+                "releaseBranch".to_string(),
+                serde_json::Value::String(release_branch.clone()),
+            );
+        }
+        Self { fields }
+    }
+
+    /// Creates the payload for a `repository_updated` event.
+    ///
+    /// Carries the current mutable branch and name settings; references
+    /// travel in the event's entity refs.
+    pub fn from_repository_updated(payload: &RepositoryUpdatedPayload) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "name".to_string(),
+            serde_json::Value::String(payload.name.clone()),
+        );
+        fields.insert(
+            "integrationBranch".to_string(),
+            serde_json::Value::String(payload.integration_branch.clone()),
+        );
+        if let Some(release_branch) = &payload.release_branch {
+            fields.insert(
+                "releaseBranch".to_string(),
+                serde_json::Value::String(release_branch.clone()),
+            );
+        }
+        Self { fields }
+    }
+
+    /// Creates the payload for a `repository_removed` event.
+    ///
+    /// Carries only the removed Repository name; references travel in the
+    /// event's entity refs.
+    pub fn from_repository_removed(payload: &RepositoryRemovedPayload) -> Self {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "name".to_string(),
+            serde_json::Value::String(payload.name.clone()),
+        );
         Self { fields }
     }
 
@@ -1177,6 +1267,10 @@ pub enum Command {
     UpdateProject(UpdateProject),
     SetProjectCurvedBinding(SetProjectCurvedBinding),
     ClearProjectCurvedBinding(ClearProjectCurvedBinding),
+    CreateRepository(CreateRepository),
+    UpdateRepository(UpdateRepository),
+    RemoveRepository(RemoveRepository),
+    SetProjectDefaultRepo(SetProjectDefaultRepo),
 }
 
 /// Payload for changing the Hub's displayed name.
@@ -1293,6 +1387,10 @@ pub enum CommandResult {
     ProjectCreated(Project),
     ProjectUpdated(Project),
     ProjectCurvedBindingChanged(Project),
+    RepositoryCreated(Repository),
+    RepositoryUpdated(Repository),
+    RepositoryRemoved(Repository),
+    ProjectDefaultRepoChanged(Project),
 }
 
 /// Result of setting a per-role model override.

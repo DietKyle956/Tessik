@@ -22,6 +22,7 @@ mod project;
 pub mod provider_keys;
 pub mod recovery_card;
 pub mod redaction;
+mod repository;
 pub mod retry;
 pub mod reviewer;
 pub mod secret;
@@ -101,6 +102,13 @@ pub use project::{
     ValidatedProjectUpdate, new_project_id, normalize_curved_base_url, parse_autonomy_level,
     validate_clear_curved_binding, validate_create_project, validate_set_curved_binding,
     validate_update_project,
+};
+pub use repository::{
+    MAX_CHECKS, MAX_REQUIRED_CHECKS, MAX_RISKY_PATHS, RepositoryValidationError,
+    ValidatedNewRepository, ValidatedRepositoryUpdate, new_repository_id, validate_branch_name,
+    validate_checks, validate_create_repository, validate_remove_repository,
+    validate_required_checks, validate_risky_glob, validate_risky_paths,
+    validate_set_project_default_repo, validate_update_repository,
 };
 pub use session::{
     OpenSessionRecord, RenewSessionCommittedEvent, RenewSessionOutcome, RenewSessionRecord,

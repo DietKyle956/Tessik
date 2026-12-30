@@ -259,6 +259,7 @@ impl TestEnv {
             token: TOKEN.to_string(),
             dev_origin: None,
             store: store.clone(),
+            home: home.clone(),
             artifacts,
             logger,
             effect_handler: handler_seam,

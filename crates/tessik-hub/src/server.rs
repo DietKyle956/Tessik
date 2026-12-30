@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use crate::provider_keys::ProviderKeyVerificationTransport;
@@ -28,32 +29,36 @@ use subtle::ConstantTimeEq;
 use tessik_contract::{
     AnswerCard, Card, CardAnswer, CardEffect, CardMessage, CardMessagesResponse, CardRevision,
     CardSnapshot, ClearProjectCurvedBinding, ClearRoleOverride, Command, CommandRequest,
-    CommandResponse, CommandResult, CreateProject, ErrorBody, ErrorCode, ErrorDetails,
-    ErrorEnvelope, Event, EventsResponse, HubNameSet, MarkCardRead, MetaResponse, ModelRole,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ProjectKind, ProjectsResponse, Provider,
-    RemoveProviderKey, ReplyToCard, RoleAssignment, Sequence, SetProjectCurvedBinding,
-    SetRoleOverride, Settings, Snapshot, TurnCutoff, UpdateProject, VerifyProviderKey,
-    WithdrawCard, protocol_major_matches,
+    CommandResponse, CommandResult, CreateProject, CreateRepository, ErrorBody, ErrorCode,
+    ErrorDetails, ErrorEnvelope, Event, EventsResponse, HubNameSet, MarkCardRead, MetaResponse,
+    ModelRole, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ProjectKind, ProjectsResponse, Provider,
+    RemoveProviderKey, RemoveRepository, ReplyToCard, RepositoriesResponse, Repository,
+    RepositoryDetail, RepositoryKind, RoleAssignment, Sequence, SetProjectCurvedBinding,
+    SetProjectDefaultRepo, SetRoleOverride, Settings, Snapshot, TurnCutoff, UpdateProject,
+    UpdateRepository, VerifyProviderKey, WithdrawCard, protocol_major_matches,
 };
 use tessik_core::keychain::{Keychain, KeychainError};
 use tessik_core::{
     Artifact, CardActionSource, CardEffectExecutionPlan, CardEffectHostFacts,
     DEFAULT_CARD_MESSAGES_LIMIT, DEFAULT_EVENTS_LIMIT, MAX_CARD_MESSAGES_LIMIT, MAX_EVENTS_LIMIT,
-    MAX_HTTP_BODY_BYTES, PreparedNewSession, ProjectValidationError, Secret, SessionRecord,
-    SessionTarget, VerificationRequest, VerificationTransportFailure, card_effect_cutoff_id,
-    default_role_assignment, normalize_effect_error_message, parse_model_role_overrides,
-    provider_key_account, repin_role_assignment, resolve_model_roles,
+    MAX_HTTP_BODY_BYTES, PreparedNewSession, ProjectValidationError, RepositoryValidationError,
+    Secret, SessionRecord, SessionTarget, ValidatedNewRepository, ValidatedRepositoryUpdate,
+    VerificationRequest, VerificationTransportFailure, card_effect_cutoff_id,
+    default_role_assignment, new_repository_id, normalize_effect_error_message,
+    parse_model_role_overrides, provider_key_account, repin_role_assignment, resolve_model_roles,
     validate_clear_curved_binding, validate_command_id, validate_create_project, validate_hub_name,
-    validate_provider_key, validate_role_override, validate_role_override_role,
-    validate_set_curved_binding, validate_update_project, verification_for_result,
+    validate_provider_key, validate_remove_repository, validate_role_override,
+    validate_role_override_role, validate_set_curved_binding, validate_set_project_default_repo,
+    validate_update_project, verification_for_result,
 };
 use tessik_store::{
     AnswerCardInput, AnswerCardPreparation, CardAnswerOutcome, CardMessagesQuery,
     ClearProjectCurvedBindingInput, ClearRoleOverrideInput, CommandOutcome, CreateProjectInput,
-    EventsQuery, MarkCardReadInput, ProviderKeyRecoveryInput, ProviderKeyStatusInput,
-    ProviderKeyStatusOutcome, ReplyCardInput, SetProjectCurvedBindingInput, SetRoleOverrideInput,
-    Store, StoreError, StoredCard, StoredCardMessage, StoredCardRevision, StoredEvent,
-    UpdateProjectInput, WithdrawCardInput,
+    CreateRepositoryInput, EventsQuery, MarkCardReadInput, ProviderKeyRecoveryInput,
+    ProviderKeyStatusInput, ProviderKeyStatusOutcome, RemoveRepositoryInput, ReplyCardInput,
+    SetProjectCurvedBindingInput, SetProjectDefaultRepoInput, SetRoleOverrideInput, Store,
+    StoreError, StoredCard, StoredCardMessage, StoredCardRevision, StoredEvent, UpdateProjectInput,
+    UpdateRepositoryInput, WithdrawCardInput,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -88,6 +93,8 @@ pub(crate) struct AppState {
     pub(crate) dev_origin: Option<String>,
     pub(crate) expected_host: String,
     pub(crate) store: Store,
+    /// Hub home path used to clean up managed Repository directories.
+    pub(crate) home: PathBuf,
     pub(crate) artifacts: ArtifactStore,
     pub(crate) publisher: EventPublisher,
     pub(crate) logger: Arc<HubLogger>,
@@ -126,6 +133,8 @@ pub struct ServeParams {
     pub token: String,
     pub dev_origin: Option<String>,
     pub store: Store,
+    /// Hub home path used to clean up managed Repository directories.
+    pub home: PathBuf,
     pub artifacts: ArtifactStore,
     pub logger: Arc<HubLogger>,
     pub effect_handler: Arc<dyn HostEffectHandler>,
@@ -165,6 +174,7 @@ pub async fn serve(
         dev_origin: params.dev_origin,
         expected_host: format!("127.0.0.1:{}", params.port),
         store: params.store,
+        home: params.home,
         artifacts: params.artifacts,
         publisher,
         logger: params.logger,
@@ -191,6 +201,8 @@ pub async fn serve(
         .route("/api/events", get(events))
         .route("/api/projects", get(projects))
         .route("/api/projects/{projectId}", get(project_detail))
+        .route("/api/repositories", get(repositories))
+        .route("/api/repositories/{repoId}", get(repository_detail))
         .route("/api/cards/{cardId}", get(card_detail))
         .route(
             "/api/cards/{cardId}/revisions/{revisionId}",
@@ -374,6 +386,62 @@ async fn project_detail(
         _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
     };
     Json(project).into_response()
+}
+
+/// Authenticated full Repository list ordered by the store.
+async fn repositories(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+) -> Response {
+    let store = state.store.clone();
+    let listed = match tokio::task::spawn_blocking(move || store.list_repositories()).await {
+        Ok(Ok(repositories)) => repositories,
+        _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
+    };
+    Json(RepositoriesResponse {
+        repositories: listed,
+    })
+    .into_response()
+}
+
+/// One Repository by identifier as a flat detail projection; unknown ids
+/// return the uniform `not_found` envelope with no internal detail.
+async fn repository_detail(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    Path(repo_id): Path<String>,
+) -> Response {
+    let store = state.store.clone();
+    let repository =
+        match tokio::task::spawn_blocking(move || store.repository_by_id(&repo_id)).await {
+            Ok(Ok(repository)) => repository,
+            Ok(Err(StoreError::NotFound)) | Ok(Err(StoreError::InvalidInput(_))) => {
+                return error_response(ErrorCode::NotFound, "not found", &request_id);
+            }
+            _ => return error_response(ErrorCode::Internal, "internal error", &request_id),
+        };
+    Json(repository_detail_value(repository)).into_response()
+}
+
+fn repository_detail_value(repository: Repository) -> RepositoryDetail {
+    let local_path = match repository.kind {
+        RepositoryKind::Local => repository.local_path,
+        RepositoryKind::Github => None,
+    };
+    RepositoryDetail {
+        id: repository.id,
+        project_id: repository.project_id,
+        name: repository.name,
+        kind: repository.kind,
+        github_slug: repository.github_slug,
+        github_remote_url: repository.github_remote_url,
+        local_path,
+        integration_branch: repository.integration_branch,
+        release_branch: repository.release_branch,
+        checks: repository.checks,
+        github_required_checks: repository.github_required_checks,
+        risky_paths: repository.risky_paths,
+    }
 }
 
 async fn card_detail(
@@ -787,6 +855,8 @@ async fn execute_command(
 
     let mut validated_role_override: Option<(ModelRole, RoleAssignment)> = None;
     let mut validated_clear_role: Option<ModelRole> = None;
+    let mut validated_create_repository: Option<ValidatedNewRepository> = None;
+    let mut validated_update_repository: Option<ValidatedRepositoryUpdate> = None;
     match &request.command {
         Command::SetHubName(HubNameSet { hub_name }) => {
             validate_hub_name(hub_name)
@@ -864,6 +934,24 @@ async fn execute_command(
             if let Some(kind) = project_kind_for(state, project_id).await {
                 validate_clear_curved_binding(kind).map_err(project_validation_failure)?;
             }
+        }
+        Command::CreateRepository(input) => {
+            validated_create_repository =
+                Some(validate_create_repository_command(state, input.clone()).await?);
+        }
+        Command::UpdateRepository(input) => {
+            validated_update_repository =
+                validate_update_repository_command(state, input.clone()).await?;
+        }
+        Command::RemoveRepository(RemoveRepository { repo_id }) => {
+            validate_remove_repository_command(state, repo_id.clone()).await?;
+        }
+        Command::SetProjectDefaultRepo(SetProjectDefaultRepo {
+            project_id,
+            repo_id,
+        }) => {
+            validate_set_project_default_repo_command(state, project_id.clone(), repo_id.clone())
+                .await?;
         }
     }
 
@@ -1031,6 +1119,52 @@ async fn execute_command(
                         command_id,
                         payload_hash,
                         project_id,
+                        created_at_ms,
+                    )
+                    .await
+                }
+                Command::CreateRepository(_) => {
+                    let validated = validated_create_repository.ok_or_else(command_internal)?;
+                    execute_create_repository(
+                        state,
+                        command_id,
+                        payload_hash,
+                        validated,
+                        created_at_ms,
+                    )
+                    .await
+                }
+                Command::UpdateRepository(input) => {
+                    execute_update_repository(
+                        state,
+                        command_id,
+                        payload_hash,
+                        input,
+                        validated_update_repository,
+                        created_at_ms,
+                    )
+                    .await
+                }
+                Command::RemoveRepository(RemoveRepository { repo_id }) => {
+                    execute_remove_repository(
+                        state,
+                        command_id,
+                        payload_hash,
+                        repo_id,
+                        created_at_ms,
+                    )
+                    .await
+                }
+                Command::SetProjectDefaultRepo(SetProjectDefaultRepo {
+                    project_id,
+                    repo_id,
+                }) => {
+                    execute_set_project_default_repo(
+                        state,
+                        command_id,
+                        payload_hash,
+                        project_id,
+                        repo_id,
                         created_at_ms,
                     )
                     .await
@@ -2137,6 +2271,290 @@ async fn execute_clear_project_curved_binding(
     .await
 }
 
+fn command_internal() -> CommandError {
+    CommandError(ErrorCode::Internal, "internal error".to_string(), None)
+}
+
+fn command_not_found() -> CommandError {
+    CommandError(ErrorCode::NotFound, "not found".to_string(), None)
+}
+
+/// Maps a `tessik-core` Repository validation refusal onto the command error
+/// surface, keeping its stable code, payload-free message, and safe
+/// structured details. The personal-Project lock routes through the shared
+/// constructor so its static message stays byte-identical.
+fn repository_validation_failure(error: RepositoryValidationError) -> CommandError {
+    match &error {
+        RepositoryValidationError::PersonalProjectLocked { field } => {
+            personal_project_locked(field)
+        }
+        other => CommandError(
+            other.code(),
+            other.message().to_string(),
+            other.details().map(Box::new),
+        ),
+    }
+}
+
+/// Message for Repository store conflicts, covering duplicate names and a
+/// reused command id carrying a different payload with one neutral sanitized
+/// message.
+const REPOSITORY_COMMAND_CONFLICT_MESSAGE: &str = "repository command conflicts with current state";
+
+fn map_repository_store_error(error: StoreError) -> CommandError {
+    match error {
+        StoreError::PersonalProjectLocked { field } => personal_project_locked(field),
+        StoreError::RepositoryValidation(error) => repository_validation_failure(error),
+        StoreError::NotFound => command_not_found(),
+        StoreError::Conflict => CommandError(
+            ErrorCode::Conflict,
+            REPOSITORY_COMMAND_CONFLICT_MESSAGE.to_string(),
+            None,
+        ),
+        StoreError::InvalidInput(message) => CommandError(ErrorCode::InvalidCommand, message, None),
+        _ => command_internal(),
+    }
+}
+
+async fn validate_create_repository_command(
+    state: &AppState,
+    input: CreateRepository,
+) -> Result<ValidatedNewRepository, CommandError> {
+    let store = state.store.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let project = match store.project_by_id(&input.project_id) {
+            Ok(Some(project)) => project,
+            Ok(None) => return Err(command_not_found()),
+            Err(_) => return Err(command_internal()),
+        };
+        let id = new_repository_id();
+        crate::repository::LocalGit
+            .validate_create(project.kind, id, &input)
+            .map_err(repository_validation_failure)
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(_) => Err(command_internal()),
+    }
+}
+
+async fn validate_update_repository_command(
+    state: &AppState,
+    input: UpdateRepository,
+) -> Result<Option<ValidatedRepositoryUpdate>, CommandError> {
+    let store = state.store.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let current = match store.repository_by_id(&input.repo_id) {
+            Ok(repository) => repository,
+            Err(StoreError::NotFound) | Err(StoreError::InvalidInput(_)) => return Ok(None),
+            Err(_) => return Err(command_internal()),
+        };
+        let project = match store.project_by_id(&current.project_id) {
+            Ok(Some(project)) => project,
+            Ok(None) => return Ok(None),
+            Err(_) => return Err(command_internal()),
+        };
+        crate::repository::LocalGit
+            .validate_update(project.kind, &current, &input)
+            .map(Some)
+            .map_err(repository_validation_failure)
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(_) => Err(command_internal()),
+    }
+}
+
+async fn validate_remove_repository_command(
+    state: &AppState,
+    repo_id: String,
+) -> Result<(), CommandError> {
+    let store = state.store.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let current = match store.repository_by_id(&repo_id) {
+            Ok(repository) => repository,
+            Err(StoreError::NotFound) | Err(StoreError::InvalidInput(_)) => return Ok(()),
+            Err(_) => return Err(command_internal()),
+        };
+        let project = match store.project_by_id(&current.project_id) {
+            Ok(Some(project)) => project,
+            Ok(None) => return Ok(()),
+            Err(_) => return Err(command_internal()),
+        };
+        validate_remove_repository(project.kind, &repo_id).map_err(repository_validation_failure)
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(_) => Err(command_internal()),
+    }
+}
+
+async fn validate_set_project_default_repo_command(
+    state: &AppState,
+    project_id: String,
+    repo_id: Option<String>,
+) -> Result<(), CommandError> {
+    let store = state.store.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let project = match store.project_by_id(&project_id) {
+            Ok(Some(project)) => project,
+            Ok(None) => return Err(command_not_found()),
+            Err(_) => return Err(command_internal()),
+        };
+        validate_set_project_default_repo(project.kind, repo_id)
+            .map_err(repository_validation_failure)
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(_) => Err(command_internal()),
+    }
+}
+
+async fn commit_repository_command(
+    state: &AppState,
+    command_id: String,
+    commit: impl FnOnce(Store) -> Result<CommandOutcome, StoreError> + Send + 'static,
+) -> Result<CommandResponse, CommandError> {
+    let store = state.store.clone();
+    let outcome = match tokio::task::spawn_blocking(move || commit(store)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => return Err(map_repository_store_error(error)),
+        Err(_) => return Err(command_internal()),
+    };
+    publish_committed_events(state, outcome.committed_events).map_err(CommandError::from)?;
+    Ok(CommandResponse {
+        command_id,
+        result: outcome.result,
+    })
+}
+
+async fn execute_create_repository(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    validated: ValidatedNewRepository,
+    created_at_ms: i64,
+) -> Result<CommandResponse, CommandError> {
+    let input = CreateRepositoryInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        project_id: validated.project_id,
+        id: validated.id,
+        name: validated.name,
+        kind: validated.kind,
+        github_slug: validated.github_slug,
+        github_remote_url: validated.github_remote_url,
+        local_path: validated.local_path,
+        integration_branch: Some(validated.integration_branch),
+        release_branch: validated.release_branch,
+        checks: Some(validated.checks),
+        github_required_checks: Some(validated.github_required_checks),
+        risky_paths: Some(validated.risky_paths),
+        created_at_ms,
+    };
+    commit_repository_command(state, command_id, move |store| {
+        store.create_repository(input)
+    })
+    .await
+}
+
+async fn execute_update_repository(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    raw: UpdateRepository,
+    validated: Option<ValidatedRepositoryUpdate>,
+    created_at_ms: i64,
+) -> Result<CommandResponse, CommandError> {
+    let input = match validated {
+        Some(validated) => UpdateRepositoryInput {
+            command_id: command_id.clone(),
+            payload_hash,
+            repo_id: validated.repo_id,
+            name: validated.name,
+            integration_branch: validated.integration_branch,
+            release_branch: validated.release_branch,
+            checks: validated.checks,
+            github_required_checks: validated.github_required_checks,
+            risky_paths: validated.risky_paths,
+            created_at_ms,
+        },
+        None => UpdateRepositoryInput {
+            command_id: command_id.clone(),
+            payload_hash,
+            repo_id: raw.repo_id,
+            name: raw.name,
+            integration_branch: raw.integration_branch,
+            release_branch: raw.release_branch,
+            checks: raw.checks,
+            github_required_checks: raw.github_required_checks,
+            risky_paths: raw.risky_paths,
+            created_at_ms,
+        },
+    };
+    commit_repository_command(state, command_id, move |store| {
+        store.update_repository(input)
+    })
+    .await
+}
+
+async fn execute_remove_repository(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    repo_id: String,
+    created_at_ms: i64,
+) -> Result<CommandResponse, CommandError> {
+    let input = RemoveRepositoryInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        repo_id: repo_id.clone(),
+        created_at_ms,
+    };
+    let response = commit_repository_command(state, command_id, move |store| {
+        store.remove_repository(input)
+    })
+    .await?;
+    let removed_id = match &response.result {
+        CommandResult::RepositoryRemoved(repository) => repository.id.clone(),
+        _ => repo_id,
+    };
+    let home = state.home.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::repository::remove_managed_repository(&home, &removed_id)
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(response),
+        _ => Err(command_internal()),
+    }
+}
+
+async fn execute_set_project_default_repo(
+    state: &AppState,
+    command_id: String,
+    payload_hash: String,
+    project_id: String,
+    repo_id: Option<String>,
+    created_at_ms: i64,
+) -> Result<CommandResponse, CommandError> {
+    let input = SetProjectDefaultRepoInput {
+        command_id: command_id.clone(),
+        payload_hash,
+        project_id,
+        repo_id,
+        created_at_ms,
+    };
+    commit_repository_command(state, command_id, move |store| {
+        store.set_project_default_repo(input)
+    })
+    .await
+}
+
 fn publish_committed_events(
     state: &AppState,
     committed_events: Vec<StoredEvent>,
@@ -2268,6 +2686,12 @@ fn parse_events_query(raw_query: Option<&str>) -> Result<EventsQuery, &'static s
                     return Err("invalid query");
                 }
                 query.project_id = Some(value);
+            }
+            "repoId" => {
+                if query.repo_id.is_some() {
+                    return Err("invalid query");
+                }
+                query.repo_id = Some(value);
             }
             "taskId" => {
                 if query.task_id.is_some() {
@@ -2700,6 +3124,7 @@ fn status_for_code(code: &ErrorCode) -> StatusCode {
         ErrorCode::KeychainUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::KeychainFailure => StatusCode::INTERNAL_SERVER_ERROR,
         ErrorCode::PersonalProjectLocked => StatusCode::CONFLICT,
+        ErrorCode::MissingBranch => StatusCode::CONFLICT,
     }
 }
 
@@ -2873,6 +3298,7 @@ mod tests {
             dev_origin: None,
             expected_host: "127.0.0.1:0".to_string(),
             store: store.clone(),
+            home: dir.path().to_path_buf(),
             artifacts: ArtifactStore::new(dir.path(), store),
             publisher,
             logger,
@@ -7664,5 +8090,114 @@ mod tests {
             std::fs::read_to_string(dir.path().join("logs").join("hub.log")).expect("read log");
         assert!(!log_text.contains(sentinel));
         assert!(log_text.contains("[redacted]"));
+    }
+
+    #[test]
+    fn repository_refusals_map_typed_codes_messages_and_details() {
+        let remove_locked = repository_validation_failure(
+            tessik_core::validate_remove_repository(ProjectKind::Personal, "repo-1").unwrap_err(),
+        );
+        assert_eq!(remove_locked.0, ErrorCode::PersonalProjectLocked);
+        assert_eq!(remove_locked.1, PROJECT_LOCKED_MESSAGE);
+        assert_eq!(
+            remove_locked
+                .2
+                .as_deref()
+                .and_then(|details| details.field.as_deref()),
+            Some("repository")
+        );
+
+        let default_locked = repository_validation_failure(
+            tessik_core::validate_set_project_default_repo(
+                ProjectKind::Personal,
+                Some("repo-1".to_string()),
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(default_locked.0, ErrorCode::PersonalProjectLocked);
+        assert_eq!(default_locked.1, PROJECT_LOCKED_MESSAGE);
+        assert_eq!(
+            default_locked
+                .2
+                .as_deref()
+                .and_then(|details| details.field.as_deref()),
+            Some("defaultRepoId")
+        );
+
+        let create_locked = repository_validation_failure(
+            tessik_core::validate_create_repository(
+                ProjectKind::Personal,
+                "repo-1".to_string(),
+                &CreateRepository {
+                    project_id: "project-1".to_string(),
+                    name: "repo".to_string(),
+                    kind: RepositoryKind::Local,
+                    github_slug: None,
+                    github_remote_url: None,
+                    local_path: Some("/tmp/not-a-repo".to_string()),
+                    integration_branch: None,
+                    release_branch: None,
+                    checks: None,
+                    github_required_checks: None,
+                    risky_paths: None,
+                },
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(create_locked.0, ErrorCode::PersonalProjectLocked);
+        assert_eq!(
+            create_locked
+                .2
+                .as_deref()
+                .and_then(|details| details.field.as_deref()),
+            Some("repository")
+        );
+
+        let missing = map_repository_store_error(StoreError::RepositoryValidation(
+            RepositoryValidationError::MissingBranch {
+                repo_id: "repo-1".to_string(),
+                branch: "release".to_string(),
+            },
+        ));
+        assert_eq!(missing.0, ErrorCode::MissingBranch);
+        assert_eq!(missing.1, "branch does not exist");
+        let details = missing.2.as_deref().expect("missing branch details");
+        assert_eq!(details.repo_id.as_deref(), Some("repo-1"));
+        assert_eq!(details.branch.as_deref(), Some("release"));
+        assert_eq!(status_for_code(&missing.0), StatusCode::CONFLICT);
+
+        let is_default = map_repository_store_error(StoreError::RepositoryValidation(
+            RepositoryValidationError::RepositoryIsDefault {
+                repo_id: "repo-1".to_string(),
+            },
+        ));
+        assert_eq!(is_default.0, ErrorCode::Conflict);
+        assert_eq!(is_default.1, "repository is the project default");
+        let details = is_default.2.as_deref().expect("default details");
+        assert_eq!(details.repo_id.as_deref(), Some("repo-1"));
+        assert_eq!(details.field.as_deref(), Some("defaultRepoId"));
+
+        let store_locked = map_repository_store_error(StoreError::PersonalProjectLocked {
+            field: "repository",
+        });
+        assert_eq!(store_locked.0, ErrorCode::PersonalProjectLocked);
+        assert_eq!(store_locked.1, PROJECT_LOCKED_MESSAGE);
+        assert_eq!(
+            store_locked
+                .2
+                .as_deref()
+                .and_then(|details| details.field.as_deref()),
+            Some("repository")
+        );
+
+        let conflict = map_repository_store_error(StoreError::Conflict);
+        assert_eq!(conflict.0, ErrorCode::Conflict);
+        assert_eq!(conflict.1, REPOSITORY_COMMAND_CONFLICT_MESSAGE);
+        assert!(conflict.2.is_none());
+
+        let not_found = map_repository_store_error(StoreError::NotFound);
+        assert_eq!(not_found.0, ErrorCode::NotFound);
+        assert_eq!(not_found.1, "not found");
+        assert!(not_found.2.is_none());
     }
 }

@@ -123,6 +123,10 @@ fn opens_with_required_schema_indexes_and_pragmas() {
         "turn_cutoffs",
         "usage_events",
         "projects",
+        "repositories",
+        "repository_checks",
+        "repository_required_checks",
+        "repository_risky_paths",
     ] {
         let count: i64 = conn
             .query_row(
@@ -165,12 +169,13 @@ fn opens_with_required_schema_indexes_and_pragmas() {
     assert_eq!(fk.3, "RESTRICT");
     assert_eq!(fk.4, "RESTRICT");
 
-    let expected_indexes: [(&str, &str, &[&str]); 17] = [
+    let expected_indexes: [(&str, &str, &[&str]); 19] = [
         ("idx_events_project_seq", "events", &["project_id", "seq"]),
         ("idx_events_task_seq", "events", &["task_id", "seq"]),
         ("idx_events_drone_seq", "events", &["drone_id", "seq"]),
         ("idx_events_card_seq", "events", &["card_id", "seq"]),
         ("idx_events_session_seq", "events", &["session_id", "seq"]),
+        ("idx_events_repo_seq", "events", &["repo_id", "seq"]),
         (
             "idx_artifact_links_owner",
             "artifact_links",
@@ -211,6 +216,11 @@ fn opens_with_required_schema_indexes_and_pragmas() {
             &["session_id"],
         ),
         ("idx_projects_one_personal", "projects", &["kind"]),
+        (
+            "idx_repositories_project_created",
+            "repositories",
+            &["project_id", "created_at", "id"],
+        ),
     ];
     for (index_name, table_name, expected_columns) in expected_indexes {
         let owner_table: Option<String> = conn
@@ -530,6 +540,7 @@ fn append_event_and_query_events_with_ordering_and_filters() {
         drone_id: Some("d1".to_string()),
         card_id: Some("c1".to_string()),
         session_id: Some("s1".to_string()),
+        repo_id: None,
     };
     let first_payload = EventPayload::from_fields(BTreeMap::from([(
         "title".to_string(),

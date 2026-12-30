@@ -16,7 +16,18 @@ pub const OWNED_DIRS: &[&[&str]] = &[
     &["artifacts"],
     &["logs"],
     &["keys"],
+    &["repos"],
+    &["workspaces"],
 ];
+
+/// Top-level Hub-owned roots whose contents are managed by git operations.
+///
+/// The root directory itself is validated as a real owner-only `0700`
+/// directory, but its contents are exempt from recursive mode enforcement and
+/// symlink scanning: git worktrees, clone contents, and executable or
+/// world-accessible files inside them must remain untouched.
+#[cfg(unix)]
+const GIT_MANAGED_ROOTS: &[&str] = &["repos", "workspaces"];
 
 /// Files managed directly beneath the hub home with mode 0600.
 pub const MANAGED_HOME_FILES: &[&str] = &[
@@ -192,7 +203,7 @@ fn enforce_home_permissions_unix(home: &Path) -> Result<(), HubError> {
         }
     }
 
-    collect_managed_tree(home, &mut targets)?;
+    collect_managed_tree(home, home, &mut targets)?;
 
     // Validation succeeded; create missing owned dirs and repair all modes.
     prepare_owned_dirs(home)?;
@@ -207,7 +218,11 @@ fn enforce_home_permissions_unix(home: &Path) -> Result<(), HubError> {
 }
 
 #[cfg(unix)]
-fn collect_managed_tree(dir: &Path, targets: &mut Vec<(PathBuf, bool)>) -> Result<(), HubError> {
+fn collect_managed_tree(
+    home: &Path,
+    dir: &Path,
+    targets: &mut Vec<(PathBuf, bool)>,
+) -> Result<(), HubError> {
     let entries =
         fs::read_dir(dir).map_err(|err| HubError::io("reading managed directory", err))?;
     for entry in entries {
@@ -222,10 +237,26 @@ fn collect_managed_tree(dir: &Path, targets: &mut Vec<(PathBuf, bool)>) -> Resul
                 reason: "a symlink",
             });
         }
+        let is_git_managed_root = dir == home
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| GIT_MANAGED_ROOTS.contains(&name));
+        if is_git_managed_root {
+            if !file_type.is_dir() {
+                return Err(HubError::UnsafePath {
+                    path,
+                    reason: "not a directory",
+                });
+            }
+            ensure_current_owner(&path, &meta)?;
+            targets.push((path, true));
+            continue;
+        }
         if file_type.is_dir() {
             ensure_current_owner(&path, &meta)?;
             targets.push((path.clone(), true));
-            collect_managed_tree(&path, targets)?;
+            collect_managed_tree(home, &path, targets)?;
         } else if file_type.is_file() {
             ensure_current_owner(&path, &meta)?;
             targets.push((path, false));
@@ -717,6 +748,9 @@ mod tests {
             for component in *components {
                 path.push(component);
             }
+            if !path.exists() {
+                fs::create_dir_all(&path).unwrap();
+            }
             set_mode(&path, 0o755);
         }
 
@@ -745,6 +779,13 @@ mod tests {
         assert_eq!(mode_of(&home), 0o700);
         for rel in nested_dirs {
             assert_eq!(mode_of(&home.join(rel)), 0o700, "{rel}");
+        }
+        for components in OWNED_DIRS {
+            let mut path = home.clone();
+            for component in *components {
+                path.push(component);
+            }
+            assert_eq!(mode_of(&path), 0o700, "{}", path.display());
         }
         for (rel, contents) in files {
             let path = home.join(rel);
@@ -800,6 +841,8 @@ mod tests {
             &["omp"][..],
             &["artifacts"][..],
             &["keys"][..],
+            &["repos"][..],
+            &["workspaces"][..],
         ] {
             let mut path = home.clone();
             for component in components {
@@ -897,6 +940,152 @@ mod tests {
             let path = home.join(name);
             assert_eq!(mode_of(&path), 0o600, "{name}");
             assert_eq!(fs::read_to_string(&path).unwrap(), contents, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforce_home_permissions_repairs_git_managed_roots_without_touching_contents() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        ensure_home(&home).unwrap();
+        set_mode(&home, 0o755);
+
+        for root in ["repos", "workspaces"] {
+            let path = home.join(root);
+            fs::create_dir_all(&path).unwrap();
+            set_mode(&path, 0o755);
+        }
+
+        let repo_dir = home.join("repos/r1");
+        let nested = repo_dir.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        set_mode(&repo_dir, 0o755);
+        set_mode(&nested, 0o777);
+
+        let executable = repo_dir.join("run.sh");
+        fs::write(&executable, "#!/bin/sh\necho hi\n").unwrap();
+        set_mode(&executable, 0o755);
+        let world = repo_dir.join("world.txt");
+        fs::write(&world, "world").unwrap();
+        set_mode(&world, 0o666);
+
+        let outside = dir.path().join("outside");
+        fs::write(&outside, "keep").unwrap();
+        set_mode(&outside, 0o644);
+        let link = repo_dir.join("link");
+        symlink(&outside, &link).unwrap();
+
+        let workspace_file = home.join("workspaces/ws.txt");
+        fs::write(&workspace_file, "ws").unwrap();
+        set_mode(&workspace_file, 0o664);
+
+        let config = home.join("config.toml");
+        fs::write(&config, "hub_name = \"Tessik\"\n").unwrap();
+        set_mode(&config, 0o644);
+
+        enforce_home_permissions(&home).unwrap();
+
+        assert_eq!(mode_of(&home), 0o700);
+        assert_eq!(mode_of(&home.join("repos")), 0o700);
+        assert_eq!(mode_of(&home.join("workspaces")), 0o700);
+        assert_eq!(mode_of(&repo_dir), 0o755);
+        assert_eq!(mode_of(&nested), 0o777);
+        assert_eq!(mode_of(&executable), 0o755);
+        assert_eq!(mode_of(&world), 0o666);
+        assert_eq!(mode_of(&workspace_file), 0o664);
+        assert_eq!(mode_of(&config), 0o600);
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "hub_name = \"Tessik\"\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&executable).unwrap(),
+            "#!/bin/sh\necho hi\n"
+        );
+        assert_eq!(fs::read_to_string(&world).unwrap(), "world");
+        assert_eq!(fs::read_to_string(&workspace_file).unwrap(), "ws");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(mode_of(&outside), 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforce_home_permissions_refuses_git_managed_root_symlink_before_mutating() {
+        use std::os::unix::fs::symlink;
+
+        for root in ["repos", "workspaces"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            ensure_home(&home).unwrap();
+            set_mode(&home, 0o755);
+
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            set_mode(&outside, 0o755);
+            fs::write(outside.join("sentinel"), "keep").unwrap();
+            set_mode(&outside.join("sentinel"), 0o644);
+
+            symlink(&outside, home.join(root)).unwrap();
+            let config = home.join("config.toml");
+            fs::write(&config, "hub_name = \"Tessik\"\n").unwrap();
+            set_mode(&config, 0o644);
+
+            let err = enforce_home_permissions(&home).unwrap_err();
+            assert!(matches!(err, HubError::UnsafePath { .. }), "{err:?}");
+            assert_eq!(mode_of(&home), 0o755);
+            assert_eq!(mode_of(&config), 0o644);
+            assert_eq!(mode_of(&outside), 0o755);
+            assert_eq!(mode_of(&outside.join("sentinel")), 0o644);
+            assert_eq!(
+                fs::read_to_string(outside.join("sentinel")).unwrap(),
+                "keep"
+            );
+            assert!(
+                fs::symlink_metadata(home.join(root))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            for missing in ["sessions", "omp", "artifacts", "logs", "keys"] {
+                assert!(
+                    !home.join(missing).exists(),
+                    "refusal must not create {}",
+                    home.join(missing).display()
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enforce_home_permissions_refuses_git_managed_root_regular_file_before_mutating() {
+        for root in ["repos", "workspaces"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            ensure_home(&home).unwrap();
+            set_mode(&home, 0o755);
+
+            let file = home.join(root);
+            fs::write(&file, "not a directory").unwrap();
+            set_mode(&file, 0o644);
+
+            let err = enforce_home_permissions(&home).unwrap_err();
+            assert!(matches!(err, HubError::UnsafePath { .. }), "{err:?}");
+            assert_eq!(mode_of(&home), 0o755);
+            assert_eq!(mode_of(&file), 0o644);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "not a directory");
+            for missing in ["sessions", "omp", "artifacts", "logs", "keys"] {
+                assert!(!home.join(missing).exists());
+            }
         }
     }
 

@@ -80,6 +80,8 @@ The implemented routes are:
 | `GET` | `/api/events` | Bearer | Returns durable Events filtered and paged by query parameters. |
 | `GET` | `/api/projects` | Bearer | Returns every visible Project as `ProjectsResponse`, ordered by the store. |
 | `GET` | `/api/projects/{projectId}` | Bearer | Returns one `Project`; unknown ids are `not_found`. |
+| `GET` | `/api/repositories` | Bearer | Returns every visible Repository as `RepositoriesResponse {repositories}`, ordered by the store. |
+| `GET` | `/api/repositories/{repoId}` | Bearer | Returns one flat `RepositoryDetail` (including `localPath` only for local-kind Repositories); unknown ids are `not_found`. |
 | `GET` | `/api/cards/{cardId}` | Bearer | Returns the Card detail with current state, actions, evidence, and revision reference; unknown ids are `not_found`. |
 | `GET` | `/api/cards/{cardId}/revisions/{revisionId}` | Bearer | Returns one immutable Card revision body; unknown pairs are `not_found`. |
 | `GET` | `/api/cards/{cardId}/messages` | Bearer | Returns one ordered page of immutable Card thread messages. |
@@ -98,7 +100,9 @@ route.
 `hubName`, the stored `settings`, the current Cards as `CardSnapshot` values
 with their revision references and evidence snapshots, the current Sessions as
 `SessionSnapshot` values, and the current Projects as `ProjectSnapshot` values
-carrying only non-secret facts. Tasks, Drones, Devices, and Standing Directions
+carrying only non-secret facts, each including its `repositories` as
+`RepositorySummary` values (filesystem `localPath` omitted; absent GitHub
+source fields omitted). Tasks, Drones, Devices, and Standing Directions
 remain empty collections in the current snapshot shape. Every fresh or
 restarted Hub seeds exactly one locked Personal Project before serving, so a
 boot snapshot already carries that single Project entry alongside its
@@ -149,16 +153,17 @@ only the reserved `local_jev` provider and has no `thinkingLevel`.
 - `afterSeq` and `beforeSeq`: optional sequence bounds that must fit the
   contract `Sequence` (`U53`); at most one of each.
 - `limit`: optional page size from `1` to `500`; default `100`.
-- `projectId`, `taskId`, `droneId`, `cardId`, `sessionId`: optional entity
-  filters, at most one of each.
+- `projectId`, `taskId`, `droneId`, `cardId`, `sessionId`, `repoId`: optional
+  entity filters, at most one of each.
 
 Unknown, duplicate, or malformed parameters return `400` with code
 `invalid_command` and message `invalid query`, except an invalid limit which
 returns the message `invalid limit`. Events are returned ascending by `seq`
 in `EventsResponse {events}`. Each Event carries its `seq`, snake_case `type`,
 `actor`, RFC3339 UTC `createdAt` with millisecond precision, entity `refs`,
-and compact typed `payload`. Store failures return the uniform `500`
-`internal` error.
+and compact typed `payload`. `refs.repoId` is emitted when set and omitted on
+legacy events that carry no Repository reference. Store failures return the
+uniform `500` `internal` error.
 
 ### Turn cut-offs
 
@@ -370,6 +375,25 @@ The implemented commands are:
   `project_curved_binding_changed {project}`.
 - `clear_project_curved_binding` with `{projectId}` clears the binding;
   clearing an unbound Project is an idempotent success without an event.
+- `create_repository` with `{projectId, name, kind, localPath?, githubSlug?,
+  githubRemoteUrl?, integrationBranch?, releaseBranch?, checks?,
+  githubRequiredChecks?, riskyPaths?}` creates one Repository and returns
+  `repository_created {repository}`. Only `local` kind is enabled; an absent
+  `integrationBranch` selects `working` and absent policy lists default
+  empty. `githubSlug`, `githubRemoteUrl`, and absent `localPath` optionals
+  follow the Repository field rules in [Repositories](#repositories).
+- `update_repository` with `{repoId, name, integrationBranch, releaseBranch,
+  checks, githubRequiredChecks, riskyPaths}` fully replaces all mutable
+  fields and returns `repository_updated {repository}`; `releaseBranch` is
+  explicit `null` to clear, while kind, Project ownership, and source fields
+  are immutable and never accepted.
+- `remove_repository` with `{repoId}` removes the Repository and returns
+  `repository_removed {repository}`; removing the Project's default
+  Repository returns `409` `conflict` with details `{repoId,
+  field: defaultRepoId}`.
+- `set_project_default_repo` with `{projectId, repoId?}` sets the Project's
+  default Repository, or clears it when `repoId` is absent, and returns
+  `project_default_repo_changed {project}`.
 
 Role override commands validate before acquiring the command lock or writing
 anything. Validation failures return `400` `invalid_command` with the
@@ -643,7 +667,7 @@ unknown id returns the uniform `not_found` envelope. Each Project is
 curvedBaseUrl, curvedProjectKey}` with nullable entity fields encoded as
 explicit `null`.
 
-The four Project commands validate through `tessik-core` before the command
+The Project setup commands validate through `tessik-core` before the command
 lock and revalidate inside their atomic writer transaction, so a refusal
 never depends on which layer observes it first:
 
@@ -678,17 +702,91 @@ the message `autonomy must be one of ask, local_merge, open_pr` and
 Refusals are typed and atomic. Validation failures return `400`
 `invalid_command` with a payload-free `tessik-core` message and safe
 structured `details.field` tokens (`key`, `name`, `autonomy`, `curvedBaseUrl`,
-`curvedProjectKey`); an unknown Project id returns `404` `not_found`. The
-locked Personal Project refuses enumerated mutations - autonomy changes and
-Curved binding set/clear - with `409` `personal_project_locked`, the static
-message `personal project is locked`, and `details.field` naming the refused
-setting (`autonomy` or `curvedBinding`); its display name stays editable
-within the same non-empty rule. Refusals write no receipt, row change, or event, so a
-refused command id remains usable with a valid payload. Committed Project
+`curvedProjectKey`, `defaultRepoId`); an unknown Project id returns `404`
+`not_found`. The locked Personal Project refuses enumerated mutations -
+autonomy changes, Curved binding set/clear, and default-repository changes -
+with `409` `personal_project_locked`, the static message `personal project is
+locked`, and `details.field` naming the refused setting (`autonomy`,
+`curvedBinding`, or `defaultRepoId`); its display name stays editable within
+the same non-empty rule. Refusals write no receipt, row change, or event, so
+a refused command id remains usable with a valid payload. Committed Project
 commands publish their durable events under the command lock like every other
 command; the timeline event types are `project_created`, `project_updated`,
-and `project_curved_binding_changed`, each referencing the Project in its
-entity refs.
+`project_curved_binding_changed`, and `project_default_repo_changed`, each
+referencing the Project in its entity refs.
+
+### Repositories
+
+A Repository belongs to exactly one Project (ADR 0012). Its wire shape is
+`{id, projectId, name, kind, githubSlug?, githubRemoteUrl?, localPath?,
+integrationBranch, releaseBranch, checks, githubRequiredChecks,
+riskyPaths}` where `kind` is `local` or `github` (GitHub kind is not enabled
+yet), `githubSlug` and `githubRemoteUrl` are omitted when absent, `localPath`
+appears only for `local` kind, `integrationBranch` defaults to `working`,
+`releaseBranch` is explicit `null` when unset, `checks` is an array of
+`{name, command}` entries, `githubRequiredChecks` is an array of strings, and
+`riskyPaths` is an array of repository-relative POSIX globs. `projectId`,
+`kind`, GitHub source identity, and `localPath` are immutable in V1; changing
+a source means remove and re-add.
+
+Authenticated reads serve the same facts: `GET /api/repositories` returns
+`RepositoriesResponse {repositories}` ordered by creation time then id, and
+`GET /api/repositories/{repoId}` returns one flat `RepositoryDetail` with the
+same fields, including `localPath` only for `local` kind. An unknown id
+returns the uniform `404` `not_found` envelope.
+
+The four repository lifecycle commands validate through `tessik-core` before
+the command lock, revalidate inside their atomic writer transaction, and
+commit state plus durable event plus receipt together:
+
+- `create_repository` requires `projectId`, `name`, and `kind`; `kind` other
+  than `local` is refused with `invalid_command` and `details.field` `kind`
+  until GitHub support lands. A `local` Repository requires an absolute
+  existing local git repository path (`localPath`) and refuses GitHub source
+  fields. An absent `integrationBranch` selects `working`, branch names must
+  satisfy the branch grammar and differ, and policy lists default empty.
+- `update_repository` performs a full replacement of mutable fields (`name`,
+  `integrationBranch`, `releaseBranch`, `checks`, `githubRequiredChecks`,
+  `riskyPaths`); `releaseBranch` is explicit `null` to clear it and an update
+  omitting a mutable field is refused.
+- `remove_repository` removes the Repository and its normalized policy rows;
+  removing the Project's default Repository is refused as `409` `conflict`
+  carrying `details.repoId` and `details.field` `defaultRepoId`.
+- `set_project_default_repo` sets the Project default to a Repository that
+  belongs to that Project, or clears it when `repoId` is absent;
+  `defaultRepoId` names a Repository owned by another Project refused as
+  `invalid_command`.
+
+Refusals are typed and atomic, writing no receipt, row change, or event:
+
+- Validation failures return `400` `invalid_command` with a payload-free
+  static message and safe `details.field` tokens (`name`, `kind`, `localPath`,
+  `integrationBranch`, `releaseBranch`, `checks`, `githubRequiredChecks`,
+  `riskyPaths`, `githubSlug`, `githubRemoteUrl`, `defaultRepoId`). Check
+  names and required-check names must be unique and bounded, and branch names
+  must not name the same ref.
+- Mutations targeting the locked Personal Project return `409`
+  `personal_project_locked` with static message `personal project is locked`
+  and `details.field` `repository` (add, update, or remove) or `defaultRepoId`
+  (setting or clearing the default).
+- A duplicate Repository name within the same Project returns `409`
+  `conflict`. Removing the Project default Repository returns `409`
+  `conflict` with `details {repoId, field: defaultRepoId}`.
+- A required integration or release branch that does not exist in the local
+  git repository returns `409` `missing_branch` with static message `branch
+  does not exist` and `details {repoId, branch}`.
+- Unknown Project or Repository ids return `404` `not_found`.
+
+Committed commands emit quiet timeline-only setup events under the command
+lock: `repository_created`, `repository_updated`, and `repository_removed`
+use the Host actor with both `projectId` and `repoId` in entity refs and
+carry compact facts only (name, kind, integration branch, and optional
+release branch for creation; post-change name, integration branch, and
+optional release branch for updates; removed name for removal).
+`project_default_repo_changed` carries `projectId` in entity refs and the
+Project key plus the new `defaultRepoId` when set, omitting `defaultRepoId`
+when cleared. None of these events are Activity-visible; legacy events omit
+`repoId` from refs.
 
 ### Artifacts over HTTP
 
@@ -838,17 +936,24 @@ tests:
 
 HTTP errors and non-fatal WebSocket error frames use the single contract
 `ErrorEnvelope` with `retryable: false` and a populated `requestId`; a
-WebSocket error frame is `{kind: "error", error: {...}}`. Error code, envelope,
-HTTP status mapping, version, and client compatibility rules are owned by
+WebSocket error frame is `{kind: "error", error: {...}}`. The optional
+`ErrorBody.details` object is additive and omitted entirely when unused so
+legacy error payloads stay byte-identical; when present it carries only safe
+structured identifiers (`repoId`, `branch`, `path`, and `field` slots, plus
+verification context where applicable) and never internal paths, bodies,
+prompts, tokens, or secrets. Error code, envelope, HTTP status mapping,
+version, and client compatibility rules are owned by
 [ADR 0003](../adr/0003-hub-view-contract.md); implementation-specific surfaces
 add `400` for `unsupported_topic` and `subscription_limit`, `416`
 `range_not_satisfiable` for artifact range failures, `503`
 `runtime_unavailable` when the OMP runtime is unavailable, `503`
 `keychain_unavailable` when the OS keychain seam is unavailable, `500`
 `keychain_failure` for other keychain failures (static messages, never key
-values), and `409` `personal_project_locked` for locked personal Project
+values), `409` `personal_project_locked` for locked personal Project
 mutations (a static message plus a safe `details.field` token naming the
-refused setting). Error messages never include internal paths, SQL, tokens,
-query strings, or secrets. Generated
-TypeScript and Swift contract types come from `xtask gen` as described in
-[Workspace architecture](workspace.md).
+refused setting), and `409` `missing_branch` for a missing integration or
+release branch (`details {repoId, branch}`). `details.path` carries a safe
+repository-relative path only, never an absolute filesystem path. Error
+messages never include internal paths, SQL, tokens, query strings, or
+secrets. Generated TypeScript and Swift contract types come from `xtask gen`
+as described in [Workspace architecture](workspace.md).

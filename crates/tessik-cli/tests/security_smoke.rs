@@ -23,6 +23,8 @@ const OWNED_DIRS: &[&str] = &[
     "artifacts/",
     "logs/",
     "keys/",
+    "repos/",
+    "workspaces/",
 ];
 
 /// Serializes real-process tests within this test binary.
@@ -316,6 +318,31 @@ fn assert_file_mode(path: &Path, expected: u32, context: &str) {
     }
 }
 
+fn assert_dir_mode(path: &Path, expected: u32, context: &str) {
+    let meta = fs::symlink_metadata(path)
+        .unwrap_or_else(|err| panic!("{context}: metadata {}: {err}", path.display()));
+    assert!(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "{context}: {} must be a directory",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let actual = meta.permissions().mode() & 0o777;
+        assert_eq!(
+            actual,
+            expected,
+            "{context}: {} must have mode {expected:o}, got {actual:o}",
+            path.display()
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected;
+    }
+}
+
 fn relative_display(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -401,6 +428,8 @@ fn cli_status_with_real_hub_succeeds_without_leaking_token_or_secret_fallbacks()
         "baseUrl must never contain the bootstrapping token"
     );
     assert_file_mode(&home.join("hub.json"), 0o600, "hub.json");
+    assert_dir_mode(&home.join("repos"), 0o700, "repos/");
+    assert_dir_mode(&home.join("workspaces"), 0o700, "workspaces/");
 
     let hub_json: Value =
         serde_json::from_slice(&fs::read(home.join("hub.json")).expect("read hub.json"))

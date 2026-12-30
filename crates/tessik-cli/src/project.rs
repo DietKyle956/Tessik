@@ -7,7 +7,7 @@
 
 use tessik_contract::{
     ClearProjectCurvedBinding, Command, CommandResult, CreateProject, Project, ProjectsResponse,
-    SetProjectCurvedBinding, UpdateProject,
+    SetProjectCurvedBinding, SetProjectDefaultRepo, UpdateProject,
 };
 
 use crate::error::CliError;
@@ -65,7 +65,7 @@ fn format_project(project: &Project) -> String {
 }
 
 pub(crate) fn run_show(project_id: &str) -> Result<String, CliError> {
-    let project_id = validate_project_id(project_id)?;
+    let project_id = validate_uuid(project_id)?;
     let session = HubSession::connect()?;
     let project: Project = session.get_json(&format!("/api/projects/{project_id}"))?;
     Ok(format_project(&project))
@@ -74,7 +74,7 @@ pub(crate) fn run_show(project_id: &str) -> Result<String, CliError> {
 /// Validate a Project identifier argument as a UUID and return its canonical
 /// lowercase form. Malformed ids are usage errors before any Hub request,
 /// which also keeps arbitrary text out of request paths and payloads.
-fn validate_project_id(project_id: &str) -> Result<String, CliError> {
+fn validate_uuid(project_id: &str) -> Result<String, CliError> {
     uuid::Uuid::parse_str(project_id)
         .map(|id| id.to_string())
         .map_err(|_| CliError::InvalidUsage)
@@ -85,7 +85,7 @@ pub(crate) fn run_update(
     name: &str,
     autonomy: Option<&str>,
 ) -> Result<String, CliError> {
-    let project_id = validate_project_id(project_id)?;
+    let project_id = validate_uuid(project_id)?;
     // Key and kind are immutable and never sent; the Hub validates bounds
     // and the personal lock with typed refusals.
     let command = Command::UpdateProject(UpdateProject {
@@ -104,7 +104,7 @@ pub(crate) fn run_set_curved_binding(
     curved_base_url: &str,
     curved_project_key: &str,
 ) -> Result<String, CliError> {
-    let project_id = validate_project_id(project_id)?;
+    let project_id = validate_uuid(project_id)?;
     // The base URL is forwarded raw; the Hub normalizes it to an HTTPS
     // origin and refuses non-conforming values with typed details.
     let command = Command::SetProjectCurvedBinding(SetProjectCurvedBinding {
@@ -119,12 +119,31 @@ pub(crate) fn run_set_curved_binding(
 }
 
 pub(crate) fn run_clear_curved_binding(project_id: &str) -> Result<String, CliError> {
-    let project_id = validate_project_id(project_id)?;
+    let project_id = validate_uuid(project_id)?;
     // Clearing an unbound standard Project stays an idempotent success owned
     // by the Hub validator.
     let command = Command::ClearProjectCurvedBinding(ClearProjectCurvedBinding { project_id });
     send_command(command, |result| match result {
         CommandResult::ProjectCurvedBindingChanged(project) => Some(format_project(&project)),
+        _ => None,
+    })
+}
+
+pub(crate) fn run_set_default_repo(
+    project_id: &str,
+    repo_id: Option<&str>,
+) -> Result<String, CliError> {
+    let project_id = validate_uuid(project_id)?;
+    let repo_id = match repo_id {
+        Some(repo_id) => Some(validate_uuid(repo_id)?),
+        None => None,
+    };
+    let command = Command::SetProjectDefaultRepo(SetProjectDefaultRepo {
+        project_id,
+        repo_id,
+    });
+    send_command(command, |result| match result {
+        CommandResult::ProjectDefaultRepoChanged(project) => Some(format_project(&project)),
         _ => None,
     })
 }

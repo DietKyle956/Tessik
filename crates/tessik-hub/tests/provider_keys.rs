@@ -142,7 +142,7 @@ async fn start_hub_with_retry_control(
     turn_retry_control: Option<Arc<dyn TurnRetryControl>>,
 ) -> TestServer {
     let logger = Arc::new(HubLogger::open(&home).expect("open test logger"));
-    let artifacts = ArtifactStore::new(home, store.clone());
+    let artifacts = ArtifactStore::new(home.clone(), store.clone());
     let (listener, port) = server::bind_loopback(0).await.expect("bind loopback");
     let params = ServeParams {
         port,
@@ -150,6 +150,7 @@ async fn start_hub_with_retry_control(
         token: TOKEN.to_string(),
         dev_origin: None,
         store,
+        home: home.clone(),
         artifacts,
         logger,
         effect_handler: Arc::new(UnavailableHostEffectHandler),

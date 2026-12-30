@@ -33,7 +33,10 @@ const OWNED_DIRS: &[&str] = &[
     "artifacts",
     "logs",
     "keys",
+    "repos",
+    "workspaces",
 ];
+const GIT_MANAGED_ROOTS: &[&str] = &["repos", "workspaces"];
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const LOG_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -626,6 +629,16 @@ fn set_mode(path: &Path, mode: u32) {
     }
 }
 
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(path)
+        .unwrap_or_else(|err| panic!("metadata {}: {err}", path.display()))
+        .permissions()
+        .mode()
+        & 0o777
+}
+
 fn assert_dir_mode(path: &Path, expected: u32, context: &str) {
     let meta = fs::symlink_metadata(path)
         .unwrap_or_else(|err| panic!("{context}: metadata {}: {err}", path.display()));
@@ -695,7 +708,14 @@ fn walk_regular_files(root: &Path) -> Vec<PathBuf> {
                 continue;
             }
             if meta.is_dir() {
-                stack.push(path);
+                let is_git_managed_root = dir == root
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| GIT_MANAGED_ROOTS.contains(&name));
+                if !is_git_managed_root {
+                    stack.push(path);
+                }
             } else if meta.is_file() {
                 files.push(path);
             }
@@ -926,6 +946,237 @@ fn startup_repairs_owner_only_modes_recursively_including_nested_files() {
 
     let (_guard, _info) = spawn_hub(sandbox.command(), home);
     assert_all_modes("restart repair");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_managed_roots_are_created_repaired_and_contents_untouched_across_restart() {
+    use std::os::unix::fs::symlink;
+
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let home = &sandbox.home;
+
+    let (guard, _info) = spawn_hub(sandbox.command(), home);
+    for root in GIT_MANAGED_ROOTS {
+        assert_dir_mode(&home.join(root), 0o700, "fresh git-managed root");
+    }
+    drop(guard);
+
+    let repo_dir = home.join("repos").join("clone-1");
+    let nested = repo_dir.join("nested");
+    fs::create_dir_all(&nested).expect("create managed repo contents");
+    set_mode(&repo_dir, 0o755);
+    set_mode(&nested, 0o777);
+    let executable = repo_dir.join("run.sh");
+    fs::write(&executable, b"#!/bin/sh\necho hi\n").expect("write executable");
+    set_mode(&executable, 0o755);
+    let world = repo_dir.join("world.txt");
+    fs::write(&world, b"world").expect("write world file");
+    set_mode(&world, 0o666);
+
+    let outside = sandbox.root().join("outside-git-target");
+    fs::write(&outside, b"outside-git-sentinel").expect("write outside target");
+    set_mode(&outside, 0o644);
+    let repo_link = repo_dir.join("link");
+    symlink(&outside, &repo_link).expect("create symlink under repos");
+
+    let workspace_dir = home.join("workspaces").join("ws-1");
+    fs::create_dir_all(&workspace_dir).expect("create workspace contents");
+    set_mode(&workspace_dir, 0o775);
+    let workspace_file = workspace_dir.join("scratch.sh");
+    fs::write(&workspace_file, b"scratch").expect("write workspace file");
+    set_mode(&workspace_file, 0o755);
+    let workspace_link = workspace_dir.join("link-out");
+    symlink(&outside, &workspace_link).expect("create symlink under workspaces");
+
+    // Dirty the managed roots and other owned paths to prove root repair and
+    // continued recursive enforcement elsewhere.
+    for root in GIT_MANAGED_ROOTS {
+        set_mode(&home.join(root), 0o755);
+    }
+    let sessions = home.join("sessions");
+    let session_dir = sessions.join("sess-1");
+    fs::create_dir_all(&session_dir).expect("create nested session dir");
+    let session_file = session_dir.join("transcript.jsonl");
+    fs::write(&session_file, b"transcript").expect("write session file");
+    set_mode(&sessions, 0o755);
+    set_mode(&session_dir, 0o755);
+    set_mode(&session_file, 0o644);
+    let config = home.join("config.toml");
+    fs::write(&config, b"hub_name = \"Tessik\"\n").expect("write config");
+    set_mode(&config, 0o644);
+
+    let assert_contents_untouched = |context: &str| {
+        assert_eq!(
+            fs::read(&executable).expect("read executable"),
+            b"#!/bin/sh\necho hi\n",
+            "{context}: executable content changed"
+        );
+        assert_eq!(
+            fs::read(&world).expect("read world file"),
+            b"world",
+            "{context}: world file content changed"
+        );
+        assert_eq!(
+            fs::read(&workspace_file).expect("read workspace file"),
+            b"scratch",
+            "{context}: workspace file content changed"
+        );
+        assert_eq!(
+            fs::read(&outside).expect("read outside target"),
+            b"outside-git-sentinel",
+            "{context}: symlink target changed"
+        );
+        assert_eq!(
+            mode_of(&repo_dir),
+            0o755,
+            "{context}: nested repo dir mode changed"
+        );
+        assert_eq!(
+            mode_of(&nested),
+            0o777,
+            "{context}: nested repo dir mode changed"
+        );
+        assert_eq!(
+            mode_of(&executable),
+            0o755,
+            "{context}: executable mode changed"
+        );
+        assert_eq!(mode_of(&world), 0o666, "{context}: world file mode changed");
+        assert_eq!(
+            mode_of(&workspace_dir),
+            0o775,
+            "{context}: workspace dir mode changed"
+        );
+        assert_eq!(
+            mode_of(&workspace_file),
+            0o755,
+            "{context}: workspace file mode changed"
+        );
+        assert_eq!(mode_of(&outside), 0o644, "{context}: outside mode changed");
+        assert!(
+            fs::symlink_metadata(&repo_link)
+                .expect("repo link metadata")
+                .file_type()
+                .is_symlink(),
+            "{context}: symlink under repos was replaced"
+        );
+        assert!(
+            fs::symlink_metadata(&workspace_link)
+                .expect("workspace link metadata")
+                .file_type()
+                .is_symlink(),
+            "{context}: symlink under workspaces was replaced"
+        );
+    };
+
+    let (guard, _info) = spawn_hub(sandbox.command(), home);
+    for root in GIT_MANAGED_ROOTS {
+        assert_dir_mode(&home.join(root), 0o700, "repaired git-managed root");
+    }
+    assert_file_mode(&config, 0o600, "config repair");
+    assert_dir_mode(&sessions, 0o700, "sessions repair");
+    assert_dir_mode(&session_dir, 0o700, "nested session repair");
+    assert_file_mode(&session_file, 0o600, "nested session file repair");
+    assert_contents_untouched("startup");
+    drop(guard);
+
+    for root in GIT_MANAGED_ROOTS {
+        set_mode(&home.join(root), 0o755);
+    }
+    let (_guard, _info) = spawn_hub(sandbox.command(), home);
+    for root in GIT_MANAGED_ROOTS {
+        assert_dir_mode(&home.join(root), 0o700, "restart git-managed root");
+    }
+    assert_contents_untouched("restart");
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_refuses_symlink_or_file_git_managed_roots_before_mutation() {
+    use std::os::unix::fs::symlink;
+
+    let _serial = serial();
+
+    for root in GIT_MANAGED_ROOTS {
+        // Symlinked managed root.
+        let sandbox = Sandbox::new();
+        let home = &sandbox.home;
+        fs::create_dir_all(home).expect("create home");
+        set_mode(home, 0o755);
+        let outside = sandbox.root().join("outside-root-target");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        fs::write(outside.join("sentinel"), b"keep").expect("write outside sentinel");
+        set_mode(&outside, 0o755);
+        set_mode(&outside.join("sentinel"), 0o644);
+        let config = home.join("config.toml");
+        fs::write(&config, b"hub_name = \"Tessik\"\n").expect("write config");
+        set_mode(&config, 0o644);
+        symlink(&outside, home.join(root)).expect("create root symlink");
+
+        let output = run_to_exit(sandbox.command(), STARTUP_TIMEOUT);
+        assert!(
+            !output.status.success(),
+            "startup must refuse symlink {root}\nstdout: {}\nstderr: {}",
+            output.stdout_str(),
+            output.stderr_str()
+        );
+        assert!(
+            output.stderr_str().contains("unsafe_path"),
+            "refusal must be unsafe_path\nstderr: {}",
+            output.stderr_str()
+        );
+        assert!(
+            !home.join("hub.json").exists(),
+            "refused startup must not write hub.json for symlink {root}"
+        );
+        assert_eq!(
+            fs::read(outside.join("sentinel")).expect("read outside sentinel"),
+            b"keep"
+        );
+        assert_eq!(mode_of(&outside), 0o755, "outside dir mode changed");
+        assert_eq!(mode_of(home), 0o755, "home mode changed before refusal");
+        assert_eq!(
+            mode_of(&config),
+            0o644,
+            "config mode changed before refusal"
+        );
+        assert!(
+            fs::symlink_metadata(home.join(root))
+                .expect("root symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "root symlink must remain intact"
+        );
+
+        // Regular file where a managed root directory is required.
+        let sandbox = Sandbox::new();
+        let home = &sandbox.home;
+        fs::create_dir_all(home).expect("create home");
+        set_mode(home, 0o755);
+        let file = home.join(root);
+        fs::write(&file, b"not a directory").expect("write root file");
+        set_mode(&file, 0o644);
+        let output = run_to_exit(sandbox.command(), STARTUP_TIMEOUT);
+        assert!(
+            !output.status.success(),
+            "startup must refuse file {root}\nstdout: {}\nstderr: {}",
+            output.stdout_str(),
+            output.stderr_str()
+        );
+        assert!(!home.join("hub.json").exists());
+        assert_eq!(fs::read(&file).expect("read root file"), b"not a directory");
+        assert_eq!(mode_of(&file), 0o644);
+        assert_eq!(mode_of(home), 0o755);
+        for missing in ["sessions", "omp", "artifacts", "logs", "keys"] {
+            assert!(
+                !home.join(missing).exists(),
+                "refusal must not create {}",
+                home.join(missing).display()
+            );
+        }
+    }
 }
 
 #[cfg(unix)]

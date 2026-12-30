@@ -41,6 +41,17 @@ The CLI implements these commands:
   Hub normalizes it to an HTTPS origin.
 - `project clear-curved-binding <project_id>` - three arguments. Clearing an
   unbound standard Project is an idempotent success owned by the Hub.
+- `repo list` - two arguments.
+- `repo add <project_id> <name> <local_path> [<options_json>]` - five or six
+  arguments. Creates a local Repository for `<project_id>`; `<options_json>`
+  is an optional strict JSON object.
+- `repo show <repo_id>` - three arguments.
+- `repo update <repo_id> <options_json>` - four arguments. Performs a full
+  replacement of the Repository's mutable fields.
+- `repo remove <repo_id>` - three arguments.
+- `project set-default-repo <project_id> [<repo_id>]` - three or four
+  arguments. Both ids must be UUIDs; an omitted `<repo_id>` clears the
+  Project default.
 
 For the provider key commands, `<provider>` must be exactly `deepseek` or
 `zai`. `local_jev` has no provider key account or command in V1, so it and any
@@ -54,9 +65,24 @@ flag-style or flag-like invocations are all rejected with `InvalidUsage`
 before any Hub request. There is no help command, version flag, general
 command parser, or configuration file editing command.
 
-Project commands that accept `<project_id>` validate the argument as a UUID
-before any Hub request and use its canonical lowercase hyphenated form in
-request paths and payloads; a malformed id is an `InvalidUsage` error.
+Project commands that accept `<project_id>` and Repository commands that
+accept `<repo_id>` (including `project set-default-repo` with its optional
+`<repo_id>`) validate each identifier as a UUID before any Hub request and
+use its canonical lowercase hyphenated form in request paths and payloads; a
+malformed id is an `InvalidUsage` error. Repository commands use strict
+positional arguments and accept no flags.
+
+`options_json` for `repo add` and `repo update` is one strict JSON object
+with camelCase option keys; a non-object, malformed JSON, unknown key, or
+wrong-typed option is rejected with `InvalidUsage` before any Hub request.
+For `repo add`, allowed optional keys are `integrationBranch`, `releaseBranch`,
+`checks`, `githubRequiredChecks`, and `riskyPaths`; `projectId`, `name`,
+`local_path`, and `kind: local` come from the positional arguments. For
+`repo update`, all six mutable keys are required: `name`,
+`integrationBranch`, `releaseBranch` (string or explicit `null` to clear),
+`checks`, `githubRequiredChecks`, and `riskyPaths`; the JSON is forwarded as
+a full replacement. Value validation remains Hub-owned and surfaces as
+`invalid_command` with safe details.
 
 On success, the CLI writes the command output to stdout and exits with code
 `0`; stderr is empty. Writing stdout failure exits with code `1` without a
@@ -80,12 +106,13 @@ envelope messages, raw `hub.json` contents, or filesystem paths.
 | `conflict` | `command conflicted` | The Hub answers `409` with the `conflict` error envelope code. Safe structured details on the envelope render as a bracketed suffix. |
 | `not_found` | `resource was not found` | The Hub answers `404`, with or without a `not_found` error envelope, for example an unknown Project id. |
 | `personal_project_locked` | `personal project settings are locked` | The Hub returns the `personal_project_locked` error envelope code for an enumerated mutation of the locked personal Project. The refused setting renders as `[field=<setting>]`. |
+| `missing_branch` | `repository branch does not exist` | The Hub returns the `missing_branch` error envelope code for a missing integration or release branch. Safe details render as `[repoId=<id> branch=<branch>]`. |
 | `keychain_unavailable` | `OS keychain is unavailable` | The Hub returns the `keychain_unavailable` error envelope code. |
 | `keychain_failure` | `OS keychain operation failed` | The Hub returns the `keychain_failure` error envelope code. |
 | `hub_error` | `hub returned an error` | The Hub returns any other non-2xx status. |
 | `invalid_response` | `hub returned an invalid response` | The HTTP status line, headers, body framing, size bounds, or JSON payload is invalid, or a command response does not correlate with the request. |
 | `invalid_provider_key` | `provider key must be a non-empty single line` | A `provider key save` key read from stdin is empty or whitespace-only, or stdin could not be read as one UTF-8 line. |
-| `invalid_usage` | `usage: tessik-cli status \| settings roles get \| settings roles set <role> <provider> [<model_id> [<thinking_level>]] \| settings roles clear <role> \| provider status \| provider key save <provider> \| provider key remove <provider> \| provider key verify <provider> \| card answer <card_id> <action_id> \| project list \| project create <key> <name> [<autonomy>] \| project show <project_id> \| project update <project_id> <name> [<autonomy>] \| project set-curved-binding <project_id> <curved_base_url> <curved_project_key> \| project clear-curved-binding <project_id>` | The argument list does not match one of the supported command shapes, a provider label is not `deepseek` or `zai`, or a Project command carries a malformed `<project_id>`. |
+| `invalid_usage` | `usage: tessik-cli status \| settings roles get \| settings roles set <role> <provider> [<model_id> [<thinking_level>]] \| settings roles clear <role> \| provider status \| provider key save <provider> \| provider key remove <provider> \| provider key verify <provider> \| card answer <card_id> <action_id> \| project list \| project create <key> <name> [<autonomy>] \| project show <project_id> \| project update <project_id> <name> [<autonomy>] \| project set-curved-binding <project_id> <curved_base_url> <curved_project_key> \| project clear-curved-binding <project_id> \| repo list \| repo add <project_id> <name> <local_path> [<options_json>] \| repo show <repo_id> \| repo update <repo_id> <options_json> \| repo remove <repo_id> \| project set-default-repo <project_id> [<repo_id>]` | The argument list does not match one of the supported command shapes, a provider label is not `deepseek` or `zai`, a Project or Repository command carries a malformed UUID, or `options_json` is not a strict JSON object with the allowed keys. |
 
 ## Home discovery and `hub.json`
 
@@ -118,9 +145,9 @@ commands. Every request carries the exact `Host: 127.0.0.1:<port>` header,
 `Accept: application/json`, and `Connection: close`, and sends no `Origin`
 header. Every `POST` also sends `Content-Type: application/json` and an exact
 `Content-Length` for the serialized command body. Only authenticated routes
-(`/api/snapshot`, `/api/projects`, `/api/projects/<projectId>`, and
-`/api/commands`) carry `Authorization: Bearer <token>`; `/api/meta` is
-unauthenticated.
+(`/api/snapshot`, `/api/projects`, `/api/projects/<projectId>`,
+`/api/repositories`, `/api/repositories/<repoId>`, and `/api/commands`) carry
+`Authorization: Bearer <token>`; `/api/meta` is unauthenticated.
 
 Response parsing enforces a 64 KiB header cap and a 16 MiB body cap, validates
 an HTTP/1.x status line and three-digit status, rejects duplicate
@@ -135,10 +162,12 @@ contract error code: `401` or `unauthorized` is `auth_failed`, `403` or
 `forbidden` is `hub_forbidden`, `426` or `protocol_incompatible` is
 `protocol_incompatible`, `400` with `invalid_command` is `invalid_command`,
 an envelope carrying `personal_project_locked` maps to the same-named CLI
-code at any HTTP status, `409` with `conflict` is `conflict`, an error
-envelope carrying `keychain_unavailable` or `keychain_failure` maps to the
-same-named CLI code at any HTTP status, a `404` response or a `not_found`
-envelope is `not_found`, and every other non-2xx response is `hub_error`. For
+code at any HTTP status, `409` with `conflict` is `conflict`, an envelope
+carrying `missing_branch` maps to the same-named CLI code at any HTTP status,
+an error envelope carrying `keychain_unavailable` or `keychain_failure` maps
+to the same-named CLI code at any HTTP status, a `404` response or a
+`not_found` envelope is `not_found`, and every other non-2xx response is
+`hub_error`. For
 the payload codes the optional safe `details` slot travels beside the code and
 renders as the bracketed suffix described above. The response body and
 envelope message are never echoed.
@@ -389,18 +418,19 @@ nothing and still exits `0`. Output contains only these non-secret Project
 facts; timestamps stay on the wire row and error envelopes never reach
 stdout.
 
-## `project create|update|set-curved-binding|clear-curved-binding` flows
+## `project create|update|set-curved-binding|clear-curved-binding|set-default-repo` flows
 
-All four Project writes use the same pre-auth protocol gate and authenticated
+All Project writes use the same pre-auth protocol gate and authenticated
 `POST /api/commands` sequence as `settings roles set`:
 
-1. Validate argument shapes. `<project_id>` arguments must parse as UUIDs;
-   malformed ids are rejected with `invalid_usage` before any Hub request.
-   Key, name, autonomy, and Curved values are forwarded raw so one validator
-   (`tessik-core`, run by the Hub) owns the rules. An `<autonomy>` argument
-   therefore only passes when it is one of the canonical wire values `ask`,
-   `local_merge`, or `open_pr`; prose spellings such as `local-merge` fail
-   closed as `invalid_command` at the Hub.
+1. Validate argument shapes. `<project_id>` and any optional `<repo_id>`
+   arguments must parse as UUIDs; malformed ids are rejected with
+   `invalid_usage` before any Hub request. Key, name, autonomy, and Curved
+   values are forwarded raw so one validator (`tessik-core`, run by the Hub)
+   owns the rules. An `<autonomy>` argument therefore only passes when it is
+   one of the canonical wire values `ask`, `local_merge`, or `open_pr`; prose
+   spellings such as `local-merge` fail closed as `invalid_command` at the
+   Hub.
 2. Resolve the home and read and validate `hub.json`.
 3. Send an unauthenticated `GET /api/meta`, require a 2xx response, decode the
    contract `MetaResponse`, and enforce the protocol major version check. A
@@ -416,31 +446,111 @@ All four Project writes use the same pre-auth protocol gate and authenticated
      "curvedBaseUrl":...,"curvedProjectKey":...}}`.
    - `clear-curved-binding`:
      `{"type":"clear_project_curved_binding","content":{"projectId":...}}`.
+   - `set-default-repo`:
+     `{"type":"set_project_default_repo","content":{"projectId":...}}`
+     plus `repoId` only when supplied; an omitted `<repo_id>` clears the
+     default.
 5. Send authenticated `POST /api/commands` with the JSON body and bearer
    token, require a 2xx response, and decode the contract `CommandResponse`.
 6. Verify `commandId` equals the generated command id and that `result` is the
-   matching variant (`project_created`, `project_updated`, or
-   `project_curved_binding_changed`). Any mismatch, other result variant, or
-   malformed payload returns `invalid_response`.
+   matching variant (`project_created`, `project_updated`,
+   `project_curved_binding_changed`, or `project_default_repo_changed`). Any
+   mismatch, other result variant, or malformed payload returns
+   `invalid_response`.
 
 On success every write prints the returned `Project` row with the same fact
 block as the reads. The Hub seeds the locked Personal Project once at startup;
 the CLI never creates it, and the `PERSONAL` key through `create` is refused.
 Domain refusals arrive with stable typed codes and safe structured details:
-key grammar and reservation, name non-emptiness, autonomy spelling, and Curved
-URL/key validation refusals surface as `invalid_command` with
-`[field=<setting>]`; enumerated mutations of the personal Project surface as
-`personal_project_locked` with `[field=autonomy]` or
-`[field=curvedBinding]`. Every refusal exits `1` with empty stdout. Clearing
+key grammar and reservation, name non-emptiness, autonomy spelling, Curved
+URL/key validation, and default-repository validation refusals surface as
+`invalid_command` with `[field=<setting>]`; enumerated mutations of the
+personal Project surface as `personal_project_locked` with
+`[field=autonomy]`, `[field=curvedBinding]`, or
+`[field=defaultRepoId]`. Every refusal exits `1` with empty stdout. Clearing
 an unbound standard Project is an idempotent success owned by the Hub.
+
+## `repo list|show|add|update|remove` flows
+
+Repository reads follow the same pre-auth protocol gate as `status`:
+`repo list` decodes `RepositoriesResponse` from `GET /api/repositories`, and
+`repo show <repo_id>` validates the id as a UUID first and decodes a bare
+`RepositoryDetail` from `GET /api/repositories/<repoId>`. An unknown
+identifier arrives as HTTP `404` and surfaces as
+`not_found: resource was not found`.
+
+Repository writes use the same pre-auth protocol gate and authenticated
+`POST /api/commands` sequence as the Project writes:
+
+1. Parse strict positional arguments and validate every `<repo_id>` (and
+   `<project_id>`) as a UUID before any Hub request. Parse `options_json`
+   strictly as a JSON object with only the allowed camelCase keys; malformed
+   JSON, non-object values, unknown keys, and wrong-typed options are
+   `invalid_usage`.
+2. Serialize the matching command union member with a fresh UUIDv7 command
+   id:
+   - `repo add`: `create_repository` with `projectId`, `name`, `kind:
+     "local"`, `localPath` from `<local_path>`, plus any optional
+     `integrationBranch`, `releaseBranch`, `checks`, `githubRequiredChecks`,
+     and `riskyPaths` from `options_json`.
+   - `repo update`: `update_repository` with `repoId` and the full
+     replacement `name`, `integrationBranch`, `releaseBranch`,
+     `checks`, `githubRequiredChecks`, and `riskyPaths` from
+     `options_json`; `releaseBranch` may be a string or explicit `null`.
+   - `repo remove`: `remove_repository` with `{repoId}`.
+3. Send authenticated `POST /api/commands`, require a 2xx response, and
+   decode the contract `CommandResponse`.
+4. Verify `commandId` equals the generated command id and that `result` is
+   the matching variant (`repository_created`, `repository_updated`, or
+   `repository_removed`). Any mismatch, other result variant, or malformed
+   payload returns `invalid_response`.
+
+Every Repository read and write renders each Repository as a deterministic
+`key: value` block in the fixed field order:
+
+```text
+id: <repository UUIDv7>
+projectId: <Project UUIDv7>
+name: <repository name>
+kind: <local|github>
+githubSlug: <owner/repo|null>
+githubRemoteUrl: <canonical HTTPS remote URL|null>
+localPath: <absolute local path>
+integrationBranch: <branch>
+releaseBranch: <branch|null>
+checks: <compact canonical JSON array>
+githubRequiredChecks: <compact canonical JSON array>
+riskyPaths: <compact canonical JSON array>
+```
+
+The `localPath` line is printed only when present (`local` kind); every other
+absent optional renders the literal `null`. Arrays (`checks`,
+`githubRequiredChecks`, `riskyPaths`) render as compact canonical JSON on one
+line, and timestamps are omitted. `repo list` prints blocks in Hub order with
+one blank line between blocks and none within; an empty list prints nothing
+and exits `0`. `repo show`, `repo add`, `repo update`, and `repo remove` print
+one block; `project set-default-repo` prints the returned `Project` fact
+block. Every line ends with a newline.
+
+Refusals exit `1` with empty stdout and one `<code>: <message>` stderr line,
+optionally followed by safe details in the fixed order `repoId`, `branch`,
+`path`, `field`. Repository validation refusals surface as `invalid_command`
+with `[field=<setting>]`; duplicate names and default-repository conflicts
+surface as `conflict` (the latter with
+`[repoId=<id> field=defaultRepoId]`); a missing branch surfaces as
+`missing_branch: repository branch does not exist` with
+`[repoId=<id> branch=<branch>]`; Personal Project repository mutations
+surface as `personal_project_locked` with `[field=repository]` or
+`[field=defaultRepoId]`.
 
 ## Sanitization guarantees
 
 The CLI never writes the bootstrap token, request headers, request bodies,
-response bodies, envelope messages, raw `hub.json` bytes, or filesystem paths
-to stdout, stderr, or error text. The token appears only in the
-`Authorization: Bearer` header of authenticated `/api/snapshot`,
-`/api/projects`, `/api/projects/<projectId>`, and `/api/commands` requests,
+response bodies, envelope messages, or raw `hub.json` bytes to stdout or
+stderr, and error text never includes filesystem paths. The token appears
+only in the `Authorization: Bearer` header of authenticated `/api/snapshot`,
+`/api/projects`, `/api/projects/<projectId>`, `/api/repositories`,
+`/api/repositories/<repoId>`, and `/api/commands` requests,
 and its `Debug` rendering is `[redacted]`. Error output is always one static
 `<code>: <message>` line, optionally followed by the bracketed safe-details
 suffix. Role command output
@@ -454,11 +564,15 @@ is never taken from argv and never written to stdout, stderr, or error text.
 
 Project setup output contains only the fact-block fields above; the Curved
 base URL is a non-secret normalized HTTPS origin, and tokens never live on a
-Project row, so they can never be printed.
+Project row, so they can never be printed. Repository output contains only
+the fact-block fields above; the `localPath` line appears only for `local`
+kind Repositories as contract setup data, and no internal Hub paths, tokens,
+or credentials are ever printed.
 
 The CLI has no WebSocket client, token refresh, interactive output, or
 alternate transport. Its behavior is limited to the `status` read flow, the
 `settings roles get|set|clear` flows, the `provider status` and
-`provider key save|remove|verify` flows, the `card answer` flow, and the
-`project list|create|show|update|set-curved-binding|clear-curved-binding`
-flows described above.
+`provider key save|remove|verify` flows, the `card answer` flow, the Project
+`list`, `create`, `show`, `update`, `set-curved-binding`,
+`clear-curved-binding`, and `set-default-repo` flows, and the `repo` `list`,
+`add`, `show`, `update`, and `remove` flows described above.
