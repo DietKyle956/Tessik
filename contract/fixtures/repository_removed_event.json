@@ -1,0 +1,1 @@
+{"actor":{"kind":"host"},"createdAt":"2026-12-30T09:25:00.000Z","payload":{"name":"acme-app"},"refs":{"cardId":null,"droneId":null,"projectId":"0190d8f0-0000-7000-8000-000000000003","repoId":"0190d8f0-0000-7000-8000-000000000310","sessionId":null,"taskId":null},"seq":14,"type":"repository_removed"}

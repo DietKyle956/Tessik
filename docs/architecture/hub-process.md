@@ -55,18 +55,27 @@ After the lock is acquired, startup recursively validates the Hub-owned tree
 before mutating any mode:
 
 - Owned directories are `sessions/`, `omp/`, `omp/sessions/`, `artifacts/`,
-  `logs/`, and `keys/`, each `0700`.
+  `logs/`, `keys/`, `<home>/repos/`, and `<home>/workspaces/`, each `0700`.
 - Managed files are `config.toml`, `hub.json`, `hub.lock`, `hub.db`, and
   present `hub.db-wal` and `hub.db-shm` sidecars, each `0600`.
-- Every existing path in the tree must be a real directory or regular file
-  owned by the current effective uid on Unix; symlinks, non-regular entries,
-  and wrong owners everywhere in the tree fail with `unsafe_path` before any
-  mode changes, directory creation, or file move. Missing owned directories
-  are prepared only after validation succeeds.
+- `<home>/repos/` and `<home>/workspaces/` are git-managed roots. Their root
+  directories must be real directories owned by the current effective uid, are
+  created `0700` when missing, and wrong root modes are repaired to `0700`.
+  Their contents are exempt from recursive mode enforcement and symlink
+  scanning so git worktrees, clones, and executable or world-accessible files
+  inside them are never chmodded, removed, or rejected. A symlinked or
+  non-directory `<home>/repos/` or `<home>/workspaces/` root still fails
+  closed with `unsafe_path` before any mutation.
+- Every other existing path in the tree must be a real directory or regular
+  file owned by the current effective uid on Unix; symlinks, non-regular
+  entries, and wrong owners everywhere else in the tree fail with
+  `unsafe_path` before any mode changes, directory creation, or file move.
+  Missing owned directories are prepared only after validation succeeds.
 - Existing modes are repaired with chmod without changing contents and the
-  resulting modes are verified. On non-Unix platforms owner-only ACL
-  enforcement is unavailable, so startup fails closed with
-  `owner_only_unsupported`.
+  resulting modes are verified. The git-managed root exemption limits
+  recursion only; all other owned paths keep recursive enforcement. On
+  non-Unix platforms owner-only ACL enforcement is unavailable, so startup
+  fails closed with `owner_only_unsupported`.
 
 Before SQLite opens the Record, `hub.db` is validated or created at `0600`
 without truncation, and any existing `hub.db-wal` and `hub.db-shm` sidecars

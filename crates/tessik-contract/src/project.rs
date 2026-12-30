@@ -14,7 +14,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::{EntityId, EventActor, EventRefs, Sequence, Timestamp};
+use crate::{EntityId, EventActor, EventRefs, RepositorySummary, Sequence, Timestamp};
 
 /// Immutable uppercase Project identifier wire alias.
 ///
@@ -196,6 +196,9 @@ pub struct ProjectSnapshot {
     /// Curved project key matching the Project-key grammar, or `null`.
     #[serde(default)]
     pub curved_project_key: Option<ProjectKey>,
+    /// Repository summaries owned by this Project; omits filesystem paths.
+    #[serde(default)]
+    pub repositories: Vec<RepositorySummary>,
 }
 
 /// Payload for creating a standard Project.
@@ -380,3 +383,40 @@ pub struct ProjectCurvedBindingChangedEvent {
 
 /// Wire event type string for the durable `project_curved_binding_changed` event.
 pub const EVENT_PROJECT_CURVED_BINDING_CHANGED: &str = "project_curved_binding_changed";
+
+/// Payload for the durable `project_default_repo_changed` event.
+///
+/// Carries the Project key plus the new default Repository reference; a
+/// cleared default omits `defaultRepoId`. References travel in the event's
+/// entity refs. This timeline-only setup event stays out of Activity.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDefaultRepoChangedPayload {
+    /// Immutable key of the affected Project.
+    pub key: ProjectKey,
+    /// New default Repository identifier, omitted when cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_repo_id: Option<EntityId>,
+}
+
+/// Wire shape of the durable `project_default_repo_changed` event.
+///
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields; this specialized type makes the event schema explicit for clients
+/// and fixtures.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDefaultRepoChangedEvent {
+    pub seq: Sequence,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub actor: EventActor,
+    pub created_at: Timestamp,
+    pub refs: EventRefs,
+    pub payload: ProjectDefaultRepoChangedPayload,
+}
+
+/// Wire event type string for the durable `project_default_repo_changed` event.
+pub const EVENT_PROJECT_DEFAULT_REPO_CHANGED: &str = "project_default_repo_changed";

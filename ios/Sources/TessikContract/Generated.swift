@@ -58,6 +58,17 @@ public typealias StreamTopic = StreamTopicWire
 /// enforced by `tessik-core` validation, not by a newtype wire rejection.
 public typealias ProjectKey = String
 
+/// Branch name wire alias.
+/// 
+/// Branch-name grammar is enforced by `tessik-core` validation, not by a
+/// newtype wire rejection.
+public typealias BranchName = String
+
+/// Repository-relative POSIX glob pattern wire alias for risky paths.
+/// 
+/// Glob grammar and bounds are enforced by `tessik-core` validation.
+public typealias RiskyPathGlob = String
+
 /// One named answer or draft control value carried over the bridge.
 public struct BridgeControlValue: Codable {
 	public let name: String
@@ -946,13 +957,17 @@ public struct EventRefs: Codable {
 	public let droneId: EntityId?
 	public let cardId: EntityId?
 	public let sessionId: EntityId?
+	/// Nullable Repository reference; omitted when absent so legacy event
+	/// payloads stay byte-identical.
+	public let repoId: EntityId?
 
-	public init(projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, cardId: EntityId?, sessionId: EntityId?) {
+	public init(projectId: EntityId?, taskId: EntityId?, droneId: EntityId?, cardId: EntityId?, sessionId: EntityId?, repoId: EntityId?) {
 		self.projectId = projectId
 		self.taskId = taskId
 		self.droneId = droneId
 		self.cardId = cardId
 		self.sessionId = sessionId
+		self.repoId = repoId
 	}
 
 	public func encode(to encoder: Encoder) throws {
@@ -982,6 +997,7 @@ public struct EventRefs: Codable {
 		} else {
 			try container.encodeNil(forKey: ContractWireCodingKey("sessionId"))
 		}
+		try container.encodeIfPresent(self.repoId, forKey: ContractWireCodingKey("repoId"))
 	}
 
 }
@@ -1855,6 +1871,7 @@ public enum ErrorCode: String, Codable {
 	case keychainUnavailable = "keychain_unavailable"
 	case keychainFailure = "keychain_failure"
 	case personalProjectLocked = "personal_project_locked"
+	case missingBranch = "missing_branch"
 }
 
 /// Error detail carried inside [`ErrorEnvelope`].
@@ -2088,6 +2105,91 @@ public enum AutonomyLevel: String, Codable {
 	case openPr = "open_pr"
 }
 
+/// Whether a Repository is a local-only source or a GitHub-backed source.
+public enum RepositoryKind: String, Codable {
+	/// Local-only Repository using a user-supplied or app-managed local path.
+	case local
+	/// GitHub-backed Repository with eager Hub-managed clone setup.
+	case github
+}
+
+/// One configured local check command associated with a Repository.
+public struct RepoCheck: Codable {
+	/// Display and gate name; unique within a Repository.
+	public let name: String
+	/// Shell command the Hub runs for this check.
+	public let command: String
+
+	public init(name: String, command: String) {
+		self.name = name
+		self.command = command
+	}
+}
+
+/// Snapshot projection of a Repository exposing its non-secret facts.
+/// 
+/// Mirrors the [`Repository`] read shape except filesystem paths are omitted:
+/// snapshots never carry `localPath`. Policy lists and optional GitHub fields
+/// remain, with absent GitHub fields omitted.
+public struct RepositorySummary: Codable {
+	/// Stable UUIDv7 identifier.
+	public let id: EntityId
+	/// Owning Project identifier.
+	public let projectId: EntityId
+	/// Display name.
+	public let name: String
+	/// Local-only or GitHub-backed kind.
+	public let kind: RepositoryKind
+	/// Nullable GitHub `owner/repo` slug.
+	public let githubSlug: String?
+	/// Nullable canonical GitHub remote URL.
+	public let githubRemoteUrl: String?
+	/// Integration branch.
+	public let integrationBranch: BranchName
+	/// Nullable release branch.
+	public let releaseBranch: String?
+	/// Configured local check commands.
+	public let checks: [RepoCheck]
+	/// GitHub required check names.
+	public let githubRequiredChecks: [String]
+	/// Repository-relative risky-path globs.
+	public let riskyPaths: [RiskyPathGlob]
+
+	public init(id: EntityId, projectId: EntityId, name: String, kind: RepositoryKind, githubSlug: String?, githubRemoteUrl: String?, integrationBranch: BranchName, releaseBranch: String?, checks: [RepoCheck], githubRequiredChecks: [String], riskyPaths: [RiskyPathGlob]) {
+		self.id = id
+		self.projectId = projectId
+		self.name = name
+		self.kind = kind
+		self.githubSlug = githubSlug
+		self.githubRemoteUrl = githubRemoteUrl
+		self.integrationBranch = integrationBranch
+		self.releaseBranch = releaseBranch
+		self.checks = checks
+		self.githubRequiredChecks = githubRequiredChecks
+		self.riskyPaths = riskyPaths
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.id, forKey: ContractWireCodingKey("id"))
+		try container.encode(self.projectId, forKey: ContractWireCodingKey("projectId"))
+		try container.encode(self.name, forKey: ContractWireCodingKey("name"))
+		try container.encode(self.kind, forKey: ContractWireCodingKey("kind"))
+		try container.encodeIfPresent(self.githubSlug, forKey: ContractWireCodingKey("githubSlug"))
+		try container.encodeIfPresent(self.githubRemoteUrl, forKey: ContractWireCodingKey("githubRemoteUrl"))
+		try container.encode(self.integrationBranch, forKey: ContractWireCodingKey("integrationBranch"))
+		if let value = self.releaseBranch {
+			try container.encode(value, forKey: ContractWireCodingKey("releaseBranch"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("releaseBranch"))
+		}
+		try container.encode(self.checks, forKey: ContractWireCodingKey("checks"))
+		try container.encode(self.githubRequiredChecks, forKey: ContractWireCodingKey("githubRequiredChecks"))
+		try container.encode(self.riskyPaths, forKey: ContractWireCodingKey("riskyPaths"))
+	}
+
+}
+
 /// Snapshot projection of a Project exposing its non-secret facts.
 /// 
 /// Mirrors the [`Project`] read shape so Views render Projects without a
@@ -2115,8 +2217,10 @@ public struct ProjectSnapshot: Codable {
 	public let curvedBaseUrl: String?
 	/// Curved project key matching the Project-key grammar, or `null`.
 	public let curvedProjectKey: ProjectKey?
+	/// Repository summaries owned by this Project; omits filesystem paths.
+	public let repositories: [RepositorySummary]?
 
-	public init(id: EntityId, key: ProjectKey, name: String, kind: ProjectKind, autonomy: AutonomyLevel, defaultRepoId: EntityId?, createdAt: Timestamp, updatedAt: Timestamp, curvedBaseUrl: String?, curvedProjectKey: ProjectKey?) {
+	public init(id: EntityId, key: ProjectKey, name: String, kind: ProjectKind, autonomy: AutonomyLevel, defaultRepoId: EntityId?, createdAt: Timestamp, updatedAt: Timestamp, curvedBaseUrl: String?, curvedProjectKey: ProjectKey?, repositories: [RepositorySummary]?) {
 		self.id = id
 		self.key = key
 		self.name = name
@@ -2127,6 +2231,7 @@ public struct ProjectSnapshot: Codable {
 		self.updatedAt = updatedAt
 		self.curvedBaseUrl = curvedBaseUrl
 		self.curvedProjectKey = curvedProjectKey
+		self.repositories = repositories
 	}
 
 	public func encode(to encoder: Encoder) throws {
@@ -2153,6 +2258,7 @@ public struct ProjectSnapshot: Codable {
 		} else {
 			try container.encodeNil(forKey: ContractWireCodingKey("curvedProjectKey"))
 		}
+		try container.encode(self.repositories, forKey: ContractWireCodingKey("repositories"))
 	}
 
 }
@@ -2360,6 +2466,10 @@ public enum Command: Codable {
 	case updateProject(UpdateProject)
 	case setProjectCurvedBinding(SetProjectCurvedBinding)
 	case clearProjectCurvedBinding(ClearProjectCurvedBinding)
+	case createRepository(CreateRepository)
+	case updateRepository(UpdateRepository)
+	case removeRepository(RemoveRepository)
+	case setProjectDefaultRepo(SetProjectDefaultRepo)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case setHubName = "set_hub_name",
@@ -2375,7 +2485,11 @@ public enum Command: Codable {
 			createProject = "create_project",
 			updateProject = "update_project",
 			setProjectCurvedBinding = "set_project_curved_binding",
-			clearProjectCurvedBinding = "clear_project_curved_binding"
+			clearProjectCurvedBinding = "clear_project_curved_binding",
+			createRepository = "create_repository",
+			updateRepository = "update_repository",
+			removeRepository = "remove_repository",
+			setProjectDefaultRepo = "set_project_default_repo"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -2456,6 +2570,26 @@ public enum Command: Codable {
 					self = .clearProjectCurvedBinding(content)
 					return
 				}
+			case .createRepository:
+				if let content = try? container.decode(CreateRepository.self, forKey: .content) {
+					self = .createRepository(content)
+					return
+				}
+			case .updateRepository:
+				if let content = try? container.decode(UpdateRepository.self, forKey: .content) {
+					self = .updateRepository(content)
+					return
+				}
+			case .removeRepository:
+				if let content = try? container.decode(RemoveRepository.self, forKey: .content) {
+					self = .removeRepository(content)
+					return
+				}
+			case .setProjectDefaultRepo:
+				if let content = try? container.decode(SetProjectDefaultRepo.self, forKey: .content) {
+					self = .setProjectDefaultRepo(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(Command.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for Command"))
@@ -2505,6 +2639,18 @@ public enum Command: Codable {
 			try container.encode(content, forKey: .content)
 		case .clearProjectCurvedBinding(let content):
 			try container.encode(CodingKeys.clearProjectCurvedBinding, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .createRepository(let content):
+			try container.encode(CodingKeys.createRepository, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .updateRepository(let content):
+			try container.encode(CodingKeys.updateRepository, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .removeRepository(let content):
+			try container.encode(CodingKeys.removeRepository, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .setProjectDefaultRepo(let content):
+			try container.encode(CodingKeys.setProjectDefaultRepo, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -2618,6 +2764,10 @@ public enum CommandResult: Codable {
 	case projectCreated(Project)
 	case projectUpdated(Project)
 	case projectCurvedBindingChanged(Project)
+	case repositoryCreated(Repository)
+	case repositoryUpdated(Repository)
+	case repositoryRemoved(Repository)
+	case projectDefaultRepoChanged(Project)
 
 	enum CodingKeys: String, CodingKey, Codable {
 		case hubNameSet = "hub_name_set",
@@ -2632,7 +2782,11 @@ public enum CommandResult: Codable {
 			providerKeyVerified = "provider_key_verified",
 			projectCreated = "project_created",
 			projectUpdated = "project_updated",
-			projectCurvedBindingChanged = "project_curved_binding_changed"
+			projectCurvedBindingChanged = "project_curved_binding_changed",
+			repositoryCreated = "repository_created",
+			repositoryUpdated = "repository_updated",
+			repositoryRemoved = "repository_removed",
+			projectDefaultRepoChanged = "project_default_repo_changed"
 	}
 
 	private enum ContainerCodingKeys: String, CodingKey {
@@ -2708,6 +2862,26 @@ public enum CommandResult: Codable {
 					self = .projectCurvedBindingChanged(content)
 					return
 				}
+			case .repositoryCreated:
+				if let content = try? container.decode(Repository.self, forKey: .content) {
+					self = .repositoryCreated(content)
+					return
+				}
+			case .repositoryUpdated:
+				if let content = try? container.decode(Repository.self, forKey: .content) {
+					self = .repositoryUpdated(content)
+					return
+				}
+			case .repositoryRemoved:
+				if let content = try? container.decode(Repository.self, forKey: .content) {
+					self = .repositoryRemoved(content)
+					return
+				}
+			case .projectDefaultRepoChanged:
+				if let content = try? container.decode(Project.self, forKey: .content) {
+					self = .projectDefaultRepoChanged(content)
+					return
+				}
 			}
 		}
 		throw DecodingError.typeMismatch(CommandResult.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for CommandResult"))
@@ -2754,6 +2928,18 @@ public enum CommandResult: Codable {
 			try container.encode(content, forKey: .content)
 		case .projectCurvedBindingChanged(let content):
 			try container.encode(CodingKeys.projectCurvedBindingChanged, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .repositoryCreated(let content):
+			try container.encode(CodingKeys.repositoryCreated, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .repositoryUpdated(let content):
+			try container.encode(CodingKeys.repositoryUpdated, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .repositoryRemoved(let content):
+			try container.encode(CodingKeys.repositoryRemoved, forKey: .type)
+			try container.encode(content, forKey: .content)
+		case .projectDefaultRepoChanged(let content):
+			try container.encode(CodingKeys.projectDefaultRepoChanged, forKey: .type)
 			try container.encode(content, forKey: .content)
 		}
 	}
@@ -3178,6 +3364,440 @@ public struct ProjectCurvedBindingChangedEvent: Codable {
 	public let payload: ProjectCurvedBindingChangedPayload
 
 	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: ProjectCurvedBindingChangedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Payload for the durable `project_default_repo_changed` event.
+/// 
+/// Carries the Project key plus the new default Repository reference; a
+/// cleared default omits `defaultRepoId`. References travel in the event's
+/// entity refs. This timeline-only setup event stays out of Activity.
+public struct ProjectDefaultRepoChangedPayload: Codable {
+	/// Immutable key of the affected Project.
+	public let key: ProjectKey
+	/// New default Repository identifier, omitted when cleared.
+	public let defaultRepoId: EntityId?
+
+	public init(key: ProjectKey, defaultRepoId: EntityId?) {
+		self.key = key
+		self.defaultRepoId = defaultRepoId
+	}
+}
+
+/// Wire shape of the durable `project_default_repo_changed` event.
+/// 
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields; this specialized type makes the event schema explicit for clients
+/// and fixtures.
+public struct ProjectDefaultRepoChangedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: ProjectDefaultRepoChangedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: ProjectDefaultRepoChangedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// One Repository row as exposed to authenticated reads and command results.
+/// 
+/// `project_id`, `kind`, GitHub source identity, and local source path are
+/// immutable in V1; changing a source means remove and re-add. `githubSlug`,
+/// `githubRemoteUrl`, and `localPath` are omitted when absent so local and
+/// GitHub rows stay narrow on the wire; `releaseBranch` carries explicit
+/// `null` when no release branch is configured.
+public struct Repository: Codable {
+	/// Stable UUIDv7 identifier.
+	public let id: EntityId
+	/// Owning Project identifier; immutable in V1.
+	public let projectId: EntityId
+	/// Display name; unique within the Project.
+	public let name: String
+	/// Local-only or GitHub-backed kind; immutable in V1.
+	public let kind: RepositoryKind
+	/// Nullable GitHub `owner/repo` slug for GitHub Repositories.
+	public let githubSlug: String?
+	/// Nullable canonical GitHub remote URL for GitHub Repositories.
+	public let githubRemoteUrl: String?
+	/// Nullable local source path for local Repositories.
+	public let localPath: String?
+	/// Integration branch; defaults to `working`.
+	public let integrationBranch: BranchName
+	/// Nullable release branch; local default null, GitHub default `main`.
+	public let releaseBranch: String?
+	/// Configured local check commands.
+	public let checks: [RepoCheck]
+	/// GitHub required check names that gate merges when green.
+	public let githubRequiredChecks: [String]
+	/// Repository-relative risky-path globs.
+	public let riskyPaths: [RiskyPathGlob]
+
+	public init(id: EntityId, projectId: EntityId, name: String, kind: RepositoryKind, githubSlug: String?, githubRemoteUrl: String?, localPath: String?, integrationBranch: BranchName, releaseBranch: String?, checks: [RepoCheck], githubRequiredChecks: [String], riskyPaths: [RiskyPathGlob]) {
+		self.id = id
+		self.projectId = projectId
+		self.name = name
+		self.kind = kind
+		self.githubSlug = githubSlug
+		self.githubRemoteUrl = githubRemoteUrl
+		self.localPath = localPath
+		self.integrationBranch = integrationBranch
+		self.releaseBranch = releaseBranch
+		self.checks = checks
+		self.githubRequiredChecks = githubRequiredChecks
+		self.riskyPaths = riskyPaths
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.id, forKey: ContractWireCodingKey("id"))
+		try container.encode(self.projectId, forKey: ContractWireCodingKey("projectId"))
+		try container.encode(self.name, forKey: ContractWireCodingKey("name"))
+		try container.encode(self.kind, forKey: ContractWireCodingKey("kind"))
+		try container.encodeIfPresent(self.githubSlug, forKey: ContractWireCodingKey("githubSlug"))
+		try container.encodeIfPresent(self.githubRemoteUrl, forKey: ContractWireCodingKey("githubRemoteUrl"))
+		try container.encodeIfPresent(self.localPath, forKey: ContractWireCodingKey("localPath"))
+		try container.encode(self.integrationBranch, forKey: ContractWireCodingKey("integrationBranch"))
+		if let value = self.releaseBranch {
+			try container.encode(value, forKey: ContractWireCodingKey("releaseBranch"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("releaseBranch"))
+		}
+		try container.encode(self.checks, forKey: ContractWireCodingKey("checks"))
+		try container.encode(self.githubRequiredChecks, forKey: ContractWireCodingKey("githubRequiredChecks"))
+		try container.encode(self.riskyPaths, forKey: ContractWireCodingKey("riskyPaths"))
+	}
+
+}
+
+/// Flat detail projection returned by `GET /api/repositories/{repoId}`.
+/// 
+/// Carries the same flat fields as [`Repository`], including `localPath` only
+/// for local-kind Repositories. Later snapshot metadata and effective-policy
+/// fields extend this type additively without changing the detail envelope.
+public struct RepositoryDetail: Codable {
+	/// Stable UUIDv7 identifier.
+	public let id: EntityId
+	/// Owning Project identifier.
+	public let projectId: EntityId
+	/// Display name.
+	public let name: String
+	/// Local-only or GitHub-backed kind.
+	public let kind: RepositoryKind
+	/// Nullable GitHub `owner/repo` slug for GitHub Repositories.
+	public let githubSlug: String?
+	/// Nullable canonical GitHub remote URL for GitHub Repositories.
+	public let githubRemoteUrl: String?
+	/// Nullable local source path for local Repositories.
+	public let localPath: String?
+	/// Integration branch.
+	public let integrationBranch: BranchName
+	/// Nullable release branch.
+	public let releaseBranch: String?
+	/// Configured local check commands.
+	public let checks: [RepoCheck]
+	/// GitHub required check names.
+	public let githubRequiredChecks: [String]
+	/// Repository-relative risky-path globs.
+	public let riskyPaths: [RiskyPathGlob]
+
+	public init(id: EntityId, projectId: EntityId, name: String, kind: RepositoryKind, githubSlug: String?, githubRemoteUrl: String?, localPath: String?, integrationBranch: BranchName, releaseBranch: String?, checks: [RepoCheck], githubRequiredChecks: [String], riskyPaths: [RiskyPathGlob]) {
+		self.id = id
+		self.projectId = projectId
+		self.name = name
+		self.kind = kind
+		self.githubSlug = githubSlug
+		self.githubRemoteUrl = githubRemoteUrl
+		self.localPath = localPath
+		self.integrationBranch = integrationBranch
+		self.releaseBranch = releaseBranch
+		self.checks = checks
+		self.githubRequiredChecks = githubRequiredChecks
+		self.riskyPaths = riskyPaths
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.id, forKey: ContractWireCodingKey("id"))
+		try container.encode(self.projectId, forKey: ContractWireCodingKey("projectId"))
+		try container.encode(self.name, forKey: ContractWireCodingKey("name"))
+		try container.encode(self.kind, forKey: ContractWireCodingKey("kind"))
+		try container.encodeIfPresent(self.githubSlug, forKey: ContractWireCodingKey("githubSlug"))
+		try container.encodeIfPresent(self.githubRemoteUrl, forKey: ContractWireCodingKey("githubRemoteUrl"))
+		try container.encodeIfPresent(self.localPath, forKey: ContractWireCodingKey("localPath"))
+		try container.encode(self.integrationBranch, forKey: ContractWireCodingKey("integrationBranch"))
+		if let value = self.releaseBranch {
+			try container.encode(value, forKey: ContractWireCodingKey("releaseBranch"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("releaseBranch"))
+		}
+		try container.encode(self.checks, forKey: ContractWireCodingKey("checks"))
+		try container.encode(self.githubRequiredChecks, forKey: ContractWireCodingKey("githubRequiredChecks"))
+		try container.encode(self.riskyPaths, forKey: ContractWireCodingKey("riskyPaths"))
+	}
+
+}
+
+/// Authenticated Repository list returned by the repositories read endpoint.
+public struct RepositoriesResponse: Codable {
+	/// Every visible Repository, ordered by the store.
+	public let repositories: [Repository]
+
+	public init(repositories: [Repository]) {
+		self.repositories = repositories
+	}
+}
+
+/// Payload for creating a Repository.
+/// 
+/// Wire fields stay raw so `tessik-core` validation returns typed refusals
+/// for bad names, paths, branches, and policy lists. Optional fields stay
+/// absent on the wire so core applies defaults and empty lists.
+public struct CreateRepository: Codable {
+	/// Owning Project identifier.
+	public let projectId: EntityId
+	/// Display name; non-emptiness enforced by core.
+	public let name: String
+	/// Repository kind; GitHub kind is refused while disabled.
+	public let kind: RepositoryKind
+	/// Nullable GitHub `owner/repo` slug.
+	public let githubSlug: String?
+	/// Nullable canonical GitHub remote URL.
+	public let githubRemoteUrl: String?
+	/// Nullable local source path for local Repositories.
+	public let localPath: String?
+	/// Integration branch; absent selects the `working` default.
+	public let integrationBranch: String?
+	/// Nullable optional release branch.
+	public let releaseBranch: String?
+	/// Local check commands; absent defaults to empty.
+	public let checks: [RepoCheck]?
+	/// GitHub required check names; absent defaults to empty.
+	public let githubRequiredChecks: [String]?
+	/// Risky-path globs; absent defaults to empty.
+	public let riskyPaths: [RiskyPathGlob]?
+
+	public init(projectId: EntityId, name: String, kind: RepositoryKind, githubSlug: String?, githubRemoteUrl: String?, localPath: String?, integrationBranch: String?, releaseBranch: String?, checks: [RepoCheck]?, githubRequiredChecks: [String]?, riskyPaths: [RiskyPathGlob]?) {
+		self.projectId = projectId
+		self.name = name
+		self.kind = kind
+		self.githubSlug = githubSlug
+		self.githubRemoteUrl = githubRemoteUrl
+		self.localPath = localPath
+		self.integrationBranch = integrationBranch
+		self.releaseBranch = releaseBranch
+		self.checks = checks
+		self.githubRequiredChecks = githubRequiredChecks
+		self.riskyPaths = riskyPaths
+	}
+}
+
+/// Payload for updating a Repository's mutable settings.
+/// 
+/// Full replacement of name, branches, and policy lists. `name`,
+/// `integrationBranch`, `checks`, `githubRequiredChecks`, and `riskyPaths`
+/// are required and replace their stored values wholesale. `releaseBranch`
+/// is optional: an omitted key or explicit `null` both deserialize to `None`
+/// and clear the release branch; the TypeScript and Swift decoders treat an
+/// absent key as `null`. Kind, Project ownership, GitHub source identity, and
+/// local source path are immutable and never appear here.
+public struct UpdateRepository: Codable {
+	/// Target Repository identifier.
+	public let repoId: EntityId
+	/// Replacement display name; non-emptiness enforced by core.
+	public let name: String
+	/// Replacement integration branch.
+	public let integrationBranch: String
+	/// Replacement release branch; omitted or explicit `null` clears it.
+	public let releaseBranch: String?
+	/// Replacement local check commands.
+	public let checks: [RepoCheck]
+	/// Replacement GitHub required check names.
+	public let githubRequiredChecks: [String]
+	/// Replacement risky-path globs.
+	public let riskyPaths: [RiskyPathGlob]
+
+	public init(repoId: EntityId, name: String, integrationBranch: String, releaseBranch: String?, checks: [RepoCheck], githubRequiredChecks: [String], riskyPaths: [RiskyPathGlob]) {
+		self.repoId = repoId
+		self.name = name
+		self.integrationBranch = integrationBranch
+		self.releaseBranch = releaseBranch
+		self.checks = checks
+		self.githubRequiredChecks = githubRequiredChecks
+		self.riskyPaths = riskyPaths
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContractWireCodingKey.self)
+		try container.encode(self.repoId, forKey: ContractWireCodingKey("repoId"))
+		try container.encode(self.name, forKey: ContractWireCodingKey("name"))
+		try container.encode(self.integrationBranch, forKey: ContractWireCodingKey("integrationBranch"))
+		if let value = self.releaseBranch {
+			try container.encode(value, forKey: ContractWireCodingKey("releaseBranch"))
+		} else {
+			try container.encodeNil(forKey: ContractWireCodingKey("releaseBranch"))
+		}
+		try container.encode(self.checks, forKey: ContractWireCodingKey("checks"))
+		try container.encode(self.githubRequiredChecks, forKey: ContractWireCodingKey("githubRequiredChecks"))
+		try container.encode(self.riskyPaths, forKey: ContractWireCodingKey("riskyPaths"))
+	}
+
+}
+
+/// Payload for removing a Repository.
+public struct RemoveRepository: Codable {
+	/// Target Repository identifier.
+	public let repoId: EntityId
+
+	public init(repoId: EntityId) {
+		self.repoId = repoId
+	}
+}
+
+/// Payload for setting or clearing a Project's default Repository.
+/// 
+/// An absent `repoId` clears the default.
+public struct SetProjectDefaultRepo: Codable {
+	/// Target Project identifier.
+	public let projectId: EntityId
+	/// Repository to make the Project default; absent clears the default.
+	public let repoId: EntityId?
+
+	public init(projectId: EntityId, repoId: EntityId?) {
+		self.projectId = projectId
+		self.repoId = repoId
+	}
+}
+
+/// Payload for the durable `repository_created` event.
+/// 
+/// Carries creation facts only; Project and Repository references travel in
+/// the event's entity refs. This timeline-only setup event stays out of
+/// Activity.
+public struct RepositoryCreatedPayload: Codable {
+	/// Name of the created Repository.
+	public let name: String
+	/// Kind of the created Repository.
+	public let kind: RepositoryKind
+	/// Integration branch the Repository started with.
+	public let integrationBranch: BranchName
+	/// Nullable release branch, omitted when absent.
+	public let releaseBranch: String?
+
+	public init(name: String, kind: RepositoryKind, integrationBranch: BranchName, releaseBranch: String?) {
+		self.name = name
+		self.kind = kind
+		self.integrationBranch = integrationBranch
+		self.releaseBranch = releaseBranch
+	}
+}
+
+/// Wire shape of the durable `repository_created` event.
+/// 
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields; this specialized type makes the event schema explicit for clients
+/// and fixtures.
+public struct RepositoryCreatedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: RepositoryCreatedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: RepositoryCreatedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Payload for the durable `repository_updated` event.
+/// 
+/// Carries the current mutable settings after the replacement; references
+/// travel in the event's entity refs. This timeline-only setup event stays
+/// out of Activity.
+public struct RepositoryUpdatedPayload: Codable {
+	/// Current display name after the update.
+	public let name: String
+	/// Current integration branch after the update.
+	public let integrationBranch: BranchName
+	/// Current nullable release branch, omitted when absent.
+	public let releaseBranch: String?
+
+	public init(name: String, integrationBranch: BranchName, releaseBranch: String?) {
+		self.name = name
+		self.integrationBranch = integrationBranch
+		self.releaseBranch = releaseBranch
+	}
+}
+
+/// Wire shape of the durable `repository_updated` event.
+/// 
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields; this specialized type makes the event schema explicit for clients
+/// and fixtures.
+public struct RepositoryUpdatedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: RepositoryUpdatedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: RepositoryUpdatedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
+/// Payload for the durable `repository_removed` event.
+/// 
+/// Carries the removed Repository name; references travel in the event's
+/// entity refs. This timeline-only setup event stays out of Activity.
+public struct RepositoryRemovedPayload: Codable {
+	/// Name of the removed Repository.
+	public let name: String
+
+	public init(name: String) {
+		self.name = name
+	}
+}
+
+/// Wire shape of the durable `repository_removed` event.
+/// 
+/// The generic [`crate::Event`] wire envelope carries the same flat payload
+/// fields; this specialized type makes the event schema explicit for clients
+/// and fixtures.
+public struct RepositoryRemovedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: RepositoryRemovedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: RepositoryRemovedPayload) {
 		self.seq = seq
 		self.type = type
 		self.actor = actor
@@ -4585,6 +5205,22 @@ public func encodeProviderVerificationJSON(_ value: ProviderVerification) throws
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeRepositoryKind(_ data: Data) throws -> RepositoryKind {
+	try ContractWire.decode(RepositoryKind.self, from: data)
+}
+
+public func decodeRepositoryKind(_ json: String) throws -> RepositoryKind {
+	try ContractWire.decode(RepositoryKind.self, from: json)
+}
+
+public func encodeRepositoryKind(_ value: RepositoryKind) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositoryKindJSON(_ value: RepositoryKind) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeResyncReason(_ data: Data) throws -> ResyncReason {
 	try ContractWire.decode(ResyncReason.self, from: data)
 }
@@ -5833,6 +6469,22 @@ public func encodeCreateProjectJSON(_ value: CreateProject) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeCreateRepository(_ data: Data) throws -> CreateRepository {
+	try ContractWire.decode(CreateRepository.self, from: data)
+}
+
+public func decodeCreateRepository(_ json: String) throws -> CreateRepository {
+	try ContractWire.decode(CreateRepository.self, from: json)
+}
+
+public func encodeCreateRepository(_ value: CreateRepository) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeCreateRepositoryJSON(_ value: CreateRepository) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeDeviceSnapshot(_ data: Data) throws -> DeviceSnapshot {
 	try ContractWire.decode(DeviceSnapshot.self, from: data)
 }
@@ -6249,6 +6901,38 @@ public func encodeProjectCurvedBindingChangedPayloadJSON(_ value: ProjectCurvedB
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeProjectDefaultRepoChangedEvent(_ data: Data) throws -> ProjectDefaultRepoChangedEvent {
+	try ContractWire.decode(ProjectDefaultRepoChangedEvent.self, from: data)
+}
+
+public func decodeProjectDefaultRepoChangedEvent(_ json: String) throws -> ProjectDefaultRepoChangedEvent {
+	try ContractWire.decode(ProjectDefaultRepoChangedEvent.self, from: json)
+}
+
+public func encodeProjectDefaultRepoChangedEvent(_ value: ProjectDefaultRepoChangedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectDefaultRepoChangedEventJSON(_ value: ProjectDefaultRepoChangedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeProjectDefaultRepoChangedPayload(_ data: Data) throws -> ProjectDefaultRepoChangedPayload {
+	try ContractWire.decode(ProjectDefaultRepoChangedPayload.self, from: data)
+}
+
+public func decodeProjectDefaultRepoChangedPayload(_ json: String) throws -> ProjectDefaultRepoChangedPayload {
+	try ContractWire.decode(ProjectDefaultRepoChangedPayload.self, from: json)
+}
+
+public func encodeProjectDefaultRepoChangedPayload(_ value: ProjectDefaultRepoChangedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeProjectDefaultRepoChangedPayloadJSON(_ value: ProjectDefaultRepoChangedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeProjectSnapshot(_ data: Data) throws -> ProjectSnapshot {
 	try ContractWire.decode(ProjectSnapshot.self, from: data)
 }
@@ -6377,6 +7061,22 @@ public func encodeRemoveProviderKeyJSON(_ value: RemoveProviderKey) throws -> St
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeRemoveRepository(_ data: Data) throws -> RemoveRepository {
+	try ContractWire.decode(RemoveRepository.self, from: data)
+}
+
+public func decodeRemoveRepository(_ json: String) throws -> RemoveRepository {
+	try ContractWire.decode(RemoveRepository.self, from: json)
+}
+
+public func encodeRemoveRepository(_ value: RemoveRepository) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRemoveRepositoryJSON(_ value: RemoveRepository) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeReplyToCard(_ data: Data) throws -> ReplyToCard {
 	try ContractWire.decode(ReplyToCard.self, from: data)
 }
@@ -6390,6 +7090,182 @@ public func encodeReplyToCard(_ value: ReplyToCard) throws -> Data {
 }
 
 public func encodeReplyToCardJSON(_ value: ReplyToCard) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepoCheck(_ data: Data) throws -> RepoCheck {
+	try ContractWire.decode(RepoCheck.self, from: data)
+}
+
+public func decodeRepoCheck(_ json: String) throws -> RepoCheck {
+	try ContractWire.decode(RepoCheck.self, from: json)
+}
+
+public func encodeRepoCheck(_ value: RepoCheck) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepoCheckJSON(_ value: RepoCheck) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepositoriesResponse(_ data: Data) throws -> RepositoriesResponse {
+	try ContractWire.decode(RepositoriesResponse.self, from: data)
+}
+
+public func decodeRepositoriesResponse(_ json: String) throws -> RepositoriesResponse {
+	try ContractWire.decode(RepositoriesResponse.self, from: json)
+}
+
+public func encodeRepositoriesResponse(_ value: RepositoriesResponse) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositoriesResponseJSON(_ value: RepositoriesResponse) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepository(_ data: Data) throws -> Repository {
+	try ContractWire.decode(Repository.self, from: data)
+}
+
+public func decodeRepository(_ json: String) throws -> Repository {
+	try ContractWire.decode(Repository.self, from: json)
+}
+
+public func encodeRepository(_ value: Repository) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositoryJSON(_ value: Repository) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepositoryCreatedEvent(_ data: Data) throws -> RepositoryCreatedEvent {
+	try ContractWire.decode(RepositoryCreatedEvent.self, from: data)
+}
+
+public func decodeRepositoryCreatedEvent(_ json: String) throws -> RepositoryCreatedEvent {
+	try ContractWire.decode(RepositoryCreatedEvent.self, from: json)
+}
+
+public func encodeRepositoryCreatedEvent(_ value: RepositoryCreatedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositoryCreatedEventJSON(_ value: RepositoryCreatedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepositoryCreatedPayload(_ data: Data) throws -> RepositoryCreatedPayload {
+	try ContractWire.decode(RepositoryCreatedPayload.self, from: data)
+}
+
+public func decodeRepositoryCreatedPayload(_ json: String) throws -> RepositoryCreatedPayload {
+	try ContractWire.decode(RepositoryCreatedPayload.self, from: json)
+}
+
+public func encodeRepositoryCreatedPayload(_ value: RepositoryCreatedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositoryCreatedPayloadJSON(_ value: RepositoryCreatedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepositoryDetail(_ data: Data) throws -> RepositoryDetail {
+	try ContractWire.decode(RepositoryDetail.self, from: data)
+}
+
+public func decodeRepositoryDetail(_ json: String) throws -> RepositoryDetail {
+	try ContractWire.decode(RepositoryDetail.self, from: json)
+}
+
+public func encodeRepositoryDetail(_ value: RepositoryDetail) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositoryDetailJSON(_ value: RepositoryDetail) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepositoryRemovedEvent(_ data: Data) throws -> RepositoryRemovedEvent {
+	try ContractWire.decode(RepositoryRemovedEvent.self, from: data)
+}
+
+public func decodeRepositoryRemovedEvent(_ json: String) throws -> RepositoryRemovedEvent {
+	try ContractWire.decode(RepositoryRemovedEvent.self, from: json)
+}
+
+public func encodeRepositoryRemovedEvent(_ value: RepositoryRemovedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositoryRemovedEventJSON(_ value: RepositoryRemovedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepositoryRemovedPayload(_ data: Data) throws -> RepositoryRemovedPayload {
+	try ContractWire.decode(RepositoryRemovedPayload.self, from: data)
+}
+
+public func decodeRepositoryRemovedPayload(_ json: String) throws -> RepositoryRemovedPayload {
+	try ContractWire.decode(RepositoryRemovedPayload.self, from: json)
+}
+
+public func encodeRepositoryRemovedPayload(_ value: RepositoryRemovedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositoryRemovedPayloadJSON(_ value: RepositoryRemovedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepositorySummary(_ data: Data) throws -> RepositorySummary {
+	try ContractWire.decode(RepositorySummary.self, from: data)
+}
+
+public func decodeRepositorySummary(_ json: String) throws -> RepositorySummary {
+	try ContractWire.decode(RepositorySummary.self, from: json)
+}
+
+public func encodeRepositorySummary(_ value: RepositorySummary) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositorySummaryJSON(_ value: RepositorySummary) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepositoryUpdatedEvent(_ data: Data) throws -> RepositoryUpdatedEvent {
+	try ContractWire.decode(RepositoryUpdatedEvent.self, from: data)
+}
+
+public func decodeRepositoryUpdatedEvent(_ json: String) throws -> RepositoryUpdatedEvent {
+	try ContractWire.decode(RepositoryUpdatedEvent.self, from: json)
+}
+
+public func encodeRepositoryUpdatedEvent(_ value: RepositoryUpdatedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositoryUpdatedEventJSON(_ value: RepositoryUpdatedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeRepositoryUpdatedPayload(_ data: Data) throws -> RepositoryUpdatedPayload {
+	try ContractWire.decode(RepositoryUpdatedPayload.self, from: data)
+}
+
+public func decodeRepositoryUpdatedPayload(_ json: String) throws -> RepositoryUpdatedPayload {
+	try ContractWire.decode(RepositoryUpdatedPayload.self, from: json)
+}
+
+public func encodeRepositoryUpdatedPayload(_ value: RepositoryUpdatedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeRepositoryUpdatedPayloadJSON(_ value: RepositoryUpdatedPayload) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -6841,6 +7717,22 @@ public func encodeSetProjectCurvedBindingJSON(_ value: SetProjectCurvedBinding) 
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeSetProjectDefaultRepo(_ data: Data) throws -> SetProjectDefaultRepo {
+	try ContractWire.decode(SetProjectDefaultRepo.self, from: data)
+}
+
+public func decodeSetProjectDefaultRepo(_ json: String) throws -> SetProjectDefaultRepo {
+	try ContractWire.decode(SetProjectDefaultRepo.self, from: json)
+}
+
+public func encodeSetProjectDefaultRepo(_ value: SetProjectDefaultRepo) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeSetProjectDefaultRepoJSON(_ value: SetProjectDefaultRepo) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeSetRoleOverride(_ data: Data) throws -> SetRoleOverride {
 	try ContractWire.decode(SetRoleOverride.self, from: data)
 }
@@ -7126,6 +8018,22 @@ public func encodeUpdateProject(_ value: UpdateProject) throws -> Data {
 }
 
 public func encodeUpdateProjectJSON(_ value: UpdateProject) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeUpdateRepository(_ data: Data) throws -> UpdateRepository {
+	try ContractWire.decode(UpdateRepository.self, from: data)
+}
+
+public func decodeUpdateRepository(_ json: String) throws -> UpdateRepository {
+	try ContractWire.decode(UpdateRepository.self, from: json)
+}
+
+public func encodeUpdateRepository(_ value: UpdateRepository) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeUpdateRepositoryJSON(_ value: UpdateRepository) throws -> String {
 	try ContractWire.encodeJSON(value)
 }
 
@@ -7418,8 +8326,12 @@ public enum ContractEventOutcome {
 	case modelRoleChanged(ModelRoleChangedEvent)
 	case projectCreated(ProjectCreatedEvent)
 	case projectCurvedBindingChanged(ProjectCurvedBindingChangedEvent)
+	case projectDefaultRepoChanged(ProjectDefaultRepoChangedEvent)
 	case projectUpdated(ProjectUpdatedEvent)
 	case providerStatusChanged(ProviderStatusChangedEvent)
+	case repositoryCreated(RepositoryCreatedEvent)
+	case repositoryRemoved(RepositoryRemovedEvent)
+	case repositoryUpdated(RepositoryUpdatedEvent)
 	case sessionRenewed(SessionRenewedEvent)
 	case turnCutoffDismissed(TurnCutoffDismissedEvent)
 	case turnCutoffOpened(TurnCutoffOpenedEvent)
@@ -7449,10 +8361,18 @@ public enum ContractEventOutcome {
 			return "project_created"
 		case .projectCurvedBindingChanged:
 			return "project_curved_binding_changed"
+		case .projectDefaultRepoChanged:
+			return "project_default_repo_changed"
 		case .projectUpdated:
 			return "project_updated"
 		case .providerStatusChanged:
 			return "provider_status_changed"
+		case .repositoryCreated:
+			return "repository_created"
+		case .repositoryRemoved:
+			return "repository_removed"
+		case .repositoryUpdated:
+			return "repository_updated"
 		case .sessionRenewed:
 			return "session_renewed"
 		case .turnCutoffDismissed:
@@ -7555,6 +8475,13 @@ public func dispatchEventObject(_ object: [String: Any]) -> ContractEventOutcome
 			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
 		}
 		return .projectCurvedBindingChanged(event)
+	case "project_default_repo_changed":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(ProjectDefaultRepoChangedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .projectDefaultRepoChanged(event)
 	case "project_updated":
 		guard let eventData = ContractWire.data(from: object),
 			let event = try? ContractWire.decode(ProjectUpdatedEvent.self, from: eventData)
@@ -7569,6 +8496,27 @@ public func dispatchEventObject(_ object: [String: Any]) -> ContractEventOutcome
 			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
 		}
 		return .providerStatusChanged(event)
+	case "repository_created":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(RepositoryCreatedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .repositoryCreated(event)
+	case "repository_removed":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(RepositoryRemovedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .repositoryRemoved(event)
+	case "repository_updated":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(RepositoryUpdatedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .repositoryUpdated(event)
 	case "session_renewed":
 		guard let eventData = ContractWire.data(from: object),
 			let event = try? ContractWire.decode(SessionRenewedEvent.self, from: eventData)
@@ -7801,6 +8749,26 @@ public func dispatchCommand(_ data: Data) -> ContractCommandOutcome {
 			return .failure(reason: "command_decode_failed:\(tag)")
 		}
 		return .command(decoded)
+	case "create_repository":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "update_repository":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "remove_repository":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
+	case "set_project_default_repo":
+		guard let decoded = try? ContractWire.decode(Command.self, from: data) else {
+			return .failure(reason: "command_decode_failed:\(tag)")
+		}
+		return .command(decoded)
 	default:
 		return .failure(reason: "unknown_command_type:\(tag)")
 	}
@@ -7884,6 +8852,26 @@ public func dispatchCommandResult(_ data: Data) -> ContractCommandResultOutcome 
 		}
 		return .result(decoded)
 	case "project_curved_binding_changed":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "repository_created":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "repository_updated":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "repository_removed":
+		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
+			return .failure(reason: "commandResult_decode_failed:\(tag)")
+		}
+		return .result(decoded)
+	case "project_default_repo_changed":
 		guard let decoded = try? ContractWire.decode(CommandResult.self, from: data) else {
 			return .failure(reason: "commandResult_decode_failed:\(tag)")
 		}

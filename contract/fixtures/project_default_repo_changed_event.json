@@ -1,0 +1,1 @@
+{"actor":{"kind":"host"},"createdAt":"2026-12-30T09:20:00.000Z","payload":{"defaultRepoId":"0190d8f0-0000-7000-8000-000000000310","key":"ACME"},"refs":{"cardId":null,"droneId":null,"projectId":"0190d8f0-0000-7000-8000-000000000003","sessionId":null,"taskId":null},"seq":11,"type":"project_default_repo_changed"}

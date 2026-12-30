@@ -1,0 +1,1 @@
+{"error":{"code":"invalid_command","details":{"field":"name"},"message":"repository name must not be empty","retryable":false}}

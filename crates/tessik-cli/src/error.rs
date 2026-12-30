@@ -41,6 +41,10 @@ pub enum CliError {
     PersonalProjectLocked {
         details: Option<ErrorDetails>,
     },
+    /// A Repository branch required by the command does not exist.
+    MissingBranch {
+        details: Option<Box<ErrorDetails>>,
+    },
     KeychainUnavailable,
     KeychainFailure,
     InvalidResponse,
@@ -63,6 +67,7 @@ impl CliError {
             Self::Conflict { .. } => "conflict",
             Self::NotFound { .. } => "not_found",
             Self::PersonalProjectLocked { .. } => "personal_project_locked",
+            Self::MissingBranch { .. } => "missing_branch",
             Self::KeychainUnavailable => "keychain_unavailable",
             Self::KeychainFailure => "keychain_failure",
             Self::InvalidResponse => "invalid_response",
@@ -85,12 +90,13 @@ impl CliError {
             Self::Conflict { .. } => "command conflicted",
             Self::NotFound { .. } => "resource was not found",
             Self::PersonalProjectLocked { .. } => "personal project settings are locked",
+            Self::MissingBranch { .. } => "repository branch does not exist",
             Self::KeychainUnavailable => "OS keychain is unavailable",
             Self::KeychainFailure => "OS keychain operation failed",
             Self::InvalidResponse => "hub returned an invalid response",
             Self::InvalidProviderKey => "provider key must be a non-empty single line",
             Self::InvalidUsage => {
-                "usage: tessik-cli status | settings roles get | settings roles set <role> <provider> [<model_id> [<thinking_level>]] | settings roles clear <role> | provider status | provider key save <provider> | provider key remove <provider> | provider key verify <provider> | card answer <card_id> <action_id> | project list | project create <key> <name> [<autonomy>] | project show <project_id> | project update <project_id> <name> [<autonomy>] | project set-curved-binding <project_id> <curved_base_url> <curved_project_key> | project clear-curved-binding <project_id>"
+                "usage: tessik-cli status | settings roles get | settings roles set <role> <provider> [<model_id> [<thinking_level>]] | settings roles clear <role> | provider status | provider key save <provider> | provider key remove <provider> | provider key verify <provider> | card answer <card_id> <action_id> | project list | project create <key> <name> [<autonomy>] | project show <project_id> | project update <project_id> <name> [<autonomy>] | project set-curved-binding <project_id> <curved_base_url> <curved_project_key> | project clear-curved-binding <project_id> | repo list | repo add <project_id> <name> <local_path> [<options_json>] | repo show <repo_id> | repo update <repo_id> <options_json> | repo remove <repo_id> | project set-default-repo <project_id> [<repo_id>]"
             }
         }
     }
@@ -113,6 +119,9 @@ pub(crate) fn classify_error(response: &http::Response) -> CliError {
         (426, _) | (_, Some(ErrorCode::ProtocolIncompatible)) => CliError::ProtocolIncompatible,
         (400, Some(ErrorCode::InvalidCommand)) => CliError::InvalidCommand { details },
         (_, Some(ErrorCode::PersonalProjectLocked)) => CliError::PersonalProjectLocked { details },
+        (_, Some(ErrorCode::MissingBranch)) => CliError::MissingBranch {
+            details: details.map(Box::new),
+        },
         (409, Some(ErrorCode::Conflict)) => CliError::Conflict { details },
         (_, Some(ErrorCode::KeychainUnavailable)) => CliError::KeychainUnavailable,
         (_, Some(ErrorCode::KeychainFailure)) => CliError::KeychainFailure,
@@ -124,7 +133,7 @@ pub(crate) fn classify_error(response: &http::Response) -> CliError {
 /// Render the safe detail slots as one fixed-order bracket suffix.
 ///
 /// Slots appear only when present, in the order repoId, branch, path, field.
-fn detail_suffix(details: &Option<ErrorDetails>) -> String {
+fn detail_suffix(details: Option<&ErrorDetails>) -> String {
     let Some(details) = details else {
         return String::new();
     };
@@ -154,7 +163,8 @@ impl fmt::Display for CliError {
             Self::InvalidCommand { details }
             | Self::Conflict { details }
             | Self::NotFound { details }
-            | Self::PersonalProjectLocked { details } => detail_suffix(details),
+            | Self::PersonalProjectLocked { details } => detail_suffix(details.as_ref()),
+            Self::MissingBranch { details } => detail_suffix(details.as_deref()),
             _ => String::new(),
         };
         write!(formatter, "{}: {}{suffix}", self.code(), self.message())

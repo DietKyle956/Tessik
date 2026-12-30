@@ -109,6 +109,7 @@ async fn run_locked(
             token: bootstrap_token,
             dev_origin: boot.dev_origin,
             store: store.clone(),
+            home: home.to_path_buf(),
             artifacts,
             logger,
             effect_handler,

@@ -168,6 +168,7 @@ impl EmittedCard {
             drone_id: self.card.drone_id.clone(),
             card_id: Some(self.card.id.clone()),
             session_id: self.card.session_id.clone(),
+            repo_id: None,
         }
     }
 

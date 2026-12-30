@@ -271,6 +271,7 @@ fn answer_host_effect_card_commits_resolution_event_and_receipt_without_wake() {
         drone_id: None,
         card_id: Some(card_ids.card_id.clone()),
         session_id: Some(entity(103)),
+        repo_id: None,
     };
     let expected_payload = EventPayload::from_card_answered(&CardAnsweredPayload {
         card_id: card_ids.card_id.clone(),
@@ -510,6 +511,7 @@ fn answer_mind_card_creates_pending_mind_wake_with_payload_and_refs() {
         drone_id: None,
         card_id: Some(card_ids.card_id.clone()),
         session_id: Some(entity(203)),
+        repo_id: None,
     };
     // Events are always actor Host even when the Card author is Mind.
     assert_eq!(
@@ -623,6 +625,7 @@ fn answer_drone_card_wakes_drone_and_missing_drone_ref_rolls_back_corrupt() {
         drone_id: Some(drone_id.clone()),
         card_id: Some(card_ids.card_id.clone()),
         session_id: Some(entity(304)),
+        repo_id: None,
     };
     let wakes = store.wakes_for_card(&card_ids.card_id).expect("wakes");
     assert_eq!(wakes.len(), 1);

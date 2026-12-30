@@ -1217,6 +1217,12 @@ fn usage_lists_project_commands() {
         "project update <project_id> <name> [<autonomy>]",
         "project set-curved-binding <project_id> <curved_base_url> <curved_project_key>",
         "project clear-curved-binding <project_id>",
+        "project set-default-repo <project_id> [<repo_id>]",
+        "repo list",
+        "repo add <project_id> <name> <local_path> [<options_json>]",
+        "repo show <repo_id>",
+        "repo update <repo_id> <options_json>",
+        "repo remove <repo_id>",
     ] {
         assert!(
             stderr.contains(segment),

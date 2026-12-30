@@ -58,7 +58,7 @@ changed at runtime.
    `clean_shutdown` marker, reporting whether the marker was present.
 5. The read pool and writer thread start.
 
-`SUPPORTED_SCHEMA_VERSION` is 11. A clean shutdown is recorded by
+`SUPPORTED_SCHEMA_VERSION` is 12. A clean shutdown is recorded by
 `close_clean`, which marks `clean_shutdown` in `meta`, stops the writer thread,
 and closes the read pool; repeated calls succeed. Dropping the last store
 handle sends a shutdown command to the writer.
@@ -81,6 +81,7 @@ registered by version:
 | 9 | `0009_turn_cutoff_context.sql` | nullable `turn_cutoffs.role`/`provider` context columns |
 | 10 | `0010_usage_events.sql` | `usage_events` ledger, role/shape/provider checks, and one-row-per-message partial index |
 | 11 | `0011_projects.sql` | `projects` ledger, key grammar/uniqueness checks, personal-lock and Curved-binding checks, one-personal partial unique index |
+| 12 | `0012_repositories.sql` | `repositories` ledger, normalized `repository_checks`, `repository_required_checks`, and `repository_risky_paths` child tables, nullable indexed `events.repo_id` without foreign key |
 
 Schema conventions are implemented in SQL: TEXT ids and statuses with `CHECK`
 constraints, UTC epoch millisecond timestamps, JSON TEXT validated with
@@ -111,7 +112,9 @@ Receipts are written for the Hub commands `set_hub_name`, `set_role_override`,
 `clear_role_override`, `save_provider_key`, `remove_provider_key`,
 `verify_provider_key`, `answer_card`, `withdraw_card`, `reply_to_card`,
 `mark_card_read`, `create_project`, `update_project`,
-`set_project_curved_binding`, and `clear_project_curved_binding`. Shared
+`set_project_curved_binding`, `clear_project_curved_binding`,
+`create_repository`, `update_repository`, `remove_repository`, and
+`set_project_default_repo`. Shared
 authoring methods (`emit_card`, `revise_card`,
 authoring `withdraw_card`, and `author_reply_card`) do not record command
 receipts.
@@ -203,8 +206,11 @@ exactly when an open row exists, and `openCutoff` is that typed row). Session
 rows are ordered by creation time and id; no Session rows yields an empty
 list. Each Projects projection entry mirrors the contract `ProjectSnapshot`
 shape (non-secret facts only), ordered by creation time and id; no Project
-rows yields an empty list. The Hub serializes this snapshot as the protocol
-snapshot; it never rebuilds state from events.
+rows yields an empty list. Each `ProjectSnapshot` carries its `repositories` as
+`RepositorySummary` values ordered by creation time then id, with filesystem
+paths (`localPath`) and absent optional GitHub source fields omitted. The Hub
+serializes this snapshot as the protocol snapshot; it never rebuilds state
+from events.
 
 ## Durable events
 
@@ -214,8 +220,9 @@ The `events` table is append-only and has this shape:
 - `type TEXT` with a non-empty check
 - `actor TEXT` JSON validated, carrying the actor kind (`host`, `mind`,
   `drone`)
-- nullable `project_id`, `task_id`, `drone_id`, `card_id`, and `session_id`
-  references, each indexed with `seq`
+- nullable `project_id`, `task_id`, `drone_id`, `card_id`, `session_id`, and
+  `repo_id` references, each indexed with `seq`; `repo_id` is a plain indexed
+  reference with no foreign key, and legacy events omit it
 - `payload_json TEXT` JSON validated
 - `created_at INTEGER` UTC epoch milliseconds
 
@@ -243,19 +250,28 @@ carries the row's attribution and measured facts (`usageId`, role, provider,
 model, token counts, optional message id, purpose, reasoning and context
 counts, and nullable costs); Session, Project, Task, and Drone scope travel in
 the event's entity refs.
-The durable `project_created`, `project_updated`, and
-`project_curved_binding_changed` events are also quiet timeline-only setup
-events: they use the Host actor with `projectId` in the entity refs and carry
-compact facts only (the key, name, kind, and autonomy for creation; the
-post-change name and autonomy for updates; the normalized origin and Curved
-key when binding, or neither field when clearing). They never appear in
-Activity.
+The durable `project_created`, `project_updated`,
+`project_curved_binding_changed`, and `project_default_repo_changed` events
+are also quiet timeline-only setup events: they use the Host actor with
+`projectId` in the entity refs and carry compact facts only (the key, name,
+kind, and autonomy for creation; the post-change name and autonomy for
+updates; the normalized origin and Curved key when binding, or neither field
+when clearing; the Project key plus the new `defaultRepoId`, or neither
+`defaultRepoId` field when clearing, for default-repository changes). They
+never appear in Activity.
+The durable `repository_created`, `repository_updated`, and
+`repository_removed` events are quiet timeline-only setup events: they use
+the Host actor with both `projectId` and `repoId` in the entity refs and
+carry compact facts only (name, kind, and integration branch plus an optional
+release branch for creation; the post-change name, integration branch, and
+optional release branch for updates; the removed name for removal). Legacy
+events omit `repoId` from the wire refs.
 
 `Store::events` reads events in ascending `seq` order with optional
-`after_seq`, `before_seq`, and reference filters and a limit. The Hub's
-`GET /api/events` accepts `afterSeq`, `beforeSeq`, `limit` (default 100,
-maximum 500), and `projectId`, `taskId`, `droneId`, `cardId`, and `sessionId`
-filters, rejecting unknown or duplicate query keys.
+`after_seq`, `before_seq`, and reference filters (including `repo_id`) and a
+limit. The Hub's `GET /api/events` accepts `afterSeq`, `beforeSeq`, `limit`
+(default 100, maximum 500), and `projectId`, `taskId`, `droneId`, `cardId`,
+`sessionId`, and `repoId` filters, rejecting unknown or duplicate query keys.
 
 Events are emitted only after commit. The Hub publishes committed events from
 a bounded broadcast publisher after the store transaction commits. WebSocket
@@ -482,20 +498,20 @@ The `projects` table stores one row per Project (ADR 0012): UUIDv7 `id`, an
 immutable uppercase `key` (2-10 characters, first character a letter, unique
 per store), display `name`, locked-or-`standard` `kind`, Project-scoped
 `autonomy` (`ask`, `local_merge`, or `open_pr`), nullable `default_repo_id`
-(a plain id reference until the repositories table lands with TES-92),
-timestamps, and the optional Curved binding (`curved_base_url`,
-`curved_project_key`). SQL checks close the key and Curved-project-key
-grammars, the non-empty name, the `kind` and `autonomy` vocabularies,
-timestamp sanity, and the atomic binding pair (normalized HTTPS origin
-form plus a valid Curved key, set together or cleared together). The
-personal lock is enforced in schema:
-the `personal` kind admits only the fixed PERSONAL key with `local_merge`
-autonomy and no binding, and no standard Project may ever claim the reserved
-PERSONAL key. A partial unique index on `kind` where `kind = 'personal'`
-allows exactly one personal row; `default_repo_id` stays unconstrained
-because TES-28 assigns it lazily. Tokens never live on this row (ADR 0011);
-the Curved credential stays in the OS keychain. Scope references stay plain
-ids matching `events` and `cards`, so no foreign keys exist yet.
+referencing a Repository owned by the same Project, timestamps, and the
+optional Curved binding (`curved_base_url`, `curved_project_key`). SQL checks
+close the key and Curved-project-key grammars, the non-empty name, the `kind`
+and `autonomy` vocabularies, timestamp sanity, and the atomic binding pair
+(normalized HTTPS origin form plus a valid Curved key, set together or
+cleared together). The personal lock is enforced in schema: the `personal`
+kind admits only the fixed PERSONAL key with `local_merge` autonomy and no
+binding, and no standard Project may ever claim the reserved PERSONAL key. A
+partial unique index on `kind` where `kind = 'personal'` allows exactly one
+personal row; `default_repo_id` stays nullable for lazy assignment and is
+cleared through `set_project_default_repo`. Tokens never live on this row
+(ADR 0011); the Curved credential stays in the OS keychain. Event scope
+references stay plain ids matching `events` and `cards`, and `events.repo_id`
+has no foreign key.
 
 `Store::ensure_personal_project` seeds that single personal Project exactly
 once (ADR 0002 startup order): the first call commits the locked PERSONAL
@@ -505,8 +521,9 @@ writer transaction; repeated calls and restarts return the stored row with no
 duplicate row, receipt, or event. The seed records no command receipt; it is
 not a View command.
 
-The four Project commands validate through `crates/tessik-core/src/project.rs`
-and commit state, durable event, and receipt in one writer transaction:
+The Project setup commands validate through `tessik-core` (Project and
+Repository validators) and commit state, durable event, and receipt in one
+writer transaction:
 
 - `create_project` validates key grammar and the PERSONAL reservation, name
   non-emptiness, and the canonical autonomy wire vocabulary; an absent
@@ -516,10 +533,10 @@ and commit state, durable event, and receipt in one writer transaction:
   The result carries the full created Project and commits the quiet
   `project_created` event.
 - `update_project` mutates only `name` and `autonomy`; key and kind are
-  immutable through the payload shape, and default-repository changes belong
-  to the repository subsystem specification (TES-92). An update carrying
-  neither mutable field is refused with `InvalidInput`, an unknown id with
-  `NotFound`. The event carries the post-change values.
+  immutable through the payload shape, and default-repository changes are
+  owned by `set_project_default_repo`. An update carrying neither mutable
+  field is refused with `InvalidInput`, an unknown id with `NotFound`. The
+  event carries the post-change values.
 - `set_project_curved_binding` normalizes the raw base URL to its HTTPS
   origin form (lowercased host, default port dropped) before storage and
   replaces any existing binding. Invalid URLs or keys refuse atomically with
@@ -528,26 +545,114 @@ and commit state, durable event, and receipt in one writer transaction:
   unbound Project stays an idempotent success: the receipt is stored and the
   current row returned, but no event or row change occurs (matching the
   cleared-role-override convention).
+- `set_project_default_repo` sets or clears the Project's default Repository
+  reference. A supplied Repository must belong to the target Project;
+  otherwise the store refuses with typed
+  `StoreError::RepositoryValidation(RepositoryValidationError::DefaultRepoNotInProject)`
+  (the Hub exposes `invalid_command` with field `defaultRepoId`), including an
+  unknown Repository id. An absent `repo_id` clears the default; clearing an
+  already-unset default is an idempotent success that stores the receipt with
+  no row change or event. Otherwise the command commits the row update, the
+  quiet `project_default_repo_changed` event (Project key plus the new
+  `defaultRepoId`, omitted when cleared), and the receipt together.
 
-The update and both binding mutations refuse a command timestamp older than
-the row's creation or current `updated_at` with `InvalidInput`: `updated_at`
-never moves backwards.
+The update, both binding mutations, and default-repository changes refuse a
+command timestamp older than the row's creation or current `updated_at` with
+`InvalidInput`: `updated_at` never moves backwards.
 
 Mutations targeting the locked personal Project refuse with the typed
 `StoreError::PersonalProjectLocked` carrying the refused-setting token
-(`autonomy` or `curvedBinding`) and write no receipt, state, or event; the
-display name remains editable under the same non-empty rule. Reads:
-`list_projects` returns every Project ordered by creation time then id;
-`project_by_id` resolves one row through the read-only pool (`None` when
-absent, `InvalidInput` for an empty id). Malformed stored rows map to
-`Corrupt`.
+(`autonomy`, `curvedBinding`, `repository`, or `defaultRepoId`) and write no
+receipt, state, or event; the display name remains editable under the same
+non-empty rule. Reads: `list_projects` returns every Project ordered by
+creation time then id; `project_by_id` resolves one row through the read-only
+pool (`None` when absent, `InvalidInput` for an empty id). Malformed stored
+rows map to `Corrupt`.
+
+## Repositories
+
+The `repositories` table stores one row per Repository (ADR 0012): UUIDv7
+`id`, immutable `project_id` (a Repository belongs to exactly one Project and
+never moves), `name` unique per Project, `kind` (`local` or `github`; GitHub
+kind is not enabled yet), nullable `github_slug` and `github_remote_url`
+omitted on the wire when absent, nullable `local_path` set only for `local`
+kind repositories, `integration_branch` (default `working`), nullable
+`release_branch` (serialized as explicit `null` when unset; an update clears
+it by omitting `releaseBranch` or sending explicit `null`), and timestamps.
+Policy lists are normalized into child tables keyed to their Repository:
+`repository_checks` (`name`, `command`
+pairs, unique check names),
+`repository_required_checks` (unique names), and `repository_risky_paths`
+(repository-relative posix globs). `kind`, Project ownership, GitHub source
+identity, and `local_path` are immutable after creation; changing a source
+means remove and re-add.
+
+Validation is split between `crates/tessik-core/src/repository.rs` and the
+store/Hub boundaries:
+
+- Pure core validation enforces a non-empty name; supported kind; absolute
+  local path syntax for `local` kind and refusal of GitHub source fields on
+  `local` kind; branch-name grammar, differing integration and release
+  branches, and a default `working` integration branch; non-empty unique local
+  check names and commands (at most 32); unique `githubRequiredChecks` names
+  (at most 32); valid relative `riskyPaths` globs (at most 64); and the
+  personal-Project lock. Hub filesystem checks verify that the local path is
+  an existing git worktree root, and the Hub verifies branch existence against
+  the local git repository, returning the typed missing-branch refusal
+  `{repoId, branch}` when a required branch is absent. Validation refusals
+  carry safe structured details (`field` tokens, or `repoId` plus `branch` for
+  a missing branch) and never echo input values or filesystem paths.
+- The store checks name uniqueness per Project, refuses a default Repository
+  outside the target Project (including an unknown Repository id) with
+  `RepositoryValidationError::DefaultRepoNotInProject` and details
+  `{field: defaultRepoId}`, and refuses removing a Repository that is its
+  Project's default with `RepositoryValidationError::RepositoryIsDefault` and
+  details `{repoId, field: defaultRepoId}`.
+- Mutations on the locked personal Project are refused with
+  `PersonalProjectLocked` carrying the `repository` token for explicit
+  repository add/update/remove and `defaultRepoId` for default-repository
+  selection. Every refusal writes no row, receipt, or event.
+
+The repository lifecycle commands commit state, durable event, and receipt in
+one writer transaction:
+
+- `create_repository` validates and inserts the row plus its normalized
+  policy child rows, and commits the quiet `repository_created` event
+  (`projectId` and `repoId` refs; payload name, kind, integration branch, and
+  optional release branch).
+- `update_repository` performs a full replacement of the mutable fields:
+  `name`, `integrationBranch`, `checks`, `githubRequiredChecks`, and
+  `riskyPaths` are required, while `releaseBranch` is optional and either an
+  omitted key or explicit `null` clears it; it commits the quiet
+  `repository_updated` event with the post-change facts.
+- `remove_repository` deletes the row and policy children and commits the
+  quiet `repository_removed` event carrying only the removed name; removing
+  the Project default Repository is refused as a conflict. After commit the
+  Hub deletes the Hub-managed `<TESSIK_HOME>/repos/<repoId>` directory if
+  present without following symlinks and never touches the stored
+  `local_path` or any other user directory.
+- `set_project_default_repo` links or clears the Project's default pointer
+  and commits `project_default_repo_changed` as described under
+  [Projects](#projects).
+
+Reads: `list_repositories` returns every Repository ordered by creation time
+then id; `repository_by_id` resolves one row through the read-only pool,
+returning `StoreError::NotFound` when absent (the Hub maps this to `404`
+`not_found`) and `InvalidInput` for an empty id. Malformed stored rows map to
+`Corrupt`. The Hub prepares `<TESSIK_HOME>/repos/` and
+`<TESSIK_HOME>/workspaces/` as owner-owned `0700` roots at startup; a symlink
+or non-directory at either root is refused before any mode change. Contents
+under those roots are git-managed and are never recursively chmodded or
+symlink-scanned.
 
 ## Retention and cleanup
 
 The store has no automatic pruning of `events`, Cards, revisions, messages,
-resolutions, Sessions, or linked artifacts; these remain until an explicit
-purge. The only automatic cleanup is the artifact
-garbage collection and orphan temp-file removal described in
+resolutions, Sessions, Projects, Repositories, or linked artifacts; these
+remain until an explicit purge or Repository removal command. Repository
+removal deletes only the Hub-managed `<TESSIK_HOME>/repos/<repoId>` directory
+and never the stored local source path. The only automatic cleanup is the
+artifact garbage collection and orphan temp-file removal described in
 [Hub process](hub-process.md#artifact-storage-and-garbage-collection), plus
 the clean-shutdown marker lifecycle. Hub logs rotate outside the database. No
 erase-all operation is implemented in the store or Hub API.

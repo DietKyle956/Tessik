@@ -20,6 +20,7 @@ pub mod logging;
 pub mod provider_keys;
 mod provider_status;
 pub mod publisher;
+pub mod repository;
 pub mod runtime;
 pub mod server;
 pub mod session_roles;

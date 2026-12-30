@@ -11,6 +11,7 @@ mod http;
 mod project;
 mod protocol;
 mod provider;
+mod repo;
 mod roles;
 mod status;
 
@@ -65,6 +66,22 @@ pub fn run(args: &[OsString]) -> Result<String, CliError> {
         ["project", "clear-curved-binding", project_id] => {
             project::run_clear_curved_binding(project_id)
         }
+        ["project", "set-default-repo", project_id] => {
+            project::run_set_default_repo(project_id, None)
+        }
+        ["project", "set-default-repo", project_id, repo_id] => {
+            project::run_set_default_repo(project_id, Some(repo_id))
+        }
+        ["repo", "list"] => repo::run_list(),
+        ["repo", "add", project_id, name, local_path] => {
+            repo::run_add(project_id, name, local_path, None)
+        }
+        ["repo", "add", project_id, name, local_path, options_json] => {
+            repo::run_add(project_id, name, local_path, Some(options_json))
+        }
+        ["repo", "show", repo_id] => repo::run_show(repo_id),
+        ["repo", "update", repo_id, options_json] => repo::run_update(repo_id, options_json),
+        ["repo", "remove", repo_id] => repo::run_remove(repo_id),
         ["provider", "status"] => provider::run_status(),
         ["provider", "key", "save", provider] => provider::run_save(provider),
         ["provider", "key", "remove", provider] => provider::run_remove(provider),

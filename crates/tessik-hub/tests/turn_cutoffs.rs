@@ -105,6 +105,7 @@ async fn start_hub(home: &Path, store: Store) -> TestServer {
         token: TOKEN.to_string(),
         dev_origin: None,
         store,
+        home: home.to_path_buf(),
         artifacts,
         logger,
         effect_handler: Arc::new(UnavailableHostEffectHandler),

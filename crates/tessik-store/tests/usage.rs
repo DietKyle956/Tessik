@@ -76,7 +76,7 @@ fn migration_creates_usage_events_table_checks_indexes_and_schema_absence() {
     let store = Store::open(&db).expect("open store");
     store.close_clean().expect("close clean");
 
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 11);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 12);
 
     let conn = Connection::open(&db).expect("direct open");
     let version: i64 = conn

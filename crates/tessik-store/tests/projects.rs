@@ -84,6 +84,7 @@ fn expected_snapshot(project: &Project) -> ProjectSnapshot {
         updated_at: project.updated_at.clone(),
         curved_base_url: project.curved_base_url.clone(),
         curved_project_key: project.curved_project_key.clone(),
+        repositories: Vec::new(),
     }
 }
 
@@ -94,7 +95,7 @@ fn migration_creates_projects_table_checks_indexes_and_schema_version() {
     let store = Store::open(&db).expect("open store");
     store.close_clean().expect("close clean");
 
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 11);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 12);
 
     let conn = Connection::open(&db).expect("direct open");
     let version: i64 = conn

@@ -1156,6 +1156,7 @@ fn error_code_str(code: &ErrorCode) -> &'static str {
         ErrorCode::KeychainUnavailable => "keychain_unavailable",
         ErrorCode::KeychainFailure => "keychain_failure",
         ErrorCode::PersonalProjectLocked => "personal_project_locked",
+        ErrorCode::MissingBranch => "missing_branch",
     }
 }
 
