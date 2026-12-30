@@ -35,7 +35,9 @@ introduce a second vocabulary.
   never call the machinery "harness" on user-visible surfaces; hide
   implementation nouns (`Record`, `Event`, `Wake`, `Session`, `Artifact`,
   `Worktree`, `Integration branch`, `Card revision`, `Card resolution`) from
-  Citizen-visible copy.
+  Citizen-visible copy. Use `Repository` in prose and type names; `repoId`
+  wire/database fields and the `tessik repo` CLI group are the documented
+  code and CLI shorthands.
 
 ## Rust workspace and crate boundaries
 
@@ -82,7 +84,9 @@ introduce a second vocabulary.
 - Wire conventions: camelCase JSON fields, adjacent `{type, content}` tagging
   for discriminated unions, RFC3339 UTC timestamp strings, UUID/ID strings,
   base64url keys and signatures, snake_case event type strings, and no
-  untagged enums or non-string map keys (ADR 0003).
+  untagged enums or non-string map keys (ADR 0003). Credential verification
+  uses one shared `CredentialVerification` enum (`unverified | verified |
+  rejected`) across provider, GitHub, and Curved credential statuses.
 - Client decoding ignores unknown JSON fields. Unknown event types or payload
   decode failures trigger snapshot resync; unknown error codes fall back to a
   generic error; minor versions are additive only (ADR 0003).
@@ -150,7 +154,10 @@ introduce a second vocabulary.
 
 - Domain and protocol failures are typed errors with stable contract codes and
   human-readable messages. Refusals write nothing and return the type the
-  caller can act on; a refusal carries what passes (ADR 0003, 0007).
+  caller can act on; a refusal carries what passes (ADR 0003, 0007). Domain
+  refusals may add an optional typed `details` object carrying only safe
+  structured fields such as `repoId`, branch name, repo-relative project-file
+  `path`, or `field`; CLI output prints the typed code and safe details.
 - Error envelopes never include internal paths, SQL, OMP stderr, prompts,
   tokens, secrets, or raw provider text. `requestId` correlates a client error
   with Hub logs (ADR 0003, 0011).
@@ -191,7 +198,12 @@ introduce a second vocabulary.
 - `<TESSIK_HOME>` and every Hub-owned directory are `0700`; every state,
   config, log, artifact, session, key, and lock file is `0600` (owner-only ACL
   on Windows). Session homes are `0700`; native JSONL, transcripts, system
-  prompts, and prompt files are `0600` (ADR 0004, 0011).
+  prompts, and prompt files are `0600` (ADR 0004, 0011). Git-managed trees
+  under `<TESSIK_HOME>/repos/`, `workspaces/`, and `worktrees/` are an
+  explicit exception: their root directories are owner-only `0700` and symlink
+  roots are refused, but checked-out contents are never recursively chmodded
+  or symlink-scanned because git trees legitimately contain symlinks and
+  executable bits.
 - Hub logs rotate at 10 MiB by 5 files outside the database. Never log
   prompts, tool arguments or results, raw JSONL frames, transcripts, request
   headers, query strings, payload bodies, or secrets; OMP stderr is read in
