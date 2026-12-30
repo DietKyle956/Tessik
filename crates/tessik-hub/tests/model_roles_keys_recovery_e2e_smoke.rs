@@ -809,11 +809,12 @@ const TRANSIENT_STDERR_PROBE_TAG: &str = "tes88-transient-stderr-probe-b2c48d";
 const HTTP_CARD_ANSWER_STDERR_PROBE_TAG: &str = "tes88-http-card-answer-stderr-probe-c91f57";
 
 /// Observation window for the next normalized session event. The scripted
-/// flow settles in milliseconds, but under CI-runner load the stand-in turn
-/// processing can lag the retry-control dispatch well past a tight bound;
-/// the Session buffers events and merely delivers them late, so the window
-/// only needs headroom. The previous 5 s bound was calibrated against
-/// unloaded local runs and flaked on loaded runners.
+/// flow settles in milliseconds; the wide window is deliberate headroom for
+/// loaded runners rather than a calibration target. Historical loaded-runner
+/// failures were not late event delivery: the automatic-retry dispatcher
+/// could be preempted between recording its call and enqueueing the worker
+/// command, starving a `NextEvent` inside this wait for the full window
+/// (fixed by dispatching before recording in `RetryControlBridge`).
 const NEXT_EVENT_TIMEOUT_MS: u64 = 60_000;
 
 /// Outer guard on one worker-mailbox request/reply round trip. Kept strictly
@@ -1180,8 +1181,8 @@ impl HostEffectExecutor for EffectBridge {
     }
 }
 
-/// [`TurnRetryControl`] bridge recording scheduled automatic retries while
-/// driving the real Session worker's `retry_last_turn`.
+/// [`TurnRetryControl`] bridge driving the real Session worker's
+/// `retry_last_turn` and recording each completed dispatch.
 struct RetryControlBridge {
     calls: Mutex<Vec<String>>,
     calls_changed: watch::Sender<usize>,
@@ -1203,6 +1204,9 @@ impl RetryControlBridge {
     }
 
     /// Blocks until at least `expected` retry-control calls were recorded.
+    /// A call is recorded only after the Session worker finished processing
+    /// the matching command, so once this returns, further worker requests
+    /// are guaranteed to be ordered behind every fired retry.
     async fn wait_for_calls(&self, expected: usize) {
         let mut receiver = self.calls_changed.subscribe();
         loop {
@@ -1228,10 +1232,19 @@ impl RetryControlBridge {
 
 impl TurnRetryControl for RetryControlBridge {
     fn retry_last_turn(&self, session_id: &str) -> Result<(), TurnRetryControlError> {
+        // Dispatch to the Session worker first, then record. Recording wakes
+        // the test's `wait_for_calls`, and the worker mailbox is a
+        // single-consumer FIFO: if the call were recorded before enqueueing,
+        // a dispatcher preempted in that window would let the test's
+        // `NextEvent` overtake the retry in the queue, and the worker would
+        // then block inside `next_event` waiting for frames only the
+        // unprocessed retry command can produce (the TES-91 smoke flake: a
+        // full-window `Event(None)` under load). With this order a recorded
+        // call always means the worker already processed the command, so
+        // every later `NextEvent` is strictly ordered behind it.
+        let dispatched = self.worker.retry_last_turn();
         self.record(format!("retry:{session_id}"));
-        self.worker
-            .retry_last_turn()
-            .map_err(|_| TurnRetryControlError::CommandFailed)
+        dispatched.map_err(|_| TurnRetryControlError::CommandFailed)
     }
 
     fn compact(&self, session_id: &str) -> Result<(), TurnRetryControlError> {
