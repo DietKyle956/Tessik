@@ -231,7 +231,11 @@ Activity-visible. Its flat payload carries `role`, plus `provider`, `modelId`,
 and `thinkingLevel` for a set override; a clear override carries only `role`.
 The durable `provider_status_changed` event is also quiet and carries only
 `provider`, `configured`, and `verification`. Both events use the Host actor
-with empty entity refs.
+with empty entity refs. The durable `usage_recorded` event is also quiet and
+carries the row's attribution and measured facts (`usageId`, role, provider,
+model, token counts, optional message id, purpose, reasoning and context
+counts, and nullable costs); Session, Project, Task, and Drone scope travel in
+the event's entity refs.
 
 `Store::events` reads events in ascending `seq` order with optional
 `after_seq`, `before_seq`, and reference filters and a limit. The Hub's
@@ -451,8 +455,12 @@ message-end observation for an
 existing `(session_id, message_id)` returns the stored row and commits no new
 event; repeated Sub-Mind calls each record one row because the partial index
 never covers NULL pairs. Absent cost, reasoning, and context stay NULL and
-measured zeros stay zero. There is no pruning or quota polling, and V1 emits
-no Sub-Mind usage rows from the runtime.
+measured zeros stay zero. `Store::usage_record_by_message` reads one row by its
+`(session_id, message_id)` key through the read-only pool without writing or
+emitting events; an unknown pair returns `None`, and malformed references are
+refused with `InvalidInput` through the core domain rule before the read runs.
+There is no pruning or quota polling, and V1 emits no Sub-Mind usage rows from
+the runtime.
 
 ## Retention and cleanup
 
