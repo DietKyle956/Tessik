@@ -78,11 +78,13 @@ wrong-typed option is rejected with `InvalidUsage` before any Hub request.
 For `repo add`, allowed optional keys are `integrationBranch`, `releaseBranch`,
 `checks`, `githubRequiredChecks`, and `riskyPaths`; `projectId`, `name`,
 `local_path`, and `kind: local` come from the positional arguments. For
-`repo update`, all six mutable keys are required: `name`,
-`integrationBranch`, `releaseBranch` (string or explicit `null` to clear),
-`checks`, `githubRequiredChecks`, and `riskyPaths`; the JSON is forwarded as
-a full replacement. Value validation remains Hub-owned and surfaces as
-`invalid_command` with safe details.
+`repo update`, the CLI's strict options object requires all six mutable keys:
+`name`, `integrationBranch`, `releaseBranch` (string or explicit `null` to
+clear), `checks`, `githubRequiredChecks`, and `riskyPaths`; the JSON is
+forwarded as a full replacement. At the raw Hub command boundary the
+non-Option fields are required and `releaseBranch` may be omitted or `null`,
+both of which clear the release branch. Value validation remains Hub-owned
+and surfaces as `invalid_command` with safe details.
 
 On success, the CLI writes the command output to stdout and exits with code
 `0`; stderr is empty. Writing stdout failure exits with code `1` without a
@@ -496,7 +498,9 @@ Repository writes use the same pre-auth protocol gate and authenticated
    - `repo update`: `update_repository` with `repoId` and the full
      replacement `name`, `integrationBranch`, `releaseBranch`,
      `checks`, `githubRequiredChecks`, and `riskyPaths` from
-     `options_json`; `releaseBranch` may be a string or explicit `null`.
+     `options_json`; because the CLI options parser requires all six keys,
+     `releaseBranch` is always sent as a string or explicit `null` (omitting
+     it would also clear the release branch at the raw Hub boundary).
    - `repo remove`: `remove_repository` with `{repoId}`.
 3. Send authenticated `POST /api/commands`, require a 2xx response, and
    decode the contract `CommandResponse`.

@@ -4,10 +4,11 @@
 //! A Repository belongs to exactly one Project and carries its immutable
 //! kind/source identity plus mutable branch, check, required-check, and
 //! risky-path policy. Field names are camelCase; enum wire values are
-//! snake_case. Optional GitHub source fields and `local_path` are omitted
-//! when absent; `release_branch` stays explicit `null` when cleared. Grammar
-//! and bounds validation lives in `tessik-core`; these types stay
-//! wire-shaped.
+//! snake_case. On read shapes, optional GitHub source fields and `local_path`
+//! are omitted when absent, while `release_branch` serializes as explicit
+//! `null` when unset; the update payload treats an omitted or `null`
+//! `releaseBranch` as clearing the release branch. Grammar and bounds
+//! validation lives in `tessik-core`; these types stay wire-shaped.
 
 use std::fmt;
 use std::str::FromStr;
@@ -253,10 +254,13 @@ pub struct CreateRepository {
 
 /// Payload for updating a Repository's mutable settings.
 ///
-/// Full replacement of name, branches, and policy lists; no omit/null
-/// ambiguity. `releaseBranch` is explicit `null` to clear it. Kind, Project
-/// ownership, GitHub source identity, and local source path are immutable and
-/// never appear here.
+/// Full replacement of name, branches, and policy lists. `name`,
+/// `integrationBranch`, `checks`, `githubRequiredChecks`, and `riskyPaths`
+/// are required and replace their stored values wholesale. `releaseBranch`
+/// is optional: an omitted key or explicit `null` both deserialize to `None`
+/// and clear the release branch; the TypeScript and Swift decoders treat an
+/// absent key as `null`. Kind, Project ownership, GitHub source identity, and
+/// local source path are immutable and never appear here.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -267,7 +271,7 @@ pub struct UpdateRepository {
     pub name: String,
     /// Replacement integration branch.
     pub integration_branch: String,
-    /// Replacement nullable release branch; `null` clears it.
+    /// Replacement release branch; omitted or explicit `null` clears it.
     #[serde(default)]
     pub release_branch: Option<String>,
     /// Replacement local check commands.

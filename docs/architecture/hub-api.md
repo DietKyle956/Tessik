@@ -382,11 +382,13 @@ The implemented commands are:
   `integrationBranch` selects `working` and absent policy lists default
   empty. `githubSlug`, `githubRemoteUrl`, and absent `localPath` optionals
   follow the Repository field rules in [Repositories](#repositories).
-- `update_repository` with `{repoId, name, integrationBranch, releaseBranch,
+- `update_repository` with `{repoId, name, integrationBranch, releaseBranch?,
   checks, githubRequiredChecks, riskyPaths}` fully replaces all mutable
-  fields and returns `repository_updated {repository}`; `releaseBranch` is
-  explicit `null` to clear, while kind, Project ownership, and source fields
-  are immutable and never accepted.
+  fields and returns `repository_updated {repository}`. `name`,
+  `integrationBranch`, `checks`, `githubRequiredChecks`, and `riskyPaths` are
+  required; `releaseBranch` is optional, and omitting it or sending explicit
+  `null` both clear the release branch. Kind, Project ownership, and source
+  fields are immutable and never accepted.
 - `remove_repository` with `{repoId}` removes the Repository and returns
   `repository_removed {repository}`; removing the Project's default
   Repository returns `409` `conflict` with details `{repoId,
@@ -748,10 +750,12 @@ commit state plus durable event plus receipt together:
   existing local git repository path (`localPath`) and refuses GitHub source
   fields. An absent `integrationBranch` selects `working`, branch names must
   satisfy the branch grammar and differ, and policy lists default empty.
-- `update_repository` performs a full replacement of mutable fields (`name`,
-  `integrationBranch`, `releaseBranch`, `checks`, `githubRequiredChecks`,
-  `riskyPaths`); `releaseBranch` is explicit `null` to clear it and an update
-  omitting a mutable field is refused.
+- `update_repository` performs a full replacement of mutable fields: `name`,
+  `integrationBranch`, `checks`, `githubRequiredChecks`, and `riskyPaths` are
+  required, and an update omitting any of them is refused (the TypeScript and
+  Swift decoders likewise require those keys). `releaseBranch` is optional;
+  omitting it or sending explicit `null` clears the release branch (the
+  TypeScript and Swift decoders treat an absent key as `null`).
 - `remove_repository` removes the Repository and its normalized policy rows;
   removing the Project's default Repository is refused as `409` `conflict`
   carrying `details.repoId` and `details.field` `defaultRepoId`. After commit

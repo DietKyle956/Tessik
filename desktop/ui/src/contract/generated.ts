@@ -1923,10 +1923,13 @@ export interface CreateRepository {
 /**
  * Payload for updating a Repository's mutable settings.
  * 
- * Full replacement of name, branches, and policy lists; no omit/null
- * ambiguity. `releaseBranch` is explicit `null` to clear it. Kind, Project
- * ownership, GitHub source identity, and local source path are immutable and
- * never appear here.
+ * Full replacement of name, branches, and policy lists. `name`,
+ * `integrationBranch`, `checks`, `githubRequiredChecks`, and `riskyPaths`
+ * are required and replace their stored values wholesale. `releaseBranch`
+ * is optional: an omitted key or explicit `null` both deserialize to `None`
+ * and clear the release branch; the TypeScript and Swift decoders treat an
+ * absent key as `null`. Kind, Project ownership, GitHub source identity, and
+ * local source path are immutable and never appear here.
  */
 export interface UpdateRepository {
 	/** Target Repository identifier. */
@@ -1935,7 +1938,7 @@ export interface UpdateRepository {
 	name: string;
 	/** Replacement integration branch. */
 	integrationBranch: string;
-	/** Replacement nullable release branch; `null` clears it. */
+	/** Replacement release branch; omitted or explicit `null` clears it. */
 	releaseBranch?: string;
 	/** Replacement local check commands. */
 	checks: RepoCheck[];

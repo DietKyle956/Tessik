@@ -577,9 +577,10 @@ never moves), `name` unique per Project, `kind` (`local` or `github`; GitHub
 kind is not enabled yet), nullable `github_slug` and `github_remote_url`
 omitted on the wire when absent, nullable `local_path` set only for `local`
 kind repositories, `integration_branch` (default `working`), nullable
-`release_branch` (explicit `null` when unset; an update clears it with
-explicit `null`), and timestamps. Policy lists are normalized into child
-tables keyed to their Repository: `repository_checks` (`name`, `command`
+`release_branch` (serialized as explicit `null` when unset; an update clears
+it by omitting `releaseBranch` or sending explicit `null`), and timestamps.
+Policy lists are normalized into child tables keyed to their Repository:
+`repository_checks` (`name`, `command`
 pairs, unique check names),
 `repository_required_checks` (unique names), and `repository_risky_paths`
 (repository-relative posix globs). `kind`, Project ownership, GitHub source
@@ -619,9 +620,10 @@ one writer transaction:
   policy child rows, and commits the quiet `repository_created` event
   (`projectId` and `repoId` refs; payload name, kind, integration branch, and
   optional release branch).
-- `update_repository` performs a full replacement of the mutable fields
-  (`name`, `integrationBranch`, explicit nullable `releaseBranch`, `checks`,
-  `githubRequiredChecks`, `riskyPaths`) and commits the quiet
+- `update_repository` performs a full replacement of the mutable fields:
+  `name`, `integrationBranch`, `checks`, `githubRequiredChecks`, and
+  `riskyPaths` are required, while `releaseBranch` is optional and either an
+  omitted key or explicit `null` clears it; it commits the quiet
   `repository_updated` event with the post-change facts.
 - `remove_repository` deletes the row and policy children and commits the
   quiet `repository_removed` event carrying only the removed name; removing
