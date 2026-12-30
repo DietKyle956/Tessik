@@ -546,15 +546,19 @@ writer transaction:
   current row returned, but no event or row change occurs (matching the
   cleared-role-override convention).
 - `set_project_default_repo` sets or clears the Project's default Repository
-  reference. A supplied Repository must belong to the target Project
-  (`InvalidInput` otherwise); an absent `repo_id` clears the default. It
-  commits the row update, the quiet `project_default_repo_changed` event
-  (Project key plus the new `defaultRepoId`, omitted when cleared), and the
-  receipt together.
+  reference. A supplied Repository must belong to the target Project;
+  otherwise the store refuses with typed
+  `StoreError::RepositoryValidation(RepositoryValidationError::DefaultRepoNotInProject)`
+  (the Hub exposes `invalid_command` with field `defaultRepoId`), including an
+  unknown Repository id. An absent `repo_id` clears the default; clearing an
+  already-unset default is an idempotent success that stores the receipt with
+  no row change or event. Otherwise the command commits the row update, the
+  quiet `project_default_repo_changed` event (Project key plus the new
+  `defaultRepoId`, omitted when cleared), and the receipt together.
 
-The update and both binding mutations refuse a command timestamp older than
-the row's creation or current `updated_at` with `InvalidInput`: `updated_at`
-never moves backwards.
+The update, both binding mutations, and default-repository changes refuse a
+command timestamp older than the row's creation or current `updated_at` with
+`InvalidInput`: `updated_at` never moves backwards.
 
 Mutations targeting the locked personal Project refuse with the typed
 `StoreError::PersonalProjectLocked` carrying the refused-setting token
@@ -590,17 +594,19 @@ store/Hub boundaries:
   `local` kind; branch-name grammar, differing integration and release
   branches, and a default `working` integration branch; non-empty unique local
   check names and commands (at most 32); unique `githubRequiredChecks` names
-  (at most 32); valid relative `riskyPaths` globs (at most 64); and Project
-  ownership/default-reference rules. Hub filesystem checks verify that the
-  local path exists as a git repository. Validation refusals carry safe
-  structured details (`field`, or `repoId` plus `defaultRepoId` for
-  default-repository conflicts) and never echo input values or filesystem
-  paths.
-- The Hub verifies branch existence against the local git repository and
-  returns the typed missing-branch refusal `{repoId, branch}` when a required
-  branch is absent; the store checks name uniqueness per Project and refuses
-  removing a Repository that is its Project's default with details
-  `{repoId, field: defaultRepoId}`.
+  (at most 32); valid relative `riskyPaths` globs (at most 64); and the
+  personal-Project lock. Hub filesystem checks verify that the local path is
+  an existing git worktree root, and the Hub verifies branch existence against
+  the local git repository, returning the typed missing-branch refusal
+  `{repoId, branch}` when a required branch is absent. Validation refusals
+  carry safe structured details (`field` tokens, or `repoId` plus `branch` for
+  a missing branch) and never echo input values or filesystem paths.
+- The store checks name uniqueness per Project, refuses a default Repository
+  outside the target Project (including an unknown Repository id) with
+  `RepositoryValidationError::DefaultRepoNotInProject` and details
+  `{field: defaultRepoId}`, and refuses removing a Repository that is its
+  Project's default with `RepositoryValidationError::RepositoryIsDefault` and
+  details `{repoId, field: defaultRepoId}`.
 - Mutations on the locked personal Project are refused with
   `PersonalProjectLocked` carrying the `repository` token for explicit
   repository add/update/remove and `defaultRepoId` for default-repository
@@ -619,15 +625,19 @@ one writer transaction:
   `repository_updated` event with the post-change facts.
 - `remove_repository` deletes the row and policy children and commits the
   quiet `repository_removed` event carrying only the removed name; removing
-  the Project default Repository is refused as a conflict.
+  the Project default Repository is refused as a conflict. After commit the
+  Hub deletes the Hub-managed `<TESSIK_HOME>/repos/<repoId>` directory if
+  present without following symlinks and never touches the stored
+  `local_path` or any other user directory.
 - `set_project_default_repo` links or clears the Project's default pointer
   and commits `project_default_repo_changed` as described under
   [Projects](#projects).
 
 Reads: `list_repositories` returns every Repository ordered by creation time
-then id; `repository_by_id` resolves one row through the read-only pool
-(`None` when absent, `InvalidInput` for an empty id). Malformed stored rows
-map to `Corrupt`. The Hub prepares `<TESSIK_HOME>/repos/` and
+then id; `repository_by_id` resolves one row through the read-only pool,
+returning `StoreError::NotFound` when absent (the Hub maps this to `404`
+`not_found`) and `InvalidInput` for an empty id. Malformed stored rows map to
+`Corrupt`. The Hub prepares `<TESSIK_HOME>/repos/` and
 `<TESSIK_HOME>/workspaces/` as owner-owned `0700` roots at startup; a symlink
 or non-directory at either root is refused before any mode change. Contents
 under those roots are git-managed and are never recursively chmodded or
@@ -637,9 +647,10 @@ symlink-scanned.
 
 The store has no automatic pruning of `events`, Cards, revisions, messages,
 resolutions, Sessions, Projects, Repositories, or linked artifacts; these
-remain until an explicit purge or Repository removal command. The only
-automatic cleanup is the artifact
-garbage collection and orphan temp-file removal described in
+remain until an explicit purge or Repository removal command. Repository
+removal deletes only the Hub-managed `<TESSIK_HOME>/repos/<repoId>` directory
+and never the stored local source path. The only automatic cleanup is the
+artifact garbage collection and orphan temp-file removal described in
 [Hub process](hub-process.md#artifact-storage-and-garbage-collection), plus
 the clean-shutdown marker lifecycle. Hub logs rotate outside the database. No
 erase-all operation is implemented in the store or Hub API.

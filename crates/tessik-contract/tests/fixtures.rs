@@ -7812,6 +7812,174 @@ fn error_missing_branch_fixture_round_trips_and_matches_literals() {
     assert_eq!(envelope.error.details.as_ref().unwrap().field, None);
 }
 
+fn assert_error_fixture_literals(
+    name: &str,
+    code: ErrorCode,
+    message: &str,
+    details: Option<ErrorDetails>,
+) {
+    let envelope: ErrorEnvelope = assert_canonical_round_trip(name);
+    assert_eq!(envelope.error.code, code, "{name} code");
+    assert_eq!(envelope.error.message, message, "{name} message");
+    assert_eq!(envelope.error.request_id, None, "{name} requestId");
+    assert!(!envelope.error.retryable, "{name} retryable");
+    assert_eq!(envelope.error.details, details, "{name} details");
+}
+
+#[test]
+fn repository_validation_error_fixtures_round_trip_and_match_literals() {
+    let field_only = |field: &str| {
+        Some(ErrorDetails {
+            field: Some(field.to_string()),
+            ..ErrorDetails::default()
+        })
+    };
+    let cases = [
+        (
+            "error_invalid_repository_name.json",
+            "repository name must not be empty",
+            "name",
+        ),
+        (
+            "error_repository_kind_unsupported.json",
+            "repository kind is not supported",
+            "kind",
+        ),
+        (
+            "error_local_path_required.json",
+            "local repository requires a local path",
+            "localPath",
+        ),
+        (
+            "error_local_path_not_absolute.json",
+            "local path must be absolute",
+            "localPath",
+        ),
+        (
+            "error_local_path_not_found.json",
+            "local path does not exist",
+            "localPath",
+        ),
+        (
+            "error_local_path_not_git_repository.json",
+            "local path is not a git repository",
+            "localPath",
+        ),
+        (
+            "error_integration_branch_invalid.json",
+            "integration branch is not a valid branch name",
+            "integrationBranch",
+        ),
+        (
+            "error_release_branch_invalid.json",
+            "release branch is not a valid branch name",
+            "releaseBranch",
+        ),
+        (
+            "error_branches_must_differ.json",
+            "integration and release branches must differ",
+            "releaseBranch",
+        ),
+        (
+            "error_check_name_empty.json",
+            "check name must not be empty",
+            "checks",
+        ),
+        (
+            "error_check_command_empty.json",
+            "check command must not be empty",
+            "checks",
+        ),
+        (
+            "error_check_name_duplicate.json",
+            "check names must be unique",
+            "checks",
+        ),
+        ("error_too_many_checks.json", "too many checks", "checks"),
+        (
+            "error_required_check_empty.json",
+            "required check name must not be empty",
+            "githubRequiredChecks",
+        ),
+        (
+            "error_required_check_duplicate.json",
+            "required check names must be unique",
+            "githubRequiredChecks",
+        ),
+        (
+            "error_too_many_required_checks.json",
+            "too many required checks",
+            "githubRequiredChecks",
+        ),
+        (
+            "error_risky_path_invalid.json",
+            "risky path must be a relative glob",
+            "riskyPaths",
+        ),
+        (
+            "error_too_many_risky_paths.json",
+            "too many risky paths",
+            "riskyPaths",
+        ),
+        (
+            "error_default_repo_not_in_project.json",
+            "default repository must belong to the project",
+            "defaultRepoId",
+        ),
+        (
+            "error_github_slug_unexpected.json",
+            "local repository must not set a github slug",
+            "githubSlug",
+        ),
+        (
+            "error_github_remote_url_unexpected.json",
+            "local repository must not set a github remote URL",
+            "githubRemoteUrl",
+        ),
+    ];
+    for (name, message, field) in cases {
+        assert_error_fixture_literals(name, ErrorCode::InvalidCommand, message, field_only(field));
+    }
+}
+
+#[test]
+fn error_personal_project_locked_repository_fixtures_round_trip_and_match_literals() {
+    for (name, field) in [
+        (
+            "error_personal_project_locked_repository.json",
+            "repository",
+        ),
+        (
+            "error_personal_project_locked_default_repo_id.json",
+            "defaultRepoId",
+        ),
+    ] {
+        assert_error_fixture_literals(
+            name,
+            ErrorCode::PersonalProjectLocked,
+            "personal project is locked",
+            Some(ErrorDetails {
+                field: Some(field.to_string()),
+                ..ErrorDetails::default()
+            }),
+        );
+    }
+}
+
+#[test]
+fn error_repository_is_default_fixture_round_trips_and_matches_literals() {
+    assert_error_fixture_literals(
+        "error_repository_is_default.json",
+        ErrorCode::Conflict,
+        "repository is the project default",
+        Some(ErrorDetails {
+            repo_id: Some(REPO_ID_LOCAL.to_string()),
+            field: Some("defaultRepoId".to_string()),
+            ..ErrorDetails::default()
+        }),
+    );
+}
+
 #[test]
 fn error_body_details_are_omitted_when_absent() {
     // Existing error fixtures stay byte-identical: an absent `details` never

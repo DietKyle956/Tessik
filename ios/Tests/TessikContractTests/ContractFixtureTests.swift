@@ -5241,6 +5241,256 @@ final class ContractFixtureTests: XCTestCase {
         assertFixtureBytes(try encodeErrorEnvelopeJSON(envelope), equalsFixture: fixtureText)
     }
 
+    func testRepositoryRefusalErrorFixturesRoundTrip() throws {
+        let cases: [
+            (
+                fixture: String,
+                code: ErrorCode,
+                wire: String,
+                message: String,
+                field: String?,
+                repoId: String?,
+                branch: String?
+            )
+        ] = [
+            (
+                "error_invalid_repository_name.json",
+                .invalidCommand,
+                "invalid_command",
+                "repository name must not be empty",
+                "name",
+                nil,
+                nil
+            ),
+            (
+                "error_repository_kind_unsupported.json",
+                .invalidCommand,
+                "invalid_command",
+                "repository kind is not supported",
+                "kind",
+                nil,
+                nil
+            ),
+            (
+                "error_local_path_required.json",
+                .invalidCommand,
+                "invalid_command",
+                "local repository requires a local path",
+                "localPath",
+                nil,
+                nil
+            ),
+            (
+                "error_local_path_not_absolute.json",
+                .invalidCommand,
+                "invalid_command",
+                "local path must be absolute",
+                "localPath",
+                nil,
+                nil
+            ),
+            (
+                "error_local_path_not_found.json",
+                .invalidCommand,
+                "invalid_command",
+                "local path does not exist",
+                "localPath",
+                nil,
+                nil
+            ),
+            (
+                "error_local_path_not_git_repository.json",
+                .invalidCommand,
+                "invalid_command",
+                "local path is not a git repository",
+                "localPath",
+                nil,
+                nil
+            ),
+            (
+                "error_integration_branch_invalid.json",
+                .invalidCommand,
+                "invalid_command",
+                "integration branch is not a valid branch name",
+                "integrationBranch",
+                nil,
+                nil
+            ),
+            (
+                "error_release_branch_invalid.json",
+                .invalidCommand,
+                "invalid_command",
+                "release branch is not a valid branch name",
+                "releaseBranch",
+                nil,
+                nil
+            ),
+            (
+                "error_branches_must_differ.json",
+                .invalidCommand,
+                "invalid_command",
+                "integration and release branches must differ",
+                "releaseBranch",
+                nil,
+                nil
+            ),
+            (
+                "error_check_name_empty.json",
+                .invalidCommand,
+                "invalid_command",
+                "check name must not be empty",
+                "checks",
+                nil,
+                nil
+            ),
+            (
+                "error_check_command_empty.json",
+                .invalidCommand,
+                "invalid_command",
+                "check command must not be empty",
+                "checks",
+                nil,
+                nil
+            ),
+            (
+                "error_check_name_duplicate.json",
+                .invalidCommand,
+                "invalid_command",
+                "check names must be unique",
+                "checks",
+                nil,
+                nil
+            ),
+            (
+                "error_too_many_checks.json",
+                .invalidCommand,
+                "invalid_command",
+                "too many checks",
+                "checks",
+                nil,
+                nil
+            ),
+            (
+                "error_required_check_empty.json",
+                .invalidCommand,
+                "invalid_command",
+                "required check name must not be empty",
+                "githubRequiredChecks",
+                nil,
+                nil
+            ),
+            (
+                "error_required_check_duplicate.json",
+                .invalidCommand,
+                "invalid_command",
+                "required check names must be unique",
+                "githubRequiredChecks",
+                nil,
+                nil
+            ),
+            (
+                "error_too_many_required_checks.json",
+                .invalidCommand,
+                "invalid_command",
+                "too many required checks",
+                "githubRequiredChecks",
+                nil,
+                nil
+            ),
+            (
+                "error_risky_path_invalid.json",
+                .invalidCommand,
+                "invalid_command",
+                "risky path must be a relative glob",
+                "riskyPaths",
+                nil,
+                nil
+            ),
+            (
+                "error_too_many_risky_paths.json",
+                .invalidCommand,
+                "invalid_command",
+                "too many risky paths",
+                "riskyPaths",
+                nil,
+                nil
+            ),
+            (
+                "error_default_repo_not_in_project.json",
+                .invalidCommand,
+                "invalid_command",
+                "default repository must belong to the project",
+                "defaultRepoId",
+                nil,
+                nil
+            ),
+            (
+                "error_github_slug_unexpected.json",
+                .invalidCommand,
+                "invalid_command",
+                "local repository must not set a github slug",
+                "githubSlug",
+                nil,
+                nil
+            ),
+            (
+                "error_github_remote_url_unexpected.json",
+                .invalidCommand,
+                "invalid_command",
+                "local repository must not set a github remote URL",
+                "githubRemoteUrl",
+                nil,
+                nil
+            ),
+            (
+                "error_personal_project_locked_repository.json",
+                .personalProjectLocked,
+                "personal_project_locked",
+                "personal project is locked",
+                "repository",
+                nil,
+                nil
+            ),
+            (
+                "error_personal_project_locked_default_repo_id.json",
+                .personalProjectLocked,
+                "personal_project_locked",
+                "personal project is locked",
+                "defaultRepoId",
+                nil,
+                nil
+            ),
+            (
+                "error_repository_is_default.json",
+                .conflict,
+                "conflict",
+                "repository is the project default",
+                "defaultRepoId",
+                "0190d8f0-0000-7000-8000-000000000310",
+                nil
+            ),
+        ]
+
+        for entry in cases {
+            let fixtureText = try loadFixture(entry.fixture)
+            let envelope = try decodeErrorEnvelope(fixtureText)
+
+            XCTAssertEqual(envelope.error.code, entry.code, entry.fixture)
+            XCTAssertEqual(envelope.error.code.rawValue, entry.wire, entry.fixture)
+            XCTAssertEqual(envelope.error.message, entry.message, entry.fixture)
+            XCTAssertNil(envelope.error.requestId, entry.fixture)
+            XCTAssertFalse(envelope.error.retryable, entry.fixture)
+            let details = try XCTUnwrap(envelope.error.details)
+            XCTAssertEqual(details.field, entry.field, entry.fixture)
+            XCTAssertEqual(details.repoId, entry.repoId, entry.fixture)
+            XCTAssertEqual(details.branch, entry.branch, entry.fixture)
+            XCTAssertNil(details.path, entry.fixture)
+            XCTAssertNil(details.verification, entry.fixture)
+
+            assertFixtureBytes(try encodeErrorEnvelopeJSON(envelope), equalsFixture: fixtureText)
+        }
+    }
+
     func testRepositoryFixturesIgnoreUnknownFields() throws {
         try assertUnknownFieldsIgnored(
             fixture: "repository.json",
@@ -5383,6 +5633,49 @@ final class ContractFixtureTests: XCTestCase {
             details["futureDetailField"] = true
             error["details"] = details
             root["error"] = error
+        }
+    }
+
+    func testRepositoryRefusalErrorFixturesIgnoreUnknownFields() throws {
+        for fixture in [
+            "error_invalid_repository_name.json",
+            "error_repository_kind_unsupported.json",
+            "error_local_path_required.json",
+            "error_local_path_not_absolute.json",
+            "error_local_path_not_found.json",
+            "error_local_path_not_git_repository.json",
+            "error_integration_branch_invalid.json",
+            "error_release_branch_invalid.json",
+            "error_branches_must_differ.json",
+            "error_check_name_empty.json",
+            "error_check_command_empty.json",
+            "error_check_name_duplicate.json",
+            "error_too_many_checks.json",
+            "error_required_check_empty.json",
+            "error_required_check_duplicate.json",
+            "error_too_many_required_checks.json",
+            "error_risky_path_invalid.json",
+            "error_too_many_risky_paths.json",
+            "error_default_repo_not_in_project.json",
+            "error_github_slug_unexpected.json",
+            "error_github_remote_url_unexpected.json",
+            "error_personal_project_locked_repository.json",
+            "error_personal_project_locked_default_repo_id.json",
+            "error_repository_is_default.json",
+        ] {
+            try assertUnknownFieldsIgnored(
+                fixture: fixture,
+                decode: { try decodeErrorEnvelope($0) },
+                encode: { try encodeErrorEnvelopeJSON($0) }
+            ) { root in
+                root["futureEnvelopeField"] = true
+                var error = try XCTUnwrap(root["error"] as? [String: Any])
+                error["futureErrorField"] = true
+                var details = try XCTUnwrap(error["details"] as? [String: Any])
+                details["futureDetailField"] = true
+                error["details"] = details
+                root["error"] = error
+            }
         }
     }
 }

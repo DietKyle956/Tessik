@@ -27,26 +27,12 @@ impl LocalGit {
         input: &CreateRepository,
     ) -> Result<ValidatedNewRepository, RepositoryValidationError> {
         let validated = validate_create_repository(project_kind, id, input)?;
-        let path = validated
-            .local_path
-            .as_deref()
-            .ok_or(RepositoryValidationError::LocalPathRequired)?;
-        self.validate_local_source(path)?;
-        let repo_path = Path::new(path);
-        if !self.branch_exists(repo_path, &validated.integration_branch) {
-            return Err(RepositoryValidationError::MissingBranch {
-                repo_id: validated.id.clone(),
-                branch: validated.integration_branch.clone(),
-            });
-        }
-        if let Some(release_branch) = validated.release_branch.as_deref()
-            && !self.branch_exists(repo_path, release_branch)
-        {
-            return Err(RepositoryValidationError::MissingBranch {
-                repo_id: validated.id.clone(),
-                branch: release_branch.to_string(),
-            });
-        }
+        self.validate_local_source_and_branches(
+            validated.local_path.as_deref(),
+            &validated.id,
+            &validated.integration_branch,
+            validated.release_branch.as_deref(),
+        )?;
         Ok(validated)
     }
 
@@ -58,27 +44,34 @@ impl LocalGit {
         input: &UpdateRepository,
     ) -> Result<ValidatedRepositoryUpdate, RepositoryValidationError> {
         let validated = validate_update_repository(project_kind, current, input)?;
-        let path = current
-            .local_path
-            .as_deref()
-            .ok_or(RepositoryValidationError::LocalPathRequired)?;
+        self.validate_local_source_and_branches(
+            current.local_path.as_deref(),
+            &current.id,
+            &validated.integration_branch,
+            validated.release_branch.as_deref(),
+        )?;
+        Ok(validated)
+    }
+
+    fn validate_local_source_and_branches(
+        &self,
+        local_path: Option<&str>,
+        repo_id: &EntityId,
+        integration_branch: &str,
+        release_branch: Option<&str>,
+    ) -> Result<(), RepositoryValidationError> {
+        let path = local_path.ok_or(RepositoryValidationError::LocalPathRequired)?;
         self.validate_local_source(path)?;
         let repo_path = Path::new(path);
-        if !self.branch_exists(repo_path, &validated.integration_branch) {
-            return Err(RepositoryValidationError::MissingBranch {
-                repo_id: current.id.clone(),
-                branch: validated.integration_branch.clone(),
-            });
+        for branch in std::iter::once(integration_branch).chain(release_branch) {
+            if !self.branch_exists(repo_path, branch) {
+                return Err(RepositoryValidationError::MissingBranch {
+                    repo_id: repo_id.clone(),
+                    branch: branch.to_string(),
+                });
+            }
         }
-        if let Some(release_branch) = validated.release_branch.as_deref()
-            && !self.branch_exists(repo_path, release_branch)
-        {
-            return Err(RepositoryValidationError::MissingBranch {
-                repo_id: current.id.clone(),
-                branch: release_branch.to_string(),
-            });
-        }
-        Ok(validated)
+        Ok(())
     }
 
     /// Validate that `path` is an absolute existing directory that is the root
@@ -90,7 +83,11 @@ impl LocalGit {
         }
         match fs::metadata(source) {
             Ok(meta) if meta.is_dir() => {}
-            _ => return Err(RepositoryValidationError::LocalPathNotGitRepository),
+            Ok(_) => return Err(RepositoryValidationError::LocalPathNotGitRepository),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RepositoryValidationError::LocalPathNotFound);
+            }
+            Err(_) => return Err(RepositoryValidationError::LocalPathNotGitRepository),
         }
         let inside_work_tree = git_stdout(source, &["rev-parse", "--is-inside-work-tree"])
             .is_some_and(|output| output == "true");
@@ -308,7 +305,7 @@ mod tests {
         let missing = dir.path().join("missing");
         assert!(matches!(
             LocalGit.validate_local_source(missing.to_str().unwrap()),
-            Err(RepositoryValidationError::LocalPathNotGitRepository)
+            Err(RepositoryValidationError::LocalPathNotFound)
         ));
 
         let repo = dir.path().join("repo");

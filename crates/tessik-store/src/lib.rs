@@ -1407,6 +1407,27 @@ impl Store {
         lookup_command_receipt(conn, command_id, payload_hash)
     }
 
+    /// Preflights a stored command receipt before state-dependent Hub
+    /// validation.
+    ///
+    /// A matching command id and payload hash returns the stored
+    /// [`CommandOutcome`] with no committed events, so callers return the
+    /// recorded result without re-applying the command or publishing events.
+    /// A different payload hash for the same command id returns
+    /// [`StoreError::Conflict`].
+    pub fn replay_command_receipt(
+        &self,
+        command_id: &str,
+        payload_hash: &str,
+    ) -> Result<Option<CommandOutcome>, StoreError> {
+        Ok(self
+            .lookup_command_receipt(command_id, payload_hash)?
+            .map(|result| CommandOutcome {
+                result,
+                committed_events: Vec::new(),
+            }))
+    }
+
     /// Validates and emits a Card with its immutable first revision and
     /// durable `card_created` event through the writer thread.
     pub fn emit_card(

@@ -1101,7 +1101,8 @@ fn repository_create_refusals_are_typed_atomic_and_keep_command_ids_usable() {
         &["relative/path-sentinel"],
     );
 
-    // Nonexistent and non-git paths never echo the path.
+    // Nonexistent and non-git paths have distinct static refusals and never
+    // echo the path.
     expect_refused(
         json!({
             "projectId": project_id,
@@ -1111,7 +1112,7 @@ fn repository_create_refusals_are_typed_atomic_and_keep_command_ids_usable() {
         }),
         400,
         "invalid_command",
-        "local path is not a git repository",
+        "local path does not exist",
         Some(json!({"field": "localPath"})),
         &[missing_path_text.as_str()],
     );
@@ -2061,6 +2062,193 @@ fn default_repo_remove_cleanup_and_personal_lock() {
         &info.token,
         &[],
     );
+
+    drop(guard);
+}
+
+#[test]
+fn repository_retries_replay_committed_receipts_after_local_state_changes() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+    let project_id = create_standard_project(&info, "ACME", "Acme");
+    let repo_path = sandbox.root().join("acme-app");
+    init_repo(&repo_path, "working");
+    run_git(&repo_path, &["branch", "release"]);
+    let path_text = repo_path.to_str().expect("utf8 repo path").to_string();
+
+    let create_command_id = "0190d8f0-0000-7000-8000-000000000500";
+    let create_content = json!({
+        "projectId": project_id,
+        "name": "acme-app",
+        "kind": "local",
+        "localPath": path_text
+    });
+    let created = post_command(
+        &info,
+        &create_repository_command(create_command_id, create_content.clone()),
+    );
+    assert_eq!(created.status, 200, "body: {}", created.body_text());
+    let created_value = created.json();
+    let repo_id = created_value["result"]["content"]["id"]
+        .as_str()
+        .expect("repo id")
+        .to_string();
+
+    let update_command_id = "0190d8f0-0000-7000-8000-000000000501";
+    let update_content = json!({
+        "repoId": repo_id,
+        "name": "acme-app-renamed",
+        "integrationBranch": "release",
+        "releaseBranch": null,
+        "checks": [],
+        "githubRequiredChecks": [],
+        "riskyPaths": []
+    });
+    let updated = post_command(
+        &info,
+        &update_repository_command(update_command_id, update_content.clone()),
+    );
+    assert_eq!(updated.status, 200, "body: {}", updated.body_text());
+    let updated_value = updated.json();
+    let events_after_commit = fetch_events(&info, "");
+
+    // Removing the local branch must not turn a committed retry into a
+    // missing_branch refusal.
+    run_git(&repo_path, &["branch", "-D", "release"]);
+    let branch_replay = post_command(
+        &info,
+        &update_repository_command(update_command_id, update_content.clone()),
+    );
+    assert_eq!(
+        branch_replay.status,
+        200,
+        "body: {}",
+        branch_replay.body_text()
+    );
+    assert_eq!(branch_replay.json(), updated_value);
+    assert_eq!(fetch_events(&info, ""), events_after_commit);
+
+    // Removing the source directory must not turn committed create/update
+    // retries into local_path_not_found refusals.
+    fs::remove_dir_all(&repo_path).expect("remove local source");
+    let source_replay = post_command(
+        &info,
+        &update_repository_command(update_command_id, update_content.clone()),
+    );
+    assert_eq!(
+        source_replay.status,
+        200,
+        "body: {}",
+        source_replay.body_text()
+    );
+    assert_eq!(source_replay.json(), updated_value);
+    let create_replay = post_command(
+        &info,
+        &create_repository_command(create_command_id, create_content),
+    );
+    assert_eq!(
+        create_replay.status,
+        200,
+        "body: {}",
+        create_replay.body_text()
+    );
+    assert_eq!(create_replay.json(), created_value);
+    assert_eq!(fetch_events(&info, ""), events_after_commit);
+
+    // A reused command id with a different payload conflicts instead of
+    // surfacing a local validation refusal.
+    let mut conflicting = update_content;
+    conflicting["name"] = json!("different-name");
+    let conflict = post_command(
+        &info,
+        &update_repository_command(update_command_id, conflicting),
+    );
+    assert_error_response(
+        &conflict,
+        409,
+        "conflict",
+        "repository command conflicts with current state",
+        None,
+        &info.token,
+        &[],
+    );
+    assert_eq!(fetch_events(&info, ""), events_after_commit);
+    assert_eq!(
+        fetch_repository_response(&info, &repo_id).json(),
+        updated_value["result"]["content"].clone()
+    );
+
+    drop(guard);
+}
+
+#[test]
+fn repository_commands_refuse_empty_ids_with_typed_invalid_command() {
+    let _serial = serial();
+    let sandbox = Sandbox::new();
+    let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
+    let project_id = create_standard_project(&info, "ACME", "Acme");
+    let baseline_events = fetch_events(&info, "");
+    let baseline_repositories = fetch_repositories_value(&info);
+    let cases = [
+        (
+            create_repository_command(
+                "0190d8f0-0000-7000-8000-000000000600",
+                json!({
+                    "projectId": "",
+                    "name": "repo",
+                    "kind": "local",
+                    "localPath": "/tmp/repo"
+                }),
+            ),
+            "project id must not be empty",
+        ),
+        (
+            set_default_repo_command("0190d8f0-0000-7000-8000-000000000601", "", Some("repo-1")),
+            "project id must not be empty",
+        ),
+        (
+            update_repository_command(
+                "0190d8f0-0000-7000-8000-000000000602",
+                json!({
+                    "repoId": "",
+                    "name": "repo",
+                    "integrationBranch": "working",
+                    "releaseBranch": null,
+                    "checks": [],
+                    "githubRequiredChecks": [],
+                    "riskyPaths": []
+                }),
+            ),
+            "repository id must not be empty",
+        ),
+        (
+            remove_repository_command("0190d8f0-0000-7000-8000-000000000603", ""),
+            "repository id must not be empty",
+        ),
+        (
+            set_default_repo_command(
+                "0190d8f0-0000-7000-8000-000000000604",
+                &project_id,
+                Some(""),
+            ),
+            "repository id must not be empty",
+        ),
+    ];
+    for (body, message) in cases {
+        let response = post_command(&info, &body);
+        assert_error_response(
+            &response,
+            400,
+            "invalid_command",
+            message,
+            None,
+            &info.token,
+            &[],
+        );
+    }
+    assert_eq!(fetch_events(&info, ""), baseline_events);
+    assert_eq!(fetch_repositories_value(&info), baseline_repositories);
 
     drop(guard);
 }

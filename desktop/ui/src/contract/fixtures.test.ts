@@ -268,6 +268,21 @@ function defineFixture<T>(
   };
 }
 
+function defineDetailErrorFixture(name: string): FixtureCase {
+  return defineFixture(
+    name,
+    "error",
+    decodeErrorEnvelope,
+    encodeErrorEnvelope,
+    (root) => {
+      addUnknownField(root);
+      const error = objectAt(root, "error");
+      addUnknownField(error, "unknownErrorField");
+      addUnknownField(objectAt(error, "details"), "unknownDetailField");
+    },
+  );
+}
+
 const FIXTURES: readonly FixtureCase[] = [
   defineFixture(
     "answer_card_command.json",
@@ -1376,42 +1391,33 @@ const FIXTURES: readonly FixtureCase[] = [
       addUnknownField(objectAt(root, "payload"));
     },
   ),
-  defineFixture(
-    "error_missing_branch.json",
-    "error",
-    decodeErrorEnvelope,
-    encodeErrorEnvelope,
-    (root) => {
-      addUnknownField(root);
-      const error = objectAt(root, "error");
-      addUnknownField(error, "unknownErrorField");
-      addUnknownField(objectAt(error, "details"), "unknownDetailField");
-    },
-  ),
-  defineFixture(
-    "error_personal_project_locked.json",
-    "error",
-    decodeErrorEnvelope,
-    encodeErrorEnvelope,
-    (root) => {
-      addUnknownField(root);
-      const error = objectAt(root, "error");
-      addUnknownField(error, "unknownErrorField");
-      addUnknownField(objectAt(error, "details"), "unknownDetailField");
-    },
-  ),
-  defineFixture(
-    "error_personal_project_locked_curved_binding.json",
-    "error",
-    decodeErrorEnvelope,
-    encodeErrorEnvelope,
-    (root) => {
-      addUnknownField(root);
-      const error = objectAt(root, "error");
-      addUnknownField(error, "unknownErrorField");
-      addUnknownField(objectAt(error, "details"), "unknownDetailField");
-    },
-  ),
+  defineDetailErrorFixture("error_branches_must_differ.json"),
+  defineDetailErrorFixture("error_check_command_empty.json"),
+  defineDetailErrorFixture("error_check_name_duplicate.json"),
+  defineDetailErrorFixture("error_check_name_empty.json"),
+  defineDetailErrorFixture("error_default_repo_not_in_project.json"),
+  defineDetailErrorFixture("error_github_remote_url_unexpected.json"),
+  defineDetailErrorFixture("error_github_slug_unexpected.json"),
+  defineDetailErrorFixture("error_integration_branch_invalid.json"),
+  defineDetailErrorFixture("error_invalid_repository_name.json"),
+  defineDetailErrorFixture("error_local_path_not_absolute.json"),
+  defineDetailErrorFixture("error_local_path_not_found.json"),
+  defineDetailErrorFixture("error_local_path_not_git_repository.json"),
+  defineDetailErrorFixture("error_local_path_required.json"),
+  defineDetailErrorFixture("error_missing_branch.json"),
+  defineDetailErrorFixture("error_personal_project_locked.json"),
+  defineDetailErrorFixture("error_personal_project_locked_curved_binding.json"),
+  defineDetailErrorFixture("error_personal_project_locked_default_repo_id.json"),
+  defineDetailErrorFixture("error_personal_project_locked_repository.json"),
+  defineDetailErrorFixture("error_release_branch_invalid.json"),
+  defineDetailErrorFixture("error_repository_is_default.json"),
+  defineDetailErrorFixture("error_repository_kind_unsupported.json"),
+  defineDetailErrorFixture("error_required_check_duplicate.json"),
+  defineDetailErrorFixture("error_required_check_empty.json"),
+  defineDetailErrorFixture("error_risky_path_invalid.json"),
+  defineDetailErrorFixture("error_too_many_checks.json"),
+  defineDetailErrorFixture("error_too_many_required_checks.json"),
+  defineDetailErrorFixture("error_too_many_risky_paths.json"),
   defineFixture(
     "role_assignment.json",
     "role-assignment",
@@ -2129,6 +2135,30 @@ describe("canonical fixtures", () => {
       "command-result",
       "command-result",
       "command-result",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
       "error",
       "error",
       "error",

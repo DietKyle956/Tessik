@@ -390,10 +390,13 @@ The implemented commands are:
 - `remove_repository` with `{repoId}` removes the Repository and returns
   `repository_removed {repository}`; removing the Project's default
   Repository returns `409` `conflict` with details `{repoId,
-  field: defaultRepoId}`.
+  field: defaultRepoId}`. After commit the Hub deletes the Hub-managed
+  `<TESSIK_HOME>/repos/<repoId>` directory if present without following
+  symlinks and never touches the stored local source path.
 - `set_project_default_repo` with `{projectId, repoId?}` sets the Project's
   default Repository, or clears it when `repoId` is absent, and returns
-  `project_default_repo_changed {project}`.
+  `project_default_repo_changed {project}`; clearing an already-unset default
+  is an idempotent success with no event.
 
 Role override commands validate before acquiring the command lock or writing
 anything. Validation failures return `400` `invalid_command` with the
@@ -751,11 +754,16 @@ commit state plus durable event plus receipt together:
   omitting a mutable field is refused.
 - `remove_repository` removes the Repository and its normalized policy rows;
   removing the Project's default Repository is refused as `409` `conflict`
-  carrying `details.repoId` and `details.field` `defaultRepoId`.
+  carrying `details.repoId` and `details.field` `defaultRepoId`. After commit
+  the Hub deletes the Hub-managed `<TESSIK_HOME>/repos/<repoId>` directory if
+  present without following symlinks and never touches the stored local
+  source path.
 - `set_project_default_repo` sets the Project default to a Repository that
-  belongs to that Project, or clears it when `repoId` is absent;
-  `defaultRepoId` names a Repository owned by another Project refused as
-  `invalid_command`.
+  belongs to that Project, or clears it when `repoId` is absent; a
+  `defaultRepoId` naming a Repository owned by another Project or an unknown
+  Repository is refused as `invalid_command` with `details.field`
+  `defaultRepoId`. Clearing an already-unset default is an idempotent success
+  that stores only the receipt.
 
 Refusals are typed and atomic, writing no receipt, row change, or event:
 
@@ -775,7 +783,9 @@ Refusals are typed and atomic, writing no receipt, row change, or event:
 - A required integration or release branch that does not exist in the local
   git repository returns `409` `missing_branch` with static message `branch
   does not exist` and `details {repoId, branch}`.
-- Unknown Project or Repository ids return `404` `not_found`.
+- Unknown Project ids and unknown Repository ids on reads, update, or remove
+  return `404` `not_found`; `set_project_default_repo` refuses an unknown
+  `repoId` as `invalid_command` with `details.field` `defaultRepoId`.
 
 Committed commands emit quiet timeline-only setup events under the command
 lock: `repository_created`, `repository_updated`, and `repository_removed`

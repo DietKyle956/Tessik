@@ -1,0 +1,1 @@
+{"error":{"code":"invalid_command","details":{"field":"localPath"},"message":"local repository requires a local path","retryable":false}}

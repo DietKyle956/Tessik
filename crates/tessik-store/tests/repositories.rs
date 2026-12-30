@@ -287,6 +287,31 @@ fn create_repository_commits_row_policies_event_receipt_snapshot_and_replays() {
         .expect("receipt lookup")
         .expect("stored receipt");
     assert_eq!(receipt, outcome.result);
+    let replay = store
+        .replay_command_receipt("cmd-app", "hash-app")
+        .expect("replay lookup")
+        .expect("replayed outcome");
+    assert_eq!(replay.result, outcome.result);
+    assert!(replay.committed_events.is_empty());
+    assert!(matches!(
+        store.replay_command_receipt("cmd-app", "other-hash"),
+        Err(StoreError::Conflict)
+    ));
+    assert!(
+        store
+            .replay_command_receipt("cmd-unknown", "hash-unknown")
+            .expect("missing replay")
+            .is_none()
+    );
+    assert!(matches!(
+        store.replay_command_receipt("", "hash-app"),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert_eq!(
+        count_rows(&db, "command_receipts"),
+        2,
+        "replay must not write a receipt"
+    );
     let conn = Connection::open(&db).expect("direct open");
     let (created_at, updated_at): (i64, i64) = conn
         .query_row(

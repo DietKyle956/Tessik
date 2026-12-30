@@ -1,0 +1,1 @@
+{"error":{"code":"invalid_command","details":{"field":"githubRemoteUrl"},"message":"local repository must not set a github remote URL","retryable":false}}

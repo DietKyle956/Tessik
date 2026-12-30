@@ -852,6 +852,23 @@ async fn execute_command(
     let command_id = request.command_id;
     validate_command_id(&command_id)
         .map_err(|error| (ErrorCode::InvalidCommand, error.message().to_string()))?;
+    let payload_hash = payload_hash(&request.command)
+        .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
+
+    // Repository commands validate local git state and filesystem paths
+    // before committing. Replay a committed receipt first so retries return
+    // the stored result or conflict without depending on that mutable state.
+    if matches!(
+        &request.command,
+        Command::CreateRepository(_)
+            | Command::UpdateRepository(_)
+            | Command::RemoveRepository(_)
+            | Command::SetProjectDefaultRepo(_)
+    ) && let Some(response) =
+        replay_repository_receipt(state, &command_id, &payload_hash).await?
+    {
+        return Ok(response);
+    }
 
     let mut validated_role_override: Option<(ModelRole, RoleAssignment)> = None;
     let mut validated_clear_role: Option<ModelRole> = None;
@@ -954,9 +971,6 @@ async fn execute_command(
                 .await?;
         }
     }
-
-    let payload_hash = payload_hash(&request.command)
-        .ok_or((ErrorCode::Internal, "internal error".to_string()))?;
 
     match request.command {
         // Provider key commands perform keychain and network work outside the
@@ -2325,7 +2339,7 @@ async fn validate_create_repository_command(
         let project = match store.project_by_id(&input.project_id) {
             Ok(Some(project)) => project,
             Ok(None) => return Err(command_not_found()),
-            Err(_) => return Err(command_internal()),
+            Err(error) => return Err(map_repository_store_error(error)),
         };
         let id = new_repository_id();
         crate::repository::LocalGit
@@ -2347,13 +2361,13 @@ async fn validate_update_repository_command(
     let joined = tokio::task::spawn_blocking(move || {
         let current = match store.repository_by_id(&input.repo_id) {
             Ok(repository) => repository,
-            Err(StoreError::NotFound) | Err(StoreError::InvalidInput(_)) => return Ok(None),
-            Err(_) => return Err(command_internal()),
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(error) => return Err(map_repository_store_error(error)),
         };
         let project = match store.project_by_id(&current.project_id) {
             Ok(Some(project)) => project,
             Ok(None) => return Ok(None),
-            Err(_) => return Err(command_internal()),
+            Err(error) => return Err(map_repository_store_error(error)),
         };
         crate::repository::LocalGit
             .validate_update(project.kind, &current, &input)
@@ -2375,13 +2389,13 @@ async fn validate_remove_repository_command(
     let joined = tokio::task::spawn_blocking(move || {
         let current = match store.repository_by_id(&repo_id) {
             Ok(repository) => repository,
-            Err(StoreError::NotFound) | Err(StoreError::InvalidInput(_)) => return Ok(()),
-            Err(_) => return Err(command_internal()),
+            Err(StoreError::NotFound) => return Ok(()),
+            Err(error) => return Err(map_repository_store_error(error)),
         };
         let project = match store.project_by_id(&current.project_id) {
             Ok(Some(project)) => project,
             Ok(None) => return Ok(()),
-            Err(_) => return Err(command_internal()),
+            Err(error) => return Err(map_repository_store_error(error)),
         };
         validate_remove_repository(project.kind, &repo_id).map_err(repository_validation_failure)
     })
@@ -2402,7 +2416,7 @@ async fn validate_set_project_default_repo_command(
         let project = match store.project_by_id(&project_id) {
             Ok(Some(project)) => project,
             Ok(None) => return Err(command_not_found()),
-            Err(_) => return Err(command_internal()),
+            Err(error) => return Err(map_repository_store_error(error)),
         };
         validate_set_project_default_repo(project.kind, repo_id)
             .map_err(repository_validation_failure)
@@ -2412,6 +2426,29 @@ async fn validate_set_project_default_repo_command(
         Ok(result) => result,
         Err(_) => Err(command_internal()),
     }
+}
+
+async fn replay_repository_receipt(
+    state: &AppState,
+    command_id: &str,
+    payload_hash: &str,
+) -> Result<Option<CommandResponse>, CommandError> {
+    let store = state.store.clone();
+    let lookup_id = command_id.to_string();
+    let lookup_hash = payload_hash.to_string();
+    let outcome = match tokio::task::spawn_blocking(move || {
+        store.replay_command_receipt(&lookup_id, &lookup_hash)
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => return Err(map_repository_store_error(error)),
+        Err(_) => return Err(command_internal()),
+    };
+    Ok(outcome.map(|outcome| CommandResponse {
+        command_id: command_id.to_string(),
+        result: outcome.result,
+    }))
 }
 
 async fn commit_repository_command(
@@ -2524,14 +2561,22 @@ async fn execute_remove_repository(
         _ => repo_id,
     };
     let home = state.home.clone();
+    let logger = Arc::clone(&state.logger);
+    // Cleanup runs after the commit and only touches the Hub-managed tree;
+    // a failure must never turn a committed removal into an error or touch
+    // the stored local source path.
     match tokio::task::spawn_blocking(move || {
         crate::repository::remove_managed_repository(&home, &removed_id)
     })
     .await
     {
-        Ok(Ok(())) => Ok(response),
-        _ => Err(command_internal()),
+        Ok(Ok(())) => {}
+        Ok(Err(_)) | Err(_) => {
+            let _ = logger
+                .log_host_effect_error("repository_cleanup", "managed repository cleanup failed");
+        }
     }
+    Ok(response)
 }
 
 async fn execute_set_project_default_repo(
@@ -8090,6 +8135,401 @@ mod tests {
             std::fs::read_to_string(dir.path().join("logs").join("hub.log")).expect("read log");
         assert!(!log_text.contains(sentinel));
         assert!(log_text.contains("[redacted]"));
+    }
+
+    fn run_test_git(path: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tessik Test")
+            .env("GIT_AUTHOR_EMAIL", "tessik-test@example.com")
+            .env("GIT_COMMITTER_NAME", "Tessik Test")
+            .env("GIT_COMMITTER_EMAIL", "tessik-test@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_test_git_repo(path: &std::path::Path, branch: &str) {
+        std::fs::create_dir_all(path).expect("create repo dir");
+        run_test_git(path, &["init", "-b", branch]);
+        run_test_git(path, &["commit", "--allow-empty", "-m", "init"]);
+    }
+
+    fn create_test_project(store: &Store, command_id: &str, key: &str) -> String {
+        let outcome = store
+            .create_project(CreateProjectInput {
+                command_id: command_id.to_string(),
+                payload_hash: format!("hash-{command_id}"),
+                key: key.to_string(),
+                name: format!("{key} Project"),
+                autonomy: None,
+                created_at_ms: 1_700_000_000_000,
+            })
+            .expect("create project");
+        match outcome.result {
+            CommandResult::ProjectCreated(project) => project.id,
+            other => panic!("unexpected project result: {other:?}"),
+        }
+    }
+
+    fn create_repository_request(
+        command_id: &str,
+        project_id: &str,
+        name: &str,
+        path: &str,
+    ) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::CreateRepository(CreateRepository {
+                project_id: project_id.to_string(),
+                name: name.to_string(),
+                kind: RepositoryKind::Local,
+                github_slug: None,
+                github_remote_url: None,
+                local_path: Some(path.to_string()),
+                integration_branch: None,
+                release_branch: None,
+                checks: None,
+                github_required_checks: None,
+                risky_paths: None,
+            }),
+        }
+    }
+
+    fn update_repository_request(
+        command_id: &str,
+        repo_id: &str,
+        name: &str,
+        integration_branch: &str,
+        release_branch: Option<&str>,
+    ) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::UpdateRepository(UpdateRepository {
+                repo_id: repo_id.to_string(),
+                name: name.to_string(),
+                integration_branch: integration_branch.to_string(),
+                release_branch: release_branch.map(str::to_string),
+                checks: Vec::new(),
+                github_required_checks: Vec::new(),
+                risky_paths: Vec::new(),
+            }),
+        }
+    }
+
+    fn remove_repository_request(command_id: &str, repo_id: &str) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::RemoveRepository(RemoveRepository {
+                repo_id: repo_id.to_string(),
+            }),
+        }
+    }
+
+    fn set_default_repo_request(
+        command_id: &str,
+        project_id: &str,
+        repo_id: Option<&str>,
+    ) -> CommandRequest {
+        CommandRequest {
+            command_id: command_id.to_string(),
+            command: Command::SetProjectDefaultRepo(SetProjectDefaultRepo {
+                project_id: project_id.to_string(),
+                repo_id: repo_id.map(str::to_string),
+            }),
+        }
+    }
+
+    fn repository_id_from(response: &CommandResponse) -> String {
+        match &response.result {
+            CommandResult::RepositoryCreated(repository) => repository.id.clone(),
+            other => panic!("expected repository_created, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn repository_create_replay_precedes_local_git_validation_and_publishes_nothing() {
+        let dir = tempdir().expect("tempdir");
+        let (state, store) = test_state(&dir);
+        let project_id = create_test_project(&store, "cmd-project-create-replay", "ACME");
+        let repo_path = dir.path().join("source-repo");
+        init_test_git_repo(&repo_path, "working");
+        let path_text = repo_path.to_str().expect("utf8 path").to_string();
+        let request =
+            create_repository_request("cmd-create-replay", &project_id, "acme", &path_text);
+        let mut receiver = state.publisher.subscribe();
+        let first = execute_command(&state, request.clone())
+            .await
+            .expect("first create commits");
+        let _ = repository_id_from(&first);
+        let events_after_first = event_types(&store);
+        assert_eq!(
+            events_after_first
+                .iter()
+                .filter(|event_type| event_type.as_str() == "repository_created")
+                .count(),
+            1
+        );
+        assert_eq!(drain_published_events(&mut receiver).len(), 1);
+
+        std::fs::remove_dir_all(&repo_path).expect("remove local source");
+        let replay = execute_command(&state, request.clone())
+            .await
+            .expect("replay succeeds after local source removal");
+        assert_eq!(replay, first);
+        assert_eq!(event_types(&store), events_after_first);
+        assert!(drain_published_events(&mut receiver).is_empty());
+
+        let mut conflicting = request;
+        if let Command::CreateRepository(input) = &mut conflicting.command {
+            input.name = "other-name".to_string();
+        }
+        let error = execute_command(&state, conflicting)
+            .await
+            .expect_err("different payload under one command id conflicts");
+        assert_eq!(error.0, ErrorCode::Conflict);
+        assert_eq!(error.1, REPOSITORY_COMMAND_CONFLICT_MESSAGE);
+        assert_eq!(event_types(&store), events_after_first);
+        assert!(drain_published_events(&mut receiver).is_empty());
+    }
+
+    #[tokio::test]
+    async fn repository_update_replay_precedes_branch_and_source_validation() {
+        let dir = tempdir().expect("tempdir");
+        let (state, store) = test_state(&dir);
+        let project_id = create_test_project(&store, "cmd-project-update-replay", "ACME");
+        let repo_path = dir.path().join("source-repo");
+        init_test_git_repo(&repo_path, "working");
+        run_test_git(&repo_path, &["branch", "release"]);
+        let path_text = repo_path.to_str().expect("utf8 path").to_string();
+        let created = execute_command(
+            &state,
+            create_repository_request("cmd-create-update-replay", &project_id, "acme", &path_text),
+        )
+        .await
+        .expect("create repository");
+        let repo_id = repository_id_from(&created);
+        let update = update_repository_request(
+            "cmd-update-replay",
+            &repo_id,
+            "acme-renamed",
+            "release",
+            None,
+        );
+        let mut receiver = state.publisher.subscribe();
+        let first = execute_command(&state, update.clone())
+            .await
+            .expect("first update commits");
+        assert!(matches!(first.result, CommandResult::RepositoryUpdated(_)));
+        let events_after_first = event_types(&store);
+        assert_eq!(drain_published_events(&mut receiver).len(), 1);
+
+        run_test_git(&repo_path, &["branch", "-D", "release"]);
+        let branch_replay = execute_command(&state, update.clone())
+            .await
+            .expect("replay succeeds after branch removal");
+        assert_eq!(branch_replay, first);
+        assert_eq!(event_types(&store), events_after_first);
+        assert!(drain_published_events(&mut receiver).is_empty());
+
+        std::fs::remove_dir_all(&repo_path).expect("remove local source");
+        let source_replay = execute_command(&state, update.clone())
+            .await
+            .expect("replay succeeds after source removal");
+        assert_eq!(source_replay, first);
+        assert_eq!(event_types(&store), events_after_first);
+        assert!(drain_published_events(&mut receiver).is_empty());
+
+        let conflicting = update_repository_request(
+            "cmd-update-replay",
+            &repo_id,
+            "different-name",
+            "working",
+            None,
+        );
+        let error = execute_command(&state, conflicting)
+            .await
+            .expect_err("different payload under one command id conflicts");
+        assert_eq!(error.0, ErrorCode::Conflict);
+        assert_eq!(error.1, REPOSITORY_COMMAND_CONFLICT_MESSAGE);
+        assert_eq!(event_types(&store), events_after_first);
+        assert!(drain_published_events(&mut receiver).is_empty());
+    }
+
+    #[tokio::test]
+    async fn repository_remove_and_default_replay_after_state_changes() {
+        let dir = tempdir().expect("tempdir");
+        let (state, store) = test_state(&dir);
+        let project_id = create_test_project(&store, "cmd-project-replay-state", "ACME");
+        let repo_path = dir.path().join("source-repo");
+        init_test_git_repo(&repo_path, "working");
+        let path_text = repo_path.to_str().expect("utf8 path").to_string();
+        let created = execute_command(
+            &state,
+            create_repository_request("cmd-create-remove-replay", &project_id, "acme", &path_text),
+        )
+        .await
+        .expect("create repository");
+        let repo_id = repository_id_from(&created);
+
+        let set_default =
+            set_default_repo_request("cmd-default-replay", &project_id, Some(repo_id.as_str()));
+        let mut receiver = state.publisher.subscribe();
+        let first_default = execute_command(&state, set_default.clone())
+            .await
+            .expect("set default commits");
+        let events_after_default = event_types(&store);
+        assert_eq!(drain_published_events(&mut receiver).len(), 1);
+
+        // Clear the default and remove the Repository, then retry the original
+        // set-default command: replay returns the stored result without
+        // re-applying state.
+        execute_command(
+            &state,
+            set_default_repo_request("cmd-default-clear", &project_id, None),
+        )
+        .await
+        .expect("clear default");
+        let remove = remove_repository_request("cmd-remove-replay", &repo_id);
+        let first_remove = execute_command(&state, remove.clone())
+            .await
+            .expect("remove commits");
+        assert!(matches!(
+            first_remove.result,
+            CommandResult::RepositoryRemoved(_)
+        ));
+        drain_published_events(&mut receiver);
+        let events_after_remove = event_types(&store);
+
+        let default_replay = execute_command(&state, set_default)
+            .await
+            .expect("default replay succeeds after Repository removal");
+        assert_eq!(default_replay, first_default);
+        let remove_replay = execute_command(&state, remove)
+            .await
+            .expect("remove replay succeeds after deletion");
+        assert_eq!(remove_replay, first_remove);
+        assert_eq!(event_types(&store), events_after_remove);
+        assert!(drain_published_events(&mut receiver).is_empty());
+        let projects = store.list_projects().expect("list projects");
+        let project = projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .expect("project");
+        assert_eq!(project.default_repo_id, None);
+        assert!(events_after_remove.len() >= events_after_default.len());
+    }
+
+    #[tokio::test]
+    async fn repository_commands_refuse_empty_ids_as_typed_invalid_command_without_writes() {
+        let dir = tempdir().expect("tempdir");
+        let (state, store) = test_state(&dir);
+        let project_id = create_test_project(&store, "cmd-project-empty-ids", "ACME");
+        let baseline_events = event_types(&store);
+        let cases = [
+            (
+                create_repository_request("cmd-empty-create-project", "", "repo", "/tmp/repo"),
+                "project id must not be empty",
+            ),
+            (
+                set_default_repo_request("cmd-empty-default-project", "", Some("repo-1")),
+                "project id must not be empty",
+            ),
+            (
+                update_repository_request("cmd-empty-update-repo", "", "repo", "working", None),
+                "repository id must not be empty",
+            ),
+            (
+                remove_repository_request("cmd-empty-remove-repo", ""),
+                "repository id must not be empty",
+            ),
+            (
+                set_default_repo_request("cmd-empty-default-repo", &project_id, Some("")),
+                "repository id must not be empty",
+            ),
+        ];
+        let mut receiver = state.publisher.subscribe();
+        for (request, expected_message) in cases {
+            let error = execute_command(&state, request)
+                .await
+                .expect_err("empty id must be refused");
+            assert_eq!(error.0, ErrorCode::InvalidCommand);
+            assert_eq!(error.1, expected_message);
+            assert_eq!(status_for_code(&error.0), StatusCode::BAD_REQUEST);
+            assert!(error.2.is_none());
+        }
+        assert_eq!(event_types(&store), baseline_events);
+        assert!(store.list_repositories().expect("repositories").is_empty());
+        assert!(drain_published_events(&mut receiver).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repository_remove_cleanup_failure_does_not_fail_committed_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().expect("tempdir");
+        let (state, store) = test_state(&dir);
+        let project_id = create_test_project(&store, "cmd-project-cleanup-failure", "ACME");
+        let repo_path = dir.path().join("user-source");
+        init_test_git_repo(&repo_path, "working");
+        let sentinel = repo_path.join("keep.txt");
+        std::fs::write(&sentinel, b"keep-source").expect("write source sentinel");
+        let path_text = repo_path.to_str().expect("utf8 path").to_string();
+        let created = execute_command(
+            &state,
+            create_repository_request(
+                "cmd-create-cleanup-failure",
+                &project_id,
+                "acme",
+                &path_text,
+            ),
+        )
+        .await
+        .expect("create repository");
+        let repo_id = repository_id_from(&created);
+        let managed_dir = dir.path().join("repos").join(&repo_id);
+        std::fs::create_dir_all(managed_dir.join("nested")).expect("create managed dir");
+        std::fs::write(managed_dir.join("nested").join("file"), b"managed")
+            .expect("write managed file");
+        let repos_root = dir.path().join("repos");
+        std::fs::set_permissions(&repos_root, std::fs::Permissions::from_mode(0o000))
+            .expect("deny repos root");
+
+        let remove = remove_repository_request("cmd-remove-cleanup-failure", &repo_id);
+        let response = execute_command(&state, remove.clone())
+            .await
+            .expect("committed removal succeeds despite cleanup failure");
+        let CommandResult::RepositoryRemoved(removed) = &response.result else {
+            panic!("expected repository_removed");
+        };
+        assert_eq!(removed.id, repo_id);
+
+        std::fs::set_permissions(&repos_root, std::fs::Permissions::from_mode(0o700))
+            .expect("restore repos root");
+        assert!(store.repository_by_id(&repo_id).is_err());
+        assert_eq!(
+            std::fs::read(&sentinel).expect("source sentinel"),
+            b"keep-source"
+        );
+        assert!(repo_path.join(".git").is_dir());
+        assert!(managed_dir.exists());
+        let log_text =
+            std::fs::read_to_string(dir.path().join("logs").join("hub.log")).expect("read hub log");
+        assert!(log_text.contains("\"level\":\"warn\""));
+        assert!(log_text.contains("repository_cleanup"));
+        assert!(!log_text.contains(&path_text));
+
+        let replay = execute_command(&state, remove)
+            .await
+            .expect("replay returns committed result");
+        assert_eq!(replay, response);
     }
 
     #[test]
