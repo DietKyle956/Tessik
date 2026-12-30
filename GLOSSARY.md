@@ -40,6 +40,10 @@ _Avoid_: Reasoning effort, thinking budget
 A typed provider failure that pauses the affected Session until it is retried, switched, or resolved by the Citizen's action.
 _Avoid_: Error, crash, quota limit
 
+**Usage record**:
+One idempotent ledger row in the Hub record for an OMP assistant message or a Sub-Mind call, carrying role attribution, model, token counts, and nullable cost.
+_Avoid_: Telemetry, billing row, usage log
+
 ### Places and surfaces
 
 **Hub**:

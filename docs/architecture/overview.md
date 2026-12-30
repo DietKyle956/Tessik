@@ -47,22 +47,26 @@ Implemented behavior, scoped by component:
 
 - **Contract** - `tessik-contract` defines protocol version `1.0.0`, wire
   types, error codes, card and session payloads, the bounded Sub-Mind
-  `SubMindAnswer` type, frame constants, and canonical fixtures under
-  `contract/fixtures/`; `cargo xtask gen` generates TypeScript and Swift
-  contract and bridge outputs (ADR 0003, 0004, 0005).
+  `SubMindAnswer` type, the `usage_recorded` event and payload types, frame
+  constants, and canonical fixtures under `contract/fixtures/`; `cargo xtask gen`
+  generates TypeScript and Swift contract and bridge outputs (ADR 0003, 0004,
+  0005).
 - **Core** - `tessik-core` implements pure domain logic for Cards, Artifacts,
   Sessions, the Card typed effect gate and execution planning, the
   Special Circumstances provider-conflict decision, the host-tool gate, Card
   body and frame policy, the secret wrapper, keychain seam, redaction, the
-  egress allowlist, and the bounded one-shot Sub-Mind seam (`answer_sub_mind`)
+  egress allowlist, the usage ledger identifier and validation seam in the
+  `usage.rs` module, and the bounded one-shot Sub-Mind seam (`answer_sub_mind`)
   that abstains with the typed `provider_unavailable` reason in V1 without
   creating a Session, tool, network, or usage record until a future
   loopback-only local JEV endpoint lands (ADR 0001, 0005, 0006, 0011).
 - **Store** - `tessik-store` implements the SQLite Record, single writer thread
   with read-only pool, embedded forward-only migrations, commit-then-emit
-  transactions, command receipts, settings, Events, Cards, wakes, Sessions, and
-  Artifact metadata, including atomic Card answer/effect transactions and
-  Card-driven and Session-driven cut-off dismissal (ADR 0002, 0003).
+  transactions, command receipts, settings, Events, Cards, wakes, Sessions,
+  Artifact metadata, and the idempotent `usage_events` ledger with
+  `record_usage` writes and `usage_record_by_message` reads, including atomic
+  Card answer/effect transactions and Card-driven and Session-driven cut-off
+  dismissal (ADR 0002, 0003).
 - **Hub** - `tessik-hub` implements the foreground lifecycle, home and lock
   handling, strict configuration, bootstrap token and `hub.json` discovery,
   structured redacted logging, the loopback HTTP and WebSocket server, Card and
@@ -70,8 +74,9 @@ Implemented behavior, scoped by component:
   storage and garbage collection, the keychain backend, the pre-commit
   `HostEffectHandler` gate and post-commit `HostEffectExecutor` seam wired
   fail-closed to `UnavailableHostEffectHandler` and
-  `UnavailableHostEffectExecutor`, cut-off recovery Card emission, and the cached
-  OMP startup capability probe (ADR 0001, 0004, 0005, 0006, 0009, 0011).
+  `UnavailableHostEffectExecutor`, cut-off recovery Card emission, usage
+  ingestion through `HubUsageRecorder` and `UsageIngestionService`, and the
+  cached OMP startup capability probe (ADR 0001, 0004, 0005, 0006, 0009, 0011).
 - **Agent runtime** - `tessik-agent` implements pinned OMP binary resolution
   and verification, launch preparation and environment sanitization, strict
   Session overlays, RPC v2 framing and connection transport, the host-tool
