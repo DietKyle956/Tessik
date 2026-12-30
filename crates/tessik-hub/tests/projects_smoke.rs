@@ -937,7 +937,14 @@ fn fresh_boot_seeds_personal_project_exactly_once_across_restarts() {
         output.stderr_str()
     );
     #[cfg(not(unix))]
-    let _ = output;
+    // The non-unix shutdown path force-terminates the process, so it must
+    // never report success; asserting this also keeps the captured status and
+    // stderr diagnostic paths live on every platform.
+    assert!(
+        !output.status.success(),
+        "force-terminated hub must not exit successfully\nstderr: {}",
+        output.stderr_str()
+    );
 
     let (_restarted_guard, restarted) = spawn_hub(sandbox.command(), home);
     assert_ne!(restarted.token, info.token, "token must rotate on restart");
