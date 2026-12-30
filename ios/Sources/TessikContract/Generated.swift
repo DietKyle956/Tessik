@@ -3319,6 +3319,96 @@ public struct SubMindAnswer: Codable {
 	}
 }
 
+/// Payload for the durable `usage_recorded` event.
+/// 
+/// Attribution comes from the resolved Session model and role. Required token
+/// counts are always present; optional message, purpose, reasoning, context,
+/// and cost fields are omitted when absent and never defaulted to zero, so a
+/// measured zero stays distinguishable from an absent value. Session, Project,
+/// Task, and Drone references travel in the event's entity refs, not here.
+public struct UsageRecordedPayload: Codable {
+	/// Usage ledger row id.
+	public let usageId: EntityId
+	/// Model role the usage is attributed to.
+	public let role: ModelRole
+	/// Provider that served the request.
+	public let provider: Provider
+	/// Model id that served the request.
+	public let modelId: String
+	/// Assistant message id for OMP rows; absent for Sub-Mind rows.
+	public let messageId: EntityId?
+	/// Sub-Mind typed-question purpose; absent for every other row.
+	public let purpose: String?
+	/// Input tokens consumed by the request.
+	public let inputTokens: UInt64
+	/// Output tokens produced by the model.
+	public let outputTokens: UInt64
+	/// Tokens read from the provider prompt cache.
+	public let cacheReadTokens: UInt64
+	/// Tokens written to the provider prompt cache.
+	public let cacheWriteTokens: UInt64
+	/// Total tokens reported by the provider.
+	public let totalTokens: UInt64
+	/// Reasoning tokens when reported; omitted when absent.
+	public let reasoningTokens: UInt64?
+	/// Context window tokens when reported; omitted when absent.
+	public let contextTokens: UInt64?
+	/// Input cost in USD when reported; omitted when absent.
+	public let costInputUsd: Double?
+	/// Output cost in USD when reported; omitted when absent.
+	public let costOutputUsd: Double?
+	/// Cache-read cost in USD when reported; omitted when absent.
+	public let costCacheReadUsd: Double?
+	/// Cache-write cost in USD when reported; omitted when absent.
+	public let costCacheWriteUsd: Double?
+	/// Total cost in USD when reported; omitted when absent.
+	public let costTotalUsd: Double?
+
+	public init(usageId: EntityId, role: ModelRole, provider: Provider, modelId: String, messageId: EntityId?, purpose: String?, inputTokens: UInt64, outputTokens: UInt64, cacheReadTokens: UInt64, cacheWriteTokens: UInt64, totalTokens: UInt64, reasoningTokens: UInt64?, contextTokens: UInt64?, costInputUsd: Double?, costOutputUsd: Double?, costCacheReadUsd: Double?, costCacheWriteUsd: Double?, costTotalUsd: Double?) {
+		self.usageId = usageId
+		self.role = role
+		self.provider = provider
+		self.modelId = modelId
+		self.messageId = messageId
+		self.purpose = purpose
+		self.inputTokens = inputTokens
+		self.outputTokens = outputTokens
+		self.cacheReadTokens = cacheReadTokens
+		self.cacheWriteTokens = cacheWriteTokens
+		self.totalTokens = totalTokens
+		self.reasoningTokens = reasoningTokens
+		self.contextTokens = contextTokens
+		self.costInputUsd = costInputUsd
+		self.costOutputUsd = costOutputUsd
+		self.costCacheReadUsd = costCacheReadUsd
+		self.costCacheWriteUsd = costCacheWriteUsd
+		self.costTotalUsd = costTotalUsd
+	}
+}
+
+/// Wire shape of the durable `usage_recorded` event.
+/// 
+/// The generic [`Event`](crate::Event) wire envelope carries the same flat
+/// payload fields; this specialized type makes the event schema explicit for
+/// clients and fixtures.
+public struct UsageRecordedEvent: Codable {
+	public let seq: Sequence
+	public let type: String
+	public let actor: EventActor
+	public let createdAt: Timestamp
+	public let refs: EventRefs
+	public let payload: UsageRecordedPayload
+
+	public init(seq: Sequence, type: String, actor: EventActor, createdAt: Timestamp, refs: EventRefs, payload: UsageRecordedPayload) {
+		self.seq = seq
+		self.type = type
+		self.actor = actor
+		self.createdAt = createdAt
+		self.refs = refs
+		self.payload = payload
+	}
+}
+
 /// Closed typed bridge envelope union.
 /// 
 /// Tagged adjacently with `type` (snake_case) and `content`.
@@ -6324,6 +6414,38 @@ public func encodeUnsubscribeStreamFrameJSON(_ value: UnsubscribeStreamFrame) th
 	try ContractWire.encodeJSON(value)
 }
 
+public func decodeUsageRecordedEvent(_ data: Data) throws -> UsageRecordedEvent {
+	try ContractWire.decode(UsageRecordedEvent.self, from: data)
+}
+
+public func decodeUsageRecordedEvent(_ json: String) throws -> UsageRecordedEvent {
+	try ContractWire.decode(UsageRecordedEvent.self, from: json)
+}
+
+public func encodeUsageRecordedEvent(_ value: UsageRecordedEvent) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeUsageRecordedEventJSON(_ value: UsageRecordedEvent) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
+public func decodeUsageRecordedPayload(_ data: Data) throws -> UsageRecordedPayload {
+	try ContractWire.decode(UsageRecordedPayload.self, from: data)
+}
+
+public func decodeUsageRecordedPayload(_ json: String) throws -> UsageRecordedPayload {
+	try ContractWire.decode(UsageRecordedPayload.self, from: json)
+}
+
+public func encodeUsageRecordedPayload(_ value: UsageRecordedPayload) throws -> Data {
+	try ContractWire.encode(value)
+}
+
+public func encodeUsageRecordedPayloadJSON(_ value: UsageRecordedPayload) throws -> String {
+	try ContractWire.encodeJSON(value)
+}
+
 public func decodeVerifyProviderKey(_ data: Data) throws -> VerifyProviderKey {
 	try ContractWire.decode(VerifyProviderKey.self, from: data)
 }
@@ -6582,6 +6704,7 @@ public enum ContractEventOutcome {
 	case turnCutoffDismissed(TurnCutoffDismissedEvent)
 	case turnCutoffOpened(TurnCutoffOpenedEvent)
 	case turnCutoffResolved(TurnCutoffResolvedEvent)
+	case usageRecorded(UsageRecordedEvent)
 	case snapshotResync(reason: String)
 
 	public var eventType: String? {
@@ -6612,6 +6735,8 @@ public enum ContractEventOutcome {
 			return "turn_cutoff_opened"
 		case .turnCutoffResolved:
 			return "turn_cutoff_resolved"
+		case .usageRecorded:
+			return "usage_recorded"
 		case .snapshotResync:
 			return nil
 		}
@@ -6725,6 +6850,13 @@ public func dispatchEventObject(_ object: [String: Any]) -> ContractEventOutcome
 			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
 		}
 		return .turnCutoffResolved(event)
+	case "usage_recorded":
+		guard let eventData = ContractWire.data(from: object),
+			let event = try? ContractWire.decode(UsageRecordedEvent.self, from: eventData)
+		else {
+			return .snapshotResync(reason: "event_payload_decode_failed:\(eventType)")
+		}
+		return .usageRecorded(event)
 	default:
 		return .snapshotResync(reason: "unknown_event_type:\(eventType)")
 	}

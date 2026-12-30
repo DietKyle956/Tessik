@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import {
   BridgeOpenerKind,
   BridgeTheme,
@@ -88,6 +90,7 @@ import {
   decodeTurnCutoffResolvedEvent,
   decodeTurnCutoffStatus,
   decodeUnsubscribeStreamFrame,
+  decodeUsageRecordedEvent,
   decodeWake,
   decodeWakeKind,
   decodeWakeRecipient,
@@ -155,6 +158,7 @@ import {
   encodeTurnCutoffResolvedEvent,
   encodeTurnCutoffStatus,
   encodeUnsubscribeStreamFrame,
+  encodeUsageRecordedEvent,
   encodeWake,
   encodeWakeKind,
   encodeWakeRecipient,
@@ -164,6 +168,10 @@ import {
   encodeBridgeOpenerKind,
   encodeBridgeTheme,
 } from "./generated";
+
+const FIXTURE_DIR = fileURLToPath(
+  new URL("../../../../contract/fixtures/", import.meta.url),
+);
 
 type Mutator = (root: Record<string, unknown>) => void;
 
@@ -1233,6 +1241,42 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "session_renewed_context_overflow_event.json",
+    "event",
+    decodeSessionRenewedEvent,
+    encodeSessionRenewedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "usage_recorded_event.json",
+    "event",
+    decodeUsageRecordedEvent,
+    encodeUsageRecordedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "usage_recorded_event_absent_optional.json",
+    "event",
+    decodeUsageRecordedEvent,
+    encodeUsageRecordedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
     "error.json",
     "error",
     decodeErrorEnvelope,
@@ -1615,134 +1659,11 @@ const FIXTURES: readonly FixtureCase[] = [
 ];
 
 describe("canonical fixtures", () => {
-  test("cover all 124 fixture files and every contract category", () => {
-    const names = FIXTURES.map((fixture) => fixture.name).sort();
-    expect(names).toEqual([
-      "answer_card_command.json",
-      "answer_card_command_answers.json",
-      "bridge_action.json",
-      "bridge_activate.json",
-      "bridge_collect.json",
-      "bridge_collected.json",
-      "bridge_expand_request.json",
-      "bridge_find_marks.json",
-      "bridge_find_page.json",
-      "bridge_init.json",
-      "bridge_key_offer.json",
-      "bridge_opener_request.json",
-      "bridge_ping.json",
-      "bridge_pong.json",
-      "bridge_read_text.json",
-      "bridge_read_text_result.json",
-      "bridge_ready.json",
-      "bridge_resize.json",
-      "bridge_theme.json",
-      "card.json",
-      "card_action.json",
-      "card_answered_event.json",
-      "card_answered_response.json",
-      "card_created_event.json",
-      "card_effect.json",
-      "card_effect_use_other_provider.json",
-      "card_evidence.json",
-      "card_message.json",
-      "card_messages_response.json",
-      "card_note.json",
-      "card_read_event.json",
-      "card_read_response.json",
-      "card_replied_event.json",
-      "card_replied_response.json",
-      "card_resolution_effect_failed.json",
-      "card_resolution_effect_succeeded.json",
-      "card_resolution_reply.json",
-      "card_revised_event.json",
-      "card_revision.json",
-      "card_revision_media_scripts.json",
-      "card_snapshot.json",
-      "card_snapshot_with_evidence.json",
-      "card_with_evidence.json",
-      "card_withdrawn_event.json",
-      "card_withdrawn_response.json",
-      "check_fact_github.json",
-      "check_fact_local.json",
-      "clear_role_override_command.json",
-      "command.json",
-      "command_response.json",
-      "error.json",
-      "error_without_request_id.json",
-      "events.json",
-      "hub_name_set_event.json",
-      "mark_card_read_command.json",
-      "meta.json",
-      "model_role_assignments.json",
-      "model_role_changed_cleared_event.json",
-      "model_role_changed_event.json",
-      "model_role_overrides.json",
-      "provider_key_removed_response.json",
-      "provider_key_saved_response.json",
-      "provider_key_verified_response.json",
-      "provider_status.json",
-      "provider_status_changed_event.json",
-      "provider_status_changed_removed_event.json",
-      "remove_provider_key_command.json",
-      "reply_to_card_command.json",
-      "role_assignment.json",
-      "role_assignment_sub_mind.json",
-      "role_override_cleared_response.json",
-      "role_override_set_response.json",
-      "save_provider_key_command.json",
-      "session_assistant_delta.json",
-      "session_assistant_message.json",
-      "session_assistant_message_usage_without_cost.json",
-      "session_assistant_message_without_usage.json",
-      "session_context_compacted.json",
-      "session_context_compacted_minimal.json",
-      "session_model_changed.json",
-      "session_model_changed_thinking.json",
-      "session_notice.json",
-      "session_process_exited.json",
-      "session_process_exited_without_exit_code.json",
-      "session_renewed_event.json",
-      "session_renewed_resume_failure_event.json",
-      "session_snapshot.json",
-      "session_snapshot_idle.json",
-      "session_status.json",
-      "session_steering_updated.json",
-      "session_thinking_delta.json",
-      "session_tool_call_finished.json",
-      "session_tool_call_finished_truncated.json",
-      "session_tool_call_started.json",
-      "session_tool_call_started_truncated.json",
-      "session_turn_failed.json",
-      "session_turn_failed_minimal.json",
-      "session_user_message.json",
-      "set_role_override_command.json",
-      "snapshot.json",
-      "sub_mind_answer_aborted.json",
-      "sub_mind_answer_abstained.json",
-      "sub_mind_answer_answered.json",
-      "sub_mind_answer_failed.json",
-      "sub_mind_answer_key_rejected.json",
-      "sub_mind_answer_no_model.json",
-      "sub_mind_answer_rate_limited.json",
-      "sub_mind_answer_timeout.json",
-      "turn_cutoff.json",
-      "turn_cutoff_dismissed_event.json",
-      "turn_cutoff_opened_event.json",
-      "turn_cutoff_resolved_event.json",
-      "verify_provider_key_command.json",
-      "wake_card_answered.json",
-      "wake_card_replied.json",
-      "withdraw_card_command.json",
-      "ws_error.json",
-      "ws_event.json",
-      "ws_hello.json",
-      "ws_resync_required.json",
-      "ws_stream.json",
-      "ws_subscribe_stream.json",
-      "ws_unsubscribe_stream.json",
-      "ws_welcome.json",
-    ]);
+  test("cover every fixture file on disk and every contract category", () => {
+    const names = readdirSync(FIXTURE_DIR)
+      .filter((name) => name.endsWith(".json"))
+      .sort();
+    expect(names).toEqual(FIXTURES.map((fixture) => fixture.name).sort());
 
     const categories = FIXTURES.map((fixture) => fixture.category).sort();
     expect(categories).toEqual([
@@ -1804,6 +1725,9 @@ describe("canonical fixtures", () => {
       "command-result",
       "error",
       "error",
+      "event",
+      "event",
+      "event",
       "event",
       "event",
       "event",
@@ -2075,6 +1999,97 @@ describe("canonical fixtures", () => {
     });
   });
 
+  test("usage_recorded fixtures carry attribution and keep absent optionals distinct", async () => {
+    const full = decodeUsageRecordedEvent(
+      await readFixture("usage_recorded_event.json"),
+    );
+    expect(full.seq).toBe(1);
+    expect(full.type).toBe("usage_recorded");
+    expect(full.actor).toEqual({ kind: "host" });
+    expect(full.createdAt).toBe("2026-12-16T16:54:00.000Z");
+    expect(full.refs).toEqual({
+      projectId: "0190d8f0-0000-7000-8000-000000000003",
+      taskId: "0190d8f0-0000-7000-8000-000000000004",
+      droneId: "0190d8f0-0000-7000-8000-000000000005",
+      cardId: null,
+      sessionId: "0190d8f0-0000-7000-8000-000000000902",
+    });
+    expect(full.payload).toEqual({
+      usageId: "0190d8f0-0000-7000-8000-000000000501",
+      role: "drone",
+      provider: "deepseek",
+      modelId: "deepseek-v4-flash",
+      messageId: "0190d8f0-0000-7000-8000-000000000302",
+      inputTokens: 1200,
+      outputTokens: 340,
+      cacheReadTokens: 100,
+      cacheWriteTokens: 50,
+      totalTokens: 1690,
+      reasoningTokens: 80,
+      contextTokens: 2048,
+      costInputUsd: 0.0012,
+      costOutputUsd: 0.0034,
+      costCacheReadUsd: 0.0001,
+      costCacheWriteUsd: 0.0002,
+      costTotalUsd: 0.0049,
+    });
+
+    const absentRaw = await readFixture(
+      "usage_recorded_event_absent_optional.json",
+    );
+    const absent = decodeUsageRecordedEvent(absentRaw);
+    expect(absent.seq).toBe(2);
+    expect(absent.type).toBe("usage_recorded");
+    expect(absent.createdAt).toBe("2026-12-16T16:54:30.000Z");
+    expect(absent.refs).toEqual({
+      projectId: null,
+      taskId: null,
+      droneId: null,
+      cardId: null,
+      sessionId: "0190d8f0-0000-7000-8000-000000000903",
+    });
+    expect(absent.payload).toEqual({
+      usageId: "0190d8f0-0000-7000-8000-000000000502",
+      role: "mind",
+      provider: "deepseek",
+      modelId: "deepseek-v4-flash",
+      messageId: "0190d8f0-0000-7000-8000-000000000303",
+      inputTokens: 100,
+      outputTokens: 25,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      totalTokens: 125,
+    });
+    for (const field of [
+      "reasoningTokens",
+      "contextTokens",
+      "costInputUsd",
+      "costOutputUsd",
+      "costCacheReadUsd",
+      "costCacheWriteUsd",
+      "costTotalUsd",
+    ]) {
+      expect(absent.payload).not.toHaveProperty(field);
+      expect(encodeUsageRecordedEvent(absent)).not.toContain(`"${field}"`);
+    }
+    expect(absent.payload).toHaveProperty("cacheReadTokens", 0);
+    expect(absent.payload).toHaveProperty("cacheWriteTokens", 0);
+    expect(absentRaw).not.toContain("cost");
+  });
+
+  test("usage_recorded payload keeps explicit zero cost distinct from absent", () => {
+    const wire =
+      '{"actor":{"kind":"host"},"createdAt":"2026-12-16T16:55:00.000Z","payload":{"cacheReadTokens":0,"cacheWriteTokens":0,"costTotalUsd":0,"inputTokens":0,"messageId":"0190d8f0-0000-7000-8000-000000000304","modelId":"deepseek-v4-flash","outputTokens":0,"provider":"deepseek","role":"mind","totalTokens":0,"usageId":"0190d8f0-0000-7000-8000-000000000503"},"refs":{"cardId":null,"droneId":null,"projectId":null,"sessionId":null,"taskId":null},"seq":3,"type":"usage_recorded"}';
+    const event = decodeUsageRecordedEvent(wire);
+    expect(event.payload.costTotalUsd).toBe(0);
+    expect(event.payload).toHaveProperty("costTotalUsd", 0);
+    expect(event.payload).not.toHaveProperty("costInputUsd");
+    expect(event.payload.inputTokens).toBe(0);
+    const encoded = encodeUsageRecordedEvent(event);
+    expect(encoded).toContain('"costTotalUsd":0');
+    expect(encoded).not.toContain("costInputUsd");
+  });
+
   test("snapshot settings carry resolved defaults and unconfigured providers", async () => {
     const snapshot = decodeSnapshot(await readFixture("snapshot.json"));
     expect(snapshot.settings.modelRoles).toBeDefined();
@@ -2198,6 +2213,7 @@ describe("card contract coverage", () => {
       [SessionRenewedReason.WorktreeChanged, "worktree_changed"],
       [SessionRenewedReason.FileMissing, "file_missing"],
       [SessionRenewedReason.FileCorrupt, "file_corrupt"],
+      [SessionRenewedReason.ContextOverflow, "context_overflow"],
     ];
     for (const [value, wire] of cases) {
       expect(decodeSessionRenewedReason(JSON.stringify(wire))).toBe(value);

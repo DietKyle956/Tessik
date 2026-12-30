@@ -2110,6 +2110,7 @@ dependencies = [
  "time",
  "tokio",
  "toml",
+ "tracing",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
  "zeroize",

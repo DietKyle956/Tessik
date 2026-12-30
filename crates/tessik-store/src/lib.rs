@@ -23,28 +23,29 @@ use tessik_contract::{
     EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED,
     EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED,
     EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED, EVENT_TURN_CUTOFF_DISMISSED,
-    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, EventActor, EventPayload, EventRefs,
-    HubNameSet, ModelRole, ModelRoleChangedPayload, Provider, ProviderStatusChangedPayload,
-    ProviderVerification, RoleAssignment, RoleOverrideCleared, RoleOverrideSet, Sequence,
-    SessionRenewedPayload, SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload,
-    TurnCutoffOpenedPayload, TurnCutoffResolvedPayload, TurnCutoffStatus, Wake, WakeKind,
-    WakePayload, WakeRecipient, WakeStatus,
+    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, EVENT_USAGE_RECORDED, EventActor,
+    EventPayload, EventRefs, HubNameSet, ModelRole, ModelRoleChangedPayload, Provider,
+    ProviderStatusChangedPayload, ProviderVerification, RoleAssignment, RoleOverrideCleared,
+    RoleOverrideSet, Sequence, SessionRenewedPayload, SessionSnapshot, TurnCutoff,
+    TurnCutoffDismissedPayload, TurnCutoffOpenedPayload, TurnCutoffResolvedPayload,
+    TurnCutoffStatus, UsageRecordedPayload, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{
     Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
     CardEffectExecutionPlan, CardEffectHostFacts, CardEffectPlanOutcome, CardIds, CardReplyView,
     CardResolutionError, CardRevisionChange, CardRevisionView, CardValidationError,
     CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord, PROVIDER_KEY_ACCOUNTS,
-    RenewSessionCommittedEvent, RenewSessionOutcome, RenewSessionRecord, SessionLedger,
-    SessionLedgerError, SessionRecord, SessionRowStatus, build_new_session_renewal,
+    RecordUsageInput, RenewSessionCommittedEvent, RenewSessionOutcome, RenewSessionRecord,
+    SessionLedger, SessionLedgerError, SessionRecord, SessionRowStatus, build_new_session_renewal,
     card_actions_reference_cutoff, card_effect_cutoff_id, emit_card as core_emit_card,
-    new_card_message_id, new_card_resolution_id, new_turn_cutoff_id, new_wake_id,
-    normalize_effect_error_message, parse_model_role_overrides, parse_session_kind,
+    new_card_message_id, new_card_resolution_id, new_turn_cutoff_id, new_usage_record_id,
+    new_wake_id, normalize_effect_error_message, parse_model_role_overrides, parse_session_kind,
     plan_card_answer, plan_card_author_reply, plan_card_effect, plan_card_withdraw,
     provider_key_account, provider_status_for, revise_card as core_revise_card, validate_artifact,
     validate_artifact_link, validate_card_message_body, validate_open_session_record,
     validate_renew_session_record, validate_resolution_result, validate_session_dir,
-    validate_session_id, validate_session_record,
+    validate_session_id, validate_session_record, validate_usage_record_input,
+    validate_usage_reference,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -57,7 +58,7 @@ pub const META_RECORD_ID: &str = "record_id";
 pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
 
 /// Latest schema version understood by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 9;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 10;
 
 /// Settings key holding sanitized provider verification status.
 const PROVIDER_STATUS_SETTING_KEY: &str = "provider_status";
@@ -105,6 +106,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 9,
         sql: include_str!("../migrations/0009_turn_cutoff_context.sql"),
+    },
+    Migration {
+        version: 10,
+        sql: include_str!("../migrations/0010_usage_events.sql"),
     },
 ];
 
@@ -286,6 +291,77 @@ pub struct OpenTurnCutoff {
     pub cutoff: TurnCutoff,
     pub role: Option<ModelRole>,
     pub provider: Option<Provider>,
+}
+
+/// Usage ledger row read back from the store (ADR 0005).
+///
+/// Absent cost, reasoning, and context values are `None`; a measured zero
+/// stays a zero so the two never collapse into each other. OMP rows carry
+/// their Session and message references; reserved Sub-Mind rows keep both
+/// `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageRecord {
+    /// Ledger row id (UUIDv7).
+    pub id: String,
+    /// Session the assistant message belongs to; absent for Sub-Mind rows.
+    pub session_id: Option<String>,
+    /// Normalized assistant message id; absent for Sub-Mind rows.
+    pub message_id: Option<String>,
+    /// Project scope recorded when the caller has it.
+    pub project_id: Option<String>,
+    /// Task scope recorded when the caller has it.
+    pub task_id: Option<String>,
+    /// Drone scope recorded when the caller has it.
+    pub drone_id: Option<String>,
+    /// Model role the usage is attributed to.
+    pub role: ModelRole,
+    /// Sub-Mind typed-question purpose; absent for every other row.
+    pub purpose: Option<String>,
+    /// Provider that served the request.
+    pub provider: Provider,
+    /// Model id that served the request.
+    pub model_id: String,
+    /// Input tokens consumed by the request.
+    pub input_tokens: u64,
+    /// Output tokens produced by the model.
+    pub output_tokens: u64,
+    /// Tokens read from the provider prompt cache.
+    pub cache_read_tokens: u64,
+    /// Tokens written to the provider prompt cache.
+    pub cache_write_tokens: u64,
+    /// Total tokens reported by the provider.
+    pub total_tokens: u64,
+    /// Reasoning tokens when reported; `None` when absent.
+    pub reasoning_tokens: Option<u64>,
+    /// Context window tokens when reported; `None` when absent.
+    pub context_tokens: Option<u64>,
+    /// Input cost in USD when reported; `None` when absent.
+    pub cost_input_usd: Option<f64>,
+    /// Output cost in USD when reported; `None` when absent.
+    pub cost_output_usd: Option<f64>,
+    /// Cache-read cost in USD when reported; `None` when absent.
+    pub cost_cache_read_usd: Option<f64>,
+    /// Cache-write cost in USD when reported; `None` when absent.
+    pub cost_cache_write_usd: Option<f64>,
+    /// Total cost in USD when reported; `None` when absent.
+    pub cost_total_usd: Option<f64>,
+    /// Row creation timestamp in UTC epoch milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// Result of recording one usage ledger row with its compact event.
+///
+/// A fresh observation commits the row plus one `usage_recorded` event; a
+/// duplicate message-end observation returns the existing row with no new
+/// committed event.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageRecordOutcome {
+    /// The stored row: freshly written, or existing on a duplicate.
+    pub usage: UsageRecord,
+    /// Events committed by this call; empty for a duplicate observation.
+    pub committed_events: Vec<StoredEvent>,
+    /// Whether this call committed a new row and event.
+    pub committed: bool,
 }
 
 /// Caller-supplied update to the linked recovery Card when recording one
@@ -778,6 +854,10 @@ enum WriterCommand {
         transition: TurnCutoffTransition,
         resolved_at_ms: i64,
         reply: Sender<Result<TurnCutoffOutcome, StoreError>>,
+    },
+    RecordUsage {
+        input: RecordUsageInput,
+        reply: Sender<Result<UsageRecordOutcome, StoreError>>,
     },
     RenewSession {
         renewal: RenewSessionRecord,
@@ -1847,6 +1927,47 @@ impl Store {
         Ok(self.get_open_turn_cutoff(session_id)?.is_some())
     }
 
+    /// Records one idempotent usage ledger row with its compact
+    /// `usage_recorded` event through the writer thread (ADR 0005).
+    ///
+    /// The row and its event commit together in one writer transaction. A
+    /// duplicate message-end observation for an existing `(session_id,
+    /// message_id)` returns the stored row and commits no new event. The
+    /// store generates the UUIDv7 row id; role, provider, and model
+    /// attribution come from the caller's resolved Session model and role.
+    /// Absent cost, reasoning, and context values stay NULL; measured zeros
+    /// stay zero. Reserved Sub-Mind rows keep both references NULL and are
+    /// never deduplicated against each other; V1 emits none from the
+    /// runtime. Invalid input is refused with [`StoreError::InvalidInput`]
+    /// and writes nothing.
+    pub fn record_usage(&self, input: RecordUsageInput) -> Result<UsageRecordOutcome, StoreError> {
+        validate_record_usage_input(&input)?;
+        self.roundtrip_writer(|reply| WriterCommand::RecordUsage { input, reply })
+    }
+
+    /// Reads one usage ledger row by its `(session_id, message_id)` key
+    /// through the read-only pool, without writing or emitting events.
+    ///
+    /// Absent cost, reasoning, and context values come back as `None` and a
+    /// measured zero stays a zero, matching the committed row. An unknown
+    /// `(session_id, message_id)` pair returns `Ok(None)`. Malformed
+    /// references (empty or containing control characters) are refused with
+    /// [`StoreError::InvalidInput`] through the core domain rule before the
+    /// read runs, and write nothing.
+    pub fn usage_record_by_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<UsageRecord>, StoreError> {
+        validate_usage_reference(session_id)
+            .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
+        validate_usage_reference(message_id)
+            .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
+        let mut pooled = self.inner.read_pool.checkout()?;
+        let conn = pooled.connection();
+        query_usage_record_by_message(conn, session_id, message_id)
+    }
+
     fn roundtrip_writer<T>(
         &self,
         command: impl FnOnce(Sender<Result<T, StoreError>>) -> WriterCommand,
@@ -2855,6 +2976,9 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
                     transition,
                     resolved_at_ms,
                 ));
+            }
+            Ok(WriterCommand::RecordUsage { input, reply }) => {
+                let _ = reply.send(record_usage_command(&mut conn, input));
             }
             Ok(WriterCommand::RenewSession { renewal, reply }) => {
                 let _ = reply.send(renew_session_command(&mut conn, renewal));
@@ -5249,6 +5373,334 @@ fn transition_turn_cutoff_command(
     let outcome = transition_open_turn_cutoff_in_tx(&tx, cutoff_id, transition, resolved_at_ms)?;
     tx.commit()?;
     Ok(outcome)
+}
+
+fn validate_record_usage_input(input: &RecordUsageInput) -> Result<(), StoreError> {
+    validate_usage_record_input(input)
+        .map_err(|error| StoreError::InvalidInput(error.message().to_string()))?;
+    format_timestamp_ms(input.created_at_ms)
+        .map_err(|_| StoreError::InvalidInput("usage timestamp is out of range".to_string()))?;
+    Ok(())
+}
+
+/// Records one idempotent usage ledger row inside the writer transaction.
+///
+/// A duplicate message-end observation for an existing `(session_id,
+/// message_id)` returns the stored row and commits nothing. Reserved Sub-Mind
+/// rows keep both references NULL and are never deduplicated; each call
+/// records one row. A fresh observation inserts the row and its compact
+/// `usage_recorded` event together, so a failed event insert rolls the row
+/// back with the transaction.
+fn record_usage_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    input: RecordUsageInput,
+) -> Result<UsageRecordOutcome, StoreError> {
+    if let (Some(session_id), Some(message_id)) =
+        (input.session_id.as_deref(), input.message_id.as_deref())
+        && let Some(existing) = query_usage_record_by_message(tx, session_id, message_id)?
+    {
+        return Ok(UsageRecordOutcome {
+            usage: existing,
+            committed_events: Vec::new(),
+            committed: false,
+        });
+    }
+    let id = new_usage_record_id();
+    insert_usage_record_in_tx(tx, &id, &input)?;
+    let usage = query_usage_record_by_id(tx, &id)?.ok_or(StoreError::Corrupt)?;
+    let event = insert_usage_recorded_event_in_tx(tx, &id, &input)?;
+    Ok(UsageRecordOutcome {
+        usage,
+        committed_events: vec![event],
+        committed: true,
+    })
+}
+
+fn record_usage_command(
+    conn: &mut Connection,
+    input: RecordUsageInput,
+) -> Result<UsageRecordOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    let outcome = record_usage_in_tx(&tx, input)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+const USAGE_SELECT_COLUMNS: &str = "id, session_id, message_id, project_id, task_id, drone_id, \
+     role, purpose, provider, model_id, input_tokens, output_tokens, cache_read_tokens, \
+     cache_write_tokens, total_tokens, reasoning_tokens, context_tokens, cost_input_usd, \
+     cost_output_usd, cost_cache_read_usd, cost_cache_write_usd, cost_total_usd, created_at";
+
+struct RawUsageRow {
+    id: String,
+    session_id: Option<String>,
+    message_id: Option<String>,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    drone_id: Option<String>,
+    role: String,
+    purpose: Option<String>,
+    provider: String,
+    model_id: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    total_tokens: i64,
+    reasoning_tokens: Option<i64>,
+    context_tokens: Option<i64>,
+    cost_input_usd: Option<f64>,
+    cost_output_usd: Option<f64>,
+    cost_cache_read_usd: Option<f64>,
+    cost_cache_write_usd: Option<f64>,
+    cost_total_usd: Option<f64>,
+    created_at_ms: i64,
+}
+
+impl RawUsageRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            session_id: row.get(1)?,
+            message_id: row.get(2)?,
+            project_id: row.get(3)?,
+            task_id: row.get(4)?,
+            drone_id: row.get(5)?,
+            role: row.get(6)?,
+            purpose: row.get(7)?,
+            provider: row.get(8)?,
+            model_id: row.get(9)?,
+            input_tokens: row.get(10)?,
+            output_tokens: row.get(11)?,
+            cache_read_tokens: row.get(12)?,
+            cache_write_tokens: row.get(13)?,
+            total_tokens: row.get(14)?,
+            reasoning_tokens: row.get(15)?,
+            context_tokens: row.get(16)?,
+            cost_input_usd: row.get(17)?,
+            cost_output_usd: row.get(18)?,
+            cost_cache_read_usd: row.get(19)?,
+            cost_cache_write_usd: row.get(20)?,
+            cost_total_usd: row.get(21)?,
+            created_at_ms: row.get(22)?,
+        })
+    }
+
+    /// Parses the stored row into a typed [`UsageRecord`]. Unknown roles,
+    /// providers, negative counts, and half-set Session/message pairs are
+    /// corruption because the schema CHECK constraints bound written values.
+    fn into_usage_record(self) -> Result<UsageRecord, StoreError> {
+        validate_stored_usage_reference(&self.id)?;
+        validate_stored_optional_usage_reference(&self.session_id)?;
+        validate_stored_optional_usage_reference(&self.message_id)?;
+        validate_stored_optional_usage_reference(&self.project_id)?;
+        validate_stored_optional_usage_reference(&self.task_id)?;
+        validate_stored_optional_usage_reference(&self.drone_id)?;
+        validate_stored_optional_usage_reference(&self.purpose)?;
+        if (self.session_id.is_none()) != (self.message_id.is_none()) {
+            return Err(StoreError::Corrupt);
+        }
+        let role = ModelRole::parse(&self.role).ok_or(StoreError::Corrupt)?;
+        let provider = Provider::parse(&self.provider).ok_or(StoreError::Corrupt)?;
+        validate_stored_usage_reference(&self.model_id)?;
+        let input_tokens = u64::try_from(self.input_tokens).map_err(|_| StoreError::Corrupt)?;
+        let output_tokens = u64::try_from(self.output_tokens).map_err(|_| StoreError::Corrupt)?;
+        let cache_read_tokens =
+            u64::try_from(self.cache_read_tokens).map_err(|_| StoreError::Corrupt)?;
+        let cache_write_tokens =
+            u64::try_from(self.cache_write_tokens).map_err(|_| StoreError::Corrupt)?;
+        let total_tokens = u64::try_from(self.total_tokens).map_err(|_| StoreError::Corrupt)?;
+        let reasoning_tokens = self
+            .reasoning_tokens
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| StoreError::Corrupt)?;
+        let context_tokens = self
+            .context_tokens
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| StoreError::Corrupt)?;
+        if self.created_at_ms < 0 {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(UsageRecord {
+            id: self.id,
+            session_id: self.session_id,
+            message_id: self.message_id,
+            project_id: self.project_id,
+            task_id: self.task_id,
+            drone_id: self.drone_id,
+            role,
+            purpose: self.purpose,
+            provider,
+            model_id: self.model_id,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            total_tokens,
+            reasoning_tokens,
+            context_tokens,
+            cost_input_usd: self.cost_input_usd,
+            cost_output_usd: self.cost_output_usd,
+            cost_cache_read_usd: self.cost_cache_read_usd,
+            cost_cache_write_usd: self.cost_cache_write_usd,
+            cost_total_usd: self.cost_total_usd,
+            created_at_ms: self.created_at_ms,
+        })
+    }
+}
+
+/// A stored usage reference must satisfy the domain reference rule in
+/// tessik-core; any refusal means the stored bytes drifted from both the
+/// schema CHECK constraints and the typed write boundary, so it maps to corruption.
+fn validate_stored_usage_reference(value: &str) -> Result<(), StoreError> {
+    validate_usage_reference(value).map_err(|_| StoreError::Corrupt)
+}
+
+fn validate_stored_optional_usage_reference(value: &Option<String>) -> Result<(), StoreError> {
+    match value {
+        Some(value) => validate_stored_usage_reference(value),
+        None => Ok(()),
+    }
+}
+
+fn query_usage_record_by_message(
+    conn: &Connection,
+    session_id: &str,
+    message_id: &str,
+) -> Result<Option<UsageRecord>, StoreError> {
+    let sql = format!(
+        "SELECT {USAGE_SELECT_COLUMNS} FROM usage_events WHERE session_id = ?1 AND message_id = ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query_map(params![session_id, message_id], RawUsageRow::from_row)?;
+    match rows.next() {
+        Some(row) => Ok(Some(row?.into_usage_record()?)),
+        None => Ok(None),
+    }
+}
+
+fn query_usage_record_by_id(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<UsageRecord>, StoreError> {
+    let sql = format!("SELECT {USAGE_SELECT_COLUMNS} FROM usage_events WHERE id = ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query_map(params![id], RawUsageRow::from_row)?;
+    match rows.next() {
+        Some(row) => Ok(Some(row?.into_usage_record()?)),
+        None => Ok(None),
+    }
+}
+
+fn usage_token_db(tokens: u64) -> Result<i64, StoreError> {
+    i64::try_from(tokens).map_err(|_| {
+        StoreError::InvalidInput("usage token count exceeds storage range".to_string())
+    })
+}
+
+fn insert_usage_record_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    input: &RecordUsageInput,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO usage_events (id, session_id, message_id, project_id, task_id, drone_id, \
+         role, purpose, provider, model_id, input_tokens, output_tokens, cache_read_tokens, \
+         cache_write_tokens, total_tokens, reasoning_tokens, context_tokens, cost_input_usd, \
+         cost_output_usd, cost_cache_read_usd, cost_cache_write_usd, cost_total_usd, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+         ?18, ?19, ?20, ?21, ?22, ?23)",
+        params![
+            id,
+            input.session_id,
+            input.message_id,
+            input.project_id,
+            input.task_id,
+            input.drone_id,
+            input.role.as_str(),
+            input.purpose,
+            input.provider.as_str(),
+            input.model_id,
+            usage_token_db(input.usage.input_tokens.into())?,
+            usage_token_db(input.usage.output_tokens.into())?,
+            usage_token_db(input.usage.cache_read_tokens.into())?,
+            usage_token_db(input.usage.cache_write_tokens.into())?,
+            usage_token_db(input.usage.total_tokens.into())?,
+            input
+                .usage
+                .reasoning_tokens
+                .map(|tokens| usage_token_db(tokens.into()))
+                .transpose()?,
+            input
+                .usage
+                .context_tokens
+                .map(|tokens| usage_token_db(tokens.into()))
+                .transpose()?,
+            input.usage.cost_input_usd,
+            input.usage.cost_output_usd,
+            input.usage.cost_cache_read_usd,
+            input.usage.cost_cache_write_usd,
+            input.usage.cost_total_usd,
+            input.created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    Ok(())
+}
+
+fn insert_usage_recorded_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    input: &RecordUsageInput,
+) -> Result<StoredEvent, StoreError> {
+    let actor = EventActor {
+        kind: ActorKind::Host,
+    };
+    let refs = EventRefs {
+        project_id: input.project_id.clone(),
+        task_id: input.task_id.clone(),
+        drone_id: input.drone_id.clone(),
+        card_id: None,
+        session_id: input.session_id.clone(),
+    };
+    let payload = EventPayload::from_usage_recorded(&UsageRecordedPayload {
+        usage_id: id.to_string(),
+        role: input.role,
+        provider: input.provider,
+        model_id: input.model_id.clone(),
+        message_id: input.message_id.clone(),
+        purpose: input.purpose.clone(),
+        input_tokens: input.usage.input_tokens,
+        output_tokens: input.usage.output_tokens,
+        cache_read_tokens: input.usage.cache_read_tokens,
+        cache_write_tokens: input.usage.cache_write_tokens,
+        total_tokens: input.usage.total_tokens,
+        reasoning_tokens: input.usage.reasoning_tokens,
+        context_tokens: input.usage.context_tokens,
+        cost_input_usd: input.usage.cost_input_usd,
+        cost_output_usd: input.usage.cost_output_usd,
+        cost_cache_read_usd: input.usage.cost_cache_read_usd,
+        cost_cache_write_usd: input.usage.cost_cache_write_usd,
+        cost_total_usd: input.usage.cost_total_usd,
+    });
+    let seq = insert_event_in_tx(
+        tx,
+        EVENT_USAGE_RECORDED,
+        &actor,
+        &refs,
+        &payload,
+        input.created_at_ms,
+    )?;
+    Ok(StoredEvent {
+        seq,
+        event_type: EVENT_USAGE_RECORDED.to_string(),
+        actor,
+        created_at_ms: input.created_at_ms,
+        refs,
+        payload,
+    })
 }
 
 /// Record one provider key verification rejection against an open auth cut-off

@@ -323,6 +323,7 @@ final class ContractFixtureTests: XCTestCase {
             XCTAssertEqual(try decodeThinkingLevel("\"\(wire)\""), level)
         }
         XCTAssertNil(ThinkingLevel(rawValue: "future_level"))
+        XCTAssertThrowsError(try decodeThinkingLevel(#""future_level""#))
 
         let verifications: [(ProviderVerification, String)] = [
             (.verified, "verified"),
@@ -848,6 +849,27 @@ final class ContractFixtureTests: XCTestCase {
         assertFixtureBytes(try encodeSessionRenewedEventJSON(event), equalsFixture: fixtureText)
     }
 
+    func testSessionRenewedContextOverflowEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("session_renewed_context_overflow_event.json")
+        let event = try decodeSessionRenewedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 8)
+        XCTAssertEqual(event.type, "session_renewed")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:56:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.refs.taskId, "0190d8f0-0000-7000-8000-000000000004")
+        XCTAssertEqual(event.refs.droneId, "0190d8f0-0000-7000-8000-000000000005")
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertEqual(event.refs.sessionId, "0190d8f0-0000-7000-8000-000000000802")
+        XCTAssertEqual(event.payload.previousSessionId, "0190d8f0-0000-7000-8000-000000000801")
+        XCTAssertEqual(event.payload.sessionId, "0190d8f0-0000-7000-8000-000000000802")
+        XCTAssertEqual(event.payload.reason.rawValue, "context_overflow")
+        XCTAssertNil(event.payload.resumeFailure)
+
+        assertFixtureBytes(try encodeSessionRenewedEventJSON(event), equalsFixture: fixtureText)
+    }
+
     func testSessionRenewedWireValuesMatchDocumentedValues() throws {
         XCTAssertEqual(SessionKind.mind.rawValue, "mind")
         XCTAssertEqual(SessionKind.drone.rawValue, "drone")
@@ -861,6 +883,7 @@ final class ContractFixtureTests: XCTestCase {
             (.worktreeChanged, "worktree_changed"),
             (.fileMissing, "file_missing"),
             (.fileCorrupt, "file_corrupt"),
+            (.contextOverflow, "context_overflow"),
         ]
         for (reason, wire) in reasons {
             XCTAssertEqual(reason.rawValue, wire)
@@ -4227,5 +4250,139 @@ final class ContractFixtureTests: XCTestCase {
         XCTAssertEqual(decodedIdle.kind, .mind)
         XCTAssertFalse(decodedIdle.paused)
         XCTAssertNil(decodedIdle.openCutoff)
+    }
+
+    func testUsageRecordedEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("usage_recorded_event.json")
+        let event = try decodeUsageRecordedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 1)
+        XCTAssertEqual(event.type, "usage_recorded")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:54:00.000Z")
+        XCTAssertEqual(event.refs.projectId, "0190d8f0-0000-7000-8000-000000000003")
+        XCTAssertEqual(event.refs.taskId, "0190d8f0-0000-7000-8000-000000000004")
+        XCTAssertEqual(event.refs.droneId, "0190d8f0-0000-7000-8000-000000000005")
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertEqual(event.refs.sessionId, "0190d8f0-0000-7000-8000-000000000902")
+
+        let payload = event.payload
+        XCTAssertEqual(payload.usageId, "0190d8f0-0000-7000-8000-000000000501")
+        XCTAssertEqual(payload.role, .drone)
+        XCTAssertEqual(payload.provider, .deepseek)
+        XCTAssertEqual(payload.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000302")
+        XCTAssertEqual(payload.inputTokens, 1200)
+        XCTAssertEqual(payload.outputTokens, 340)
+        XCTAssertEqual(payload.cacheReadTokens, 100)
+        XCTAssertEqual(payload.cacheWriteTokens, 50)
+        XCTAssertEqual(payload.totalTokens, 1690)
+        XCTAssertEqual(payload.reasoningTokens, 80)
+        XCTAssertEqual(payload.contextTokens, 2048)
+        XCTAssertEqual(payload.costInputUsd ?? -1, 0.0012)
+        XCTAssertEqual(payload.costOutputUsd ?? -1, 0.0034)
+        XCTAssertEqual(payload.costCacheReadUsd ?? -1, 0.0001)
+        XCTAssertEqual(payload.costCacheWriteUsd ?? -1, 0.0002)
+        XCTAssertEqual(payload.costTotalUsd ?? -1, 0.0049)
+
+        assertFixtureBytes(try encodeUsageRecordedEventJSON(event), equalsFixture: fixtureText)
+    }
+
+    func testUsageRecordedAbsentOptionalEventFixtureRoundTrip() throws {
+        let fixtureText = try loadFixture("usage_recorded_event_absent_optional.json")
+        let event = try decodeUsageRecordedEvent(fixtureText)
+
+        XCTAssertEqual(event.seq, 2)
+        XCTAssertEqual(event.type, "usage_recorded")
+        XCTAssertEqual(event.actor.kind.rawValue, "host")
+        XCTAssertEqual(event.createdAt, "2026-12-16T16:54:30.000Z")
+        XCTAssertNil(event.refs.projectId)
+        XCTAssertNil(event.refs.taskId)
+        XCTAssertNil(event.refs.droneId)
+        XCTAssertNil(event.refs.cardId)
+        XCTAssertEqual(event.refs.sessionId, "0190d8f0-0000-7000-8000-000000000903")
+
+        let payload = event.payload
+        XCTAssertEqual(payload.usageId, "0190d8f0-0000-7000-8000-000000000502")
+        XCTAssertEqual(payload.role, .mind)
+        XCTAssertEqual(payload.provider, .deepseek)
+        XCTAssertEqual(payload.modelId, "deepseek-v4-flash")
+        XCTAssertEqual(payload.messageId, "0190d8f0-0000-7000-8000-000000000303")
+        XCTAssertEqual(payload.inputTokens, 100)
+        XCTAssertEqual(payload.outputTokens, 25)
+        XCTAssertEqual(payload.cacheReadTokens, 0)
+        XCTAssertEqual(payload.cacheWriteTokens, 0)
+        XCTAssertEqual(payload.totalTokens, 125)
+        XCTAssertNil(payload.reasoningTokens)
+        XCTAssertNil(payload.contextTokens)
+        XCTAssertNil(payload.costInputUsd)
+        XCTAssertNil(payload.costOutputUsd)
+        XCTAssertNil(payload.costCacheReadUsd)
+        XCTAssertNil(payload.costCacheWriteUsd)
+        XCTAssertNil(payload.costTotalUsd)
+
+        let encoded = try encodeUsageRecordedEventJSON(event)
+        for absent in [
+            "reasoningTokens",
+            "contextTokens",
+            "costInputUsd",
+            "costOutputUsd",
+            "costCacheReadUsd",
+            "costCacheWriteUsd",
+            "costTotalUsd",
+        ] {
+            XCTAssertFalse(encoded.contains(absent), "absent optional field encoded: \(absent)")
+        }
+        XCTAssertTrue(encoded.contains("\"cacheReadTokens\":0"))
+        XCTAssertTrue(encoded.contains("\"cacheWriteTokens\":0"))
+        XCTAssertFalse(fixtureText.contains("cost"))
+
+        assertFixtureBytes(encoded, equalsFixture: fixtureText)
+    }
+
+    func testUsageRecordedExplicitZeroCostStaysDistinctFromAbsent() throws {
+        let wire = """
+        {"actor":{"kind":"host"},"createdAt":"2026-12-16T16:55:00.000Z","payload":{"cacheReadTokens":0,"cacheWriteTokens":0,"costTotalUsd":0.0,"inputTokens":0,"messageId":"0190d8f0-0000-7000-8000-000000000304","modelId":"deepseek-v4-flash","outputTokens":0,"provider":"deepseek","role":"mind","totalTokens":0,"usageId":"0190d8f0-0000-7000-8000-000000000503"},"refs":{"cardId":null,"droneId":null,"projectId":null,"sessionId":null,"taskId":null},"seq":3,"type":"usage_recorded"}
+        """
+        let event = try decodeUsageRecordedEvent(wire)
+        let payload = event.payload
+        XCTAssertNotNil(payload.costTotalUsd)
+        XCTAssertEqual(payload.costTotalUsd ?? -1, 0.0)
+        XCTAssertNil(payload.costInputUsd)
+        XCTAssertEqual(payload.inputTokens, 0)
+
+        let encoded = try encodeUsageRecordedEventJSON(event)
+        XCTAssertTrue(encoded.contains("\"costTotalUsd\":0"))
+        XCTAssertFalse(encoded.contains("costInputUsd"))
+    }
+
+    func testUsageRecordedEventUnknownFieldsIgnored() throws {
+        try assertUnknownFieldsIgnored(
+            fixture: "usage_recorded_event.json",
+            decode: { try decodeUsageRecordedEvent($0) },
+            encode: { try encodeUsageRecordedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var actor = try XCTUnwrap(root["actor"] as? [String: Any])
+            actor["futureActorField"] = "ignored"
+            root["actor"] = actor
+            var refs = try XCTUnwrap(root["refs"] as? [String: Any])
+            refs["futureRefId"] = "ignored"
+            root["refs"] = refs
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
+
+        try assertUnknownFieldsIgnored(
+            fixture: "usage_recorded_event_absent_optional.json",
+            decode: { try decodeUsageRecordedEvent($0) },
+            encode: { try encodeUsageRecordedEventJSON($0) }
+        ) { root in
+            root["futureEventField"] = true
+            var payload = try XCTUnwrap(root["payload"] as? [String: Any])
+            payload["futurePayloadField"] = true
+            root["payload"] = payload
+        }
     }
 }
