@@ -176,6 +176,7 @@ fn host_decision_card_emits_stamped_card_revision_and_event_facts() {
             drone_id: Some(DRONE_ID.to_string()),
             card_id: Some(CARD_ID.to_string()),
             session_id: Some(SESSION_ID.to_string()),
+            repo_id: None,
         }
     );
 }
@@ -258,6 +259,7 @@ fn drone_card_requires_and_stamps_matching_task_and_drone_scope() {
             drone_id: Some(DRONE_ID.to_string()),
             card_id: Some(CARD_ID.to_string()),
             session_id: None,
+            repo_id: None,
         }
     );
 }

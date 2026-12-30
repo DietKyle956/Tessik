@@ -17,14 +17,14 @@ use nix::sys::signal::Signal;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
-    ActorKind, Card, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring, CardCheck,
-    CardCheckAuthoring, CardCreatedPayload, CardEffect, CardEffectRetryTurn, CardEvidence,
-    CardEvidenceAuthoring, CardEvidenceSnapshot, CardPicture, CardPictureAuthoring, CardPictures,
-    CardPicturesAuthoring, CardRevision, CardSnapshot, CardStatus, CheckStatus, EVENT_CARD_CREATED,
-    ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs, EventsResponse,
-    ModelRoleAssignments, ModelRoleOverrides, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, Provider,
-    ProviderStatus, ProviderVerification, RoleAssignment, Sequence, Settings, Snapshot,
-    ThinkingLevel,
+    ActorKind, AutonomyLevel, Card, CardAction, CardActionAuthoring, CardAuthor, CardAuthoring,
+    CardCheck, CardCheckAuthoring, CardCreatedPayload, CardEffect, CardEffectRetryTurn,
+    CardEvidence, CardEvidenceAuthoring, CardEvidenceSnapshot, CardPicture, CardPictureAuthoring,
+    CardPictures, CardPicturesAuthoring, CardRevision, CardSnapshot, CardStatus, CheckStatus,
+    EVENT_CARD_CREATED, EVENT_PROJECT_CREATED, ErrorCode, ErrorEnvelope, Event, EventActor,
+    EventPayload, EventRefs, EventsResponse, ModelRoleAssignments, ModelRoleOverrides,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, ProjectKind, Provider, ProviderStatus,
+    ProviderVerification, RoleAssignment, Sequence, Settings, Snapshot, ThinkingLevel,
 };
 use tessik_core::{
     CardAuthorScope, CardIds, DEFAULT_EVENTS_LIMIT, MAX_EVENTS_LIMIT, MAX_HTTP_BODY_BYTES,
@@ -611,6 +611,8 @@ fn error_code_str(code: &ErrorCode) -> &'static str {
         ErrorCode::RuntimeUnavailable => "runtime_unavailable",
         ErrorCode::KeychainUnavailable => "keychain_unavailable",
         ErrorCode::KeychainFailure => "keychain_failure",
+        ErrorCode::PersonalProjectLocked => "personal_project_locked",
+        ErrorCode::MissingBranch => "missing_branch",
     }
 }
 
@@ -681,6 +683,7 @@ fn refs(
         drone_id: drone.map(str::to_string),
         card_id: card.map(str::to_string),
         session_id: session.map(str::to_string),
+        ..EventRefs::default()
     }
 }
 
@@ -1204,7 +1207,8 @@ fn fresh_snapshot_matches_contract_shape() {
     assert_eq!(snapshot.hub_name, "Tessik");
     assert_eq!(
         snapshot.seq,
-        Sequence::try_from(0u64).expect("zero fits U53")
+        Sequence::try_from(1u64).expect("one fits U53"),
+        "fresh Hub boots with exactly the personal-project seed event"
     );
     assert_eq!(
         snapshot.record_id.len(),
@@ -1227,7 +1231,18 @@ fn fresh_snapshot_matches_contract_shape() {
             .count(),
         4
     );
-    assert!(snapshot.projects.is_empty());
+    // The startup seed projects exactly one locked Personal Project with no
+    // repository or Curved binding (ADR 0012).
+    assert_eq!(snapshot.projects.len(), 1);
+    let personal = &snapshot.projects[0];
+    assert_eq!(personal.key, "PERSONAL");
+    assert_eq!(personal.name, "Personal");
+    assert_eq!(personal.kind, ProjectKind::Personal);
+    assert_eq!(personal.autonomy, AutonomyLevel::LocalMerge);
+    assert_eq!(personal.default_repo_id, None);
+    assert_eq!(personal.curved_base_url, None);
+    assert_eq!(personal.curved_project_key, None);
+    assert!(!personal.id.is_empty());
     assert!(snapshot.tasks.is_empty());
     assert!(snapshot.drones.is_empty());
     assert!(snapshot.sessions.is_empty());
@@ -1257,7 +1272,8 @@ fn fresh_snapshot_matches_contract_shape() {
             "tasks",
         ]
     );
-    assert_eq!(value["seq"], json!(0));
+    assert_eq!(value["seq"], json!(1));
+    assert_eq!(value["projects"].as_array().map(Vec::len), Some(1));
     assert_eq!(value["settings"], default_settings_json(None));
 
     let meta = http_request(info.port, "GET", "/api/meta", &[host_header(&info)], &[]);
@@ -1328,11 +1344,32 @@ fn seeded_events_support_pagination_filters_and_restart_preservation() {
     assert_eq!(snapshot.record_id, record_id);
     assert_eq!(
         snapshot.seq,
-        Sequence::try_from(5u64).expect("five fits U53")
+        Sequence::try_from(6u64).expect("six fits U53"),
+        "five seeded events plus the personal-project seed event"
+    );
+    // The startup seed projects exactly one Personal Project; its id anchors
+    // the seed-event assertions below.
+    assert_eq!(snapshot.projects.len(), 1);
+    let personal_id = snapshot.projects[0].id.clone();
+
+    let all_events = fetch_events(&info, "");
+    assert_eq!(all_events.len(), 6);
+    assert_eq!(all_events[..5], expected);
+    let seed_event = &all_events[5];
+    assert_eq!(seed_event.event_type, EVENT_PROJECT_CREATED);
+    assert_eq!(
+        seed_event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    assert_eq!(
+        seed_event.refs.project_id.as_deref(),
+        Some(personal_id.as_str())
     );
 
-    assert_eq!(fetch_events(&info, ""), expected);
-    assert_eq!(fetch_events(&info, "afterSeq=2"), expected[2..].to_vec());
+    assert_eq!(fetch_events(&info, ""), all_events);
+    assert_eq!(fetch_events(&info, "afterSeq=2"), all_events[2..].to_vec());
     assert_eq!(fetch_events(&info, "beforeSeq=4"), expected[..3].to_vec());
     assert_eq!(
         fetch_events(&info, "afterSeq=2&beforeSeq=5"),
@@ -1370,7 +1407,7 @@ fn seeded_events_support_pagination_filters_and_restart_preservation() {
     );
     assert_eq!(
         fetch_events(&info, &format!("limit={MAX_EVENTS_LIMIT}")),
-        expected
+        all_events
     );
     assert_eq!(
         fetch_events(&info, &format!("afterSeq={}", u64::from(Sequence::MAX))),
@@ -1395,12 +1432,17 @@ fn seeded_events_support_pagination_filters_and_restart_preservation() {
     assert_eq!(restarted_snapshot.record_id, record_id);
     assert_eq!(
         restarted_snapshot.seq,
-        Sequence::try_from(5u64).expect("five fits U53")
+        Sequence::try_from(6u64).expect("six fits U53"),
+        "restart must not duplicate the personal-project seed"
     );
-    assert_eq!(fetch_events(&restarted, ""), expected);
+    assert_eq!(fetch_events(&restarted, ""), all_events);
     assert_eq!(
         fetch_events(&restarted, "afterSeq=4"),
-        expected[4..].to_vec()
+        all_events[4..].to_vec()
+    );
+    assert_eq!(
+        fetch_events(&restarted, &format!("projectId={personal_id}")),
+        vec![seed_event.clone()]
     );
 
     drop(output);
@@ -1949,10 +1991,12 @@ fn unknown_routes_and_bad_queries_return_uniform_envelopes() {
         assert!(!body.contains("hub.db"), "error leaked db name: {body}");
     }
 
-    assert_eq!(
-        fetch_events(&info, &format!("limit={MAX_EVENTS_LIMIT}")),
-        Vec::<Event>::new()
-    );
+    // A fresh Hub carries exactly the personal-project seed event; this test
+    // issues no other commands, so nothing else may appear.
+    let seeded = fetch_events(&info, &format!("limit={MAX_EVENTS_LIMIT}"));
+    assert_eq!(seeded.len(), 1);
+    assert_eq!(seeded[0].event_type, EVENT_PROJECT_CREATED);
+    assert_eq!(u64::from(seeded[0].seq), 1);
     assert_eq!(
         fetch_events(&info, &format!("afterSeq={}", u64::from(Sequence::MAX))),
         Vec::<Event>::new()
@@ -2291,7 +2335,8 @@ fn card_snapshot_events_and_restart_populate_cards_without_bodies() {
     assert_eq!(snapshot.record_id, seeded.record_id);
     assert_eq!(
         snapshot.seq,
-        Sequence::try_from(2u64).expect("two fits U53")
+        Sequence::try_from(3u64).expect("three fits U53"),
+        "two seeded card events plus the personal-project seed event"
     );
     assert_eq!(
         snapshot.cards,
@@ -2343,11 +2388,48 @@ fn card_snapshot_events_and_restart_populate_cards_without_bodies() {
     }
 
     let events = fetch_events(&info, "");
+    // The startup seed contributes the final event: the host personal-project
+    // creation carrying only non-secret facts (ADR 0012).
+    assert_eq!(events.len(), 3);
     assert_eq!(
-        events,
+        events[..2],
         vec![seeded.host_event.clone(), seeded.mind_event.clone()]
     );
-    for event in &events {
+    let personal_event = &events[2];
+    assert_eq!(u64::from(personal_event.seq), u64::from(snapshot.seq));
+    assert_eq!(personal_event.event_type, EVENT_PROJECT_CREATED);
+    assert_eq!(
+        personal_event.actor,
+        EventActor {
+            kind: ActorKind::Host
+        }
+    );
+    let personal_id = snapshot
+        .projects
+        .first()
+        .expect("seeded personal project")
+        .id
+        .clone();
+    assert_eq!(
+        personal_event.refs.project_id.as_deref(),
+        Some(personal_id.as_str())
+    );
+    let mut seed_keys: Vec<&str> = personal_event
+        .payload
+        .fields
+        .keys()
+        .map(String::as_str)
+        .collect();
+    seed_keys.sort_unstable();
+    assert_eq!(seed_keys, vec!["autonomy", "key", "kind", "name"]);
+    assert_eq!(personal_event.payload.fields["key"], json!("PERSONAL"));
+    assert_eq!(personal_event.payload.fields["name"], json!("Personal"));
+    assert_eq!(personal_event.payload.fields["kind"], json!("personal"));
+    assert_eq!(
+        personal_event.payload.fields["autonomy"],
+        json!("local_merge")
+    );
+    for event in &events[..2] {
         assert_eq!(event.event_type, EVENT_CARD_CREATED);
         let keys: Vec<&str> = event.payload.fields.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["cardId", "revisionId", "status", "title"]);

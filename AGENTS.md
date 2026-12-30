@@ -17,7 +17,9 @@ not a manual. Keep it accurate; do not let it drift from the automation in
 Before writing code:
 
 1. Confirm the working directory with `pwd` and the branch with
-   `git branch --show-current`.
+   `git branch --show-current`. Between tasks the repo stays on `working`;
+   fast-forward it with `git switch working && git pull --ff-only` before
+   branching a feature.
 2. Read this file, `CODING_STANDARDS.md`, `GLOSSARY.md`, and the ADRs relevant
    to the area you are touching.
 3. Pull the next task from Curved: `curved ready TES`, then
@@ -55,9 +57,10 @@ The required loop for every task:
    `gh workflow run promote.yml --ref working`.
 7. Submit the Curved issue for review with evidence after the promotion PR
    exists: `curved review TES-<n> "<summary>"`.
-8. After the work is complete and CI and the pull request are green, always
-   switch back to `main` and pull the latest:
-   `git switch main && git pull --ff-only`.
+8. After the feature PR auto-merges into `working` and CI is green, switch
+   back to `working` and fast-forward it so the local integration branch
+   includes the merge: `git switch working && git pull --ff-only`. Stay on
+   `working`; do not switch back to `main`.
 
 Hard rules:
 
@@ -73,8 +76,9 @@ Hard rules:
   merge commits only, but a `--no-verify` or API push can still break this.
 - Feature branches are deleted after merge. Do not reuse a merged branch name.
 - Work on an issue branch, never on `main`, `master`, or `working`.
-- After work is complete and CI and the PR are green, always switch back to
-  `main`. Never leave the repo on a merged or stale feature branch.
+- After work is complete and the feature PR auto-merges into `working`, switch
+  back to `working` and fast-forward it (`git switch working && git pull --ff-only`).
+  Never leave the repo on a merged or stale feature branch or on `main`.
 
 ```text
 main                  released history, human-approved merges only
@@ -167,7 +171,7 @@ A task is done only when all of the following are true:
 - `./scripts/init.sh` and `./scripts/clean-state.sh` pass
 - the feature PR is merged into `working` through CI and auto-merge
 - the `working` -> `main` promotion PR is open for human review
-- the working tree is back on up-to-date `main`
+- the working tree is back on up-to-date `working`
 - evidence is recorded on the Curved issue and the issue is submitted for
   review
 
@@ -178,7 +182,8 @@ A task is done only when all of the following are true:
 3. Ensure the feature PR is open with green required checks; do not merge it by
    hand and do not enable auto-merge manually, and confirm the promotion PR
    exists once `working` has moved.
-4. Switch back to `main` and pull the latest.
+4. Switch back to `working` and fast-forward it:
+   `git switch working && git pull --ff-only`.
 5. Run `./scripts/clean-state.sh`.
 6. Leave the repo in a state where the next session can run
    `./scripts/init.sh` immediately.

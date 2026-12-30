@@ -63,6 +63,13 @@ impl HubSession {
         )?;
         decode_success(&response)
     }
+
+    /// Send an authenticated `GET` to a contract read route and decode the
+    /// JSON response. The caller must hold a gated session from `connect`.
+    pub(crate) fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
+        let response = http::get(self.config.port(), path, Some(self.config.token()))?;
+        decode_success(&response)
+    }
 }
 
 /// Post one `CommandRequest` with a fresh UUIDv7 command id and map the

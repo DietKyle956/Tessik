@@ -121,6 +121,7 @@ fn card_refs(card_id: &str) -> EventRefs {
         drone_id: None,
         card_id: Some(card_id.to_string()),
         session_id: Some(entity(904)),
+        repo_id: None,
     }
 }
 

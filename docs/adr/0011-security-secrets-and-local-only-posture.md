@@ -11,7 +11,7 @@ This is the complete list of network destinations Tessik processes contact. The 
 - **OMP model catalog refresh:** the pinned OMP binary's built-in background catalog fetch (`pi.dev`) is accepted as an unavoidable, enumerated egress path with no supported disable switch. No Hub behavior depends on it because every launch passes an explicit `--model provider/id`.
 - **Self-hosted relay:** the Hub's outbound TLS tunnel, sealed mailbox traffic, and webhook delivery fetch to the user-configured relay origin; phone push/mailbox requests go from the phone to that same relay.
 - **Push gateway:** the Hub's sealed push post to the project-operated `tessik-push` gateway `/v1/push`; the gateway's APNs call is its own enumerated path per ADR 0010.
-- **GitHub and Curved:** GitHub API, PR/webhook, and Curved REST calls owned by TES-17, plus the GitHub webhook ingress received through the relay or an optional direct Hub URL.
+- **GitHub and Curved:** V1 GitHub egress is fixed to `https://github.com` (git transport) and `https://api.github.com` (API and token verification), owned by TES-26/TES-30, plus Curved REST calls to the configured HTTPS origin bound to a standard Project (owned by TES-30), and the GitHub webhook ingress received through the relay or an optional direct Hub URL.
 - **Paired local phone:** the inbound paired TLS 1.3 listener on loopback plus one chosen private address, and local mDNS/Bonjour announcements that carry no secret.
 - **Local JEV / System One:** not present in V1 (see "System One deferral").
 
@@ -32,14 +32,14 @@ The mitigations that do hold in V1:
 
 ## Provider credentials, secrets, and redaction
 
-ADR 0005's key custody remains authoritative: one key per provider in the OS keychain under service `dev.tessik.hub` (`deepseek`, `zai`), no plaintext fallback, and only non-secret `{provider, configured, verification}` state exposed to Views and the Mind. The Hub's key-verification request is a minimal direct HTTPS request to the provider with the key only in an auth header, no cross-host redirects, and no key in logs or error messages.
+ADR 0005's key custody remains authoritative: one key per provider in the OS keychain under service `dev.tessik.hub` (`deepseek`, `zai`), no plaintext fallback, and only non-secret provider status `{provider, configured, verification}` exposed to Views and the Mind. The shared `CredentialVerification` values are `unverified | verified | rejected`; GitHub and Curved credentials expose only non-secret `CredentialStatus {kind, host, configured, verification}`. The Hub's key-verification request is a minimal direct HTTPS request to the provider with the key only in an auth header, no cross-host redirects, and no key in logs or error messages.
 
 Additional rules:
 
 - Secrets are wrapped in a value type with a redacted `Debug` implementation and zeroization on drop. Key values are never written to disk, argv, logs, session files, OMP `agent.db`, Card bodies, or HTTP responses.
 - The Hub's static HPKE auth keypair is a `0600` file under `<TESSIK_HOME>/keys/` and is never given to the relay, push gateway, or phone.
 - A Hub relay credential is a random 256-bit per-relay token stored in the OS keychain under service `dev.tessik.hub`, account `relay:<relay-origin>`. It is sent only over TLS as a bearer token. Only its hash is kept by the relay for constant-time verification. The token never appears in logs, URLs, or Views.
-- GitHub, Curved, and provider credentials are stored only in the OS keychain under `dev.tessik.hub` using the account names owned by TES-17/ADR 0005.
+- GitHub, Curved, and provider credentials are stored only in the OS keychain under `dev.tessik.hub` using the account names owned by TES-26/TES-30/ADR 0005: `deepseek`, `zai`, `github:<host>` (`github.com` in V1), `curved:<origin>`, and later `github-webhook:<repoId>` and `relay:<relay-origin>`. A GitHub PAT is verified with a minimal authenticated GitHub API request before replacing the stored token; a rejected replacement preserves the stored token and its verification state. Curved credentials follow the same pattern under `curved:<origin>`.
 
 ## Local View, session, and loopback protections
 
@@ -73,6 +73,7 @@ The ADR 0006 sandbox, CSP, bridge protocol, host chrome, and effect gate remain 
 ## Filesystem permissions, logs, and erase-all
 
 - `<TESSIK_HOME>` is `0700` and owned by the current OS user. Every Hub-owned directory is `0700`, and every state, config, log, artifact, session, key, and lock file is `0600` (owner-only; the equivalent owner-only ACL on Windows). This includes `hub.db` and its `-wal`/`-shm` files, `config.toml`, `hub.json`, `hub.lock`, `sessions/`, `omp/`, `omp/sessions/`, `artifacts/`, `logs/`, and `keys/`.
+- Git-managed trees under `<TESSIK_HOME>/repos/`, `<TESSIK_HOME>/workspaces/`, and later `<TESSIK_HOME>/worktrees/` are an explicit exception: those root directories are created `0700` and owned by the current OS user and symlink roots are refused, but their git-managed contents are never recursively chmodded or symlink-scanned because checkouts legitimately contain symlinks and executable bits. All other Hub-owned directories remain `0700` and Hub-owned files `0600`.
 - Session homes under `omp/sessions/<sessionId>/home` are `0700`; native OMP JSONL, normalized transcripts, system prompts, and prompt files are `0600` (ADR 0004).
 - Hub logs rotate at 10 MiB by 5 files and stay outside the database. Prompts, tool arguments, tool results, raw JSONL frames, transcripts, request headers, query strings, and secret values are never logged. Loaded provider key values are replaced with `[redacted]`, and bearer/API-key header patterns are filtered. OMP stderr is read in bounded 16 KiB lines and filtered the same way.
 - Error envelopes never include internal paths, SQL, OMP stderr, prompts, tokens, or secrets (ADR 0003/0004).
@@ -83,9 +84,9 @@ The ADR 0006 sandbox, CSP, bridge protocol, host chrome, and effect gate remain 
 ADR 0010's relay and gateway design stands. TES-19 records what each may know:
 
 - The relay sees hub id/SNI, device ids, push tokens and grants, sealed envelope metadata (sizes, timing, expiry), source IPs if configured to log them, and opaque inner-TLS bytes or sealed mailbox envelopes. It never terminates inner TLS, never holds Record data or card plaintext, and never receives provider, GitHub, Curved, or sealing keys or the Hub HPKE private key.
-- Relay logs contain status and error kind only: no payloads, tokens, pairing codes, keys, or card data. Relay state is bounded SQLite (`0600`) with the mailbox caps owned by ADR 0010 and the webhook queue bounds owned by TES-17.
+- Relay logs contain status and error kind only: no payloads, tokens, pairing codes, keys, or card data. Relay state is bounded SQLite (`0600`) with the mailbox caps owned by ADR 0010 and the webhook queue bounds owned by TES-29/TES-30.
 - The push gateway stores no mailbox, no card plaintext, and no account. It sees only device tokens, grants, ciphertext, sizes, and timing, and holds the project APNs `.p8` key that never reaches the Hub or relay. The gateway URL comes from the app build/registration so forks can point at their own gateway.
-- **Webhook ingress exception:** for GitHub webhooks, the relay queues raw delivery bytes (headers plus body) in its bounded, expiring queue without parsing, verifying, or logging the payload. The Hub fetches and acknowledges deliveries over its authenticated tunnel, verifies GitHub signatures with the webhook secret held only by the Hub, and the relay deletes each delivery on ack or expiry. This is the one deliberate exception to "the relay holds only sealed envelopes", because GitHub delivers plaintext to the relay endpoint. Exact route paths, signatures, and queue limits belong to TES-17.
+- **Webhook ingress exception:** for GitHub webhooks, the relay queues raw delivery bytes (headers plus body) in its bounded, expiring queue without parsing, verifying, or logging the payload. The Hub fetches and acknowledges deliveries over its authenticated tunnel, verifies GitHub signatures with the webhook secret held only by the Hub, and the relay deletes each delivery on ack or expiry. This is the one deliberate exception to "the relay holds only sealed envelopes", because GitHub delivers plaintext to the relay endpoint. Exact route paths, signatures, and queue limits belong to TES-30.
 
 ## Telemetry and update posture
 
@@ -119,7 +120,7 @@ When System One is added later, it must re-enter under this posture: a loopback-
 - `tessik-hub` enforces `0700`/`0600` modes at startup, exact loopback `Host` on the per-card listener with no CORS, log rotation/redaction, relay credential storage under `dev.tessik.hub` account `relay:<relay-origin>`, and the System One-unavailable abstention.
 - `tessik-relay` treats webhook bodies as opaque bounded queue items, stores only the relay credential hash, verifies the Hub token in constant time, logs status/error kind only, and never terminates inner TLS.
 - `tessik-push` keeps all APNs secrets in the gateway and receives only tokens, grants, ciphertext, sizes, and timing.
-- Tests must cover: `SSH_AUTH_SOCK` absent and environment/key injection redaction; permission modes on every state file; erase-all removing keychain accounts and HPKE keys; loopback `Host`/`Origin`/no-CORS and DNS-rebinding rejection; per-card listener token/Host/404/teardown/max-8; raster media acceptance and SVG/PDF/HTML/font rejection; iOS scheme fixed-path refusal; relay credential storage/constant-time verification and webhook queue ack/expiry; log rotation/redaction; and Sub-Mind abstention while System One is deferred.
+- Tests must cover: `SSH_AUTH_SOCK` absent and environment/key injection redaction; permission modes on every state file, with git-managed Repository/workspace/worktree trees checked only at their `0700` roots; erase-all removing keychain accounts and HPKE keys; loopback `Host`/`Origin`/no-CORS and DNS-rebinding rejection; per-card listener token/Host/404/teardown/max-8; raster media acceptance and SVG/PDF/HTML/font rejection; iOS scheme fixed-path refusal; relay credential storage/constant-time verification and webhook queue ack/expiry; log rotation/redaction; and Sub-Mind abstention while System One is deferred.
 
 ## Considered options
 

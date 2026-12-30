@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
+  AutonomyLevel,
   BridgeOpenerKind,
   BridgeTheme,
   CardAuthor,
@@ -12,6 +13,7 @@ import {
   ErrorCode,
   ModelRole,
   NoticeLevel,
+  ProjectKind,
   Provider,
   ProviderVerification,
   SessionKind,
@@ -21,6 +23,7 @@ import {
   ThinkingLevel,
   ToolOrigin,
   TurnCutoffStatus,
+  decodeAutonomyLevel,
   decodeBridgeEnvelope,
   decodeBridgeOpenerKind,
   decodeBridgeTheme,
@@ -63,6 +66,19 @@ import {
   decodeModelRoleChangedEvent,
   decodeModelRoleOverrides,
   decodeNoticeLevel,
+  decodeProjectCreatedEvent,
+  decodeProjectCurvedBindingChangedEvent,
+  decodeProjectDefaultRepoChangedEvent,
+  decodeProjectKind,
+  decodeProjectSnapshot,
+  decodeProjectUpdatedEvent,
+  decodeProjectsResponse,
+  decodeRepositoriesResponse,
+  decodeRepository,
+  decodeRepositoryCreatedEvent,
+  decodeRepositoryDetail,
+  decodeRepositoryRemovedEvent,
+  decodeRepositoryUpdatedEvent,
   decodeProvider,
   decodeProviderStatus,
   decodeProviderStatusChangedEvent,
@@ -96,6 +112,7 @@ import {
   decodeWakeRecipient,
   decodeWakeStatus,
   decodeWelcomeFrame,
+  encodeAutonomyLevel,
   encodeCard,
   encodeCardAction,
   encodeCardAnsweredEvent,
@@ -137,6 +154,19 @@ import {
   encodeProviderStatus,
   encodeProviderStatusChangedEvent,
   encodeProviderVerification,
+  encodeProjectCreatedEvent,
+  encodeProjectCurvedBindingChangedEvent,
+  encodeProjectDefaultRepoChangedEvent,
+  encodeProjectKind,
+  encodeProjectSnapshot,
+  encodeProjectUpdatedEvent,
+  encodeProjectsResponse,
+  encodeRepositoriesResponse,
+  encodeRepository,
+  encodeRepositoryCreatedEvent,
+  encodeRepositoryDetail,
+  encodeRepositoryRemovedEvent,
+  encodeRepositoryUpdatedEvent,
   encodeResyncRequiredFrame,
   encodeRoleAssignment,
   encodeSessionEvent,
@@ -236,6 +266,21 @@ function defineFixture<T>(
     roundTrip: (input) => encode(decode(input)),
     mutate,
   };
+}
+
+function defineDetailErrorFixture(name: string): FixtureCase {
+  return defineFixture(
+    name,
+    "error",
+    decodeErrorEnvelope,
+    encodeErrorEnvelope,
+    (root) => {
+      addUnknownField(root);
+      const error = objectAt(root, "error");
+      addUnknownField(error, "unknownErrorField");
+      addUnknownField(objectAt(error, "details"), "unknownDetailField");
+    },
+  );
 }
 
 const FIXTURES: readonly FixtureCase[] = [
@@ -1022,6 +1067,358 @@ const FIXTURES: readonly FixtureCase[] = [
     },
   ),
   defineFixture(
+    "clear_project_curved_binding_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "create_project_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "update_project_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "set_project_curved_binding_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "project_created_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "project_updated_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "project_curved_binding_changed_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "project_created_event.json",
+    "event",
+    decodeProjectCreatedEvent,
+    encodeProjectCreatedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "project_updated_event.json",
+    "event",
+    decodeProjectUpdatedEvent,
+    encodeProjectUpdatedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "project_curved_binding_changed_event.json",
+    "event",
+    decodeProjectCurvedBindingChangedEvent,
+    encodeProjectCurvedBindingChangedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "project_curved_binding_cleared_event.json",
+    "event",
+    decodeProjectCurvedBindingChangedEvent,
+    encodeProjectCurvedBindingChangedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "project_snapshot.json",
+    "project-snapshot",
+    decodeProjectSnapshot,
+    encodeProjectSnapshot,
+    (root) => {
+      addUnknownField(root);
+    },
+  ),
+  defineFixture(
+    "projects_response.json",
+    "projects",
+    decodeProjectsResponse,
+    encodeProjectsResponse,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(firstItemAt(root, "projects"));
+    },
+  ),
+  defineFixture(
+    "create_repository_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "update_repository_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "remove_repository_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "set_project_default_repo_command.json",
+    "command",
+    decodeCommandRequest,
+    encodeCommandRequest,
+    (root) => {
+      addUnknownField(root);
+      const command = objectAt(root, "command");
+      addUnknownField(command);
+      addUnknownField(objectAt(command, "content"));
+    },
+  ),
+  defineFixture(
+    "repository_created_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "repository_updated_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "repository_removed_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "project_default_repo_changed_response.json",
+    "command-result",
+    decodeCommandResponse,
+    encodeCommandResponse,
+    (root) => {
+      addUnknownField(root);
+      const result = objectAt(root, "result");
+      addUnknownField(result);
+      addUnknownField(objectAt(result, "content"));
+    },
+  ),
+  defineFixture(
+    "repository.json",
+    "repository",
+    decodeRepository,
+    encodeRepository,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(firstItemAt(root, "checks"));
+    },
+  ),
+  defineFixture(
+    "repository_detail.json",
+    "repository-detail",
+    decodeRepositoryDetail,
+    encodeRepositoryDetail,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(firstItemAt(root, "checks"));
+    },
+  ),
+  defineFixture(
+    "repositories_response.json",
+    "repositories",
+    decodeRepositoriesResponse,
+    encodeRepositoriesResponse,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(firstItemAt(root, "repositories"));
+    },
+  ),
+  defineFixture(
+    "project_default_repo_changed_event.json",
+    "event",
+    decodeProjectDefaultRepoChangedEvent,
+    encodeProjectDefaultRepoChangedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "repository_created_event.json",
+    "event",
+    decodeRepositoryCreatedEvent,
+    encodeRepositoryCreatedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "repository_updated_event.json",
+    "event",
+    decodeRepositoryUpdatedEvent,
+    encodeRepositoryUpdatedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineFixture(
+    "repository_removed_event.json",
+    "event",
+    decodeRepositoryRemovedEvent,
+    encodeRepositoryRemovedEvent,
+    (root) => {
+      addUnknownField(root);
+      addUnknownField(objectAt(root, "actor"));
+      addUnknownField(objectAt(root, "refs"));
+      addUnknownField(objectAt(root, "payload"));
+    },
+  ),
+  defineDetailErrorFixture("error_branches_must_differ.json"),
+  defineDetailErrorFixture("error_check_command_empty.json"),
+  defineDetailErrorFixture("error_check_name_duplicate.json"),
+  defineDetailErrorFixture("error_check_name_empty.json"),
+  defineDetailErrorFixture("error_default_repo_not_in_project.json"),
+  defineDetailErrorFixture("error_github_remote_url_unexpected.json"),
+  defineDetailErrorFixture("error_github_slug_unexpected.json"),
+  defineDetailErrorFixture("error_integration_branch_invalid.json"),
+  defineDetailErrorFixture("error_invalid_repository_name.json"),
+  defineDetailErrorFixture("error_local_path_not_absolute.json"),
+  defineDetailErrorFixture("error_local_path_not_found.json"),
+  defineDetailErrorFixture("error_local_path_not_git_repository.json"),
+  defineDetailErrorFixture("error_local_path_required.json"),
+  defineDetailErrorFixture("error_missing_branch.json"),
+  defineDetailErrorFixture("error_personal_project_locked.json"),
+  defineDetailErrorFixture("error_personal_project_locked_curved_binding.json"),
+  defineDetailErrorFixture("error_personal_project_locked_default_repo_id.json"),
+  defineDetailErrorFixture("error_personal_project_locked_repository.json"),
+  defineDetailErrorFixture("error_release_branch_invalid.json"),
+  defineDetailErrorFixture("error_repository_is_default.json"),
+  defineDetailErrorFixture("error_repository_kind_unsupported.json"),
+  defineDetailErrorFixture("error_required_check_duplicate.json"),
+  defineDetailErrorFixture("error_required_check_empty.json"),
+  defineDetailErrorFixture("error_risky_path_invalid.json"),
+  defineDetailErrorFixture("error_too_many_checks.json"),
+  defineDetailErrorFixture("error_too_many_required_checks.json"),
+  defineDetailErrorFixture("error_too_many_risky_paths.json"),
+  defineFixture(
     "role_assignment.json",
     "role-assignment",
     decodeRoleAssignment,
@@ -1713,6 +2110,21 @@ describe("canonical fixtures", () => {
       "command",
       "command",
       "command",
+      "command",
+      "command",
+      "command",
+      "command",
+      "command",
+      "command",
+      "command",
+      "command",
+      "command-result",
+      "command-result",
+      "command-result",
+      "command-result",
+      "command-result",
+      "command-result",
+      "command-result",
       "command-result",
       "command-result",
       "command-result",
@@ -1725,6 +2137,41 @@ describe("canonical fixtures", () => {
       "command-result",
       "error",
       "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "error",
+      "event",
+      "event",
+      "event",
+      "event",
+      "event",
+      "event",
+      "event",
+      "event",
       "event",
       "event",
       "event",
@@ -1748,7 +2195,12 @@ describe("canonical fixtures", () => {
       "meta",
       "model-roles",
       "model-roles",
+      "project-snapshot",
+      "projects",
       "provider-status",
+      "repositories",
+      "repository",
+      "repository-detail",
       "role-assignment",
       "role-assignment",
       "session",
@@ -1999,6 +2451,224 @@ describe("canonical fixtures", () => {
     });
   });
 
+  test("project contract fixtures decode typed commands, results, events, and errors", async () => {
+    const createCommand = decodeCommandRequest(
+      await readFixture("create_project_command.json"),
+    );
+    expect(createCommand.command).toEqual({
+      type: "create_project",
+      content: { autonomy: "open_pr", key: "ACME", name: "Acme Operations" },
+    });
+
+    const updateCommand = decodeCommandRequest(
+      await readFixture("update_project_command.json"),
+    );
+    expect(updateCommand.command).toEqual({
+      type: "update_project",
+      content: {
+        autonomy: "ask",
+        name: "Acme Refined",
+        projectId: "0190d8f0-0000-7000-8000-000000000003",
+      },
+    });
+
+    const setBindingCommand = decodeCommandRequest(
+      await readFixture("set_project_curved_binding_command.json"),
+    );
+    expect(setBindingCommand.command).toEqual({
+      type: "set_project_curved_binding",
+      content: {
+        curvedBaseUrl: "https://tracker.example.com",
+        curvedProjectKey: "TES",
+        projectId: "0190d8f0-0000-7000-8000-000000000006",
+      },
+    });
+
+    const clearBindingCommand = decodeCommandRequest(
+      await readFixture("clear_project_curved_binding_command.json"),
+    );
+    expect(clearBindingCommand.command).toEqual({
+      type: "clear_project_curved_binding",
+      content: { projectId: "0190d8f0-0000-7000-8000-000000000006" },
+    });
+
+    const createdResponse = decodeCommandResponse(
+      await readFixture("project_created_response.json"),
+    );
+    expect(createdResponse.result).toEqual({
+      type: "project_created",
+      content: {
+        autonomy: "open_pr",
+        createdAt: "2026-12-30T09:00:00.000Z",
+        curvedBaseUrl: null,
+        curvedProjectKey: null,
+        defaultRepoId: null,
+        id: "0190d8f0-0000-7000-8000-000000000003",
+        key: "ACME",
+        kind: "standard",
+        name: "Acme Operations",
+        updatedAt: "2026-12-30T09:00:00.000Z",
+      },
+    });
+
+    const updatedResponse = decodeCommandResponse(
+      await readFixture("project_updated_response.json"),
+    );
+    expect(updatedResponse.result).toEqual({
+      type: "project_updated",
+      content: {
+        autonomy: "ask",
+        createdAt: "2026-12-30T09:00:00.000Z",
+        curvedBaseUrl: null,
+        curvedProjectKey: null,
+        defaultRepoId: null,
+        id: "0190d8f0-0000-7000-8000-000000000003",
+        key: "ACME",
+        kind: "standard",
+        name: "Acme Refined",
+        updatedAt: "2026-12-30T09:05:00.000Z",
+      },
+    });
+
+    const boundResponse = decodeCommandResponse(
+      await readFixture("project_curved_binding_changed_response.json"),
+    );
+    expect(boundResponse.result).toEqual({
+      type: "project_curved_binding_changed",
+      content: {
+        autonomy: "local_merge",
+        createdAt: "2026-12-30T09:00:00.000Z",
+        curvedBaseUrl: "https://tracker.example.com",
+        curvedProjectKey: "TES",
+        defaultRepoId: null,
+        id: "0190d8f0-0000-7000-8000-000000000006",
+        key: "BETA",
+        kind: "standard",
+        name: "Beta Program",
+        updatedAt: "2026-12-30T09:10:00.000Z",
+      },
+    });
+
+    const projects = decodeProjectsResponse(
+      await readFixture("projects_response.json"),
+    );
+    expect(projects.projects).toHaveLength(3);
+    expect(projects.projects[0]).toEqual({
+      autonomy: "local_merge",
+      createdAt: "2026-12-30T09:00:00.000Z",
+      curvedBaseUrl: null,
+      curvedProjectKey: null,
+      defaultRepoId: null,
+      id: "0190d8f0-0000-7000-8000-000000000001",
+      key: "PERSONAL",
+      kind: "personal",
+      name: "Personal",
+      updatedAt: "2026-12-30T09:00:00.000Z",
+    });
+    expect(projects.projects[1].key).toBe("ACME");
+    expect(projects.projects[1].kind).toBe("standard");
+    expect(projects.projects[2].curvedBaseUrl).toBe(
+      "https://tracker.example.com",
+    );
+    expect(projects.projects[2].curvedProjectKey).toBe("TES");
+
+    const snapshotRow = decodeProjectSnapshot(
+      await readFixture("project_snapshot.json"),
+    );
+    expect(snapshotRow).toEqual({
+      autonomy: "open_pr",
+      createdAt: "2026-12-30T09:00:00.000Z",
+      curvedBaseUrl: null,
+      curvedProjectKey: null,
+      defaultRepoId: null,
+      id: "0190d8f0-0000-7000-8000-000000000003",
+      key: "ACME",
+      kind: "standard",
+      name: "Acme Operations",
+      repositories: [],
+      updatedAt: "2026-12-30T09:00:00.000Z",
+    });
+
+    const created = decodeProjectCreatedEvent(
+      await readFixture("project_created_event.json"),
+    );
+    expect(created).toEqual({
+      seq: 7,
+      type: "project_created",
+      actor: { kind: "host" },
+      createdAt: "2026-12-30T09:00:00.000Z",
+      refs: {
+        projectId: "0190d8f0-0000-7000-8000-000000000003",
+        taskId: null,
+        droneId: null,
+        cardId: null,
+        sessionId: null,
+      },
+      payload: {
+        autonomy: "open_pr",
+        key: "ACME",
+        kind: "standard",
+        name: "Acme Operations",
+      },
+    });
+
+    const updated = decodeProjectUpdatedEvent(
+      await readFixture("project_updated_event.json"),
+    );
+    expect(updated.seq).toBe(8);
+    expect(updated.payload).toEqual({
+      autonomy: "ask",
+      key: "ACME",
+      name: "Acme Refined",
+    });
+
+    const changed = decodeProjectCurvedBindingChangedEvent(
+      await readFixture("project_curved_binding_changed_event.json"),
+    );
+    expect(changed.seq).toBe(9);
+    expect(changed.refs.projectId).toBe(
+      "0190d8f0-0000-7000-8000-000000000006",
+    );
+    expect(changed.payload).toEqual({
+      curvedBaseUrl: "https://tracker.example.com",
+      curvedProjectKey: "TES",
+      key: "BETA",
+    });
+
+    const cleared = decodeProjectCurvedBindingChangedEvent(
+      await readFixture("project_curved_binding_cleared_event.json"),
+    );
+    expect(cleared.seq).toBe(10);
+    expect(cleared.payload).toEqual({ key: "BETA" });
+    expect(cleared.payload).not.toHaveProperty("curvedBaseUrl");
+    expect(cleared.payload).not.toHaveProperty("curvedProjectKey");
+    expect(encodeProjectCurvedBindingChangedEvent(cleared)).not.toContain(
+      "curvedBaseUrl",
+    );
+
+    const lockedError = decodeErrorEnvelope(
+      await readFixture("error_personal_project_locked.json"),
+    );
+    expect(lockedError.error).toEqual({
+      code: "personal_project_locked",
+      details: { field: "autonomy" },
+      message: "personal project is locked",
+      retryable: false,
+    });
+    expect(lockedError.error.requestId).toBeUndefined();
+
+    const lockedCurvedBindingError = decodeErrorEnvelope(
+      await readFixture("error_personal_project_locked_curved_binding.json"),
+    );
+    expect(lockedCurvedBindingError.error).toEqual({
+      code: "personal_project_locked",
+      details: { field: "curvedBinding" },
+      message: "personal project is locked",
+      retryable: false,
+    });
+    expect(lockedCurvedBindingError.error.requestId).toBeUndefined();
+  });
+
   test("usage_recorded fixtures carry attribution and keep absent optionals distinct", async () => {
     const full = decodeUsageRecordedEvent(
       await readFixture("usage_recorded_event.json"),
@@ -2177,6 +2847,29 @@ describe("canonical fixtures", () => {
     expect(() =>
       decodeProviderVerification(JSON.stringify("future_verification")),
     ).toThrow();
+  });
+
+  test("ProjectKind and AutonomyLevel wire values round-trip", () => {
+    const kinds: readonly [ProjectKind, string][] = [
+      [ProjectKind.Personal, "personal"],
+      [ProjectKind.Standard, "standard"],
+    ];
+    for (const [value, wire] of kinds) {
+      expect(decodeProjectKind(JSON.stringify(wire))).toBe(value);
+      expect(encodeProjectKind(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeProjectKind(JSON.stringify("future_kind"))).toThrow();
+
+    const levels: readonly [AutonomyLevel, string][] = [
+      [AutonomyLevel.Ask, "ask"],
+      [AutonomyLevel.LocalMerge, "local_merge"],
+      [AutonomyLevel.OpenPr, "open_pr"],
+    ];
+    for (const [value, wire] of levels) {
+      expect(decodeAutonomyLevel(JSON.stringify(wire))).toBe(value);
+      expect(encodeAutonomyLevel(value)).toBe(`${JSON.stringify(wire)}\n`);
+    }
+    expect(() => decodeAutonomyLevel(JSON.stringify("future_level"))).toThrow();
   });
 });
 
@@ -2676,6 +3369,8 @@ describe("error contract coverage", () => {
       [ErrorCode.RuntimeUnavailable, "runtime_unavailable"],
       [ErrorCode.KeychainUnavailable, "keychain_unavailable"],
       [ErrorCode.KeychainFailure, "keychain_failure"],
+      [ErrorCode.PersonalProjectLocked, "personal_project_locked"],
+      [ErrorCode.MissingBranch, "missing_branch"],
     ];
     for (const [value, wire] of cases) {
       expect(decodeErrorCode(JSON.stringify(wire))).toBe(value);

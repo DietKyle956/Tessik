@@ -140,7 +140,7 @@ fn migration_creates_turn_cutoffs_table_checks_indexes_and_context_columns() {
     let store = Store::open(&db).expect("open store");
     store.close_clean().expect("close clean");
 
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 10);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 12);
 
     let conn = Connection::open(&db).expect("direct open");
     let version: i64 = conn
@@ -577,6 +577,7 @@ fn open_turn_cutoff_commits_row_and_activity_visible_event_atomically() {
         drone_id: Some(entity(103)),
         card_id: Some(entity(104)),
         session_id: Some(session_id.clone()),
+        repo_id: None,
     };
     let expected_payload = EventPayload::from_turn_cutoff_opened(&TurnCutoffOpenedPayload {
         cutoff_id: outcome.cutoff.id.clone(),
@@ -972,6 +973,7 @@ fn resolve_turn_cutoff_transitions_open_row_and_emits_resolved_event() {
         drone_id: Some(entity(103)),
         card_id: Some(entity(104)),
         session_id: Some(session_a.clone()),
+        repo_id: None,
     };
     let expected_payload = EventPayload::from_turn_cutoff_resolved(&TurnCutoffResolvedPayload {
         cutoff_id: cutoff_id.clone(),
@@ -1099,6 +1101,7 @@ fn dismiss_turn_cutoff_transitions_open_row_and_emits_dismissed_event() {
         drone_id: Some(entity(103)),
         card_id: Some(entity(104)),
         session_id: Some(session_a.clone()),
+        repo_id: None,
     };
     let expected_payload = EventPayload::from_turn_cutoff_dismissed(&TurnCutoffDismissedPayload {
         cutoff_id: opened.cutoff.id.clone(),
@@ -1388,6 +1391,7 @@ fn open_turn_cutoff_persists_boundary_values_and_minimal_optional_fields() {
         drone_id: None,
         card_id: None,
         session_id: Some(session_minimal.clone()),
+        repo_id: None,
     };
     assert_eq!(minimal_outcome.committed_events[0].refs, expected_refs);
     let expected_payload = EventPayload::from_turn_cutoff_opened(&TurnCutoffOpenedPayload {

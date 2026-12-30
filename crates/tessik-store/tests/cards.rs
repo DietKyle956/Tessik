@@ -838,6 +838,7 @@ fn emit_card_host_decision_creates_card_revision_and_compact_event() {
             drone_id: None,
             card_id: Some(card_ids.card_id.clone()),
             session_id: Some(entity(103)),
+            repo_id: None,
         }
     );
     assert_eq!(
@@ -1068,6 +1069,7 @@ fn emit_card_mind_note_and_drone_scoped_card_preserve_author_and_refs() {
             drone_id: Some(drone_id.clone()),
             card_id: Some(drone_ids.card_id.clone()),
             session_id: Some(entity(304)),
+            repo_id: None,
         }
     );
 

@@ -52,6 +52,29 @@ export interface StreamTopicWire {
  */
 export type StreamTopic = StreamTopicWire;
 
+/**
+ * Immutable uppercase Project identifier wire alias.
+ * 
+ * The grammar `^[A-Z][A-Z0-9]{1,9}$` and the reserved `PERSONAL` key are
+ * enforced by `tessik-core` validation, not by a newtype wire rejection.
+ */
+export type ProjectKey = string;
+
+/**
+ * Branch name wire alias.
+ * 
+ * Branch-name grammar is enforced by `tessik-core` validation, not by a
+ * newtype wire rejection.
+ */
+export type BranchName = string;
+
+/**
+ * Repository-relative POSIX glob pattern wire alias for risky paths.
+ * 
+ * Glob grammar and bounds are enforced by `tessik-core` validation.
+ */
+export type RiskyPathGlob = string;
+
 /** One named answer or draft control value carried over the bridge. */
 export interface BridgeControlValue {
 	name: string;
@@ -504,6 +527,11 @@ export interface EventRefs {
 	droneId?: EntityId;
 	cardId?: EntityId;
 	sessionId?: EntityId;
+	/**
+	 * Nullable Repository reference; omitted when absent so legacy event
+	 * payloads stay byte-identical.
+	 */
+	repoId?: EntityId;
 }
 
 /**
@@ -924,6 +952,33 @@ export interface MetaResponse {
 	protocolVersion: string;
 }
 
+/** Last recorded verification result for a provider key (ADR 0005). */
+export enum ProviderVerification {
+	/** Provider accepted the saved key. */
+	Verified = "verified",
+	/** Provider rejected the saved key. */
+	Rejected = "rejected",
+	/** Key verification was not conclusive. */
+	Unverified = "unverified",
+}
+
+/**
+ * Safe structured context carried beside a domain refusal's code and message.
+ * 
+ * Fields hold only safe structured identifiers such as repository IDs, branch
+ * names, repo-relative project file paths, or request field names; they never
+ * carry internal paths, bodies, prompts, tokens, or secrets (ADR 0003,
+ * CODING_STANDARDS). Every field is optional and omitted from serialization
+ * when unset so legacy error payloads remain byte-identical.
+ */
+export interface ErrorDetails {
+	repoId?: EntityId;
+	branch?: string;
+	path?: string;
+	field?: string;
+	verification?: ProviderVerification;
+}
+
 /**
  * Stable contract error codes. New codes are additive within a major
  * version; clients treat an unknown code as a generic error.
@@ -943,6 +998,8 @@ export enum ErrorCode {
 	RuntimeUnavailable = "runtime_unavailable",
 	KeychainUnavailable = "keychain_unavailable",
 	KeychainFailure = "keychain_failure",
+	PersonalProjectLocked = "personal_project_locked",
+	MissingBranch = "missing_branch",
 }
 
 /** Error detail carried inside [`ErrorEnvelope`]. */
@@ -951,6 +1008,11 @@ export interface ErrorBody {
 	message: string;
 	requestId?: string;
 	retryable: boolean;
+	/**
+	 * Optional safe structured details for domain refusals; absent entirely
+	 * when unused so existing error payloads stay byte-identical.
+	 */
+	details?: ErrorDetails;
 }
 
 /** Single error envelope used by HTTP errors and non-fatal WebSocket errors. */
@@ -1008,16 +1070,6 @@ export interface ModelRoleOverrides {
 	specialCircumstances?: RoleAssignment;
 }
 
-/** Last recorded verification result for a provider key (ADR 0005). */
-export enum ProviderVerification {
-	/** Provider accepted the saved key. */
-	Verified = "verified",
-	/** Provider rejected the saved key. */
-	Rejected = "rejected",
-	/** Key verification was not conclusive. */
-	Unverified = "unverified",
-}
-
 /**
  * View-safe provider key status (ADR 0005).
  * 
@@ -1045,15 +1097,6 @@ export interface Settings {
 	modelRoles?: ModelRoleAssignments;
 	modelRoleOverrides?: ModelRoleOverrides;
 	providerStatus?: ProviderStatus[];
-}
-
-/**
- * Placeholder snapshot entity for a project.
- * 
- * Populated by the project subsystem specification without changing the
- * snapshot envelope.
- */
-export interface ProjectSnapshot {
 }
 
 /**
@@ -1112,6 +1155,116 @@ export interface DeviceSnapshot {
  * changing the snapshot envelope.
  */
 export interface StandingDirectionSnapshot {
+}
+
+/**
+ * Whether a Project is the single locked personal workspace or a standard
+ * Project that owns repositories, delivery settings, and bindings.
+ */
+export enum ProjectKind {
+	/** The seeded, locked personal Project whose key is fixed `PERSONAL`. */
+	Personal = "personal",
+	/** A Citizen-created Project with configurable delivery settings. */
+	Standard = "standard",
+}
+
+/**
+ * Project-scoped delivery grant deciding which merges and promotions wait
+ * for a Citizen Card (ADR 0012).
+ * 
+ * Prose spellings (`ask`, `local-merge`, `open-pr`) are documentation
+ * vocabulary; the wire accepts only the canonical snake_case values below,
+ * and `tessik-core` refuses any other raw payload spelling. The `open_pr`
+ * default is applied by `tessik-core` when the payload omits autonomy.
+ */
+export enum AutonomyLevel {
+	/** Every feature merge and promotion waits for a consent Card. */
+	Ask = "ask",
+	/** Accepted work merges locally without a pull request. */
+	LocalMerge = "local_merge",
+	/** Accepted work opens or updates a pull request; the default level. */
+	OpenPr = "open_pr",
+}
+
+/** Whether a Repository is a local-only source or a GitHub-backed source. */
+export enum RepositoryKind {
+	/** Local-only Repository using a user-supplied or app-managed local path. */
+	Local = "local",
+	/** GitHub-backed Repository with eager Hub-managed clone setup. */
+	Github = "github",
+}
+
+/** One configured local check command associated with a Repository. */
+export interface RepoCheck {
+	/** Display and gate name; unique within a Repository. */
+	name: string;
+	/** Shell command the Hub runs for this check. */
+	command: string;
+}
+
+/**
+ * Snapshot projection of a Repository exposing its non-secret facts.
+ * 
+ * Mirrors the [`Repository`] read shape except filesystem paths are omitted:
+ * snapshots never carry `localPath`. Policy lists and optional GitHub fields
+ * remain, with absent GitHub fields omitted.
+ */
+export interface RepositorySummary {
+	/** Stable UUIDv7 identifier. */
+	id: EntityId;
+	/** Owning Project identifier. */
+	projectId: EntityId;
+	/** Display name. */
+	name: string;
+	/** Local-only or GitHub-backed kind. */
+	kind: RepositoryKind;
+	/** Nullable GitHub `owner/repo` slug. */
+	githubSlug?: string;
+	/** Nullable canonical GitHub remote URL. */
+	githubRemoteUrl?: string;
+	/** Integration branch. */
+	integrationBranch: BranchName;
+	/** Nullable release branch. */
+	releaseBranch?: string;
+	/** Configured local check commands. */
+	checks: RepoCheck[];
+	/** GitHub required check names. */
+	githubRequiredChecks: string[];
+	/** Repository-relative risky-path globs. */
+	riskyPaths: RiskyPathGlob[];
+}
+
+/**
+ * Snapshot projection of a Project exposing its non-secret facts.
+ * 
+ * Mirrors the [`Project`] read shape so Views render Projects without a
+ * second fetch; Repository summaries extend this projection separately with
+ * the repository subsystem specification without changing the snapshot
+ * envelope.
+ */
+export interface ProjectSnapshot {
+	/** Stable UUIDv7 identifier. */
+	id: EntityId;
+	/** Immutable uppercase key matching the Project-key grammar. */
+	key: ProjectKey;
+	/** Human-readable display name. */
+	name: string;
+	/** Locked personal kind or standard kind. */
+	kind: ProjectKind;
+	/** Project-scoped delivery grant. */
+	autonomy: AutonomyLevel;
+	/** Nullable default Repository reference. */
+	defaultRepoId?: EntityId;
+	/** RFC3339 UTC creation timestamp. */
+	createdAt: Timestamp;
+	/** RFC3339 UTC last-update timestamp. */
+	updatedAt: Timestamp;
+	/** HTTPS Curved origin normalized to its origin form, or `null`. */
+	curvedBaseUrl?: string;
+	/** Curved project key matching the Project-key grammar, or `null`. */
+	curvedProjectKey?: ProjectKey;
+	/** Repository summaries owned by this Project; omits filesystem paths. */
+	repositories?: RepositorySummary[];
 }
 
 /** Authenticated full-state snapshot at a record sequence number. */
@@ -1239,7 +1392,15 @@ export type Command =
 	| { type: "clear_role_override", content: ClearRoleOverride }
 	| { type: "save_provider_key", content: SaveProviderKey }
 	| { type: "remove_provider_key", content: RemoveProviderKey }
-	| { type: "verify_provider_key", content: VerifyProviderKey };
+	| { type: "verify_provider_key", content: VerifyProviderKey }
+	| { type: "create_project", content: CreateProject }
+	| { type: "update_project", content: UpdateProject }
+	| { type: "set_project_curved_binding", content: SetProjectCurvedBinding }
+	| { type: "clear_project_curved_binding", content: ClearProjectCurvedBinding }
+	| { type: "create_repository", content: CreateRepository }
+	| { type: "update_repository", content: UpdateRepository }
+	| { type: "remove_repository", content: RemoveRepository }
+	| { type: "set_project_default_repo", content: SetProjectDefaultRepo };
 
 /**
  * Command request correlated with a caller-supplied idempotency id.
@@ -1320,7 +1481,14 @@ export type CommandResult =
 	| { type: "role_override_cleared", content: RoleOverrideCleared }
 	| { type: "provider_key_saved", content: ProviderStatus }
 	| { type: "provider_key_removed", content: ProviderStatus }
-	| { type: "provider_key_verified", content: ProviderStatus };
+	| { type: "provider_key_verified", content: ProviderStatus }
+	| { type: "project_created", content: Project }
+	| { type: "project_updated", content: Project }
+	| { type: "project_curved_binding_changed", content: Project }
+	| { type: "repository_created", content: Repository }
+	| { type: "repository_updated", content: Repository }
+	| { type: "repository_removed", content: Repository }
+	| { type: "project_default_repo_changed", content: Project };
 
 /** Command response correlated with the originating command id. */
 export interface CommandResponse {
@@ -1419,6 +1587,476 @@ export interface ProviderStatusChangedEvent {
 	createdAt: Timestamp;
 	refs: EventRefs;
 	payload: ProviderStatusChangedPayload;
+}
+
+/**
+ * One Project row as exposed to authenticated reads and command results.
+ * 
+ * `key` is immutable once created and never reused. The personal Project is
+ * locked to `kind: personal` and `autonomy: local_merge`; commands refuse
+ * changes to its key, kind, autonomy, Curved binding, and default repository
+ * with typed `personal_project_locked` refusals. `curvedBaseUrl` and
+ * `curvedProjectKey` are `null` while the Project is unbound; tokens never
+ * live on this row.
+ */
+export interface Project {
+	/** Stable UUIDv7 identifier. */
+	id: EntityId;
+	/** Immutable uppercase key matching the Project-key grammar. */
+	key: ProjectKey;
+	/** Human-readable display name. */
+	name: string;
+	/** Locked personal kind or standard kind. */
+	kind: ProjectKind;
+	/** Project-scoped delivery grant; defaults to `open_pr`. */
+	autonomy: AutonomyLevel;
+	/** Nullable default Repository reference; at most one per Project. */
+	defaultRepoId?: EntityId;
+	/** RFC3339 UTC creation timestamp. */
+	createdAt: Timestamp;
+	/** RFC3339 UTC last-update timestamp. */
+	updatedAt: Timestamp;
+	/** HTTPS Curved origin normalized to its origin form, or `null`. */
+	curvedBaseUrl?: string;
+	/** Curved project key matching the Project-key grammar, or `null`. */
+	curvedProjectKey?: ProjectKey;
+}
+
+/** Authenticated full Project list returned by the projects read endpoint. */
+export interface ProjectsResponse {
+	/** Every visible Project, ordered by the store. */
+	projects: Project[];
+}
+
+/**
+ * Payload for creating a standard Project.
+ * 
+ * Wire fields stay raw strings so `tessik-core` validation returns typed
+ * refusals for bad keys, names, and autonomy levels. The personal Project
+ * is seeded once at startup and never created through this command, so the
+ * payload carries no kind field; repository selection arrives with the
+ * repository subsystem specification.
+ */
+export interface CreateProject {
+	/** Raw uppercase Project key candidate; grammar enforced by core. */
+	key: ProjectKey;
+	/** Display name; non-emptiness enforced by core. */
+	name: string;
+	/** Raw autonomy spelling; absent selects the `open_pr` default. */
+	autonomy?: string;
+}
+
+/**
+ * Payload for updating a Project's mutable settings.
+ * 
+ * Key and kind are immutable and never appear here; default-repository and
+ * repository changes belong to the repository subsystem specification.
+ */
+export interface UpdateProject {
+	/** Target Project identifier. */
+	projectId: EntityId;
+	/** Replacement display name; non-emptiness enforced by core. */
+	name?: string;
+	/** Replacement autonomy spelling; only canonical wire forms decode. */
+	autonomy?: string;
+}
+
+/**
+ * Payload for setting a Project's Curved binding.
+ * 
+ * `curvedBaseUrl` stays a raw string; core requires an HTTPS URL and
+ * normalizes it to its origin form before storage.
+ */
+export interface SetProjectCurvedBinding {
+	/** Target Project identifier. */
+	projectId: EntityId;
+	/** Raw HTTPS base URL; core normalizes it to an origin. */
+	curvedBaseUrl: string;
+	/** Curved project key matching the Project-key grammar. */
+	curvedProjectKey: ProjectKey;
+}
+
+/** Payload for clearing a Project's Curved binding. */
+export interface ClearProjectCurvedBinding {
+	/** Target Project identifier. */
+	projectId: EntityId;
+}
+
+/**
+ * Payload for the durable `project_created` event.
+ * 
+ * Carries the creation facts only; the Project reference travels in the
+ * event's entity refs. The startup seed emits `kind: personal`; commands
+ * only create standard Projects. This timeline-only setup event stays out
+ * of Activity.
+ */
+export interface ProjectCreatedPayload {
+	/** Immutable key of the created Project. */
+	key: ProjectKey;
+	/** Display name of the created Project. */
+	name: string;
+	/** Kind of the created Project. */
+	kind: ProjectKind;
+	/** Autonomy the Project started with. */
+	autonomy: AutonomyLevel;
+}
+
+/**
+ * Wire shape of the durable `project_created` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields; this specialized type makes the event schema explicit for clients
+ * and fixtures.
+ */
+export interface ProjectCreatedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: ProjectCreatedPayload;
+}
+
+/**
+ * Payload for the durable `project_updated` event.
+ * 
+ * Carries the current name and autonomy after the mutation plus the
+ * immutable key for readability; references travel in the event's entity
+ * refs. This timeline-only setup event stays out of Activity.
+ */
+export interface ProjectUpdatedPayload {
+	/** Immutable key of the updated Project. */
+	key: ProjectKey;
+	/** Current display name after the update. */
+	name: string;
+	/** Current autonomy after the update. */
+	autonomy: AutonomyLevel;
+}
+
+/**
+ * Wire shape of the durable `project_updated` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields; this specialized type makes the event schema explicit for clients
+ * and fixtures.
+ */
+export interface ProjectUpdatedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: ProjectUpdatedPayload;
+}
+
+/**
+ * Payload for the durable `project_curved_binding_changed` event.
+ * 
+ * A set binding carries both binding values; a cleared binding omits them,
+ * matching the cleared `model_role_changed` convention. References travel
+ * in the event's entity refs. This timeline-only setup event stays out of
+ * Activity.
+ */
+export interface ProjectCurvedBindingChangedPayload {
+	/** Immutable key of the affected Project. */
+	key: ProjectKey;
+	/** Normalized HTTPS origin when bound. */
+	curvedBaseUrl?: string;
+	/** Curved project key when bound. */
+	curvedProjectKey?: ProjectKey;
+}
+
+/**
+ * Wire shape of the durable `project_curved_binding_changed` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields; this specialized type makes the event schema explicit for clients
+ * and fixtures.
+ */
+export interface ProjectCurvedBindingChangedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: ProjectCurvedBindingChangedPayload;
+}
+
+/**
+ * Payload for the durable `project_default_repo_changed` event.
+ * 
+ * Carries the Project key plus the new default Repository reference; a
+ * cleared default omits `defaultRepoId`. References travel in the event's
+ * entity refs. This timeline-only setup event stays out of Activity.
+ */
+export interface ProjectDefaultRepoChangedPayload {
+	/** Immutable key of the affected Project. */
+	key: ProjectKey;
+	/** New default Repository identifier, omitted when cleared. */
+	defaultRepoId?: EntityId;
+}
+
+/**
+ * Wire shape of the durable `project_default_repo_changed` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields; this specialized type makes the event schema explicit for clients
+ * and fixtures.
+ */
+export interface ProjectDefaultRepoChangedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: ProjectDefaultRepoChangedPayload;
+}
+
+/**
+ * One Repository row as exposed to authenticated reads and command results.
+ * 
+ * `project_id`, `kind`, GitHub source identity, and local source path are
+ * immutable in V1; changing a source means remove and re-add. `githubSlug`,
+ * `githubRemoteUrl`, and `localPath` are omitted when absent so local and
+ * GitHub rows stay narrow on the wire; `releaseBranch` carries explicit
+ * `null` when no release branch is configured.
+ */
+export interface Repository {
+	/** Stable UUIDv7 identifier. */
+	id: EntityId;
+	/** Owning Project identifier; immutable in V1. */
+	projectId: EntityId;
+	/** Display name; unique within the Project. */
+	name: string;
+	/** Local-only or GitHub-backed kind; immutable in V1. */
+	kind: RepositoryKind;
+	/** Nullable GitHub `owner/repo` slug for GitHub Repositories. */
+	githubSlug?: string;
+	/** Nullable canonical GitHub remote URL for GitHub Repositories. */
+	githubRemoteUrl?: string;
+	/** Nullable local source path for local Repositories. */
+	localPath?: string;
+	/** Integration branch; defaults to `working`. */
+	integrationBranch: BranchName;
+	/** Nullable release branch; local default null, GitHub default `main`. */
+	releaseBranch?: string;
+	/** Configured local check commands. */
+	checks: RepoCheck[];
+	/** GitHub required check names that gate merges when green. */
+	githubRequiredChecks: string[];
+	/** Repository-relative risky-path globs. */
+	riskyPaths: RiskyPathGlob[];
+}
+
+/**
+ * Flat detail projection returned by `GET /api/repositories/{repoId}`.
+ * 
+ * Carries the same flat fields as [`Repository`], including `localPath` only
+ * for local-kind Repositories. Later snapshot metadata and effective-policy
+ * fields extend this type additively without changing the detail envelope.
+ */
+export interface RepositoryDetail {
+	/** Stable UUIDv7 identifier. */
+	id: EntityId;
+	/** Owning Project identifier. */
+	projectId: EntityId;
+	/** Display name. */
+	name: string;
+	/** Local-only or GitHub-backed kind. */
+	kind: RepositoryKind;
+	/** Nullable GitHub `owner/repo` slug for GitHub Repositories. */
+	githubSlug?: string;
+	/** Nullable canonical GitHub remote URL for GitHub Repositories. */
+	githubRemoteUrl?: string;
+	/** Nullable local source path for local Repositories. */
+	localPath?: string;
+	/** Integration branch. */
+	integrationBranch: BranchName;
+	/** Nullable release branch. */
+	releaseBranch?: string;
+	/** Configured local check commands. */
+	checks: RepoCheck[];
+	/** GitHub required check names. */
+	githubRequiredChecks: string[];
+	/** Repository-relative risky-path globs. */
+	riskyPaths: RiskyPathGlob[];
+}
+
+/** Authenticated Repository list returned by the repositories read endpoint. */
+export interface RepositoriesResponse {
+	/** Every visible Repository, ordered by the store. */
+	repositories: Repository[];
+}
+
+/**
+ * Payload for creating a Repository.
+ * 
+ * Wire fields stay raw so `tessik-core` validation returns typed refusals
+ * for bad names, paths, branches, and policy lists. Optional fields stay
+ * absent on the wire so core applies defaults and empty lists.
+ */
+export interface CreateRepository {
+	/** Owning Project identifier. */
+	projectId: EntityId;
+	/** Display name; non-emptiness enforced by core. */
+	name: string;
+	/** Repository kind; GitHub kind is refused while disabled. */
+	kind: RepositoryKind;
+	/** Nullable GitHub `owner/repo` slug. */
+	githubSlug?: string;
+	/** Nullable canonical GitHub remote URL. */
+	githubRemoteUrl?: string;
+	/** Nullable local source path for local Repositories. */
+	localPath?: string;
+	/** Integration branch; absent selects the `working` default. */
+	integrationBranch?: string;
+	/** Nullable optional release branch. */
+	releaseBranch?: string;
+	/** Local check commands; absent defaults to empty. */
+	checks?: RepoCheck[];
+	/** GitHub required check names; absent defaults to empty. */
+	githubRequiredChecks?: string[];
+	/** Risky-path globs; absent defaults to empty. */
+	riskyPaths?: RiskyPathGlob[];
+}
+
+/**
+ * Payload for updating a Repository's mutable settings.
+ * 
+ * Full replacement of name, branches, and policy lists. `name`,
+ * `integrationBranch`, `checks`, `githubRequiredChecks`, and `riskyPaths`
+ * are required and replace their stored values wholesale. `releaseBranch`
+ * is optional: an omitted key or explicit `null` both deserialize to `None`
+ * and clear the release branch; the TypeScript and Swift decoders treat an
+ * absent key as `null`. Kind, Project ownership, GitHub source identity, and
+ * local source path are immutable and never appear here.
+ */
+export interface UpdateRepository {
+	/** Target Repository identifier. */
+	repoId: EntityId;
+	/** Replacement display name; non-emptiness enforced by core. */
+	name: string;
+	/** Replacement integration branch. */
+	integrationBranch: string;
+	/** Replacement release branch; omitted or explicit `null` clears it. */
+	releaseBranch?: string;
+	/** Replacement local check commands. */
+	checks: RepoCheck[];
+	/** Replacement GitHub required check names. */
+	githubRequiredChecks: string[];
+	/** Replacement risky-path globs. */
+	riskyPaths: RiskyPathGlob[];
+}
+
+/** Payload for removing a Repository. */
+export interface RemoveRepository {
+	/** Target Repository identifier. */
+	repoId: EntityId;
+}
+
+/**
+ * Payload for setting or clearing a Project's default Repository.
+ * 
+ * An absent `repoId` clears the default.
+ */
+export interface SetProjectDefaultRepo {
+	/** Target Project identifier. */
+	projectId: EntityId;
+	/** Repository to make the Project default; absent clears the default. */
+	repoId?: EntityId;
+}
+
+/**
+ * Payload for the durable `repository_created` event.
+ * 
+ * Carries creation facts only; Project and Repository references travel in
+ * the event's entity refs. This timeline-only setup event stays out of
+ * Activity.
+ */
+export interface RepositoryCreatedPayload {
+	/** Name of the created Repository. */
+	name: string;
+	/** Kind of the created Repository. */
+	kind: RepositoryKind;
+	/** Integration branch the Repository started with. */
+	integrationBranch: BranchName;
+	/** Nullable release branch, omitted when absent. */
+	releaseBranch?: string;
+}
+
+/**
+ * Wire shape of the durable `repository_created` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields; this specialized type makes the event schema explicit for clients
+ * and fixtures.
+ */
+export interface RepositoryCreatedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: RepositoryCreatedPayload;
+}
+
+/**
+ * Payload for the durable `repository_updated` event.
+ * 
+ * Carries the current mutable settings after the replacement; references
+ * travel in the event's entity refs. This timeline-only setup event stays
+ * out of Activity.
+ */
+export interface RepositoryUpdatedPayload {
+	/** Current display name after the update. */
+	name: string;
+	/** Current integration branch after the update. */
+	integrationBranch: BranchName;
+	/** Current nullable release branch, omitted when absent. */
+	releaseBranch?: string;
+}
+
+/**
+ * Wire shape of the durable `repository_updated` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields; this specialized type makes the event schema explicit for clients
+ * and fixtures.
+ */
+export interface RepositoryUpdatedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: RepositoryUpdatedPayload;
+}
+
+/**
+ * Payload for the durable `repository_removed` event.
+ * 
+ * Carries the removed Repository name; references travel in the event's
+ * entity refs. This timeline-only setup event stays out of Activity.
+ */
+export interface RepositoryRemovedPayload {
+	/** Name of the removed Repository. */
+	name: string;
+}
+
+/**
+ * Wire shape of the durable `repository_removed` event.
+ * 
+ * The generic [`crate::Event`] wire envelope carries the same flat payload
+ * fields; this specialized type makes the event schema explicit for clients
+ * and fixtures.
+ */
+export interface RepositoryRemovedEvent {
+	seq: Sequence;
+	type: string;
+	actor: EventActor;
+	createdAt: Timestamp;
+	refs: EventRefs;
+	payload: RepositoryRemovedPayload;
 }
 
 /** Why a Session was renewed under a new session id (ADR 0004). */
@@ -2143,6 +2781,24 @@ export function encodeActorKind(value: ActorKind): string {
 	return canonicalJson(decodeActorKindValue(value, "ActorKind")) + "\n";
 }
 
+const AUTONOMY_LEVEL_WIRE_VALUES: ReadonlySet<string> = new Set(["ask", "local_merge", "open_pr"]);
+
+function decodeAutonomyLevelValue(input: unknown, path: string): AutonomyLevel {
+	const value = expectString(input, path);
+	if (!AUTONOMY_LEVEL_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown AutonomyLevel value ${JSON.stringify(value)}`);
+	}
+	return value as AutonomyLevel;
+}
+
+export function decodeAutonomyLevel(input: unknown): AutonomyLevel {
+	return decodeAutonomyLevelValue(parseJsonInput(input), "AutonomyLevel");
+}
+
+export function encodeAutonomyLevel(value: AutonomyLevel): string {
+	return canonicalJson(decodeAutonomyLevelValue(value, "AutonomyLevel")) + "\n";
+}
+
 const BRIDGE_OPENER_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["artifact_viewer", "draft_insertion", "external_link"]);
 
 function decodeBridgeOpenerKindValue(input: unknown, path: string): BridgeOpenerKind {
@@ -2287,7 +2943,7 @@ export function encodeCutoffKind(value: CutoffKind): string {
 	return canonicalJson(decodeCutoffKindValue(value, "CutoffKind")) + "\n";
 }
 
-const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable", "keychain_unavailable", "keychain_failure"]);
+const ERROR_CODE_WIRE_VALUES: ReadonlySet<string> = new Set(["invalid_command", "unauthorized", "forbidden", "not_found", "conflict", "protocol_incompatible", "rate_limited", "unsupported_topic", "subscription_limit", "range_not_satisfiable", "internal", "runtime_unavailable", "keychain_unavailable", "keychain_failure", "personal_project_locked", "missing_branch"]);
 
 function decodeErrorCodeValue(input: unknown, path: string): ErrorCode {
 	const value = expectString(input, path);
@@ -2341,6 +2997,24 @@ export function encodeNoticeLevel(value: NoticeLevel): string {
 	return canonicalJson(decodeNoticeLevelValue(value, "NoticeLevel")) + "\n";
 }
 
+const PROJECT_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["personal", "standard"]);
+
+function decodeProjectKindValue(input: unknown, path: string): ProjectKind {
+	const value = expectString(input, path);
+	if (!PROJECT_KIND_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown ProjectKind value ${JSON.stringify(value)}`);
+	}
+	return value as ProjectKind;
+}
+
+export function decodeProjectKind(input: unknown): ProjectKind {
+	return decodeProjectKindValue(parseJsonInput(input), "ProjectKind");
+}
+
+export function encodeProjectKind(value: ProjectKind): string {
+	return canonicalJson(decodeProjectKindValue(value, "ProjectKind")) + "\n";
+}
+
 const PROVIDER_WIRE_VALUES: ReadonlySet<string> = new Set(["deepseek", "zai", "local_jev"]);
 
 function decodeProviderValue(input: unknown, path: string): Provider {
@@ -2375,6 +3049,24 @@ export function decodeProviderVerification(input: unknown): ProviderVerification
 
 export function encodeProviderVerification(value: ProviderVerification): string {
 	return canonicalJson(decodeProviderVerificationValue(value, "ProviderVerification")) + "\n";
+}
+
+const REPOSITORY_KIND_WIRE_VALUES: ReadonlySet<string> = new Set(["local", "github"]);
+
+function decodeRepositoryKindValue(input: unknown, path: string): RepositoryKind {
+	const value = expectString(input, path);
+	if (!REPOSITORY_KIND_WIRE_VALUES.has(value)) {
+		throw new ContractDecodeError(`${path}: unknown RepositoryKind value ${JSON.stringify(value)}`);
+	}
+	return value as RepositoryKind;
+}
+
+export function decodeRepositoryKind(input: unknown): RepositoryKind {
+	return decodeRepositoryKindValue(parseJsonInput(input), "RepositoryKind");
+}
+
+export function encodeRepositoryKind(value: RepositoryKind): string {
+	return canonicalJson(decodeRepositoryKindValue(value, "RepositoryKind")) + "\n";
 }
 
 const RESYNC_REASON_WIRE_VALUES: ReadonlySet<string> = new Set(["record_mismatch", "invalid_cursor", "cursor_out_of_range", "gap_detected"]);
@@ -2656,6 +3348,15 @@ export function encodeBase64Url(value: Base64Url): string {
 	return canonicalJson(decodeBase64Url(value)) + "\n";
 }
 
+export function decodeBranchName(input: unknown): BranchName {
+	const value = parseJsonInput(input);
+	return expectString(value, "BranchName");
+}
+
+export function encodeBranchName(value: BranchName): string {
+	return canonicalJson(decodeBranchName(value)) + "\n";
+}
+
 export function decodeEntityId(input: unknown): EntityId {
 	const value = parseJsonInput(input);
 	return expectString(value, "EntityId");
@@ -2663,6 +3364,24 @@ export function decodeEntityId(input: unknown): EntityId {
 
 export function encodeEntityId(value: EntityId): string {
 	return canonicalJson(decodeEntityId(value)) + "\n";
+}
+
+export function decodeProjectKey(input: unknown): ProjectKey {
+	const value = parseJsonInput(input);
+	return expectString(value, "ProjectKey");
+}
+
+export function encodeProjectKey(value: ProjectKey): string {
+	return canonicalJson(decodeProjectKey(value)) + "\n";
+}
+
+export function decodeRiskyPathGlob(input: unknown): RiskyPathGlob {
+	const value = parseJsonInput(input);
+	return expectString(value, "RiskyPathGlob");
+}
+
+export function encodeRiskyPathGlob(value: RiskyPathGlob): string {
+	return canonicalJson(decodeRiskyPathGlob(value)) + "\n";
 }
 
 export function decodeSequence(input: unknown): Sequence {
@@ -4017,6 +4736,22 @@ function decodeCheckFactValue(input: unknown, path: string): CheckFact {
 	return result as unknown as CheckFact;
 }
 
+export function decodeClearProjectCurvedBinding(input: unknown): ClearProjectCurvedBinding {
+	return decodeClearProjectCurvedBindingValue(parseJsonInput(input), "ClearProjectCurvedBinding");
+}
+
+export function encodeClearProjectCurvedBinding(value: ClearProjectCurvedBinding): string {
+	return canonicalJson(decodeClearProjectCurvedBindingValue(value, "ClearProjectCurvedBinding")) + "\n";
+}
+
+function decodeClearProjectCurvedBindingValue(input: unknown, path: string): ClearProjectCurvedBinding {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projectId"];
+	result["projectId"] = expectString(raw0, fieldPath(path, "projectId"));
+	return result as unknown as ClearProjectCurvedBinding;
+}
+
 export function decodeClearRoleOverride(input: unknown): ClearRoleOverride {
 	return decodeClearRoleOverrideValue(parseJsonInput(input), "ClearRoleOverride");
 }
@@ -4069,6 +4804,80 @@ function decodeCommandResponseValue(input: unknown, path: string): CommandRespon
 	return result as unknown as CommandResponse;
 }
 
+export function decodeCreateProject(input: unknown): CreateProject {
+	return decodeCreateProjectValue(parseJsonInput(input), "CreateProject");
+}
+
+export function encodeCreateProject(value: CreateProject): string {
+	return canonicalJson(decodeCreateProjectValue(value, "CreateProject")) + "\n";
+}
+
+function decodeCreateProjectValue(input: unknown, path: string): CreateProject {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["key"];
+	result["key"] = expectString(raw0, fieldPath(path, "key"));
+	const raw1 = value["name"];
+	result["name"] = expectString(raw1, fieldPath(path, "name"));
+	const raw2 = value["autonomy"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["autonomy"] = expectString(raw2, fieldPath(path, "autonomy"));
+	}
+	return result as unknown as CreateProject;
+}
+
+export function decodeCreateRepository(input: unknown): CreateRepository {
+	return decodeCreateRepositoryValue(parseJsonInput(input), "CreateRepository");
+}
+
+export function encodeCreateRepository(value: CreateRepository): string {
+	return canonicalJson(decodeCreateRepositoryValue(value, "CreateRepository")) + "\n";
+}
+
+function decodeCreateRepositoryValue(input: unknown, path: string): CreateRepository {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projectId"];
+	result["projectId"] = expectString(raw0, fieldPath(path, "projectId"));
+	const raw1 = value["name"];
+	result["name"] = expectString(raw1, fieldPath(path, "name"));
+	const raw2 = value["kind"];
+	result["kind"] = decodeRepositoryKindValue(raw2, fieldPath(path, "kind"));
+	const raw3 = value["githubSlug"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["githubSlug"] = expectString(raw3, fieldPath(path, "githubSlug"));
+	}
+	const raw4 = value["githubRemoteUrl"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["githubRemoteUrl"] = expectString(raw4, fieldPath(path, "githubRemoteUrl"));
+	}
+	const raw5 = value["localPath"];
+	if (raw5 !== undefined && raw5 !== null) {
+		result["localPath"] = expectString(raw5, fieldPath(path, "localPath"));
+	}
+	const raw6 = value["integrationBranch"];
+	if (raw6 !== undefined && raw6 !== null) {
+		result["integrationBranch"] = expectString(raw6, fieldPath(path, "integrationBranch"));
+	}
+	const raw7 = value["releaseBranch"];
+	if (raw7 !== undefined && raw7 !== null) {
+		result["releaseBranch"] = expectString(raw7, fieldPath(path, "releaseBranch"));
+	}
+	const raw8 = value["checks"];
+	if (raw8 !== undefined && raw8 !== null) {
+		result["checks"] = expectArray(raw8, fieldPath(path, "checks")).map((item, index) => decodeRepoCheckValue(item, indexPath(fieldPath(path, "checks"), index)));
+	}
+	const raw9 = value["githubRequiredChecks"];
+	if (raw9 !== undefined && raw9 !== null) {
+		result["githubRequiredChecks"] = expectArray(raw9, fieldPath(path, "githubRequiredChecks")).map((item, index) => expectString(item, indexPath(fieldPath(path, "githubRequiredChecks"), index)));
+	}
+	const raw10 = value["riskyPaths"];
+	if (raw10 !== undefined && raw10 !== null) {
+		result["riskyPaths"] = expectArray(raw10, fieldPath(path, "riskyPaths")).map((item, index) => expectString(item, indexPath(fieldPath(path, "riskyPaths"), index)));
+	}
+	return result as unknown as CreateRepository;
+}
+
 export function decodeDeviceSnapshot(input: unknown): DeviceSnapshot {
 	return decodeDeviceSnapshotValue(parseJsonInput(input), "DeviceSnapshot");
 }
@@ -4116,7 +4925,45 @@ function decodeErrorBodyValue(input: unknown, path: string): ErrorBody {
 	}
 	const raw3 = value["retryable"];
 	result["retryable"] = expectBoolean(raw3, fieldPath(path, "retryable"));
+	const raw4 = value["details"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["details"] = decodeErrorDetailsValue(raw4, fieldPath(path, "details"));
+	}
 	return result as unknown as ErrorBody;
+}
+
+export function decodeErrorDetails(input: unknown): ErrorDetails {
+	return decodeErrorDetailsValue(parseJsonInput(input), "ErrorDetails");
+}
+
+export function encodeErrorDetails(value: ErrorDetails): string {
+	return canonicalJson(decodeErrorDetailsValue(value, "ErrorDetails")) + "\n";
+}
+
+function decodeErrorDetailsValue(input: unknown, path: string): ErrorDetails {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["repoId"];
+	if (raw0 !== undefined && raw0 !== null) {
+		result["repoId"] = expectString(raw0, fieldPath(path, "repoId"));
+	}
+	const raw1 = value["branch"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["branch"] = expectString(raw1, fieldPath(path, "branch"));
+	}
+	const raw2 = value["path"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["path"] = expectString(raw2, fieldPath(path, "path"));
+	}
+	const raw3 = value["field"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["field"] = expectString(raw3, fieldPath(path, "field"));
+	}
+	const raw4 = value["verification"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["verification"] = decodeProviderVerificationValue(raw4, fieldPath(path, "verification"));
+	}
+	return result as unknown as ErrorDetails;
 }
 
 export function decodeErrorEnvelope(input: unknown): ErrorEnvelope {
@@ -4247,6 +5094,10 @@ function decodeEventRefsValue(input: unknown, path: string): EventRefs {
 	result["cardId"] = raw3 === undefined || raw3 === null ? null : expectString(raw3, fieldPath(path, "cardId"));
 	const raw4 = value["sessionId"];
 	result["sessionId"] = raw4 === undefined || raw4 === null ? null : expectString(raw4, fieldPath(path, "sessionId"));
+	const raw5 = value["repoId"];
+	if (raw5 !== undefined && raw5 !== null) {
+		result["repoId"] = expectString(raw5, fieldPath(path, "repoId"));
+	}
 	return result as unknown as EventRefs;
 }
 
@@ -4464,6 +5315,184 @@ function decodeModelRoleOverridesValue(input: unknown, path: string): ModelRoleO
 	return result as unknown as ModelRoleOverrides;
 }
 
+export function decodeProject(input: unknown): Project {
+	return decodeProjectValue(parseJsonInput(input), "Project");
+}
+
+export function encodeProject(value: Project): string {
+	return canonicalJson(decodeProjectValue(value, "Project")) + "\n";
+}
+
+function decodeProjectValue(input: unknown, path: string): Project {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["key"];
+	result["key"] = expectString(raw1, fieldPath(path, "key"));
+	const raw2 = value["name"];
+	result["name"] = expectString(raw2, fieldPath(path, "name"));
+	const raw3 = value["kind"];
+	result["kind"] = decodeProjectKindValue(raw3, fieldPath(path, "kind"));
+	const raw4 = value["autonomy"];
+	result["autonomy"] = decodeAutonomyLevelValue(raw4, fieldPath(path, "autonomy"));
+	const raw5 = value["defaultRepoId"];
+	result["defaultRepoId"] = raw5 === undefined || raw5 === null ? null : expectString(raw5, fieldPath(path, "defaultRepoId"));
+	const raw6 = value["createdAt"];
+	result["createdAt"] = expectString(raw6, fieldPath(path, "createdAt"));
+	const raw7 = value["updatedAt"];
+	result["updatedAt"] = expectString(raw7, fieldPath(path, "updatedAt"));
+	const raw8 = value["curvedBaseUrl"];
+	result["curvedBaseUrl"] = raw8 === undefined || raw8 === null ? null : expectString(raw8, fieldPath(path, "curvedBaseUrl"));
+	const raw9 = value["curvedProjectKey"];
+	result["curvedProjectKey"] = raw9 === undefined || raw9 === null ? null : expectString(raw9, fieldPath(path, "curvedProjectKey"));
+	return result as unknown as Project;
+}
+
+export function decodeProjectCreatedEvent(input: unknown): ProjectCreatedEvent {
+	return decodeProjectCreatedEventValue(parseJsonInput(input), "ProjectCreatedEvent");
+}
+
+export function encodeProjectCreatedEvent(value: ProjectCreatedEvent): string {
+	return canonicalJson(decodeProjectCreatedEventValue(value, "ProjectCreatedEvent")) + "\n";
+}
+
+function decodeProjectCreatedEventValue(input: unknown, path: string): ProjectCreatedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeProjectCreatedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as ProjectCreatedEvent;
+}
+
+export function decodeProjectCreatedPayload(input: unknown): ProjectCreatedPayload {
+	return decodeProjectCreatedPayloadValue(parseJsonInput(input), "ProjectCreatedPayload");
+}
+
+export function encodeProjectCreatedPayload(value: ProjectCreatedPayload): string {
+	return canonicalJson(decodeProjectCreatedPayloadValue(value, "ProjectCreatedPayload")) + "\n";
+}
+
+function decodeProjectCreatedPayloadValue(input: unknown, path: string): ProjectCreatedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["key"];
+	result["key"] = expectString(raw0, fieldPath(path, "key"));
+	const raw1 = value["name"];
+	result["name"] = expectString(raw1, fieldPath(path, "name"));
+	const raw2 = value["kind"];
+	result["kind"] = decodeProjectKindValue(raw2, fieldPath(path, "kind"));
+	const raw3 = value["autonomy"];
+	result["autonomy"] = decodeAutonomyLevelValue(raw3, fieldPath(path, "autonomy"));
+	return result as unknown as ProjectCreatedPayload;
+}
+
+export function decodeProjectCurvedBindingChangedEvent(input: unknown): ProjectCurvedBindingChangedEvent {
+	return decodeProjectCurvedBindingChangedEventValue(parseJsonInput(input), "ProjectCurvedBindingChangedEvent");
+}
+
+export function encodeProjectCurvedBindingChangedEvent(value: ProjectCurvedBindingChangedEvent): string {
+	return canonicalJson(decodeProjectCurvedBindingChangedEventValue(value, "ProjectCurvedBindingChangedEvent")) + "\n";
+}
+
+function decodeProjectCurvedBindingChangedEventValue(input: unknown, path: string): ProjectCurvedBindingChangedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeProjectCurvedBindingChangedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as ProjectCurvedBindingChangedEvent;
+}
+
+export function decodeProjectCurvedBindingChangedPayload(input: unknown): ProjectCurvedBindingChangedPayload {
+	return decodeProjectCurvedBindingChangedPayloadValue(parseJsonInput(input), "ProjectCurvedBindingChangedPayload");
+}
+
+export function encodeProjectCurvedBindingChangedPayload(value: ProjectCurvedBindingChangedPayload): string {
+	return canonicalJson(decodeProjectCurvedBindingChangedPayloadValue(value, "ProjectCurvedBindingChangedPayload")) + "\n";
+}
+
+function decodeProjectCurvedBindingChangedPayloadValue(input: unknown, path: string): ProjectCurvedBindingChangedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["key"];
+	result["key"] = expectString(raw0, fieldPath(path, "key"));
+	const raw1 = value["curvedBaseUrl"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["curvedBaseUrl"] = expectString(raw1, fieldPath(path, "curvedBaseUrl"));
+	}
+	const raw2 = value["curvedProjectKey"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["curvedProjectKey"] = expectString(raw2, fieldPath(path, "curvedProjectKey"));
+	}
+	return result as unknown as ProjectCurvedBindingChangedPayload;
+}
+
+export function decodeProjectDefaultRepoChangedEvent(input: unknown): ProjectDefaultRepoChangedEvent {
+	return decodeProjectDefaultRepoChangedEventValue(parseJsonInput(input), "ProjectDefaultRepoChangedEvent");
+}
+
+export function encodeProjectDefaultRepoChangedEvent(value: ProjectDefaultRepoChangedEvent): string {
+	return canonicalJson(decodeProjectDefaultRepoChangedEventValue(value, "ProjectDefaultRepoChangedEvent")) + "\n";
+}
+
+function decodeProjectDefaultRepoChangedEventValue(input: unknown, path: string): ProjectDefaultRepoChangedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeProjectDefaultRepoChangedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as ProjectDefaultRepoChangedEvent;
+}
+
+export function decodeProjectDefaultRepoChangedPayload(input: unknown): ProjectDefaultRepoChangedPayload {
+	return decodeProjectDefaultRepoChangedPayloadValue(parseJsonInput(input), "ProjectDefaultRepoChangedPayload");
+}
+
+export function encodeProjectDefaultRepoChangedPayload(value: ProjectDefaultRepoChangedPayload): string {
+	return canonicalJson(decodeProjectDefaultRepoChangedPayloadValue(value, "ProjectDefaultRepoChangedPayload")) + "\n";
+}
+
+function decodeProjectDefaultRepoChangedPayloadValue(input: unknown, path: string): ProjectDefaultRepoChangedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["key"];
+	result["key"] = expectString(raw0, fieldPath(path, "key"));
+	const raw1 = value["defaultRepoId"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["defaultRepoId"] = expectString(raw1, fieldPath(path, "defaultRepoId"));
+	}
+	return result as unknown as ProjectDefaultRepoChangedPayload;
+}
+
 export function decodeProjectSnapshot(input: unknown): ProjectSnapshot {
 	return decodeProjectSnapshotValue(parseJsonInput(input), "ProjectSnapshot");
 }
@@ -4474,7 +5503,92 @@ export function encodeProjectSnapshot(value: ProjectSnapshot): string {
 
 function decodeProjectSnapshotValue(input: unknown, path: string): ProjectSnapshot {
 	const value = expectRecord(input, path);
-	return {} as unknown as ProjectSnapshot;
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["key"];
+	result["key"] = expectString(raw1, fieldPath(path, "key"));
+	const raw2 = value["name"];
+	result["name"] = expectString(raw2, fieldPath(path, "name"));
+	const raw3 = value["kind"];
+	result["kind"] = decodeProjectKindValue(raw3, fieldPath(path, "kind"));
+	const raw4 = value["autonomy"];
+	result["autonomy"] = decodeAutonomyLevelValue(raw4, fieldPath(path, "autonomy"));
+	const raw5 = value["defaultRepoId"];
+	result["defaultRepoId"] = raw5 === undefined || raw5 === null ? null : expectString(raw5, fieldPath(path, "defaultRepoId"));
+	const raw6 = value["createdAt"];
+	result["createdAt"] = expectString(raw6, fieldPath(path, "createdAt"));
+	const raw7 = value["updatedAt"];
+	result["updatedAt"] = expectString(raw7, fieldPath(path, "updatedAt"));
+	const raw8 = value["curvedBaseUrl"];
+	result["curvedBaseUrl"] = raw8 === undefined || raw8 === null ? null : expectString(raw8, fieldPath(path, "curvedBaseUrl"));
+	const raw9 = value["curvedProjectKey"];
+	result["curvedProjectKey"] = raw9 === undefined || raw9 === null ? null : expectString(raw9, fieldPath(path, "curvedProjectKey"));
+	const raw10 = value["repositories"];
+	result["repositories"] = expectArray(raw10, fieldPath(path, "repositories")).map((item, index) => decodeRepositorySummaryValue(item, indexPath(fieldPath(path, "repositories"), index)));
+	return result as unknown as ProjectSnapshot;
+}
+
+export function decodeProjectUpdatedEvent(input: unknown): ProjectUpdatedEvent {
+	return decodeProjectUpdatedEventValue(parseJsonInput(input), "ProjectUpdatedEvent");
+}
+
+export function encodeProjectUpdatedEvent(value: ProjectUpdatedEvent): string {
+	return canonicalJson(decodeProjectUpdatedEventValue(value, "ProjectUpdatedEvent")) + "\n";
+}
+
+function decodeProjectUpdatedEventValue(input: unknown, path: string): ProjectUpdatedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeProjectUpdatedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as ProjectUpdatedEvent;
+}
+
+export function decodeProjectUpdatedPayload(input: unknown): ProjectUpdatedPayload {
+	return decodeProjectUpdatedPayloadValue(parseJsonInput(input), "ProjectUpdatedPayload");
+}
+
+export function encodeProjectUpdatedPayload(value: ProjectUpdatedPayload): string {
+	return canonicalJson(decodeProjectUpdatedPayloadValue(value, "ProjectUpdatedPayload")) + "\n";
+}
+
+function decodeProjectUpdatedPayloadValue(input: unknown, path: string): ProjectUpdatedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["key"];
+	result["key"] = expectString(raw0, fieldPath(path, "key"));
+	const raw1 = value["name"];
+	result["name"] = expectString(raw1, fieldPath(path, "name"));
+	const raw2 = value["autonomy"];
+	result["autonomy"] = decodeAutonomyLevelValue(raw2, fieldPath(path, "autonomy"));
+	return result as unknown as ProjectUpdatedPayload;
+}
+
+export function decodeProjectsResponse(input: unknown): ProjectsResponse {
+	return decodeProjectsResponseValue(parseJsonInput(input), "ProjectsResponse");
+}
+
+export function encodeProjectsResponse(value: ProjectsResponse): string {
+	return canonicalJson(decodeProjectsResponseValue(value, "ProjectsResponse")) + "\n";
+}
+
+function decodeProjectsResponseValue(input: unknown, path: string): ProjectsResponse {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projects"];
+	result["projects"] = expectArray(raw0, fieldPath(path, "projects")).map((item, index) => decodeProjectValue(item, indexPath(fieldPath(path, "projects"), index)));
+	return result as unknown as ProjectsResponse;
 }
 
 export function decodeProviderStatus(input: unknown): ProviderStatus {
@@ -4559,6 +5673,22 @@ function decodeRemoveProviderKeyValue(input: unknown, path: string): RemoveProvi
 	return result as unknown as RemoveProviderKey;
 }
 
+export function decodeRemoveRepository(input: unknown): RemoveRepository {
+	return decodeRemoveRepositoryValue(parseJsonInput(input), "RemoveRepository");
+}
+
+export function encodeRemoveRepository(value: RemoveRepository): string {
+	return canonicalJson(decodeRemoveRepositoryValue(value, "RemoveRepository")) + "\n";
+}
+
+function decodeRemoveRepositoryValue(input: unknown, path: string): RemoveRepository {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["repoId"];
+	result["repoId"] = expectString(raw0, fieldPath(path, "repoId"));
+	return result as unknown as RemoveRepository;
+}
+
 export function decodeReplyToCard(input: unknown): ReplyToCard {
 	return decodeReplyToCardValue(parseJsonInput(input), "ReplyToCard");
 }
@@ -4575,6 +5705,308 @@ function decodeReplyToCardValue(input: unknown, path: string): ReplyToCard {
 	const raw1 = value["body"];
 	result["body"] = expectString(raw1, fieldPath(path, "body"));
 	return result as unknown as ReplyToCard;
+}
+
+export function decodeRepoCheck(input: unknown): RepoCheck {
+	return decodeRepoCheckValue(parseJsonInput(input), "RepoCheck");
+}
+
+export function encodeRepoCheck(value: RepoCheck): string {
+	return canonicalJson(decodeRepoCheckValue(value, "RepoCheck")) + "\n";
+}
+
+function decodeRepoCheckValue(input: unknown, path: string): RepoCheck {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["name"];
+	result["name"] = expectString(raw0, fieldPath(path, "name"));
+	const raw1 = value["command"];
+	result["command"] = expectString(raw1, fieldPath(path, "command"));
+	return result as unknown as RepoCheck;
+}
+
+export function decodeRepositoriesResponse(input: unknown): RepositoriesResponse {
+	return decodeRepositoriesResponseValue(parseJsonInput(input), "RepositoriesResponse");
+}
+
+export function encodeRepositoriesResponse(value: RepositoriesResponse): string {
+	return canonicalJson(decodeRepositoriesResponseValue(value, "RepositoriesResponse")) + "\n";
+}
+
+function decodeRepositoriesResponseValue(input: unknown, path: string): RepositoriesResponse {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["repositories"];
+	result["repositories"] = expectArray(raw0, fieldPath(path, "repositories")).map((item, index) => decodeRepositoryValue(item, indexPath(fieldPath(path, "repositories"), index)));
+	return result as unknown as RepositoriesResponse;
+}
+
+export function decodeRepository(input: unknown): Repository {
+	return decodeRepositoryValue(parseJsonInput(input), "Repository");
+}
+
+export function encodeRepository(value: Repository): string {
+	return canonicalJson(decodeRepositoryValue(value, "Repository")) + "\n";
+}
+
+function decodeRepositoryValue(input: unknown, path: string): Repository {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["projectId"];
+	result["projectId"] = expectString(raw1, fieldPath(path, "projectId"));
+	const raw2 = value["name"];
+	result["name"] = expectString(raw2, fieldPath(path, "name"));
+	const raw3 = value["kind"];
+	result["kind"] = decodeRepositoryKindValue(raw3, fieldPath(path, "kind"));
+	const raw4 = value["githubSlug"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["githubSlug"] = expectString(raw4, fieldPath(path, "githubSlug"));
+	}
+	const raw5 = value["githubRemoteUrl"];
+	if (raw5 !== undefined && raw5 !== null) {
+		result["githubRemoteUrl"] = expectString(raw5, fieldPath(path, "githubRemoteUrl"));
+	}
+	const raw6 = value["localPath"];
+	if (raw6 !== undefined && raw6 !== null) {
+		result["localPath"] = expectString(raw6, fieldPath(path, "localPath"));
+	}
+	const raw7 = value["integrationBranch"];
+	result["integrationBranch"] = expectString(raw7, fieldPath(path, "integrationBranch"));
+	const raw8 = value["releaseBranch"];
+	result["releaseBranch"] = raw8 === undefined || raw8 === null ? null : expectString(raw8, fieldPath(path, "releaseBranch"));
+	const raw9 = value["checks"];
+	result["checks"] = expectArray(raw9, fieldPath(path, "checks")).map((item, index) => decodeRepoCheckValue(item, indexPath(fieldPath(path, "checks"), index)));
+	const raw10 = value["githubRequiredChecks"];
+	result["githubRequiredChecks"] = expectArray(raw10, fieldPath(path, "githubRequiredChecks")).map((item, index) => expectString(item, indexPath(fieldPath(path, "githubRequiredChecks"), index)));
+	const raw11 = value["riskyPaths"];
+	result["riskyPaths"] = expectArray(raw11, fieldPath(path, "riskyPaths")).map((item, index) => expectString(item, indexPath(fieldPath(path, "riskyPaths"), index)));
+	return result as unknown as Repository;
+}
+
+export function decodeRepositoryCreatedEvent(input: unknown): RepositoryCreatedEvent {
+	return decodeRepositoryCreatedEventValue(parseJsonInput(input), "RepositoryCreatedEvent");
+}
+
+export function encodeRepositoryCreatedEvent(value: RepositoryCreatedEvent): string {
+	return canonicalJson(decodeRepositoryCreatedEventValue(value, "RepositoryCreatedEvent")) + "\n";
+}
+
+function decodeRepositoryCreatedEventValue(input: unknown, path: string): RepositoryCreatedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeRepositoryCreatedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as RepositoryCreatedEvent;
+}
+
+export function decodeRepositoryCreatedPayload(input: unknown): RepositoryCreatedPayload {
+	return decodeRepositoryCreatedPayloadValue(parseJsonInput(input), "RepositoryCreatedPayload");
+}
+
+export function encodeRepositoryCreatedPayload(value: RepositoryCreatedPayload): string {
+	return canonicalJson(decodeRepositoryCreatedPayloadValue(value, "RepositoryCreatedPayload")) + "\n";
+}
+
+function decodeRepositoryCreatedPayloadValue(input: unknown, path: string): RepositoryCreatedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["name"];
+	result["name"] = expectString(raw0, fieldPath(path, "name"));
+	const raw1 = value["kind"];
+	result["kind"] = decodeRepositoryKindValue(raw1, fieldPath(path, "kind"));
+	const raw2 = value["integrationBranch"];
+	result["integrationBranch"] = expectString(raw2, fieldPath(path, "integrationBranch"));
+	const raw3 = value["releaseBranch"];
+	if (raw3 !== undefined && raw3 !== null) {
+		result["releaseBranch"] = expectString(raw3, fieldPath(path, "releaseBranch"));
+	}
+	return result as unknown as RepositoryCreatedPayload;
+}
+
+export function decodeRepositoryDetail(input: unknown): RepositoryDetail {
+	return decodeRepositoryDetailValue(parseJsonInput(input), "RepositoryDetail");
+}
+
+export function encodeRepositoryDetail(value: RepositoryDetail): string {
+	return canonicalJson(decodeRepositoryDetailValue(value, "RepositoryDetail")) + "\n";
+}
+
+function decodeRepositoryDetailValue(input: unknown, path: string): RepositoryDetail {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["projectId"];
+	result["projectId"] = expectString(raw1, fieldPath(path, "projectId"));
+	const raw2 = value["name"];
+	result["name"] = expectString(raw2, fieldPath(path, "name"));
+	const raw3 = value["kind"];
+	result["kind"] = decodeRepositoryKindValue(raw3, fieldPath(path, "kind"));
+	const raw4 = value["githubSlug"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["githubSlug"] = expectString(raw4, fieldPath(path, "githubSlug"));
+	}
+	const raw5 = value["githubRemoteUrl"];
+	if (raw5 !== undefined && raw5 !== null) {
+		result["githubRemoteUrl"] = expectString(raw5, fieldPath(path, "githubRemoteUrl"));
+	}
+	const raw6 = value["localPath"];
+	if (raw6 !== undefined && raw6 !== null) {
+		result["localPath"] = expectString(raw6, fieldPath(path, "localPath"));
+	}
+	const raw7 = value["integrationBranch"];
+	result["integrationBranch"] = expectString(raw7, fieldPath(path, "integrationBranch"));
+	const raw8 = value["releaseBranch"];
+	result["releaseBranch"] = raw8 === undefined || raw8 === null ? null : expectString(raw8, fieldPath(path, "releaseBranch"));
+	const raw9 = value["checks"];
+	result["checks"] = expectArray(raw9, fieldPath(path, "checks")).map((item, index) => decodeRepoCheckValue(item, indexPath(fieldPath(path, "checks"), index)));
+	const raw10 = value["githubRequiredChecks"];
+	result["githubRequiredChecks"] = expectArray(raw10, fieldPath(path, "githubRequiredChecks")).map((item, index) => expectString(item, indexPath(fieldPath(path, "githubRequiredChecks"), index)));
+	const raw11 = value["riskyPaths"];
+	result["riskyPaths"] = expectArray(raw11, fieldPath(path, "riskyPaths")).map((item, index) => expectString(item, indexPath(fieldPath(path, "riskyPaths"), index)));
+	return result as unknown as RepositoryDetail;
+}
+
+export function decodeRepositoryRemovedEvent(input: unknown): RepositoryRemovedEvent {
+	return decodeRepositoryRemovedEventValue(parseJsonInput(input), "RepositoryRemovedEvent");
+}
+
+export function encodeRepositoryRemovedEvent(value: RepositoryRemovedEvent): string {
+	return canonicalJson(decodeRepositoryRemovedEventValue(value, "RepositoryRemovedEvent")) + "\n";
+}
+
+function decodeRepositoryRemovedEventValue(input: unknown, path: string): RepositoryRemovedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeRepositoryRemovedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as RepositoryRemovedEvent;
+}
+
+export function decodeRepositoryRemovedPayload(input: unknown): RepositoryRemovedPayload {
+	return decodeRepositoryRemovedPayloadValue(parseJsonInput(input), "RepositoryRemovedPayload");
+}
+
+export function encodeRepositoryRemovedPayload(value: RepositoryRemovedPayload): string {
+	return canonicalJson(decodeRepositoryRemovedPayloadValue(value, "RepositoryRemovedPayload")) + "\n";
+}
+
+function decodeRepositoryRemovedPayloadValue(input: unknown, path: string): RepositoryRemovedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["name"];
+	result["name"] = expectString(raw0, fieldPath(path, "name"));
+	return result as unknown as RepositoryRemovedPayload;
+}
+
+export function decodeRepositorySummary(input: unknown): RepositorySummary {
+	return decodeRepositorySummaryValue(parseJsonInput(input), "RepositorySummary");
+}
+
+export function encodeRepositorySummary(value: RepositorySummary): string {
+	return canonicalJson(decodeRepositorySummaryValue(value, "RepositorySummary")) + "\n";
+}
+
+function decodeRepositorySummaryValue(input: unknown, path: string): RepositorySummary {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["id"];
+	result["id"] = expectString(raw0, fieldPath(path, "id"));
+	const raw1 = value["projectId"];
+	result["projectId"] = expectString(raw1, fieldPath(path, "projectId"));
+	const raw2 = value["name"];
+	result["name"] = expectString(raw2, fieldPath(path, "name"));
+	const raw3 = value["kind"];
+	result["kind"] = decodeRepositoryKindValue(raw3, fieldPath(path, "kind"));
+	const raw4 = value["githubSlug"];
+	if (raw4 !== undefined && raw4 !== null) {
+		result["githubSlug"] = expectString(raw4, fieldPath(path, "githubSlug"));
+	}
+	const raw5 = value["githubRemoteUrl"];
+	if (raw5 !== undefined && raw5 !== null) {
+		result["githubRemoteUrl"] = expectString(raw5, fieldPath(path, "githubRemoteUrl"));
+	}
+	const raw6 = value["integrationBranch"];
+	result["integrationBranch"] = expectString(raw6, fieldPath(path, "integrationBranch"));
+	const raw7 = value["releaseBranch"];
+	result["releaseBranch"] = raw7 === undefined || raw7 === null ? null : expectString(raw7, fieldPath(path, "releaseBranch"));
+	const raw8 = value["checks"];
+	result["checks"] = expectArray(raw8, fieldPath(path, "checks")).map((item, index) => decodeRepoCheckValue(item, indexPath(fieldPath(path, "checks"), index)));
+	const raw9 = value["githubRequiredChecks"];
+	result["githubRequiredChecks"] = expectArray(raw9, fieldPath(path, "githubRequiredChecks")).map((item, index) => expectString(item, indexPath(fieldPath(path, "githubRequiredChecks"), index)));
+	const raw10 = value["riskyPaths"];
+	result["riskyPaths"] = expectArray(raw10, fieldPath(path, "riskyPaths")).map((item, index) => expectString(item, indexPath(fieldPath(path, "riskyPaths"), index)));
+	return result as unknown as RepositorySummary;
+}
+
+export function decodeRepositoryUpdatedEvent(input: unknown): RepositoryUpdatedEvent {
+	return decodeRepositoryUpdatedEventValue(parseJsonInput(input), "RepositoryUpdatedEvent");
+}
+
+export function encodeRepositoryUpdatedEvent(value: RepositoryUpdatedEvent): string {
+	return canonicalJson(decodeRepositoryUpdatedEventValue(value, "RepositoryUpdatedEvent")) + "\n";
+}
+
+function decodeRepositoryUpdatedEventValue(input: unknown, path: string): RepositoryUpdatedEvent {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["seq"];
+	result["seq"] = expectU53(raw0, fieldPath(path, "seq"));
+	const raw1 = value["type"];
+	result["type"] = expectString(raw1, fieldPath(path, "type"));
+	const raw2 = value["actor"];
+	result["actor"] = decodeEventActorValue(raw2, fieldPath(path, "actor"));
+	const raw3 = value["createdAt"];
+	result["createdAt"] = expectString(raw3, fieldPath(path, "createdAt"));
+	const raw4 = value["refs"];
+	result["refs"] = decodeEventRefsValue(raw4, fieldPath(path, "refs"));
+	const raw5 = value["payload"];
+	result["payload"] = decodeRepositoryUpdatedPayloadValue(raw5, fieldPath(path, "payload"));
+	return result as unknown as RepositoryUpdatedEvent;
+}
+
+export function decodeRepositoryUpdatedPayload(input: unknown): RepositoryUpdatedPayload {
+	return decodeRepositoryUpdatedPayloadValue(parseJsonInput(input), "RepositoryUpdatedPayload");
+}
+
+export function encodeRepositoryUpdatedPayload(value: RepositoryUpdatedPayload): string {
+	return canonicalJson(decodeRepositoryUpdatedPayloadValue(value, "RepositoryUpdatedPayload")) + "\n";
+}
+
+function decodeRepositoryUpdatedPayloadValue(input: unknown, path: string): RepositoryUpdatedPayload {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["name"];
+	result["name"] = expectString(raw0, fieldPath(path, "name"));
+	const raw1 = value["integrationBranch"];
+	result["integrationBranch"] = expectString(raw1, fieldPath(path, "integrationBranch"));
+	const raw2 = value["releaseBranch"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["releaseBranch"] = expectString(raw2, fieldPath(path, "releaseBranch"));
+	}
+	return result as unknown as RepositoryUpdatedPayload;
 }
 
 export function decodeResyncRequiredFrame(input: unknown): ResyncRequiredFrame {
@@ -5171,6 +6603,46 @@ function decodeSessionUserMessageValue(input: unknown, path: string): SessionUse
 	return result as unknown as SessionUserMessage;
 }
 
+export function decodeSetProjectCurvedBinding(input: unknown): SetProjectCurvedBinding {
+	return decodeSetProjectCurvedBindingValue(parseJsonInput(input), "SetProjectCurvedBinding");
+}
+
+export function encodeSetProjectCurvedBinding(value: SetProjectCurvedBinding): string {
+	return canonicalJson(decodeSetProjectCurvedBindingValue(value, "SetProjectCurvedBinding")) + "\n";
+}
+
+function decodeSetProjectCurvedBindingValue(input: unknown, path: string): SetProjectCurvedBinding {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projectId"];
+	result["projectId"] = expectString(raw0, fieldPath(path, "projectId"));
+	const raw1 = value["curvedBaseUrl"];
+	result["curvedBaseUrl"] = expectString(raw1, fieldPath(path, "curvedBaseUrl"));
+	const raw2 = value["curvedProjectKey"];
+	result["curvedProjectKey"] = expectString(raw2, fieldPath(path, "curvedProjectKey"));
+	return result as unknown as SetProjectCurvedBinding;
+}
+
+export function decodeSetProjectDefaultRepo(input: unknown): SetProjectDefaultRepo {
+	return decodeSetProjectDefaultRepoValue(parseJsonInput(input), "SetProjectDefaultRepo");
+}
+
+export function encodeSetProjectDefaultRepo(value: SetProjectDefaultRepo): string {
+	return canonicalJson(decodeSetProjectDefaultRepoValue(value, "SetProjectDefaultRepo")) + "\n";
+}
+
+function decodeSetProjectDefaultRepoValue(input: unknown, path: string): SetProjectDefaultRepo {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projectId"];
+	result["projectId"] = expectString(raw0, fieldPath(path, "projectId"));
+	const raw1 = value["repoId"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["repoId"] = expectString(raw1, fieldPath(path, "repoId"));
+	}
+	return result as unknown as SetProjectDefaultRepo;
+}
+
 export function decodeSetRoleOverride(input: unknown): SetRoleOverride {
 	return decodeSetRoleOverrideValue(parseJsonInput(input), "SetRoleOverride");
 }
@@ -5597,6 +7069,58 @@ function decodeUnsubscribeStreamFrameValue(input: unknown, path: string): Unsubs
 	return result as unknown as UnsubscribeStreamFrame;
 }
 
+export function decodeUpdateProject(input: unknown): UpdateProject {
+	return decodeUpdateProjectValue(parseJsonInput(input), "UpdateProject");
+}
+
+export function encodeUpdateProject(value: UpdateProject): string {
+	return canonicalJson(decodeUpdateProjectValue(value, "UpdateProject")) + "\n";
+}
+
+function decodeUpdateProjectValue(input: unknown, path: string): UpdateProject {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["projectId"];
+	result["projectId"] = expectString(raw0, fieldPath(path, "projectId"));
+	const raw1 = value["name"];
+	if (raw1 !== undefined && raw1 !== null) {
+		result["name"] = expectString(raw1, fieldPath(path, "name"));
+	}
+	const raw2 = value["autonomy"];
+	if (raw2 !== undefined && raw2 !== null) {
+		result["autonomy"] = expectString(raw2, fieldPath(path, "autonomy"));
+	}
+	return result as unknown as UpdateProject;
+}
+
+export function decodeUpdateRepository(input: unknown): UpdateRepository {
+	return decodeUpdateRepositoryValue(parseJsonInput(input), "UpdateRepository");
+}
+
+export function encodeUpdateRepository(value: UpdateRepository): string {
+	return canonicalJson(decodeUpdateRepositoryValue(value, "UpdateRepository")) + "\n";
+}
+
+function decodeUpdateRepositoryValue(input: unknown, path: string): UpdateRepository {
+	const value = expectRecord(input, path);
+	const result: Record<string, unknown> = {};
+	const raw0 = value["repoId"];
+	result["repoId"] = expectString(raw0, fieldPath(path, "repoId"));
+	const raw1 = value["name"];
+	result["name"] = expectString(raw1, fieldPath(path, "name"));
+	const raw2 = value["integrationBranch"];
+	result["integrationBranch"] = expectString(raw2, fieldPath(path, "integrationBranch"));
+	const raw3 = value["releaseBranch"];
+	result["releaseBranch"] = raw3 === undefined || raw3 === null ? null : expectString(raw3, fieldPath(path, "releaseBranch"));
+	const raw4 = value["checks"];
+	result["checks"] = expectArray(raw4, fieldPath(path, "checks")).map((item, index) => decodeRepoCheckValue(item, indexPath(fieldPath(path, "checks"), index)));
+	const raw5 = value["githubRequiredChecks"];
+	result["githubRequiredChecks"] = expectArray(raw5, fieldPath(path, "githubRequiredChecks")).map((item, index) => expectString(item, indexPath(fieldPath(path, "githubRequiredChecks"), index)));
+	const raw6 = value["riskyPaths"];
+	result["riskyPaths"] = expectArray(raw6, fieldPath(path, "riskyPaths")).map((item, index) => expectString(item, indexPath(fieldPath(path, "riskyPaths"), index)));
+	return result as unknown as UpdateRepository;
+}
+
 export function decodeUsageRecordedEvent(input: unknown): UsageRecordedEvent {
 	return decodeUsageRecordedEventValue(parseJsonInput(input), "UsageRecordedEvent");
 }
@@ -6001,6 +7525,38 @@ function decodeCommandValue(input: unknown, path: string): Command {
 			const content = decodeVerifyProviderKeyValue(value["content"], fieldPath(path, "content"));
 			return { "type": "verify_provider_key", "content": content } as unknown as Command;
 		}
+		case "create_project": {
+			const content = decodeCreateProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "create_project", "content": content } as unknown as Command;
+		}
+		case "update_project": {
+			const content = decodeUpdateProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "update_project", "content": content } as unknown as Command;
+		}
+		case "set_project_curved_binding": {
+			const content = decodeSetProjectCurvedBindingValue(value["content"], fieldPath(path, "content"));
+			return { "type": "set_project_curved_binding", "content": content } as unknown as Command;
+		}
+		case "clear_project_curved_binding": {
+			const content = decodeClearProjectCurvedBindingValue(value["content"], fieldPath(path, "content"));
+			return { "type": "clear_project_curved_binding", "content": content } as unknown as Command;
+		}
+		case "create_repository": {
+			const content = decodeCreateRepositoryValue(value["content"], fieldPath(path, "content"));
+			return { "type": "create_repository", "content": content } as unknown as Command;
+		}
+		case "update_repository": {
+			const content = decodeUpdateRepositoryValue(value["content"], fieldPath(path, "content"));
+			return { "type": "update_repository", "content": content } as unknown as Command;
+		}
+		case "remove_repository": {
+			const content = decodeRemoveRepositoryValue(value["content"], fieldPath(path, "content"));
+			return { "type": "remove_repository", "content": content } as unknown as Command;
+		}
+		case "set_project_default_repo": {
+			const content = decodeSetProjectDefaultRepoValue(value["content"], fieldPath(path, "content"));
+			return { "type": "set_project_default_repo", "content": content } as unknown as Command;
+		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown Command tag ${JSON.stringify(tag)}`);
 	}
@@ -6057,6 +7613,34 @@ function decodeCommandResultValue(input: unknown, path: string): CommandResult {
 		case "provider_key_verified": {
 			const content = decodeProviderStatusValue(value["content"], fieldPath(path, "content"));
 			return { "type": "provider_key_verified", "content": content } as unknown as CommandResult;
+		}
+		case "project_created": {
+			const content = decodeProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "project_created", "content": content } as unknown as CommandResult;
+		}
+		case "project_updated": {
+			const content = decodeProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "project_updated", "content": content } as unknown as CommandResult;
+		}
+		case "project_curved_binding_changed": {
+			const content = decodeProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "project_curved_binding_changed", "content": content } as unknown as CommandResult;
+		}
+		case "repository_created": {
+			const content = decodeRepositoryValue(value["content"], fieldPath(path, "content"));
+			return { "type": "repository_created", "content": content } as unknown as CommandResult;
+		}
+		case "repository_updated": {
+			const content = decodeRepositoryValue(value["content"], fieldPath(path, "content"));
+			return { "type": "repository_updated", "content": content } as unknown as CommandResult;
+		}
+		case "repository_removed": {
+			const content = decodeRepositoryValue(value["content"], fieldPath(path, "content"));
+			return { "type": "repository_removed", "content": content } as unknown as CommandResult;
+		}
+		case "project_default_repo_changed": {
+			const content = decodeProjectValue(value["content"], fieldPath(path, "content"));
+			return { "type": "project_default_repo_changed", "content": content } as unknown as CommandResult;
 		}
 		default:
 			throw new ContractDecodeError(`${path}: unknown CommandResult tag ${JSON.stringify(tag)}`);
@@ -6215,6 +7799,7 @@ export interface GenericErrorBody {
 	message: string;
 	requestId?: string;
 	retryable: boolean;
+	details?: ErrorDetails;
 }
 
 export type ErrorDispatchOutcome =
@@ -6280,7 +7865,14 @@ export type EventDispatchOutcome =
 	| { kind: "event"; eventType: "card_withdrawn"; event: CardWithdrawnEvent }
 	| { kind: "event"; eventType: "hub_name_set"; event: HubNameSetEvent }
 	| { kind: "event"; eventType: "model_role_changed"; event: ModelRoleChangedEvent }
+	| { kind: "event"; eventType: "project_created"; event: ProjectCreatedEvent }
+	| { kind: "event"; eventType: "project_curved_binding_changed"; event: ProjectCurvedBindingChangedEvent }
+	| { kind: "event"; eventType: "project_default_repo_changed"; event: ProjectDefaultRepoChangedEvent }
+	| { kind: "event"; eventType: "project_updated"; event: ProjectUpdatedEvent }
 	| { kind: "event"; eventType: "provider_status_changed"; event: ProviderStatusChangedEvent }
+	| { kind: "event"; eventType: "repository_created"; event: RepositoryCreatedEvent }
+	| { kind: "event"; eventType: "repository_removed"; event: RepositoryRemovedEvent }
+	| { kind: "event"; eventType: "repository_updated"; event: RepositoryUpdatedEvent }
 	| { kind: "event"; eventType: "session_renewed"; event: SessionRenewedEvent }
 	| { kind: "event"; eventType: "turn_cutoff_dismissed"; event: TurnCutoffDismissedEvent }
 	| { kind: "event"; eventType: "turn_cutoff_opened"; event: TurnCutoffOpenedEvent }
@@ -6354,9 +7946,51 @@ export function dispatchEvent(input: unknown): EventDispatchOutcome {
 			} catch (error) {
 				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
 			}
+		case "project_created":
+			try {
+				return { kind: "event", eventType: "project_created", event: decodeProjectCreatedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_curved_binding_changed":
+			try {
+				return { kind: "event", eventType: "project_curved_binding_changed", event: decodeProjectCurvedBindingChangedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_default_repo_changed":
+			try {
+				return { kind: "event", eventType: "project_default_repo_changed", event: decodeProjectDefaultRepoChangedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_updated":
+			try {
+				return { kind: "event", eventType: "project_updated", event: decodeProjectUpdatedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
 		case "provider_status_changed":
 			try {
 				return { kind: "event", eventType: "provider_status_changed", event: decodeProviderStatusChangedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "repository_created":
+			try {
+				return { kind: "event", eventType: "repository_created", event: decodeRepositoryCreatedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "repository_removed":
+			try {
+				return { kind: "event", eventType: "repository_removed", event: decodeRepositoryRemovedEventValue(object, "Event") };
+			} catch (error) {
+				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
+			}
+		case "repository_updated":
+			try {
+				return { kind: "event", eventType: "repository_updated", event: decodeRepositoryUpdatedEventValue(object, "Event") };
 			} catch (error) {
 				return { kind: "snapshot_resync", reason: `event_payload_decode_failed:${errorMessage(error)}` };
 			}
@@ -6558,6 +8192,54 @@ export function dispatchCommand(input: unknown): CommandDispatchOutcome {
 			} catch (error) {
 				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
 			}
+		case "create_project":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "update_project":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "set_project_curved_binding":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "clear_project_curved_binding":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "create_repository":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "update_repository":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "remove_repository":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
+		case "set_project_default_repo":
+			try {
+				return { kind: "command", command: decodeCommandValue(object, "Command") };
+			} catch (error) {
+				return { kind: "failure", reason: `command_decode_failed:${errorMessage(error)}` };
+			}
 		default:
 			return { kind: "failure", reason: `unknown_command_type:${String(tag)}` };
 	}
@@ -6640,6 +8322,48 @@ export function dispatchCommandResult(input: unknown): CommandResultDispatchOutc
 				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
 			}
 		case "provider_key_verified":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_created":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_updated":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_curved_binding_changed":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "repository_created":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "repository_updated":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "repository_removed":
+			try {
+				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
+			} catch (error) {
+				return { kind: "failure", reason: `commandResult_decode_failed:${errorMessage(error)}` };
+			}
+		case "project_default_repo_changed":
 			try {
 				return { kind: "result", result: decodeCommandResultValue(object, "CommandResult") };
 			} catch (error) {

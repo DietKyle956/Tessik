@@ -16,36 +16,46 @@ use std::thread::{self, JoinHandle};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use tessik_contract::{
-    ActorKind, CardAction, CardAnswer, CardAnswered, CardAnsweredPayload, CardAnsweredWakePayload,
-    CardAuthor, CardAuthoring, CardEffectFailure, CardEffectSucceeded, CardEvidence, CardRead,
-    CardReplied, CardRepliedWakePayload, CardResolution, CardResolutionResult, CardRevisedPayload,
-    CardStatus, CardWithdrawn, CardWithdrawnPayload, CommandResult, CutoffKind,
-    EVENT_CARD_ANSWERED, EVENT_CARD_CREATED, EVENT_CARD_READ, EVENT_CARD_REPLIED,
-    EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED,
-    EVENT_PROVIDER_STATUS_CHANGED, EVENT_SESSION_RENEWED, EVENT_TURN_CUTOFF_DISMISSED,
-    EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED, EVENT_USAGE_RECORDED, EventActor,
-    EventPayload, EventRefs, HubNameSet, ModelRole, ModelRoleChangedPayload, Provider,
-    ProviderStatusChangedPayload, ProviderVerification, RoleAssignment, RoleOverrideCleared,
-    RoleOverrideSet, Sequence, SessionRenewedPayload, SessionSnapshot, TurnCutoff,
-    TurnCutoffDismissedPayload, TurnCutoffOpenedPayload, TurnCutoffResolvedPayload,
-    TurnCutoffStatus, UsageRecordedPayload, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
+    ActorKind, AutonomyLevel, CardAction, CardAnswer, CardAnswered, CardAnsweredPayload,
+    CardAnsweredWakePayload, CardAuthor, CardAuthoring, CardEffectFailure, CardEffectSucceeded,
+    CardEvidence, CardRead, CardReplied, CardRepliedWakePayload, CardResolution,
+    CardResolutionResult, CardRevisedPayload, CardStatus, CardWithdrawn, CardWithdrawnPayload,
+    CommandResult, CreateRepository, CutoffKind, EVENT_CARD_ANSWERED, EVENT_CARD_CREATED,
+    EVENT_CARD_READ, EVENT_CARD_REPLIED, EVENT_CARD_REVISED, EVENT_CARD_WITHDRAWN,
+    EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED, EVENT_PROJECT_CREATED,
+    EVENT_PROJECT_CURVED_BINDING_CHANGED, EVENT_PROJECT_DEFAULT_REPO_CHANGED,
+    EVENT_PROJECT_UPDATED, EVENT_PROVIDER_STATUS_CHANGED, EVENT_REPOSITORY_CREATED,
+    EVENT_REPOSITORY_REMOVED, EVENT_REPOSITORY_UPDATED, EVENT_SESSION_RENEWED,
+    EVENT_TURN_CUTOFF_DISMISSED, EVENT_TURN_CUTOFF_OPENED, EVENT_TURN_CUTOFF_RESOLVED,
+    EVENT_USAGE_RECORDED, EventActor, EventPayload, EventRefs, HubNameSet, ModelRole,
+    ModelRoleChangedPayload, Project, ProjectCreatedPayload, ProjectCurvedBindingChangedPayload,
+    ProjectDefaultRepoChangedPayload, ProjectKind, ProjectSnapshot, ProjectUpdatedPayload,
+    Provider, ProviderStatusChangedPayload, ProviderVerification, RepoCheck, Repository,
+    RepositoryCreatedPayload, RepositoryKind, RepositoryRemovedPayload, RepositorySummary,
+    RepositoryUpdatedPayload, RiskyPathGlob, RoleAssignment, RoleOverrideCleared, RoleOverrideSet,
+    Sequence, SessionRenewedPayload, SessionSnapshot, TurnCutoff, TurnCutoffDismissedPayload,
+    TurnCutoffOpenedPayload, TurnCutoffResolvedPayload, TurnCutoffStatus, UpdateRepository,
+    UsageRecordedPayload, Wake, WakeKind, WakePayload, WakeRecipient, WakeStatus,
 };
 use tessik_core::{
     Artifact, ArtifactLink, CardActionSource, CardAnswerPlan, CardAnswerView, CardAuthorScope,
     CardEffectExecutionPlan, CardEffectHostFacts, CardEffectPlanOutcome, CardIds, CardReplyView,
     CardResolutionError, CardRevisionChange, CardRevisionView, CardValidationError,
-    CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord, PROVIDER_KEY_ACCOUNTS,
-    RecordUsageInput, RenewSessionCommittedEvent, RenewSessionOutcome, RenewSessionRecord,
-    SessionLedger, SessionLedgerError, SessionRecord, SessionRowStatus, build_new_session_renewal,
+    CardWithdrawView, EmittedCard, NewArtifact, OpenSessionRecord, PERSONAL_PROJECT_KEY,
+    PROVIDER_KEY_ACCOUNTS, ProjectValidationError, RecordUsageInput, RenewSessionCommittedEvent,
+    RenewSessionOutcome, RenewSessionRecord, RepositoryValidationError, SessionLedger,
+    SessionLedgerError, SessionRecord, SessionRowStatus, build_new_session_renewal,
     card_actions_reference_cutoff, card_effect_cutoff_id, emit_card as core_emit_card,
-    new_card_message_id, new_card_resolution_id, new_turn_cutoff_id, new_usage_record_id,
-    new_wake_id, normalize_effect_error_message, parse_model_role_overrides, parse_session_kind,
-    plan_card_answer, plan_card_author_reply, plan_card_effect, plan_card_withdraw,
-    provider_key_account, provider_status_for, revise_card as core_revise_card, validate_artifact,
-    validate_artifact_link, validate_card_message_body, validate_open_session_record,
-    validate_renew_session_record, validate_resolution_result, validate_session_dir,
-    validate_session_id, validate_session_record, validate_usage_record_input,
-    validate_usage_reference,
+    new_card_message_id, new_card_resolution_id, new_project_id, new_turn_cutoff_id,
+    new_usage_record_id, new_wake_id, normalize_effect_error_message, parse_model_role_overrides,
+    parse_session_kind, plan_card_answer, plan_card_author_reply, plan_card_effect,
+    plan_card_withdraw, provider_key_account, provider_status_for, revise_card as core_revise_card,
+    validate_artifact, validate_artifact_link, validate_card_message_body,
+    validate_clear_curved_binding, validate_create_project, validate_create_repository,
+    validate_open_session_record, validate_remove_repository, validate_renew_session_record,
+    validate_resolution_result, validate_session_dir, validate_session_id, validate_session_record,
+    validate_set_curved_binding, validate_set_project_default_repo, validate_update_project,
+    validate_update_repository, validate_usage_record_input, validate_usage_reference,
 };
 use time::OffsetDateTime;
 use time::format_description::{self, OwnedFormatItem};
@@ -58,7 +68,7 @@ pub const META_RECORD_ID: &str = "record_id";
 pub const META_CLEAN_SHUTDOWN: &str = "clean_shutdown";
 
 /// Latest schema version understood by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: u32 = 10;
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 12;
 
 /// Settings key holding sanitized provider verification status.
 const PROVIDER_STATUS_SETTING_KEY: &str = "provider_status";
@@ -111,6 +121,14 @@ const MIGRATIONS: &[Migration] = &[
         version: 10,
         sql: include_str!("../migrations/0010_usage_events.sql"),
     },
+    Migration {
+        version: 11,
+        sql: include_str!("../migrations/0011_projects.sql"),
+    },
+    Migration {
+        version: 12,
+        sql: include_str!("../migrations/0012_repositories.sql"),
+    },
 ];
 
 /// Fixed UTC millisecond format for contract timestamp fields.
@@ -142,6 +160,7 @@ pub struct SnapshotData {
     pub settings: BTreeMap<String, serde_json::Value>,
     pub cards: Vec<StoredCard>,
     pub sessions: Vec<SessionSnapshot>,
+    pub projects: Vec<ProjectSnapshot>,
 }
 
 /// Event to append to the durable log.
@@ -492,6 +511,138 @@ pub struct ClearRoleOverrideInput {
     pub created_at_ms: i64,
 }
 
+/// Validated input for committing one `create_project` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateProjectInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    /// Raw uppercase key candidate; core validates grammar and the
+    /// PERSONAL reservation.
+    pub key: String,
+    /// Display name; core enforces non-emptiness.
+    pub name: String,
+    /// Raw autonomy spelling; absent selects the `open_pr` default.
+    pub autonomy: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Validated input for committing one `update_project` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateProjectInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub project_id: String,
+    /// Replacement display name; core enforces non-emptiness.
+    pub name: Option<String>,
+    /// Replacement autonomy spelling; only canonical wire forms are accepted.
+    pub autonomy: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Validated input for committing one `set_project_curved_binding`
+/// command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetProjectCurvedBindingInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub project_id: String,
+    /// Raw HTTPS base URL; core normalizes it to an origin.
+    pub curved_base_url: String,
+    /// Curved project key matching the Project-key grammar.
+    pub curved_project_key: String,
+    pub created_at_ms: i64,
+}
+
+/// Validated input for committing one `clear_project_curved_binding`
+/// command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearProjectCurvedBindingInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub project_id: String,
+    pub created_at_ms: i64,
+}
+
+/// Validated input for committing one `create_repository` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRepositoryInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub project_id: String,
+    /// Caller-generated Repository identifier; must be non-empty.
+    pub id: String,
+    /// Raw display name; core enforces non-emptiness.
+    pub name: String,
+    /// Repository kind; core refuses unsupported kinds.
+    pub kind: RepositoryKind,
+    /// Nullable GitHub `owner/repo` slug.
+    pub github_slug: Option<String>,
+    /// Nullable canonical GitHub remote URL.
+    pub github_remote_url: Option<String>,
+    /// Local source path for local Repositories; core enforces an absolute
+    /// path and refuses it for GitHub kinds.
+    pub local_path: Option<String>,
+    /// Integration branch; absent selects the `working` default.
+    pub integration_branch: Option<String>,
+    /// Nullable optional release branch.
+    pub release_branch: Option<String>,
+    /// Local check commands; absent defaults to empty.
+    pub checks: Option<Vec<RepoCheck>>,
+    /// GitHub required check names; absent defaults to empty.
+    pub github_required_checks: Option<Vec<String>>,
+    /// Risky-path globs; absent defaults to empty.
+    pub risky_paths: Option<Vec<RiskyPathGlob>>,
+    pub created_at_ms: i64,
+}
+
+/// Validated input for committing one full-replacement `update_repository`
+/// command. Kind, Project ownership, local path, and GitHub source identity
+/// are immutable and never appear here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRepositoryInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub repo_id: String,
+    pub name: String,
+    pub integration_branch: String,
+    pub release_branch: Option<String>,
+    pub checks: Vec<RepoCheck>,
+    pub github_required_checks: Vec<String>,
+    pub risky_paths: Vec<RiskyPathGlob>,
+    pub created_at_ms: i64,
+}
+
+/// Validated input for committing one `remove_repository` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveRepositoryInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub repo_id: String,
+    pub created_at_ms: i64,
+}
+
+/// Validated input for committing one `set_project_default_repo` command.
+/// An absent `repo_id` clears the default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetProjectDefaultRepoInput {
+    pub command_id: String,
+    pub payload_hash: String,
+    pub project_id: String,
+    pub repo_id: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Result of ensuring the single personal Project exists (ADR 0012).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnsurePersonalProjectOutcome {
+    /// The personal Project row: freshly seeded or pre-existing.
+    pub project: Project,
+    /// Whether this call committed a new row and event.
+    pub committed: bool,
+    /// Events committed by this call; empty when the row already existed.
+    pub committed_events: Vec<StoredEvent>,
+}
+
 /// Explicit outcome committed by one provider key status command.
 ///
 /// Each variant fixes the sanitized status, whether a durable event and
@@ -542,6 +693,7 @@ pub struct EventsQuery {
     pub before_seq: Option<u64>,
     pub limit: u32,
     pub project_id: Option<String>,
+    pub repo_id: Option<String>,
     pub task_id: Option<String>,
     pub drone_id: Option<String>,
     pub card_id: Option<String>,
@@ -585,6 +737,19 @@ pub enum StoreError {
     NotFound,
     InvalidInput(String),
     Session(SessionLedgerError),
+    /// An enumerated mutation targeted the locked personal Project
+    /// (ADR 0012); the refusal carries the machine-readable token of the
+    /// refused setting and writes no receipt, state, or event.
+    PersonalProjectLocked {
+        /// Machine-readable token of the refused setting.
+        field: &'static str,
+    },
+    /// A Repository command failed tessik-core validation or a store-level
+    /// Repository precondition. Carries the typed refusal so callers can
+    /// surface its stable contract code (`missing_branch`, `conflict`, ...)
+    /// and safe structured details (`repoId`, `branch`, `field`) without
+    /// losing them.
+    RepositoryValidation(RepositoryValidationError),
 }
 
 impl fmt::Display for StoreError {
@@ -609,6 +774,8 @@ impl fmt::Display for StoreError {
             Self::NotFound => formatter.write_str("not found"),
             Self::InvalidInput(reason) => write!(formatter, "invalid store input: {reason}"),
             Self::Session(error) => write!(formatter, "session error: {error}"),
+            Self::PersonalProjectLocked { .. } => formatter.write_str("personal project is locked"),
+            Self::RepositoryValidation(error) => write!(formatter, "repository error: {error}"),
         }
     }
 }
@@ -629,7 +796,9 @@ impl std::error::Error for StoreError {
             | Self::Forbidden
             | Self::NotFound
             | Self::InvalidInput(_)
-            | Self::Session(_) => None,
+            | Self::PersonalProjectLocked { .. } => None,
+            Self::RepositoryValidation(error) => Some(error),
+            Self::Session(_) => None,
         }
     }
 }
@@ -863,6 +1032,42 @@ enum WriterCommand {
         renewal: RenewSessionRecord,
         reply: Sender<Result<RenewSessionOutcome, StoreError>>,
     },
+    EnsurePersonalProject {
+        created_at_ms: i64,
+        reply: Sender<Result<EnsurePersonalProjectOutcome, StoreError>>,
+    },
+    CreateProject {
+        input: CreateProjectInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    UpdateProject {
+        input: UpdateProjectInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    SetProjectCurvedBinding {
+        input: SetProjectCurvedBindingInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    ClearProjectCurvedBinding {
+        input: ClearProjectCurvedBindingInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    CreateRepository {
+        input: CreateRepositoryInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    UpdateRepository {
+        input: UpdateRepositoryInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    RemoveRepository {
+        input: RemoveRepositoryInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
+    SetProjectDefaultRepo {
+        input: SetProjectDefaultRepoInput,
+        reply: Sender<Result<CommandOutcome, StoreError>>,
+    },
     Close {
         reply: Sender<Result<(), StoreError>>,
     },
@@ -945,6 +1150,11 @@ impl Store {
         }
         let cards = query_cards(&tx)?;
         let sessions = query_session_snapshots(&tx)?;
+        let mut projects = Vec::new();
+        for project in query_projects(&tx)? {
+            let repositories = query_repository_summaries_for_project(&tx, &project.id)?;
+            projects.push(project_to_snapshot(project, repositories));
+        }
         tx.commit()?;
 
         Ok(SnapshotData {
@@ -953,6 +1163,7 @@ impl Store {
             settings,
             cards,
             sessions,
+            projects,
         })
     }
 
@@ -960,7 +1171,7 @@ impl Store {
     pub fn events(&self, query: &EventsQuery) -> Result<Vec<StoredEvent>, StoreError> {
         let mut sql = String::from(
             "SELECT seq, type, actor, created_at, project_id, task_id, drone_id, card_id, \
-             session_id, payload_json FROM events",
+             session_id, repo_id, payload_json FROM events",
         );
         let mut clauses: Vec<&str> = Vec::with_capacity(8);
         let mut values: Vec<Value> = Vec::with_capacity(8);
@@ -984,6 +1195,10 @@ impl Store {
         if let Some(project_id) = &query.project_id {
             clauses.push("project_id = ?");
             values.push(Value::Text(project_id.clone()));
+        }
+        if let Some(repo_id) = &query.repo_id {
+            clauses.push("repo_id = ?");
+            values.push(Value::Text(repo_id.clone()));
         }
         if let Some(task_id) = &query.task_id {
             clauses.push("task_id = ?");
@@ -1023,7 +1238,8 @@ impl Store {
                 drone_id: row.get::<_, Option<String>>(6)?,
                 card_id: row.get::<_, Option<String>>(7)?,
                 session_id: row.get::<_, Option<String>>(8)?,
-                payload_json: row.get::<_, String>(9)?,
+                repo_id: row.get::<_, Option<String>>(9)?,
+                payload_json: row.get::<_, String>(10)?,
             })
         })?;
 
@@ -1189,6 +1405,27 @@ impl Store {
         let mut pooled = self.inner.read_pool.checkout()?;
         let conn = pooled.connection();
         lookup_command_receipt(conn, command_id, payload_hash)
+    }
+
+    /// Preflights a stored command receipt before state-dependent Hub
+    /// validation.
+    ///
+    /// A matching command id and payload hash returns the stored
+    /// [`CommandOutcome`] with no committed events, so callers return the
+    /// recorded result without re-applying the command or publishing events.
+    /// A different payload hash for the same command id returns
+    /// [`StoreError::Conflict`].
+    pub fn replay_command_receipt(
+        &self,
+        command_id: &str,
+        payload_hash: &str,
+    ) -> Result<Option<CommandOutcome>, StoreError> {
+        Ok(self
+            .lookup_command_receipt(command_id, payload_hash)?
+            .map(|result| CommandOutcome {
+                result,
+                committed_events: Vec::new(),
+            }))
     }
 
     /// Validates and emits a Card with its immutable first revision and
@@ -1968,6 +2205,203 @@ impl Store {
         query_usage_record_by_message(conn, session_id, message_id)
     }
 
+    /// Ensures the single personal Project exists (ADR 0002 startup order,
+    /// ADR 0012). Idempotent: the first call seeds the locked PERSONAL
+    /// Project with its host `project_created` event in one writer
+    /// transaction; repeated calls and restarts return the stored row
+    /// without writing or emitting anything.
+    pub fn ensure_personal_project(
+        &self,
+        created_at_ms: i64,
+    ) -> Result<EnsurePersonalProjectOutcome, StoreError> {
+        if created_at_ms < 0 {
+            return Err(StoreError::InvalidInput(
+                "project timestamp must not be negative".to_string(),
+            ));
+        }
+        self.roundtrip_writer(|reply| WriterCommand::EnsurePersonalProject {
+            created_at_ms,
+            reply,
+        })
+    }
+
+    /// Executes a validated `create_project` command through the writer
+    /// thread, committing the row, its durable `project_created` event,
+    /// and the command receipt in one transaction. A duplicate key is a
+    /// [`StoreError::Conflict`] that writes nothing.
+    pub fn create_project(&self, input: CreateProjectInput) -> Result<CommandOutcome, StoreError> {
+        validate_command_input(&input.command_id, &input.payload_hash, input.created_at_ms)?;
+        self.roundtrip_writer(|reply| WriterCommand::CreateProject { input, reply })
+    }
+
+    /// Executes a validated `update_project` command through the writer
+    /// thread. The personal Project refuses autonomy changes with a typed
+    /// [`StoreError::PersonalProjectLocked`] refusal that writes no
+    /// receipt, state, or event.
+    pub fn update_project(&self, input: UpdateProjectInput) -> Result<CommandOutcome, StoreError> {
+        validate_project_mutation(
+            &input.command_id,
+            &input.payload_hash,
+            &input.project_id,
+            input.created_at_ms,
+        )?;
+        self.roundtrip_writer(|reply| WriterCommand::UpdateProject { input, reply })
+    }
+
+    /// Executes a validated `set_project_curved_binding` command through
+    /// the writer thread. tessik-core normalizes the base URL to its
+    /// HTTPS origin form before storage; tokens never live on the row.
+    pub fn set_project_curved_binding(
+        &self,
+        input: SetProjectCurvedBindingInput,
+    ) -> Result<CommandOutcome, StoreError> {
+        validate_project_mutation(
+            &input.command_id,
+            &input.payload_hash,
+            &input.project_id,
+            input.created_at_ms,
+        )?;
+        self.roundtrip_writer(|reply| WriterCommand::SetProjectCurvedBinding { input, reply })
+    }
+
+    /// Executes a validated `clear_project_curved_binding` command through
+    /// the writer thread. Clearing an unbound Project is an idempotent
+    /// success that stores the receipt without an event or row change.
+    pub fn clear_project_curved_binding(
+        &self,
+        input: ClearProjectCurvedBindingInput,
+    ) -> Result<CommandOutcome, StoreError> {
+        validate_project_mutation(
+            &input.command_id,
+            &input.payload_hash,
+            &input.project_id,
+            input.created_at_ms,
+        )?;
+        self.roundtrip_writer(|reply| WriterCommand::ClearProjectCurvedBinding { input, reply })
+    }
+
+    /// Reads every Project through the read-only pool, ordered by
+    /// creation time then id.
+    pub fn list_projects(&self) -> Result<Vec<Project>, StoreError> {
+        let mut pooled = self.inner.read_pool.checkout()?;
+        query_projects(pooled.connection())
+    }
+
+    /// Reads one Project by id through the read-only pool. An unknown id
+    /// returns `None`; malformed stored rows map to [`StoreError::Corrupt`].
+    pub fn project_by_id(&self, id: &str) -> Result<Option<Project>, StoreError> {
+        if id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "project id must not be empty".to_string(),
+            ));
+        }
+        let mut pooled = self.inner.read_pool.checkout()?;
+        query_project_by_id(pooled.connection(), id)
+    }
+
+    /// Executes a validated `create_repository` command through the writer
+    /// thread, committing the Repository row, its ordered policy children,
+    /// the durable `repository_created` event, and the command receipt in one
+    /// transaction. The caller supplies the Repository id; an empty id is
+    /// refused before the writer runs. Personal Projects, duplicate
+    /// project/name pairs, and invalid payloads write nothing.
+    pub fn create_repository(
+        &self,
+        input: CreateRepositoryInput,
+    ) -> Result<CommandOutcome, StoreError> {
+        validate_repository_target(
+            &input.command_id,
+            &input.payload_hash,
+            "project id",
+            &input.project_id,
+            input.created_at_ms,
+        )?;
+        if input.id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "repository id must not be empty".to_string(),
+            ));
+        }
+        self.roundtrip_writer(|reply| WriterCommand::CreateRepository { input, reply })
+    }
+
+    /// Executes a validated full-replacement `update_repository` command
+    /// through the writer thread. Kind, Project, local path, and GitHub
+    /// source identity stay immutable.
+    pub fn update_repository(
+        &self,
+        input: UpdateRepositoryInput,
+    ) -> Result<CommandOutcome, StoreError> {
+        validate_repository_target(
+            &input.command_id,
+            &input.payload_hash,
+            "repository id",
+            &input.repo_id,
+            input.created_at_ms,
+        )?;
+        self.roundtrip_writer(|reply| WriterCommand::UpdateRepository { input, reply })
+    }
+
+    /// Executes a validated `remove_repository` command through the writer
+    /// thread. The store never touches the filesystem or the local source
+    /// path; the default-Repository refusal and foreign-key restrictions are
+    /// enforced atomically.
+    pub fn remove_repository(
+        &self,
+        input: RemoveRepositoryInput,
+    ) -> Result<CommandOutcome, StoreError> {
+        validate_repository_target(
+            &input.command_id,
+            &input.payload_hash,
+            "repository id",
+            &input.repo_id,
+            input.created_at_ms,
+        )?;
+        self.roundtrip_writer(|reply| WriterCommand::RemoveRepository { input, reply })
+    }
+
+    /// Executes a validated `set_project_default_repo` command through the
+    /// writer thread. `repo_id: None` clears the default.
+    pub fn set_project_default_repo(
+        &self,
+        input: SetProjectDefaultRepoInput,
+    ) -> Result<CommandOutcome, StoreError> {
+        validate_repository_target(
+            &input.command_id,
+            &input.payload_hash,
+            "project id",
+            &input.project_id,
+            input.created_at_ms,
+        )?;
+        if let Some(repo_id) = &input.repo_id
+            && repo_id.is_empty()
+        {
+            return Err(StoreError::InvalidInput(
+                "repository id must not be empty".to_string(),
+            ));
+        }
+        self.roundtrip_writer(|reply| WriterCommand::SetProjectDefaultRepo { input, reply })
+    }
+
+    /// Reads every Repository through the read-only pool, ordered by
+    /// creation time then id, with each Repository's ordered policy lists.
+    pub fn list_repositories(&self) -> Result<Vec<Repository>, StoreError> {
+        let mut pooled = self.inner.read_pool.checkout()?;
+        query_repositories(pooled.connection())
+    }
+
+    /// Reads one Repository by id through the read-only pool. An empty id is
+    /// refused; an unknown id is [`StoreError::NotFound`]; malformed stored
+    /// rows map to [`StoreError::Corrupt`].
+    pub fn repository_by_id(&self, id: &str) -> Result<Repository, StoreError> {
+        if id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "repository id must not be empty".to_string(),
+            ));
+        }
+        let mut pooled = self.inner.read_pool.checkout()?;
+        load_repository_from_connection(pooled.connection(), id)
+    }
+
     fn roundtrip_writer<T>(
         &self,
         command: impl FnOnce(Sender<Result<T, StoreError>>) -> WriterCommand,
@@ -2067,6 +2501,7 @@ struct RawEventRow {
     drone_id: Option<String>,
     card_id: Option<String>,
     session_id: Option<String>,
+    repo_id: Option<String>,
     payload_json: String,
 }
 
@@ -2089,6 +2524,7 @@ impl RawEventRow {
                 drone_id: self.drone_id,
                 card_id: self.card_id,
                 session_id: self.session_id,
+                repo_id: self.repo_id,
             },
             payload,
         })
@@ -2332,6 +2768,7 @@ impl RawWakeRow {
                 drone_id: self.drone_id,
                 card_id: self.card_id,
                 session_id: self.session_id,
+                repo_id: None,
             },
             status,
             batch_id: self.batch_id,
@@ -2480,7 +2917,7 @@ fn insert_event_in_tx(
         .map_err(|_| StoreError::InvalidInput("event payload is not serializable".to_string()))?;
     tx.execute(
         "INSERT INTO events (type, actor, project_id, task_id, drone_id, card_id, session_id, \
-         payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         repo_id, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             event_type,
             actor_json,
@@ -2489,6 +2926,7 @@ fn insert_event_in_tx(
             refs.drone_id.as_deref(),
             refs.card_id.as_deref(),
             refs.session_id.as_deref(),
+            refs.repo_id.as_deref(),
             payload_json,
             created_at_ms,
         ],
@@ -2515,6 +2953,7 @@ fn card_event_refs(card: &StoredCard) -> EventRefs {
         drone_id: card.drone_id.clone(),
         card_id: Some(card.id.clone()),
         session_id: card.session_id.clone(),
+        repo_id: None,
     }
 }
 
@@ -2979,6 +3418,36 @@ fn writer_loop(mut conn: Connection, receiver: Receiver<WriterCommand>) {
             }
             Ok(WriterCommand::RecordUsage { input, reply }) => {
                 let _ = reply.send(record_usage_command(&mut conn, input));
+            }
+            Ok(WriterCommand::EnsurePersonalProject {
+                created_at_ms,
+                reply,
+            }) => {
+                let _ = reply.send(ensure_personal_project_command(&mut conn, created_at_ms));
+            }
+            Ok(WriterCommand::CreateProject { input, reply }) => {
+                let _ = reply.send(create_project_command(&mut conn, input));
+            }
+            Ok(WriterCommand::UpdateProject { input, reply }) => {
+                let _ = reply.send(update_project_command(&mut conn, input));
+            }
+            Ok(WriterCommand::SetProjectCurvedBinding { input, reply }) => {
+                let _ = reply.send(set_project_curved_binding_command(&mut conn, input));
+            }
+            Ok(WriterCommand::ClearProjectCurvedBinding { input, reply }) => {
+                let _ = reply.send(clear_project_curved_binding_command(&mut conn, input));
+            }
+            Ok(WriterCommand::CreateRepository { input, reply }) => {
+                let _ = reply.send(create_repository_command(&mut conn, input));
+            }
+            Ok(WriterCommand::UpdateRepository { input, reply }) => {
+                let _ = reply.send(update_repository_command(&mut conn, input));
+            }
+            Ok(WriterCommand::RemoveRepository { input, reply }) => {
+                let _ = reply.send(remove_repository_command(&mut conn, input));
+            }
+            Ok(WriterCommand::SetProjectDefaultRepo { input, reply }) => {
+                let _ = reply.send(set_project_default_repo_command(&mut conn, input));
             }
             Ok(WriterCommand::RenewSession { renewal, reply }) => {
                 let _ = reply.send(renew_session_command(&mut conn, renewal));
@@ -3949,7 +4418,7 @@ fn insert_event(conn: &mut Connection, event: NewEvent) -> Result<u64, StoreErro
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO events (type, actor, project_id, task_id, drone_id, card_id, session_id, \
-         payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         repo_id, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             event.event_type,
             actor_json,
@@ -3958,6 +4427,7 @@ fn insert_event(conn: &mut Connection, event: NewEvent) -> Result<u64, StoreErro
             event.refs.drone_id,
             event.refs.card_id,
             event.refs.session_id,
+            event.refs.repo_id,
             payload_json,
             event.created_at_ms,
         ],
@@ -5176,6 +5646,7 @@ fn insert_open_turn_cutoff_in_tx(
         drone_id: input.drone_id.clone(),
         card_id: input.card_id.clone(),
         session_id: Some(input.session_id.clone()),
+        repo_id: None,
     };
     let opened = TurnCutoffOpenedPayload {
         cutoff_id: id.to_string(),
@@ -5328,6 +5799,7 @@ fn transition_turn_cutoff_in_tx(
         drone_id: current.drone_id.clone(),
         card_id: current.card_id.clone(),
         session_id: Some(current.session_id.clone()),
+        repo_id: None,
     };
     let seq = insert_event_in_tx(tx, event_type, &actor, &refs, &payload, resolved_at_ms)?;
     let cutoff = TurnCutoff {
@@ -5664,6 +6136,7 @@ fn insert_usage_recorded_event_in_tx(
         drone_id: input.drone_id.clone(),
         card_id: None,
         session_id: input.session_id.clone(),
+        repo_id: None,
     };
     let payload = EventPayload::from_usage_recorded(&UsageRecordedPayload {
         usage_id: id.to_string(),
@@ -6084,6 +6557,7 @@ fn renew_session_in_tx(
         drone_id: previous.drone_id.clone(),
         card_id: None,
         session_id: Some(renewal.id.clone()),
+        repo_id: None,
     };
     let payload = EventPayload::from_session_renewed(&SessionRenewedPayload {
         previous_session_id: renewal.previous_session_id.clone(),
@@ -6172,6 +6646,1237 @@ fn renewal_committed_event(event: StoredEvent) -> RenewSessionCommittedEvent {
         refs: event.refs,
         payload: event.payload,
     }
+}
+
+/// Display name of the seeded personal Project (ADR 0012 fixtures).
+const PERSONAL_PROJECT_NAME: &str = "Personal";
+
+/// Validates the command envelope shared by the row-targeting Project
+/// commands before the writer thread runs.
+fn validate_project_mutation(
+    command_id: &str,
+    payload_hash: &str,
+    project_id: &str,
+    created_at_ms: i64,
+) -> Result<(), StoreError> {
+    validate_command_input(command_id, payload_hash, created_at_ms)?;
+    if project_id.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "project id must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Maps a tessik-core Project validation refusal onto a store error. The
+/// personal-project lock keeps its dedicated variant so callers can render
+/// the stable `personal_project_locked` code with the refused-setting
+/// token; every other refusal is an invalid input whose sanitized message
+/// comes from tessik-core.
+fn map_project_validation_error(error: ProjectValidationError) -> StoreError {
+    match error {
+        ProjectValidationError::PersonalProjectLocked { field } => {
+            StoreError::PersonalProjectLocked { field }
+        }
+        other => StoreError::InvalidInput(other.message().to_string()),
+    }
+}
+
+const PROJECT_SELECT_COLUMNS: &str = "id, key, name, kind, autonomy, default_repo_id, \
+     created_at, updated_at, curved_base_url, curved_project_key";
+
+struct RawProjectRow {
+    id: String,
+    key: String,
+    name: String,
+    kind: String,
+    autonomy: String,
+    default_repo_id: Option<String>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    curved_base_url: Option<String>,
+    curved_project_key: Option<String>,
+}
+
+impl RawProjectRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            key: row.get(1)?,
+            name: row.get(2)?,
+            kind: row.get(3)?,
+            autonomy: row.get(4)?,
+            default_repo_id: row.get(5)?,
+            created_at_ms: row.get(6)?,
+            updated_at_ms: row.get(7)?,
+            curved_base_url: row.get(8)?,
+            curved_project_key: row.get(9)?,
+        })
+    }
+
+    /// Parses the stored row into the typed [`Project`]. Unknown kinds or
+    /// autonomy levels, half-set Curved bindings, and unusable timestamps
+    /// are corruption because the schema CHECK constraints bound written
+    /// values.
+    fn into_project(self) -> Result<Project, StoreError> {
+        let kind = ProjectKind::parse(&self.kind).ok_or(StoreError::Corrupt)?;
+        let autonomy = AutonomyLevel::parse(&self.autonomy).ok_or(StoreError::Corrupt)?;
+        if (self.curved_base_url.is_none()) != (self.curved_project_key.is_none()) {
+            return Err(StoreError::Corrupt);
+        }
+        let created_at = format_timestamp_ms(self.created_at_ms)?;
+        let updated_at = format_timestamp_ms(self.updated_at_ms)?;
+        Ok(Project {
+            id: self.id,
+            key: self.key,
+            name: self.name,
+            kind,
+            autonomy,
+            default_repo_id: self.default_repo_id,
+            created_at,
+            updated_at,
+            curved_base_url: self.curved_base_url,
+            curved_project_key: self.curved_project_key,
+        })
+    }
+}
+
+fn project_to_snapshot(project: Project, repositories: Vec<RepositorySummary>) -> ProjectSnapshot {
+    ProjectSnapshot {
+        id: project.id,
+        key: project.key,
+        name: project.name,
+        kind: project.kind,
+        autonomy: project.autonomy,
+        default_repo_id: project.default_repo_id,
+        created_at: project.created_at,
+        updated_at: project.updated_at,
+        curved_base_url: project.curved_base_url,
+        curved_project_key: project.curved_project_key,
+        repositories,
+    }
+}
+
+fn query_projects(conn: &Connection) -> Result<Vec<Project>, StoreError> {
+    let sql =
+        format!("SELECT {PROJECT_SELECT_COLUMNS} FROM projects ORDER BY created_at ASC, id ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], RawProjectRow::from_row)?;
+    let mut projects = Vec::new();
+    for row in rows {
+        projects.push(row?.into_project()?);
+    }
+    Ok(projects)
+}
+
+fn query_project_by_id(conn: &Connection, id: &str) -> Result<Option<Project>, StoreError> {
+    query_project_row(conn, id)?
+        .map(RawProjectRow::into_project)
+        .transpose()
+}
+
+fn query_project_row(conn: &Connection, id: &str) -> Result<Option<RawProjectRow>, StoreError> {
+    let sql = format!("SELECT {PROJECT_SELECT_COLUMNS} FROM projects WHERE id = ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    Ok(stmt
+        .query_row(params![id], RawProjectRow::from_row)
+        .optional()?)
+}
+
+fn load_project_in_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Project, StoreError> {
+    query_project_row(tx, id)?
+        .map(RawProjectRow::into_project)
+        .transpose()?
+        .ok_or(StoreError::NotFound)
+}
+
+fn project_key_exists_in_tx(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<bool, StoreError> {
+    let found: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM projects WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+struct NewProjectRow<'a> {
+    id: &'a str,
+    key: &'a str,
+    name: &'a str,
+    kind: ProjectKind,
+    autonomy: AutonomyLevel,
+    created_at_ms: i64,
+}
+
+/// Inserts one fresh Project row with a NULL default repository and no
+/// Curved binding; both arrive with their own subsystem specifications.
+fn insert_project_row_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    row: NewProjectRow<'_>,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO projects (id, key, name, kind, autonomy, default_repo_id, \
+         created_at, updated_at, curved_base_url, curved_project_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?6, NULL, NULL)",
+        params![
+            row.id,
+            row.key,
+            row.name,
+            row.kind.as_str(),
+            row.autonomy.as_str(),
+            row.created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    Ok(())
+}
+
+fn project_event_refs(project_id: &str) -> EventRefs {
+    EventRefs {
+        project_id: Some(project_id.to_string()),
+        ..EventRefs::default()
+    }
+}
+
+fn project_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    event_type: &str,
+    payload: &EventPayload,
+    project_id: &str,
+    created_at_ms: i64,
+) -> Result<StoredEvent, StoreError> {
+    let actor = EventActor {
+        kind: ActorKind::Host,
+    };
+    let refs = project_event_refs(project_id);
+    let seq = insert_event_in_tx(tx, event_type, &actor, &refs, payload, created_at_ms)?;
+    Ok(StoredEvent {
+        seq,
+        event_type: event_type.to_string(),
+        actor,
+        created_at_ms,
+        refs,
+        payload: payload.clone(),
+    })
+}
+
+fn insert_project_created_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project: &Project,
+    created_at_ms: i64,
+) -> Result<StoredEvent, StoreError> {
+    let payload = EventPayload::from_project_created(&ProjectCreatedPayload {
+        key: project.key.clone(),
+        name: project.name.clone(),
+        kind: project.kind,
+        autonomy: project.autonomy,
+    });
+    project_event_in_tx(
+        tx,
+        EVENT_PROJECT_CREATED,
+        &payload,
+        &project.id,
+        created_at_ms,
+    )
+}
+
+fn insert_project_updated_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project: &Project,
+    created_at_ms: i64,
+) -> Result<StoredEvent, StoreError> {
+    let payload = EventPayload::from_project_updated(&ProjectUpdatedPayload {
+        key: project.key.clone(),
+        name: project.name.clone(),
+        autonomy: project.autonomy,
+    });
+    project_event_in_tx(
+        tx,
+        EVENT_PROJECT_UPDATED,
+        &payload,
+        &project.id,
+        created_at_ms,
+    )
+}
+
+fn insert_project_curved_binding_changed_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project: &Project,
+    curved_base_url: Option<String>,
+    curved_project_key: Option<String>,
+    created_at_ms: i64,
+) -> Result<StoredEvent, StoreError> {
+    let payload =
+        EventPayload::from_project_curved_binding_changed(&ProjectCurvedBindingChangedPayload {
+            key: project.key.clone(),
+            curved_base_url,
+            curved_project_key,
+        });
+    project_event_in_tx(
+        tx,
+        EVENT_PROJECT_CURVED_BINDING_CHANGED,
+        &payload,
+        &project.id,
+        created_at_ms,
+    )
+}
+
+/// Seeds the single personal Project inside one writer transaction
+/// (ADR 0002 startup order, ADR 0012). An existing personal row ends the
+/// command as a no-op with no writes; the partial unique index backs the
+/// exactly-once invariant.
+fn ensure_personal_project_command(
+    conn: &mut Connection,
+    created_at_ms: i64,
+) -> Result<EnsurePersonalProjectOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    let existing_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM projects WHERE kind = 'personal'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(existing_id) = existing_id {
+        let project = load_project_in_tx(&tx, &existing_id)?;
+        return Ok(EnsurePersonalProjectOutcome {
+            project,
+            committed: false,
+            committed_events: Vec::new(),
+        });
+    }
+    let id = new_project_id();
+    insert_project_row_in_tx(
+        &tx,
+        NewProjectRow {
+            id: &id,
+            key: PERSONAL_PROJECT_KEY,
+            name: PERSONAL_PROJECT_NAME,
+            kind: ProjectKind::Personal,
+            autonomy: AutonomyLevel::LocalMerge,
+            created_at_ms,
+        },
+    )?;
+    let project = load_project_in_tx(&tx, &id)?;
+    let event = insert_project_created_event_in_tx(&tx, &project, created_at_ms)?;
+    tx.commit()?;
+    Ok(EnsurePersonalProjectOutcome {
+        project,
+        committed: true,
+        committed_events: vec![event],
+    })
+}
+
+/// Commits one `create_project` command: receipt replay, core validation,
+/// store-level key uniqueness, the row, the durable `project_created`
+/// event, and the receipt all share one writer transaction.
+fn create_project_command(
+    conn: &mut Connection,
+    input: CreateProjectInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(outcome);
+    }
+    let validated = validate_create_project(&input.key, &input.name, input.autonomy.as_deref())
+        .map_err(map_project_validation_error)?;
+    // Store-level uniqueness: a key that already exists in another row
+    // conflicts atomically (tessik-core leaves this check to the store).
+    if project_key_exists_in_tx(&tx, &validated.key)? {
+        return Err(StoreError::Conflict);
+    }
+    let id = new_project_id();
+    insert_project_row_in_tx(
+        &tx,
+        NewProjectRow {
+            id: &id,
+            key: &validated.key,
+            name: &validated.name,
+            kind: ProjectKind::Standard,
+            autonomy: validated.autonomy,
+            created_at_ms: input.created_at_ms,
+        },
+    )?;
+    let project = load_project_in_tx(&tx, &id)?;
+    let event = insert_project_created_event_in_tx(&tx, &project, input.created_at_ms)?;
+    let result = CommandResult::ProjectCreated(project);
+    commit_command_with_events(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.created_at_ms,
+        result,
+        vec![event],
+    )
+}
+
+/// Commits one `update_project` command against the stored kind, refusing
+/// locked personal mutations before any write.
+fn update_project_command(
+    conn: &mut Connection,
+    input: UpdateProjectInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(outcome);
+    }
+    let raw = query_project_row(&tx, &input.project_id)?.ok_or(StoreError::NotFound)?;
+    let created_at_ms = raw.created_at_ms;
+    let updated_at_ms = raw.updated_at_ms;
+    let current = raw.into_project()?;
+    let validated = validate_update_project(
+        current.kind,
+        input.name.as_deref(),
+        input.autonomy.as_deref(),
+    )
+    .map_err(map_project_validation_error)?;
+    // `updated_at` never moves backwards: refuse anything older than
+    // creation or the row's current update.
+    if input.created_at_ms < created_at_ms.max(updated_at_ms) {
+        return Err(StoreError::InvalidInput(
+            "project timestamp precedes creation or last update".to_string(),
+        ));
+    }
+    let name = validated.name.unwrap_or_else(|| current.name.clone());
+    let autonomy = validated.autonomy.unwrap_or(current.autonomy);
+    tx.execute(
+        "UPDATE projects SET name = ?2, autonomy = ?3, updated_at = ?4 WHERE id = ?1",
+        params![
+            input.project_id,
+            name,
+            autonomy.as_str(),
+            input.created_at_ms
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    let project = load_project_in_tx(&tx, &input.project_id)?;
+    let event = insert_project_updated_event_in_tx(&tx, &project, input.created_at_ms)?;
+    let result = CommandResult::ProjectUpdated(project);
+    commit_command_with_events(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.created_at_ms,
+        result,
+        vec![event],
+    )
+}
+
+/// Commits one `set_project_curved_binding` command; rebinding over an
+/// existing binding replaces it (allowed overwrite).
+fn set_project_curved_binding_command(
+    conn: &mut Connection,
+    input: SetProjectCurvedBindingInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(outcome);
+    }
+    let raw = query_project_row(&tx, &input.project_id)?.ok_or(StoreError::NotFound)?;
+    let created_at_ms = raw.created_at_ms;
+    let updated_at_ms = raw.updated_at_ms;
+    let current = raw.into_project()?;
+    let validated = validate_set_curved_binding(
+        current.kind,
+        &input.curved_base_url,
+        &input.curved_project_key,
+    )
+    .map_err(map_project_validation_error)?;
+    // `updated_at` never moves backwards: refuse anything older than
+    // creation or the row's current update.
+    if input.created_at_ms < created_at_ms.max(updated_at_ms) {
+        return Err(StoreError::InvalidInput(
+            "project timestamp precedes creation or last update".to_string(),
+        ));
+    }
+    tx.execute(
+        "UPDATE projects SET curved_base_url = ?2, curved_project_key = ?3, \
+         updated_at = ?4 WHERE id = ?1",
+        params![
+            input.project_id,
+            &validated.base_url,
+            &validated.project_key,
+            input.created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    let project = load_project_in_tx(&tx, &input.project_id)?;
+    let event = insert_project_curved_binding_changed_event_in_tx(
+        &tx,
+        &project,
+        Some(validated.base_url),
+        Some(validated.project_key),
+        input.created_at_ms,
+    )?;
+    let result = CommandResult::ProjectCurvedBindingChanged(project);
+    commit_command_with_events(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.created_at_ms,
+        result,
+        vec![event],
+    )
+}
+
+/// Commits one `clear_project_curved_binding` command. Clearing an
+/// unbound Project stays an idempotent success: the receipt is stored and
+/// the current row returned, but no event or row change occurs.
+fn clear_project_curved_binding_command(
+    conn: &mut Connection,
+    input: ClearProjectCurvedBindingInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(outcome);
+    }
+    let raw = query_project_row(&tx, &input.project_id)?.ok_or(StoreError::NotFound)?;
+    let created_at_ms = raw.created_at_ms;
+    let updated_at_ms = raw.updated_at_ms;
+    let current = raw.into_project()?;
+    validate_clear_curved_binding(current.kind).map_err(map_project_validation_error)?;
+    // `updated_at` never moves backwards: refuse anything older than
+    // creation or the row's current update.
+    if input.created_at_ms < created_at_ms.max(updated_at_ms) {
+        return Err(StoreError::InvalidInput(
+            "project timestamp precedes creation or last update".to_string(),
+        ));
+    }
+    if current.curved_base_url.is_none() && current.curved_project_key.is_none() {
+        let result = CommandResult::ProjectCurvedBindingChanged(current);
+        return commit_command_with_optional_event(
+            tx,
+            &input.command_id,
+            &input.payload_hash,
+            input.created_at_ms,
+            result,
+            None,
+        );
+    }
+    tx.execute(
+        "UPDATE projects SET curved_base_url = NULL, curved_project_key = NULL, \
+         updated_at = ?2 WHERE id = ?1",
+        params![input.project_id, input.created_at_ms],
+    )
+    .map_err(constraint_write_error)?;
+    let project = load_project_in_tx(&tx, &input.project_id)?;
+    let event = insert_project_curved_binding_changed_event_in_tx(
+        &tx,
+        &project,
+        None,
+        None,
+        input.created_at_ms,
+    )?;
+    let result = CommandResult::ProjectCurvedBindingChanged(project);
+    commit_command_with_events(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.created_at_ms,
+        result,
+        vec![event],
+    )
+}
+
+/// Validates the command envelope shared by Repository commands before the
+/// writer thread runs.
+fn validate_repository_target(
+    command_id: &str,
+    payload_hash: &str,
+    target_label: &str,
+    target_id: &str,
+    created_at_ms: i64,
+) -> Result<(), StoreError> {
+    validate_command_input(command_id, payload_hash, created_at_ms)?;
+    if target_id.is_empty() {
+        return Err(StoreError::InvalidInput(format!(
+            "{target_label} must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+/// Maps a tessik-core Repository validation refusal onto a store error. The
+/// personal-Project lock keeps its dedicated variant so callers render the
+/// stable `personal_project_locked` code with the refused-setting token;
+/// every other refusal keeps its typed core error so callers can surface the
+/// contract code and safe structured details.
+fn map_repository_validation_error(error: RepositoryValidationError) -> StoreError {
+    match error {
+        RepositoryValidationError::PersonalProjectLocked { field } => {
+            StoreError::PersonalProjectLocked { field }
+        }
+        other => StoreError::RepositoryValidation(other),
+    }
+}
+
+const REPOSITORY_SELECT_COLUMNS: &str = "id, project_id, name, kind, github_slug, \
+     github_remote_url, local_path, integration_branch, release_branch, created_at, updated_at";
+
+struct RawRepositoryRow {
+    id: String,
+    project_id: String,
+    name: String,
+    kind: String,
+    github_slug: Option<String>,
+    github_remote_url: Option<String>,
+    local_path: Option<String>,
+    integration_branch: String,
+    release_branch: Option<String>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+impl RawRepositoryRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            name: row.get(2)?,
+            kind: row.get(3)?,
+            github_slug: row.get(4)?,
+            github_remote_url: row.get(5)?,
+            local_path: row.get(6)?,
+            integration_branch: row.get(7)?,
+            release_branch: row.get(8)?,
+            created_at_ms: row.get(9)?,
+            updated_at_ms: row.get(10)?,
+        })
+    }
+
+    /// Parses the stored row into the typed [`Repository`] without policy
+    /// lists. Unknown kinds and kind/source shape mismatches are corruption
+    /// because the schema CHECK constraints bound written values.
+    fn into_repository(self) -> Result<Repository, StoreError> {
+        let kind = RepositoryKind::parse(&self.kind).ok_or(StoreError::Corrupt)?;
+        let shape_ok = match kind {
+            RepositoryKind::Local => {
+                self.local_path.is_some()
+                    && self.github_slug.is_none()
+                    && self.github_remote_url.is_none()
+            }
+            RepositoryKind::Github => {
+                self.local_path.is_none()
+                    && self.github_slug.is_some()
+                    && self.github_remote_url.is_some()
+            }
+        };
+        if !shape_ok {
+            return Err(StoreError::Corrupt);
+        }
+        Ok(Repository {
+            id: self.id,
+            project_id: self.project_id,
+            name: self.name,
+            kind,
+            github_slug: self.github_slug,
+            github_remote_url: self.github_remote_url,
+            local_path: self.local_path,
+            integration_branch: self.integration_branch,
+            release_branch: self.release_branch,
+            checks: Vec::new(),
+            github_required_checks: Vec::new(),
+            risky_paths: Vec::new(),
+        })
+    }
+}
+
+fn query_repository_row(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<RawRepositoryRow>, StoreError> {
+    let sql = format!("SELECT {REPOSITORY_SELECT_COLUMNS} FROM repositories WHERE id = ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    Ok(stmt
+        .query_row(params![id], RawRepositoryRow::from_row)
+        .optional()?)
+}
+
+fn attach_repository_policies(
+    conn: &Connection,
+    mut repository: Repository,
+) -> Result<Repository, StoreError> {
+    {
+        let mut stmt = conn.prepare(
+            "SELECT name, command FROM repository_checks WHERE repo_id = ?1 \
+             ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(params![repository.id], |row| {
+            Ok(RepoCheck {
+                name: row.get(0)?,
+                command: row.get(1)?,
+            })
+        })?;
+        repository.checks = rows.collect::<Result<Vec<_>, _>>()?;
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM repository_required_checks WHERE repo_id = ?1 \
+             ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(params![repository.id], |row| row.get::<_, String>(0))?;
+        repository.github_required_checks = rows.collect::<Result<Vec<_>, _>>()?;
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT glob FROM repository_risky_paths WHERE repo_id = ?1 ORDER BY position ASC",
+        )?;
+        let rows = stmt.query_map(params![repository.id], |row| row.get::<_, String>(0))?;
+        repository.risky_paths = rows.collect::<Result<Vec<_>, _>>()?;
+    }
+    Ok(repository)
+}
+
+fn load_repository_from_connection(conn: &Connection, id: &str) -> Result<Repository, StoreError> {
+    let raw = query_repository_row(conn, id)?.ok_or(StoreError::NotFound)?;
+    attach_repository_policies(conn, raw.into_repository()?)
+}
+
+fn load_repository_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> Result<Repository, StoreError> {
+    load_repository_from_connection(tx, id)
+}
+
+fn query_repositories(conn: &Connection) -> Result<Vec<Repository>, StoreError> {
+    let sql = format!(
+        "SELECT {REPOSITORY_SELECT_COLUMNS} FROM repositories ORDER BY created_at ASC, id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], RawRepositoryRow::from_row)?;
+    let mut repositories = Vec::new();
+    for row in rows {
+        let repository = row?.into_repository()?;
+        repositories.push(attach_repository_policies(conn, repository)?);
+    }
+    Ok(repositories)
+}
+
+fn query_repositories_for_project(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<Vec<Repository>, StoreError> {
+    let sql = format!(
+        "SELECT {REPOSITORY_SELECT_COLUMNS} FROM repositories WHERE project_id = ?1 \
+         ORDER BY created_at ASC, id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![project_id], RawRepositoryRow::from_row)?;
+    let mut repositories = Vec::new();
+    for row in rows {
+        let repository = row?.into_repository()?;
+        repositories.push(attach_repository_policies(conn, repository)?);
+    }
+    Ok(repositories)
+}
+
+fn repository_summary(repository: Repository) -> RepositorySummary {
+    RepositorySummary {
+        id: repository.id,
+        project_id: repository.project_id,
+        name: repository.name,
+        kind: repository.kind,
+        github_slug: repository.github_slug,
+        github_remote_url: repository.github_remote_url,
+        integration_branch: repository.integration_branch,
+        release_branch: repository.release_branch,
+        checks: repository.checks,
+        github_required_checks: repository.github_required_checks,
+        risky_paths: repository.risky_paths,
+    }
+}
+
+fn query_repository_summaries_for_project(
+    conn: &Connection,
+    project_id: &str,
+) -> Result<Vec<RepositorySummary>, StoreError> {
+    Ok(query_repositories_for_project(conn, project_id)?
+        .into_iter()
+        .map(repository_summary)
+        .collect())
+}
+
+fn repository_name_exists_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: &str,
+    name: &str,
+    exclude_id: Option<&str>,
+) -> Result<bool, StoreError> {
+    let found: Option<i64> = match exclude_id {
+        Some(exclude_id) => tx
+            .query_row(
+                "SELECT 1 FROM repositories WHERE project_id = ?1 AND name = ?2 AND id <> ?3",
+                params![project_id, name, exclude_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => tx
+            .query_row(
+                "SELECT 1 FROM repositories WHERE project_id = ?1 AND name = ?2",
+                params![project_id, name],
+                |row| row.get(0),
+            )
+            .optional()?,
+    };
+    Ok(found.is_some())
+}
+
+fn insert_repository_row_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    repository: &Repository,
+    created_at_ms: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO repositories (id, project_id, name, kind, github_slug, \
+         github_remote_url, local_path, integration_branch, release_branch, \
+         created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+        params![
+            repository.id,
+            repository.project_id,
+            repository.name,
+            repository.kind.as_str(),
+            repository.github_slug,
+            repository.github_remote_url,
+            repository.local_path,
+            repository.integration_branch,
+            repository.release_branch,
+            created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    Ok(())
+}
+
+fn repository_policy_position(index: usize) -> Result<i64, StoreError> {
+    i64::try_from(index)
+        .map_err(|_| StoreError::InvalidInput("repository policy list is too long".to_string()))
+}
+
+fn insert_repository_policies_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    checks: &[RepoCheck],
+    required_checks: &[String],
+    risky_paths: &[RiskyPathGlob],
+) -> Result<(), StoreError> {
+    for (index, check) in checks.iter().enumerate() {
+        let position = repository_policy_position(index)?;
+        tx.execute(
+            "INSERT INTO repository_checks (repo_id, position, name, command) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![repo_id, position, check.name, check.command],
+        )
+        .map_err(constraint_write_error)?;
+    }
+    for (index, name) in required_checks.iter().enumerate() {
+        let position = repository_policy_position(index)?;
+        tx.execute(
+            "INSERT INTO repository_required_checks (repo_id, position, name) \
+             VALUES (?1, ?2, ?3)",
+            params![repo_id, position, name],
+        )
+        .map_err(constraint_write_error)?;
+    }
+    for (index, glob) in risky_paths.iter().enumerate() {
+        let position = repository_policy_position(index)?;
+        tx.execute(
+            "INSERT INTO repository_risky_paths (repo_id, position, glob) \
+             VALUES (?1, ?2, ?3)",
+            params![repo_id, position, glob],
+        )
+        .map_err(constraint_write_error)?;
+    }
+    Ok(())
+}
+
+fn replace_repository_policies_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    checks: &[RepoCheck],
+    required_checks: &[String],
+    risky_paths: &[RiskyPathGlob],
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM repository_checks WHERE repo_id = ?1",
+        params![repo_id],
+    )?;
+    tx.execute(
+        "DELETE FROM repository_required_checks WHERE repo_id = ?1",
+        params![repo_id],
+    )?;
+    tx.execute(
+        "DELETE FROM repository_risky_paths WHERE repo_id = ?1",
+        params![repo_id],
+    )?;
+    insert_repository_policies_in_tx(tx, repo_id, checks, required_checks, risky_paths)
+}
+
+fn repository_event_refs(project_id: &str, repo_id: &str) -> EventRefs {
+    EventRefs {
+        project_id: Some(project_id.to_string()),
+        repo_id: Some(repo_id.to_string()),
+        ..EventRefs::default()
+    }
+}
+
+fn repository_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    event_type: &str,
+    payload: &EventPayload,
+    project_id: &str,
+    repo_id: &str,
+    created_at_ms: i64,
+) -> Result<StoredEvent, StoreError> {
+    let actor = EventActor {
+        kind: ActorKind::Host,
+    };
+    let refs = repository_event_refs(project_id, repo_id);
+    let seq = insert_event_in_tx(tx, event_type, &actor, &refs, payload, created_at_ms)?;
+    Ok(StoredEvent {
+        seq,
+        event_type: event_type.to_string(),
+        actor,
+        created_at_ms,
+        refs,
+        payload: payload.clone(),
+    })
+}
+
+fn insert_repository_created_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    repository: &Repository,
+    created_at_ms: i64,
+) -> Result<StoredEvent, StoreError> {
+    let payload = EventPayload::from_repository_created(&RepositoryCreatedPayload {
+        name: repository.name.clone(),
+        kind: repository.kind,
+        integration_branch: repository.integration_branch.clone(),
+        release_branch: repository.release_branch.clone(),
+    });
+    repository_event_in_tx(
+        tx,
+        EVENT_REPOSITORY_CREATED,
+        &payload,
+        &repository.project_id,
+        &repository.id,
+        created_at_ms,
+    )
+}
+
+fn insert_repository_updated_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    repository: &Repository,
+    created_at_ms: i64,
+) -> Result<StoredEvent, StoreError> {
+    let payload = EventPayload::from_repository_updated(&RepositoryUpdatedPayload {
+        name: repository.name.clone(),
+        integration_branch: repository.integration_branch.clone(),
+        release_branch: repository.release_branch.clone(),
+    });
+    repository_event_in_tx(
+        tx,
+        EVENT_REPOSITORY_UPDATED,
+        &payload,
+        &repository.project_id,
+        &repository.id,
+        created_at_ms,
+    )
+}
+
+fn insert_repository_removed_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    repository: &Repository,
+    created_at_ms: i64,
+) -> Result<StoredEvent, StoreError> {
+    let payload = EventPayload::from_repository_removed(&RepositoryRemovedPayload {
+        name: repository.name.clone(),
+    });
+    repository_event_in_tx(
+        tx,
+        EVENT_REPOSITORY_REMOVED,
+        &payload,
+        &repository.project_id,
+        &repository.id,
+        created_at_ms,
+    )
+}
+
+fn insert_project_default_repo_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project: &Project,
+    default_repo_id: Option<&str>,
+    created_at_ms: i64,
+) -> Result<StoredEvent, StoreError> {
+    let payload =
+        EventPayload::from_project_default_repo_changed(&ProjectDefaultRepoChangedPayload {
+            key: project.key.clone(),
+            default_repo_id: default_repo_id.map(str::to_string),
+        });
+    project_event_in_tx(
+        tx,
+        EVENT_PROJECT_DEFAULT_REPO_CHANGED,
+        &payload,
+        &project.id,
+        created_at_ms,
+    )
+}
+
+/// Commits one `create_repository` command: receipt replay, project load,
+/// core validation, project/name uniqueness, the row, ordered policy child
+/// rows, the durable `repository_created` event, and the receipt all share
+/// one writer transaction.
+fn create_repository_command(
+    conn: &mut Connection,
+    input: CreateRepositoryInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(outcome);
+    }
+    let project = load_project_in_tx(&tx, &input.project_id)?;
+    let contract_input = CreateRepository {
+        project_id: input.project_id.clone(),
+        name: input.name.clone(),
+        kind: input.kind,
+        github_slug: input.github_slug.clone(),
+        github_remote_url: input.github_remote_url.clone(),
+        local_path: input.local_path.clone(),
+        integration_branch: input.integration_branch.clone(),
+        release_branch: input.release_branch.clone(),
+        checks: input.checks.clone(),
+        github_required_checks: input.github_required_checks.clone(),
+        risky_paths: input.risky_paths.clone(),
+    };
+    let validated = validate_create_repository(project.kind, input.id.clone(), &contract_input)
+        .map_err(map_repository_validation_error)?;
+    if repository_name_exists_in_tx(&tx, &validated.project_id, &validated.name, None)? {
+        return Err(StoreError::Conflict);
+    }
+    let repository = Repository {
+        id: validated.id.clone(),
+        project_id: validated.project_id.clone(),
+        name: validated.name.clone(),
+        kind: validated.kind,
+        github_slug: validated.github_slug.clone(),
+        github_remote_url: validated.github_remote_url.clone(),
+        local_path: validated.local_path.clone(),
+        integration_branch: validated.integration_branch.clone(),
+        release_branch: validated.release_branch.clone(),
+        checks: Vec::new(),
+        github_required_checks: Vec::new(),
+        risky_paths: Vec::new(),
+    };
+    insert_repository_row_in_tx(&tx, &repository, input.created_at_ms)?;
+    insert_repository_policies_in_tx(
+        &tx,
+        &repository.id,
+        &validated.checks,
+        &validated.github_required_checks,
+        &validated.risky_paths,
+    )?;
+    let repository = load_repository_in_tx(&tx, &repository.id)?;
+    let event = insert_repository_created_event_in_tx(&tx, &repository, input.created_at_ms)?;
+    let result = CommandResult::RepositoryCreated(repository);
+    commit_command_with_events(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.created_at_ms,
+        result,
+        vec![event],
+    )
+}
+
+/// Commits one full-replacement `update_repository` command. Kind, Project
+/// ownership, local path, and GitHub source identity are immutable; the row's
+/// mutable settings and ordered policy children are replaced together with
+/// the durable event and receipt.
+fn update_repository_command(
+    conn: &mut Connection,
+    input: UpdateRepositoryInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(outcome);
+    }
+    let raw = query_repository_row(&tx, &input.repo_id)?.ok_or(StoreError::NotFound)?;
+    let project_id = raw.project_id.clone();
+    let created_at_ms = raw.created_at_ms;
+    let updated_at_ms = raw.updated_at_ms;
+    let current = attach_repository_policies(&tx, raw.into_repository()?)?;
+    let project = load_project_in_tx(&tx, &project_id)?;
+    let contract_input = UpdateRepository {
+        repo_id: input.repo_id.clone(),
+        name: input.name.clone(),
+        integration_branch: input.integration_branch.clone(),
+        release_branch: input.release_branch.clone(),
+        checks: input.checks.clone(),
+        github_required_checks: input.github_required_checks.clone(),
+        risky_paths: input.risky_paths.clone(),
+    };
+    let validated = validate_update_repository(project.kind, &current, &contract_input)
+        .map_err(map_repository_validation_error)?;
+    // `updated_at` never moves backwards: refuse anything older than
+    // creation or the row's current update.
+    if input.created_at_ms < created_at_ms.max(updated_at_ms) {
+        return Err(StoreError::InvalidInput(
+            "repository timestamp precedes creation or last update".to_string(),
+        ));
+    }
+    if repository_name_exists_in_tx(&tx, &project_id, &validated.name, Some(&input.repo_id))? {
+        return Err(StoreError::Conflict);
+    }
+    tx.execute(
+        "UPDATE repositories SET name = ?2, integration_branch = ?3, \
+         release_branch = ?4, updated_at = ?5 WHERE id = ?1",
+        params![
+            input.repo_id,
+            validated.name,
+            validated.integration_branch,
+            validated.release_branch,
+            input.created_at_ms,
+        ],
+    )
+    .map_err(constraint_write_error)?;
+    replace_repository_policies_in_tx(
+        &tx,
+        &input.repo_id,
+        &validated.checks,
+        &validated.github_required_checks,
+        &validated.risky_paths,
+    )?;
+    let repository = load_repository_in_tx(&tx, &input.repo_id)?;
+    let event = insert_repository_updated_event_in_tx(&tx, &repository, input.created_at_ms)?;
+    let result = CommandResult::RepositoryUpdated(repository);
+    commit_command_with_events(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.created_at_ms,
+        result,
+        vec![event],
+    )
+}
+
+/// Commits one `remove_repository` command. The store never touches the
+/// filesystem or local source path; policy children cascade, the default
+/// Repository is refused with structured details, and any future restricting
+/// foreign key fails closed to [`StoreError::Conflict`].
+fn remove_repository_command(
+    conn: &mut Connection,
+    input: RemoveRepositoryInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(outcome);
+    }
+    let raw = query_repository_row(&tx, &input.repo_id)?.ok_or(StoreError::NotFound)?;
+    let project_id = raw.project_id.clone();
+    let created_at_ms = raw.created_at_ms;
+    let updated_at_ms = raw.updated_at_ms;
+    let repository = attach_repository_policies(&tx, raw.into_repository()?)?;
+    let project = load_project_in_tx(&tx, &project_id)?;
+    validate_remove_repository(project.kind, &input.repo_id)
+        .map_err(map_repository_validation_error)?;
+    if project.default_repo_id.as_deref() == Some(input.repo_id.as_str()) {
+        return Err(map_repository_validation_error(
+            RepositoryValidationError::RepositoryIsDefault {
+                repo_id: input.repo_id.clone(),
+            },
+        ));
+    }
+    if input.created_at_ms < created_at_ms.max(updated_at_ms) {
+        return Err(StoreError::InvalidInput(
+            "repository timestamp precedes creation or last update".to_string(),
+        ));
+    }
+    tx.execute(
+        "DELETE FROM repositories WHERE id = ?1",
+        params![input.repo_id],
+    )
+    .map_err(constraint_write_error)?;
+    let event = insert_repository_removed_event_in_tx(&tx, &repository, input.created_at_ms)?;
+    let result = CommandResult::RepositoryRemoved(repository);
+    commit_command_with_events(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.created_at_ms,
+        result,
+        vec![event],
+    )
+}
+
+/// Commits one `set_project_default_repo` command. Mirroring the Curved
+/// binding convention, clearing an already-unset default is an idempotent
+/// success that stores only the receipt, while setting a default (even to the
+/// same Repository) updates `updated_at` and emits the event.
+fn set_project_default_repo_command(
+    conn: &mut Connection,
+    input: SetProjectDefaultRepoInput,
+) -> Result<CommandOutcome, StoreError> {
+    let tx = conn.transaction()?;
+    if let Some(outcome) = replay_command_receipt(&tx, &input.command_id, &input.payload_hash)? {
+        return Ok(outcome);
+    }
+    let raw = query_project_row(&tx, &input.project_id)?.ok_or(StoreError::NotFound)?;
+    let created_at_ms = raw.created_at_ms;
+    let updated_at_ms = raw.updated_at_ms;
+    let current = raw.into_project()?;
+    validate_set_project_default_repo(current.kind, input.repo_id.clone())
+        .map_err(map_repository_validation_error)?;
+    if let Some(repo_id) = &input.repo_id {
+        let belongs = query_repository_row(&tx, repo_id)?
+            .map(|row| row.project_id == current.id)
+            .unwrap_or(false);
+        if !belongs {
+            return Err(map_repository_validation_error(
+                RepositoryValidationError::DefaultRepoNotInProject,
+            ));
+        }
+    }
+    // `updated_at` never moves backwards: refuse anything older than
+    // creation or the row's current update.
+    if input.created_at_ms < created_at_ms.max(updated_at_ms) {
+        return Err(StoreError::InvalidInput(
+            "project timestamp precedes creation or last update".to_string(),
+        ));
+    }
+    if input.repo_id.is_none() && current.default_repo_id.is_none() {
+        let result = CommandResult::ProjectDefaultRepoChanged(current);
+        return commit_command_with_optional_event(
+            tx,
+            &input.command_id,
+            &input.payload_hash,
+            input.created_at_ms,
+            result,
+            None,
+        );
+    }
+    tx.execute(
+        "UPDATE projects SET default_repo_id = ?2, updated_at = ?3 WHERE id = ?1",
+        params![input.project_id, input.repo_id, input.created_at_ms],
+    )
+    .map_err(constraint_write_error)?;
+    let project = load_project_in_tx(&tx, &input.project_id)?;
+    let event = insert_project_default_repo_event_in_tx(
+        &tx,
+        &project,
+        project.default_repo_id.as_deref(),
+        input.created_at_ms,
+    )?;
+    let result = CommandResult::ProjectDefaultRepoChanged(project);
+    commit_command_with_events(
+        tx,
+        &input.command_id,
+        &input.payload_hash,
+        input.created_at_ms,
+        result,
+        vec![event],
+    )
 }
 
 fn mark_clean_shutdown(conn: &mut Connection) -> Result<(), StoreError> {

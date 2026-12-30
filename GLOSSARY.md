@@ -40,6 +40,10 @@ _Avoid_: Reasoning effort, thinking budget
 A typed provider failure that pauses the affected Session until it is retried, switched, or resolved by the Citizen's action.
 _Avoid_: Error, crash, quota limit
 
+**Usage record**:
+One idempotent ledger row in the Hub record for an OMP assistant message or a Sub-Mind call, carrying role attribution, model, token counts, and nullable cost.
+_Avoid_: Telemetry, billing row, usage log
+
 ### Places and surfaces
 
 **Hub**:
@@ -77,11 +81,11 @@ The Hub's authoritative durable state of Projects, Tasks, Drones, Cards, Session
 _Avoid_: Database, store
 
 **Project**:
-A named scope holding one or more repositories, delivery settings, and Tasks; the personal workspace is a locked Project kind.
+A named scope holding zero or more repositories, delivery settings, and Tasks; a Project with no Repository gets one lazy default local Repository, and the personal workspace is the locked `personal` Project kind.
 _Avoid_: Workspace, folder
 
 **Project key**:
-The immutable uppercase identifier a Project uses as the prefix for standalone Task keys.
+The immutable uppercase identifier, two to ten characters starting with a letter, that a Project uses as the prefix for standalone Task keys.
 _Avoid_: Short code, slug
 
 **Repository**:
@@ -183,11 +187,11 @@ The Project repository branch, default `working`, from which a Drone's branch is
 _Avoid_: Target branch, base branch
 
 **Release branch**:
-The Project repository branch, default `main`, that receives promotion merges and triggers deployment.
+The branch, default `main`, that receives promotion merges and triggers deployment; a local-only Repository has no release branch by default, and a standard local Repository may name one only as its Project-file snapshot source.
 _Avoid_: Production branch, target branch
 
 **Autonomy level**:
-A Project- or Task-scoped delivery grant — `ask`, `local-merge`, or `open-pr` — that decides which merges and promotions wait for a Citizen Card.
+A Project-scoped delivery grant - `ask`, `local-merge`, or `open-pr` - that decides which merges and promotions wait for a Citizen Card.
 _Avoid_: Trust level, auto mode
 
 **Delivery**:
@@ -203,9 +207,37 @@ A typed, host-recorded result of one local command or forge check at one commit.
 _Avoid_: Test result, check status
 
 **Risky change**:
-A change touching configured sensitive paths that requires explicit Citizen consent before every merge.
+A change touching configured sensitive paths or the host baseline that requires explicit Citizen consent before every merge.
 _Avoid_: Dangerous diff, high-risk change
 
 **Project file**:
 A repository file read from the release branch's git objects that may narrow Project policy or supply guidance, never grant authority.
 _Avoid_: Config override, policy grant
+
+**Project kind**:
+Whether a Project is the single locked `personal` Project or a `standard` Project that owns repositories, delivery settings, and bindings.
+_Avoid_: Project type, workspace kind
+
+**Repository kind**:
+Whether a Repository is `local` or `github`.
+_Avoid_: Repo type, forge type, provider
+
+**Default repository**:
+The single Repository a Project names as the dispatch fallback when a Task names none; at most one per Project.
+_Avoid_: Primary repository, main repository
+
+**Project-file snapshot**:
+The Repository's current validated set of Project policy and instruction content from the release branch; a valid snapshot replaces the previous snapshot atomically and an invalid snapshot blocks dispatch and delivery.
+_Avoid_: Config cache, policy copy
+
+**Credential verification**:
+The non-secret status - `unverified`, `verified`, or `rejected` - of a stored provider, GitHub, or Curved credential.
+_Avoid_: Key check, auth status
+
+**Curved binding**:
+The optional Hub-owned link from a standard Project to one Curved project by origin and project key; the credential stays in the OS keychain and synchronization belongs to delivery.
+_Avoid_: Curved integration, tracker link
+
+**Local source**:
+The local git directory a local-only Repository is bound to, used directly for its worktrees and Project-file snapshots; removal never deletes a user-supplied source directory.
+_Avoid_: Checkout, clone copy

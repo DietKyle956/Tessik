@@ -259,6 +259,7 @@ impl TestEnv {
             token: TOKEN.to_string(),
             dev_origin: None,
             store: store.clone(),
+            home: home.clone(),
             artifacts,
             logger,
             effect_handler: handler_seam,
@@ -808,11 +809,25 @@ const RATE_LIMITED_STDERR_PROBE_TAG: &str = "tes88-rate-limited-stderr-probe-7f3
 const TRANSIENT_STDERR_PROBE_TAG: &str = "tes88-transient-stderr-probe-b2c48d";
 const HTTP_CARD_ANSWER_STDERR_PROBE_TAG: &str = "tes88-http-card-answer-stderr-probe-c91f57";
 
+/// Observation window for the next normalized session event. The scripted
+/// flow settles in milliseconds; the wide window is deliberate headroom for
+/// loaded runners rather than a calibration target. Historical loaded-runner
+/// failures were not late event delivery: the automatic-retry dispatcher
+/// could be preempted between recording its call and enqueueing the worker
+/// command, starving a `NextEvent` inside this wait for the full window
+/// (fixed by dispatching before recording in `RetryControlBridge`).
+const NEXT_EVENT_TIMEOUT_MS: u64 = 60_000;
+
+/// Outer guard on one worker-mailbox request/reply round trip. Kept strictly
+/// larger than [`NEXT_EVENT_TIMEOUT_MS`] so a genuinely wedged worker still
+/// fails loudly while the inner bounded waits keep their full window.
+const WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 enum WorkerRequest {
     WriteScenario { scenario: Value },
     Prompt { text: String },
     RetryLastTurn,
-    NextEvent { timeout_ms: u64 },
+    NextEvent,
     Paths,
     Dispose,
 }
@@ -848,7 +863,7 @@ impl WorkerSender {
                 reply: reply_tx,
             })
             .map_err(|_| "session worker stopped before the retry command".to_string())?;
-        match reply_rx.recv_timeout(Duration::from_secs(30)) {
+        match reply_rx.recv_timeout(WORKER_REQUEST_TIMEOUT) {
             Ok(WorkerResponse::Done) => Ok(()),
             Ok(WorkerResponse::Failed(error)) => Err(error),
             Ok(other) => Err(format!("unexpected retry response: {other:?}")),
@@ -925,8 +940,8 @@ impl SessionWorker {
                         Ok(()) => WorkerResponse::Done,
                         Err(error) => WorkerResponse::Failed(error.to_string()),
                     },
-                    WorkerRequest::NextEvent { timeout_ms } => {
-                        match session.next_event(Duration::from_millis(timeout_ms)) {
+                    WorkerRequest::NextEvent => {
+                        match session.next_event(Duration::from_millis(NEXT_EVENT_TIMEOUT_MS)) {
                             Ok(event) => WorkerResponse::Event(Some(event)),
                             Err(tessik_agent::SessionEventError::Timeout { .. }) => {
                                 WorkerResponse::Event(None)
@@ -969,13 +984,16 @@ impl SessionWorker {
             })
             .unwrap_or_else(|_| panic!("session worker stopped before {label}"));
         reply_rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(WORKER_REQUEST_TIMEOUT)
             .unwrap_or_else(|error| panic!("session worker {label} timed out: {error}"))
     }
 
-    /// Consume the next normalized Session event within a bounded timeout.
+    /// Consume the next normalized Session event within the bounded window
+    /// from [`NEXT_EVENT_TIMEOUT_MS`]. Slow turns buffer their events and
+    /// deliver them late under load, so the window only needs headroom; the
+    /// asserted event stream itself is unchanged.
     fn next_event(&self) -> SessionEvent {
-        match self.request(WorkerRequest::NextEvent { timeout_ms: 5_000 }, "next event") {
+        match self.request(WorkerRequest::NextEvent, "next event") {
             WorkerResponse::Event(Some(event)) => event,
             other => panic!("expected another session event, got {other:?}"),
         }
@@ -1164,8 +1182,8 @@ impl HostEffectExecutor for EffectBridge {
     }
 }
 
-/// [`TurnRetryControl`] bridge recording scheduled automatic retries while
-/// driving the real Session worker's `retry_last_turn`.
+/// [`TurnRetryControl`] bridge driving the real Session worker's
+/// `retry_last_turn` and recording each completed dispatch.
 struct RetryControlBridge {
     calls: Mutex<Vec<String>>,
     calls_changed: watch::Sender<usize>,
@@ -1187,6 +1205,9 @@ impl RetryControlBridge {
     }
 
     /// Blocks until at least `expected` retry-control calls were recorded.
+    /// A call is recorded only after the Session worker finished processing
+    /// the matching command, so once this returns, further worker requests
+    /// are guaranteed to be ordered behind every fired retry.
     async fn wait_for_calls(&self, expected: usize) {
         let mut receiver = self.calls_changed.subscribe();
         loop {
@@ -1212,10 +1233,19 @@ impl RetryControlBridge {
 
 impl TurnRetryControl for RetryControlBridge {
     fn retry_last_turn(&self, session_id: &str) -> Result<(), TurnRetryControlError> {
+        // Dispatch to the Session worker first, then record. Recording wakes
+        // the test's `wait_for_calls`, and the worker mailbox is a
+        // single-consumer FIFO: if the call were recorded before enqueueing,
+        // a dispatcher preempted in that window would let the test's
+        // `NextEvent` overtake the retry in the queue, and the worker would
+        // then block inside `next_event` waiting for frames only the
+        // unprocessed retry command can produce (the TES-91 smoke flake: a
+        // full-window `Event(None)` under load). With this order a recorded
+        // call always means the worker already processed the command, so
+        // every later `NextEvent` is strictly ordered behind it.
+        let dispatched = self.worker.retry_last_turn();
         self.record(format!("retry:{session_id}"));
-        self.worker
-            .retry_last_turn()
-            .map_err(|_| TurnRetryControlError::CommandFailed)
+        dispatched.map_err(|_| TurnRetryControlError::CommandFailed)
     }
 
     fn compact(&self, session_id: &str) -> Result<(), TurnRetryControlError> {

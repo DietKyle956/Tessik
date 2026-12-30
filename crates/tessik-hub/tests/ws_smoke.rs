@@ -877,6 +877,27 @@ fn assert_seed_event(event: &Value, seq: u64) {
     assert_eq!(event["payload"]["index"], json!(seq - 1));
 }
 
+/// Asserts the startup personal-project seed event carrying only its safe
+/// facts (ADR 0012); the generated project id is asserted non-empty.
+fn assert_personal_project_event(event: &Value) {
+    assert_eq!(event["type"], json!("project_created"));
+    assert_eq!(event["actor"], json!({ "kind": "host" }));
+    assert_eq!(
+        event["payload"],
+        json!({
+            "key": "PERSONAL",
+            "name": "Personal",
+            "kind": "personal",
+            "autonomy": "local_merge",
+        })
+    );
+    assert!(
+        event["refs"]["projectId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+}
+
 fn assert_hub_name_event(event: &Value, expected_name: &str) {
     assert_eq!(event["type"], json!("hub_name_set"));
     assert_eq!(event["payload"], json!({ "hubName": expected_name }));
@@ -1409,7 +1430,7 @@ fn hello_handshake_welcome_and_resync_close_codes() {
     let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
     let home = sandbox.home.as_path();
     let (record_id, seq) = fetch_snapshot_identity(&info);
-    assert_eq!(seq, 0);
+    assert_eq!(seq, 1);
 
     // Exact matching version, cursor at current seq.
     {
@@ -1500,7 +1521,7 @@ fn catchup_replay_live_handoff_reconnect_and_concurrent_commands() {
     let home = sandbox.home.as_path();
     let (record_id, seq) = fetch_snapshot_identity(&info);
     assert_eq!(record_id, store_record_id);
-    assert_eq!(seq, 300);
+    assert_eq!(seq, 301);
 
     // 1. Initial catch-up of 300 events spans more than one 256-event batch,
     // then a concurrent command commits during the replay/live handoff.
@@ -1508,7 +1529,7 @@ fn catchup_replay_live_handoff_reconnect_and_concurrent_commands() {
         let mut ws = open_ws(info.port, &base_ws_headers(&info));
         ws.send_text(&hello_frame(&record_id, 0, PROTOCOL_VERSION));
         let (text, welcome) = ws.read_json_frame(WS_TIMEOUT);
-        assert_welcome_frame(&text, &welcome, &record_id, 300, &info.token, home);
+        assert_welcome_frame(&text, &welcome, &record_id, 301, &info.token, home);
 
         let info_for_thread = info.clone();
         let live_command_id = command_id(1);
@@ -1522,10 +1543,14 @@ fn catchup_replay_live_handoff_reconnect_and_concurrent_commands() {
             assert_seed_event(&event, expected_seq);
         }
 
+        // The startup personal-project seed follows the pre-seeded events.
+        let personal = read_event_frame(&mut ws, 301, &info.token, home);
+        assert_personal_project_event(&personal);
+
         let response = sender.join().expect("command sender thread");
         assert_command_ok(&response, &live_command_id, &info.token);
 
-        let event = read_event_frame(&mut ws, 301, &info.token, home);
+        let event = read_event_frame(&mut ws, 302, &info.token, home);
         assert_hub_name_event(&event, "Live");
         ws.expect_no_frame_for(Duration::from_millis(200));
         ws.send_close(WS_CLOSE_NORMAL, "done").expect("send close");
@@ -1537,12 +1562,14 @@ fn catchup_replay_live_handoff_reconnect_and_concurrent_commands() {
         let mut ws = open_ws(info.port, &base_ws_headers(&info));
         ws.send_text(&hello_frame(&record_id, 150, PROTOCOL_VERSION));
         let (text, welcome) = ws.read_json_frame(WS_TIMEOUT);
-        assert_welcome_frame(&text, &welcome, &record_id, 301, &info.token, home);
+        assert_welcome_frame(&text, &welcome, &record_id, 302, &info.token, home);
 
-        for expected_seq in 151..=301_u64 {
+        for expected_seq in 151..=302_u64 {
             let event = read_event_frame(&mut ws, expected_seq, &info.token, home);
             if expected_seq <= 300 {
                 assert_seed_event(&event, expected_seq);
+            } else if expected_seq == 301 {
+                assert_personal_project_event(&event);
             } else {
                 assert_hub_name_event(&event, "Live");
             }
@@ -1551,7 +1578,7 @@ fn catchup_replay_live_handoff_reconnect_and_concurrent_commands() {
         let reconnect_command_id = command_id(2);
         let response = post_command(&info, &reconnect_command_id, "AfterReconnect");
         assert_command_ok(&response, &reconnect_command_id, &info.token);
-        let event = read_event_frame(&mut ws, 302, &info.token, home);
+        let event = read_event_frame(&mut ws, 303, &info.token, home);
         assert_hub_name_event(&event, "AfterReconnect");
         ws.expect_no_frame_for(Duration::from_millis(200));
         ws.send_close(WS_CLOSE_NORMAL, "done").expect("send close");
@@ -1560,9 +1587,9 @@ fn catchup_replay_live_handoff_reconnect_and_concurrent_commands() {
     // 3. Concurrent commands broadcast in ascending gap-free seq order.
     {
         let mut ws = open_ws(info.port, &base_ws_headers(&info));
-        ws.send_text(&hello_frame(&record_id, 302, PROTOCOL_VERSION));
+        ws.send_text(&hello_frame(&record_id, 303, PROTOCOL_VERSION));
         let (text, welcome) = ws.read_json_frame(WS_TIMEOUT);
-        assert_welcome_frame(&text, &welcome, &record_id, 302, &info.token, home);
+        assert_welcome_frame(&text, &welcome, &record_id, 303, &info.token, home);
 
         const CONCURRENT_COMMANDS: usize = 8;
         let barrier = Arc::new(Barrier::new(CONCURRENT_COMMANDS));
@@ -1581,7 +1608,7 @@ fn catchup_replay_live_handoff_reconnect_and_concurrent_commands() {
 
         let mut names_by_seq = BTreeMap::new();
         let mut expected_names = BTreeSet::new();
-        for expected_seq in 303..=(302 + CONCURRENT_COMMANDS as u64) {
+        for expected_seq in 304..=(303 + CONCURRENT_COMMANDS as u64) {
             let event = read_event_frame(&mut ws, expected_seq, &info.token, home);
             assert_eq!(event["type"], json!("hub_name_set"));
             let name = event["payload"]["hubName"]
@@ -1592,7 +1619,7 @@ fn catchup_replay_live_handoff_reconnect_and_concurrent_commands() {
                 names_by_seq.insert(expected_seq, name.clone()).is_none(),
                 "duplicate seq {expected_seq}"
             );
-            expected_names.insert(format!("Concurrent-{}", expected_seq - 303));
+            expected_names.insert(format!("Concurrent-{}", expected_seq - 304));
         }
         assert_eq!(
             names_by_seq.values().cloned().collect::<BTreeSet<_>>(),
@@ -1864,7 +1891,7 @@ fn keepalive_pings_close_missed_pongs_and_stay_open_when_ponged() {
         let keepalive_command_id = command_id(1);
         let response = post_command(&info, &keepalive_command_id, "Keepalive");
         assert_command_ok(&response, &keepalive_command_id, &info.token);
-        let event = read_event_frame(&mut ws, 1, &info.token, home);
+        let event = read_event_frame(&mut ws, seq + 1, &info.token, home);
         assert_hub_name_event(&event, "Keepalive");
         ws.send_close(WS_CLOSE_NORMAL, "done").expect("send close");
     }
@@ -1889,7 +1916,7 @@ fn replay_over_one_mib_sends_every_event_in_contiguous_order() {
     let home = sandbox.home.as_path();
     let (record_id, seq) = fetch_snapshot_identity(&info);
     assert_eq!(record_id, store_record_id);
-    assert_eq!(seq, store_seq);
+    assert_eq!(seq, store_seq + 1);
 
     let mut ws = open_ws(info.port, &base_ws_headers(&info));
     ws.send_text(&hello_frame(&record_id, 0, PROTOCOL_VERSION));
@@ -1905,7 +1932,11 @@ fn replay_over_one_mib_sends_every_event_in_contiguous_order() {
             "event seq {expected_seq} frame length {frame_len} exceeds {MAX_WS_FRAME_BYTES}"
         );
         total_frame_bytes += frame_len;
-        assert_seed_event(&event, expected_seq);
+        if expected_seq <= store_seq {
+            assert_seed_event(&event, expected_seq);
+        } else {
+            assert_personal_project_event(&event);
+        }
     }
     assert!(
         total_frame_bytes > MAX_REPLAY_BATCH_BYTES,
@@ -1934,7 +1965,7 @@ fn live_broadcast_lag_emits_gap_detected_resync_and_normal_close() {
     let home = sandbox.home.as_path();
     let (record_id, seq) = fetch_snapshot_identity(&info);
     assert_eq!(record_id, store_record_id);
-    assert_eq!(seq, store_seq);
+    assert_eq!(seq, store_seq + 1);
 
     let mut ws = open_ws(info.port, &base_ws_headers(&info));
     ws.send_text(&hello_frame(&record_id, 0, PROTOCOL_VERSION));
@@ -1960,7 +1991,11 @@ fn live_broadcast_lag_emits_gap_detected_resync_and_normal_close() {
                 "event seq {expected_seq} frame length {frame_len} exceeds {MAX_WS_FRAME_BYTES}"
             );
             let event = assert_event_frame(&text, &value, expected_seq, &info.token, home);
-            assert_seed_event(&event, expected_seq);
+            if expected_seq <= store_seq {
+                assert_seed_event(&event, expected_seq);
+            } else {
+                assert_personal_project_event(&event);
+            }
             expected_seq += 1;
         } else {
             assert_resync_frame(&text, &value, "gap_detected", &info.token, home);
@@ -1969,8 +2004,8 @@ fn live_broadcast_lag_emits_gap_detected_resync_and_normal_close() {
     }
     assert_eq!(
         expected_seq,
-        store_seq + 1,
-        "all seeded replay frames must arrive before the gap resync"
+        store_seq + 2,
+        "all replay frames, seeded plus the personal-project seed, must arrive before the gap resync"
     );
     let _ = expect_close_frame(&mut ws, WS_CLOSE_NORMAL, &info.token, home);
 
@@ -1981,7 +2016,7 @@ fn live_broadcast_lag_emits_gap_detected_resync_and_normal_close() {
 
     let (fresh_record_id, fresh_seq) = fetch_snapshot_identity(&info);
     assert_eq!(fresh_record_id, record_id);
-    assert_eq!(fresh_seq, store_seq + LAGGING_COMMANDS);
+    assert_eq!(fresh_seq, store_seq + 1 + LAGGING_COMMANDS);
     let mut fresh = open_ws(info.port, &base_ws_headers(&info));
     fresh.send_text(&hello_frame(&fresh_record_id, fresh_seq, PROTOCOL_VERSION));
     let (text, welcome) = fresh.read_json_frame(WS_TIMEOUT);
@@ -2010,7 +2045,7 @@ fn card_evidence_never_rides_ws_event_frames() {
     let home = sandbox.home.as_path();
     let (record_id, seq) = fetch_snapshot_identity(&info);
     assert_eq!(record_id, store_record_id);
-    assert_eq!(seq, store_seq);
+    assert_eq!(seq, store_seq + 1);
 
     let mut ws = open_ws(info.port, &base_ws_headers(&info));
     ws.send_text(&hello_frame(&record_id, 0, PROTOCOL_VERSION));
@@ -2046,6 +2081,10 @@ fn card_evidence_never_rides_ws_event_frames() {
             "WS event frame leaked evidence content {forbidden:?}: {event_text}"
         );
     }
+    // The startup personal-project seed replays right after the seeded event.
+    let (seed_text, seed_value) = ws.read_json_frame(WS_TIMEOUT);
+    let seed_event = assert_event_frame(&seed_text, &seed_value, store_seq + 1, &info.token, home);
+    assert_personal_project_event(&seed_event);
     ws.expect_no_frame_for(Duration::from_millis(150));
     ws.send_close(WS_CLOSE_NORMAL, "done").expect("send close");
 
@@ -2062,7 +2101,7 @@ fn card_reply_and_read_events_stream_live_with_compact_payloads() {
     let home = sandbox.home.as_path();
     let (record_id, seq) = fetch_snapshot_identity(&info);
     assert_eq!(record_id, store_record_id);
-    assert_eq!(seq, store_seq);
+    assert_eq!(seq, store_seq + 1);
 
     let mut ws = open_ws(info.port, &base_ws_headers(&info));
     ws.send_text(&hello_frame(&record_id, 0, PROTOCOL_VERSION));
@@ -2084,6 +2123,11 @@ fn card_reply_and_read_events_stream_live_with_compact_payloads() {
     assert_eq!(unknown["type"], json!("future_unknown_event"));
     assert_eq!(unknown["payload"]["marker"], json!("unknown-event-marker"));
     assert!(!unknown_text.contains(WS_THREAD_CARD_BODY));
+
+    // The startup personal-project seed replays after the two seeded events.
+    let (seed_text, seed_value) = ws.read_json_frame(WS_TIMEOUT);
+    let seed_event = assert_event_frame(&seed_text, &seed_value, store_seq + 1, &info.token, home);
+    assert_personal_project_event(&seed_event);
 
     let reply_body_text = "WS-THREAD-REPLY-BODY-SECRET";
     let reply_command = json!({
@@ -2125,7 +2169,7 @@ fn card_reply_and_read_events_stream_live_with_compact_payloads() {
         .to_string();
 
     let (reply_text, reply_value) = ws.read_json_frame(WS_TIMEOUT);
-    let replied = assert_event_frame(&reply_text, &reply_value, 3, &info.token, home);
+    let replied = assert_event_frame(&reply_text, &reply_value, 4, &info.token, home);
     assert_eq!(replied["type"], json!("card_replied"));
     assert_keys(&replied["payload"], &["cardId", "messageId", "status"]);
     assert_eq!(replied["payload"]["cardId"], json!(WS_THREAD_CARD_ID));
@@ -2177,7 +2221,7 @@ fn card_reply_and_read_events_stream_live_with_compact_payloads() {
     );
 
     let (read_text, read_value) = ws.read_json_frame(WS_TIMEOUT);
-    let read_event = assert_event_frame(&read_text, &read_value, 4, &info.token, home);
+    let read_event = assert_event_frame(&read_text, &read_value, 5, &info.token, home);
     assert_eq!(read_event["type"], json!("card_read"));
     assert_keys(&read_event["payload"], &["cardId", "status"]);
     assert_eq!(read_event["payload"]["cardId"], json!(WS_THREAD_CARD_ID));

@@ -29,7 +29,10 @@ const OWNED_DIRS: &[&str] = &[
     "artifacts",
     "logs",
     "keys",
+    "repos",
+    "workspaces",
 ];
+const GIT_MANAGED_ROOTS: &[&str] = &["repos", "workspaces"];
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -846,8 +849,15 @@ fn snapshot_tree(root: &Path) -> Vec<(PathBuf, SnapshotEntry)> {
                 let target = fs::read_link(&path).expect("read symlink target");
                 out.push((rel, SnapshotEntry::Symlink(target)));
             } else if file_type.is_dir() {
+                let is_git_managed_root = dir == base
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| GIT_MANAGED_ROOTS.contains(&name));
                 out.push((rel, SnapshotEntry::Dir));
-                walk(base, &path, out);
+                if !is_git_managed_root {
+                    walk(base, &path, out);
+                }
             } else if file_type.is_file() {
                 let bytes = fs::read(&path).expect("read snapshot file");
                 out.push((rel, SnapshotEntry::File(bytes)));

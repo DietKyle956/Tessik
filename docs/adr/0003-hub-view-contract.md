@@ -55,10 +55,10 @@ The Hub and its Views share one typed HTTP + WebSocket contract generated from `
 }
 ```
 
-- The snapshot includes current-state metadata needed by a View to render boards, cards, activity context, and settings: Projects, Tasks, Drones, Session metadata, Cards with read/answered state, Settings, Device summaries (no secrets), and Standing Directions. It includes card revision references but not card bodies, card threads, event history, artifacts, or session transcripts.
+- The snapshot includes current-state metadata needed by a View to render boards, cards, activity context, and settings: Projects with their Repository summaries, Tasks, Drones, Session metadata, Cards with read/answered state, Settings, Device summaries (no secrets), and Standing Directions. It includes card revision references but not card bodies, card threads, event history, artifacts, or session transcripts.
 - `recordId` is a random UUID generated when `hub.db` is created and regenerated on erase/restore; it is stored in the store `meta` table. `seq` is the durable `events.seq` cursor at the snapshot's read point. Any `recordId` change invalidates every cached snapshot and cursor.
 - History and heavy data are separate authenticated `GET` resources:
-  - `GET /api/events`: durable event history filtered by entity (`projectId`, `taskId`, `droneId`, `cardId`, `sessionId`) and paged by `afterSeq`/`beforeSeq` plus `limit`, ascending by `seq`.
+  - `GET /api/events`: durable event history filtered by entity (`projectId`, `repoId`, `taskId`, `droneId`, `cardId`, `sessionId`) and paged by `afterSeq`/`beforeSeq` plus `limit`, ascending by `seq`.
   - `GET /api/cards/:cardId`: card detail with revision references and current state; `GET /api/cards/:cardId/revisions/:revisionId`: immutable revision body; `GET /api/cards/:cardId/messages`: paged thread messages.
   - `GET /api/sessions/:sessionId/transcript`: paged normalized transcript snapshot for reconnect/stream resync; raw OMP JSONL is never served verbatim.
   - `GET /api/artifacts/:artifactId`: raw artifact bytes with Range support.
@@ -100,7 +100,7 @@ The Hub and its Views share one typed HTTP + WebSocket contract generated from `
 }
 ```
 
-- Events carry compact typed facts and entity ids from ADR 0002; they never carry card bodies, artifact bytes, raw OMP transcripts, or token streams. Event type strings are snake_case, and each payload schema lives in `tessik-contract`.
+- Events carry compact typed facts and entity ids from ADR 0002; optional `repoId` refs are additive and omitted when absent so existing event frames stay compatible. Events never carry card bodies, artifact bytes, raw OMP transcripts, or token streams. Event type strings are snake_case, and each payload schema lives in `tessik-contract`.
 - A View applies known events to its cached snapshot. An unknown event type, decode failure, or semantic mismatch triggers a snapshot resync rather than a crash. Generated TS/Swift dispatch code matches the string tag before decoding a generated payload type, so additive event types stay forward-compatible within a major version.
 
 ## Ephemeral live streams
@@ -150,9 +150,10 @@ The Hub and its Views share one typed HTTP + WebSocket contract generated from `
 {"error": {"code": "invalid_command", "message": "human readable", "requestId": "optional", "retryable": false}}
 ```
 
+- Domain refusals may add an optional typed `details` object beside `code` and `message`; its fields carry only safe structured identifiers such as `repoId`, a branch name, a repo-relative project-file `path`, or a `field`, never internal paths, bodies, or secrets. Error messages still never include internal paths, SQL, OMP stderr, prompts, tokens, or secrets.
 - WebSocket errors are `{kind: "error", error: {...}}`. Fatal WebSocket errors close with an application close code and reason: `4400` protocol incompatible, `4401` unauthorized, `4403` forbidden.
 - Initial `ErrorCode` values and HTTP status mapping: `invalid_command` 400, `unauthorized` 401, `forbidden` 403, `not_found` 404, `conflict` 409, `protocol_incompatible` 426, `rate_limited` 429, `internal` 500. New codes are additive within a major version; clients treat an unknown code as a generic error.
-- Error messages never include internal paths, SQL, OMP stderr, prompts, tokens, or secrets. `requestId` correlates a client error with Hub logs. A duplicate `commandId` with the same command returns the stored success response, not an error.
+- `requestId` correlates a client error with Hub logs. A duplicate `commandId` with the same command returns the stored success response, not an error.
 
 ## Versioning and compatibility
 

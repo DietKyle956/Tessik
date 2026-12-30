@@ -1,0 +1,1 @@
+{"actor":{"kind":"host"},"createdAt":"2026-12-30T09:05:00.000Z","payload":{"integrationBranch":"main","name":"acme-app-renamed"},"refs":{"cardId":null,"droneId":null,"projectId":"0190d8f0-0000-7000-8000-000000000003","repoId":"0190d8f0-0000-7000-8000-000000000310","sessionId":null,"taskId":null},"seq":13,"type":"repository_updated"}

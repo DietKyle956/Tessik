@@ -17,12 +17,13 @@ use nix::sys::signal::Signal;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tessik_contract::{
-    ActorKind, ClearRoleOverride, Command as HubCommand, CommandRequest, CommandResponse,
-    CommandResult, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED, ErrorCode, ErrorEnvelope, Event,
-    EventActor, EventPayload, EventRefs, EventsResponse, HubNameSet, MetaResponse, ModelRole,
-    ModelRoleAssignments, ModelRoleOverrides, PROTOCOL_VERSION, Provider, ProviderStatus,
-    ProviderVerification, RoleAssignment, RoleOverrideCleared, RoleOverrideSet, Sequence,
-    SetRoleOverride, Settings, Snapshot, ThinkingLevel,
+    ActorKind, AutonomyLevel, ClearRoleOverride, Command as HubCommand, CommandRequest,
+    CommandResponse, CommandResult, EVENT_HUB_NAME_SET, EVENT_MODEL_ROLE_CHANGED,
+    EVENT_PROJECT_CREATED, ErrorCode, ErrorEnvelope, Event, EventActor, EventPayload, EventRefs,
+    EventsResponse, HubNameSet, MetaResponse, ModelRole, ModelRoleAssignments, ModelRoleOverrides,
+    PROTOCOL_VERSION, ProjectKind, Provider, ProviderStatus, ProviderVerification, RoleAssignment,
+    RoleOverrideCleared, RoleOverrideSet, Sequence, SetRoleOverride, Settings, Snapshot,
+    ThinkingLevel,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_tessik-hub");
@@ -730,7 +731,27 @@ fn assert_snapshot(
     assert_eq!(raw["cards"], json!([]));
     assert_eq!(raw["devices"], json!([]));
     assert_eq!(raw["drones"], json!([]));
-    assert_eq!(raw["projects"], json!([]));
+    // Every snapshot carries exactly the seeded Personal Project (ADR 0012);
+    // these tests issue no project commands, so nothing else may appear.
+    let raw_projects = raw["projects"].as_array().expect("projects array");
+    assert_eq!(raw_projects.len(), 1);
+    assert_eq!(raw_projects[0]["key"], json!("PERSONAL"));
+    assert_eq!(raw_projects[0]["name"], json!("Personal"));
+    assert_eq!(raw_projects[0]["kind"], json!("personal"));
+    assert_eq!(raw_projects[0]["autonomy"], json!("local_merge"));
+    assert_eq!(raw_projects[0]["defaultRepoId"], Value::Null);
+    assert_eq!(raw_projects[0]["curvedBaseUrl"], Value::Null);
+    assert_eq!(raw_projects[0]["curvedProjectKey"], Value::Null);
+    assert_valid_rfc3339_utc(
+        raw_projects[0]["createdAt"]
+            .as_str()
+            .expect("project createdAt must be a string"),
+    );
+    assert_valid_rfc3339_utc(
+        raw_projects[0]["updatedAt"]
+            .as_str()
+            .expect("project updatedAt must be a string"),
+    );
     assert_eq!(raw["sessions"], json!([]));
     assert_eq!(raw["standingDirections"], json!([]));
     assert_eq!(raw["tasks"], json!([]));
@@ -754,7 +775,15 @@ fn assert_snapshot(
     assert!(snapshot.cards.is_empty());
     assert!(snapshot.devices.is_empty());
     assert!(snapshot.drones.is_empty());
-    assert!(snapshot.projects.is_empty());
+    assert_eq!(snapshot.projects.len(), 1);
+    let personal = &snapshot.projects[0];
+    assert_eq!(personal.key, "PERSONAL");
+    assert_eq!(personal.name, "Personal");
+    assert_eq!(personal.kind, ProjectKind::Personal);
+    assert_eq!(personal.autonomy, AutonomyLevel::LocalMerge);
+    assert_eq!(personal.default_repo_id, None);
+    assert_eq!(personal.curved_base_url, None);
+    assert_eq!(personal.curved_project_key, None);
     assert!(snapshot.sessions.is_empty());
     assert!(snapshot.standing_directions.is_empty());
     assert!(snapshot.tasks.is_empty());
@@ -783,16 +812,47 @@ fn assert_events(info: &HubInfo, expected: &[(u64, &str)]) {
     let raw_events = raw["events"].as_array().expect("events array");
     assert_eq!(
         raw_events.len(),
-        expected.len(),
+        expected.len() + 1,
         "unexpected events payload: {}",
         response.body_text()
     );
 
     let page: EventsResponse =
         serde_json::from_slice(&response.body).expect("EventsResponse contract decode");
-    assert_eq!(page.events.len(), expected.len());
+    assert_eq!(page.events.len(), expected.len() + 1);
 
-    for (index, (expected_seq, expected_name)) in expected.iter().enumerate() {
+    // Index 0 is always the startup personal-project seed event; its project
+    // id is generated, so only its safe facts are asserted here.
+    let seed_event = &raw_events[0];
+    assert_keys(
+        seed_event,
+        &["actor", "createdAt", "payload", "refs", "seq", "type"],
+    );
+    assert_eq!(seed_event["seq"], json!(1));
+    assert_eq!(seed_event["type"], json!(EVENT_PROJECT_CREATED));
+    assert_eq!(seed_event["actor"], json!({ "kind": "host" }));
+    assert!(
+        seed_event["refs"]["projectId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_eq!(
+        seed_event["payload"],
+        json!({
+            "key": "PERSONAL",
+            "name": "Personal",
+            "kind": "personal",
+            "autonomy": "local_merge",
+        })
+    );
+    assert_valid_rfc3339_utc(
+        seed_event["createdAt"]
+            .as_str()
+            .expect("createdAt must be a string"),
+    );
+
+    for (offset, (expected_seq, expected_name)) in expected.iter().enumerate() {
+        let index = offset + 1;
         let raw_event = &raw_events[index];
         assert_keys(
             raw_event,
@@ -1095,6 +1155,8 @@ fn error_code_str(code: &ErrorCode) -> &'static str {
         ErrorCode::RuntimeUnavailable => "runtime_unavailable",
         ErrorCode::KeychainUnavailable => "keychain_unavailable",
         ErrorCode::KeychainFailure => "keychain_failure",
+        ErrorCode::PersonalProjectLocked => "personal_project_locked",
+        ErrorCode::MissingBranch => "missing_branch",
     }
 }
 
@@ -1206,7 +1268,7 @@ fn command_flow_and_restart_survival() {
 
     // 1. Fresh Hub reads and the first authenticated command.
     assert_meta(&info, "Tessik");
-    let initial = assert_snapshot(&info, "Tessik", None, 0, None);
+    let initial = assert_snapshot(&info, "Tessik", None, 1, None);
     let record_id = initial.record_id.clone();
 
     let mutate = post_command(&info, true, COMMAND_A_STUDIO_BODY);
@@ -1214,8 +1276,8 @@ fn command_flow_and_restart_survival() {
 
     // 2. State, meta, and the event stream reflect the commit immediately.
     assert_meta(&info, "Studio");
-    assert_snapshot(&info, "Studio", Some("Studio"), 1, Some(&record_id));
-    assert_events(&info, &[(1, "Studio")]);
+    assert_snapshot(&info, "Studio", Some("Studio"), 2, Some(&record_id));
+    assert_events(&info, &[(2, "Studio")]);
 
     // 3. Replaying the same commandId with the same payload returns the
     // stored result and writes nothing.
@@ -1235,15 +1297,15 @@ fn command_flow_and_restart_survival() {
         mutate.json(),
         "replay must return the identical stored result"
     );
-    assert_snapshot(&info, "Studio", Some("Studio"), 1, Some(&record_id));
-    assert_events(&info, &[(1, "Studio")]);
+    assert_snapshot(&info, "Studio", Some("Studio"), 2, Some(&record_id));
+    assert_events(&info, &[(2, "Studio")]);
 
     // 4. Reusing the commandId with a different payload is a conflict and
     // leaves state and events untouched.
     let conflict = post_command(&info, true, COMMAND_A_OTHER_BODY);
     assert_conflict_error(&conflict, &info.token);
-    assert_snapshot(&info, "Studio", Some("Studio"), 1, Some(&record_id));
-    assert_events(&info, &[(1, "Studio")]);
+    assert_snapshot(&info, "Studio", Some("Studio"), 2, Some(&record_id));
+    assert_events(&info, &[(2, "Studio")]);
 
     // 5. A validation failure writes no receipt, state, or event, so the same
     // commandId can still be used with a valid payload.
@@ -1255,14 +1317,14 @@ fn command_flow_and_restart_survival() {
         "hub name must not be empty",
         &info.token,
     );
-    assert_snapshot(&info, "Studio", Some("Studio"), 1, Some(&record_id));
-    assert_events(&info, &[(1, "Studio")]);
+    assert_snapshot(&info, "Studio", Some("Studio"), 2, Some(&record_id));
+    assert_events(&info, &[(2, "Studio")]);
 
     let final_cmd = post_command(&info, true, COMMAND_B_FINAL_BODY);
     assert_command_success(&final_cmd, COMMAND_ID_B, "Final", &info.token);
     assert_meta(&info, "Final");
-    assert_snapshot(&info, "Final", Some("Final"), 2, Some(&record_id));
-    assert_events(&info, &[(1, "Studio"), (2, "Final")]);
+    assert_snapshot(&info, "Final", Some("Final"), 3, Some(&record_id));
+    assert_events(&info, &[(2, "Studio"), (3, "Final")]);
 
     // 6. Unauthenticated mutations are refused and write nothing.
     let unauthorized = post_command(&info, false, COMMAND_D_UNAUTH_BODY);
@@ -1273,8 +1335,8 @@ fn command_flow_and_restart_survival() {
         "unauthorized",
         &info.token,
     );
-    assert_snapshot(&info, "Final", Some("Final"), 2, Some(&record_id));
-    assert_events(&info, &[(1, "Studio"), (2, "Final")]);
+    assert_snapshot(&info, "Final", Some("Final"), 3, Some(&record_id));
+    assert_events(&info, &[(2, "Studio"), (3, "Final")]);
 
     // 7. Restart survival across a clean SIGTERM and a fresh token.
     let previous_token = info.token.clone();
@@ -1293,24 +1355,24 @@ fn command_flow_and_restart_survival() {
     );
 
     assert_meta(&restarted, "Final");
-    assert_snapshot(&restarted, "Final", Some("Final"), 2, Some(&record_id));
-    assert_events(&restarted, &[(1, "Studio"), (2, "Final")]);
+    assert_snapshot(&restarted, "Final", Some("Final"), 3, Some(&record_id));
+    assert_events(&restarted, &[(2, "Studio"), (3, "Final")]);
 
     let replay_a = post_command(&restarted, true, COMMAND_A_STUDIO_BODY);
     assert_command_success(&replay_a, COMMAND_ID_A, "Studio", &restarted.token);
-    assert_snapshot(&restarted, "Final", Some("Final"), 2, Some(&record_id));
-    assert_events(&restarted, &[(1, "Studio"), (2, "Final")]);
+    assert_snapshot(&restarted, "Final", Some("Final"), 3, Some(&record_id));
+    assert_events(&restarted, &[(2, "Studio"), (3, "Final")]);
 
     let replay_b = post_command(&restarted, true, COMMAND_B_FINAL_BODY);
     assert_command_success(&replay_b, COMMAND_ID_B, "Final", &restarted.token);
-    assert_snapshot(&restarted, "Final", Some("Final"), 2, Some(&record_id));
-    assert_events(&restarted, &[(1, "Studio"), (2, "Final")]);
+    assert_snapshot(&restarted, "Final", Some("Final"), 3, Some(&record_id));
+    assert_events(&restarted, &[(2, "Studio"), (3, "Final")]);
 
     let third = post_command(&restarted, true, COMMAND_C_THIRD_BODY);
     assert_command_success(&third, COMMAND_ID_C, "Third", &restarted.token);
     assert_meta(&restarted, "Third");
-    assert_snapshot(&restarted, "Third", Some("Third"), 3, Some(&record_id));
-    assert_events(&restarted, &[(1, "Studio"), (2, "Final"), (3, "Third")]);
+    assert_snapshot(&restarted, "Third", Some("Third"), 4, Some(&record_id));
+    assert_events(&restarted, &[(2, "Studio"), (3, "Final"), (4, "Third")]);
 
     let output = shutdown_process(restarted_guard);
     assert_eq!(
@@ -1369,7 +1431,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
 
     assert_meta(&info, "Tessik");
-    let initial = assert_snapshot(&info, "Tessik", None, 0, None);
+    let initial = assert_snapshot(&info, "Tessik", None, 1, None);
     let record_id = initial.record_id.clone();
 
     let mind_id = role_test_command_id(0x101);
@@ -1413,7 +1475,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     };
     assert_role_snapshot(
         &info,
-        1,
+        2,
         &record_id,
         mind_overrides.clone(),
         json!({
@@ -1442,12 +1504,12 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
         }),
     );
     let (raw_events, page) = events_page(&info);
-    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events.len(), 2);
     assert_role_changed_event(
         raw_events["events"].as_array().expect("events array"),
         &page,
-        0,
         1,
+        2,
         json!({
             "role": "mind",
             "provider": "zai",
@@ -1468,7 +1530,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     assert_eq!(replay_decoded, set_mind_decoded);
     assert_role_snapshot(
         &info,
-        1,
+        2,
         &record_id,
         mind_overrides.clone(),
         json!({
@@ -1497,7 +1559,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
         }),
     );
     let (_, page) = events_page(&info);
-    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events.len(), 2);
 
     // 3. Reusing the command id with a different payload conflicts without writes.
     let conflict_body = command_body(
@@ -1513,7 +1575,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     assert_conflict_error(&conflict, &info.token);
     assert_role_snapshot(
         &info,
-        1,
+        2,
         &record_id,
         mind_overrides.clone(),
         json!({
@@ -1542,7 +1604,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
         }),
     );
     let (_, page) = events_page(&info);
-    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events.len(), 2);
 
     // 4. Explicit model id and thinking level are accepted for another role.
     let set_drone_body = command_body(
@@ -1569,7 +1631,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     };
     assert_role_snapshot(
         &info,
-        2,
+        3,
         &record_id,
         both_overrides.clone(),
         json!({
@@ -1603,12 +1665,12 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
         }),
     );
     let (raw_events, page) = events_page(&info);
-    assert_eq!(page.events.len(), 2);
+    assert_eq!(page.events.len(), 3);
     assert_role_changed_event(
         raw_events["events"].as_array().expect("events array"),
         &page,
-        1,
         2,
+        3,
         json!({
             "role": "drone",
             "provider": "deepseek",
@@ -1638,7 +1700,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     };
     assert_role_snapshot(
         &info,
-        3,
+        4,
         &record_id,
         drone_only_overrides.clone(),
         json!({
@@ -1667,12 +1729,12 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
         }),
     );
     let (raw_events, page) = events_page(&info);
-    assert_eq!(page.events.len(), 3);
+    assert_eq!(page.events.len(), 4);
     assert_role_changed_event(
         raw_events["events"].as_array().expect("events array"),
         &page,
-        2,
         3,
+        4,
         json!({"role": "mind"}),
     );
 
@@ -1689,7 +1751,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     assert_ne!(restarted.token, previous_token);
     assert_role_snapshot(
         &restarted,
-        3,
+        4,
         &record_id,
         drone_only_overrides.clone(),
         json!({
@@ -1738,7 +1800,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     assert_eq!(replay_drone_decoded, set_drone_decoded);
     assert_role_snapshot(
         &restarted,
-        3,
+        4,
         &record_id,
         drone_only_overrides,
         json!({
@@ -1767,7 +1829,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
         }),
     );
     let (_, page) = events_page(&restarted);
-    assert_eq!(page.events.len(), 3);
+    assert_eq!(page.events.len(), 4);
 
     // 7. Clearing the last override yields an empty sparse overrides map.
     let clear_drone_body = command_body(
@@ -1785,7 +1847,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     );
     assert_role_snapshot(
         &restarted,
-        4,
+        5,
         &record_id,
         ModelRoleOverrides::default(),
         json!({}),
@@ -1848,14 +1910,14 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     });
     assert_role_snapshot(
         &restarted,
-        4,
+        5,
         &record_id,
         ModelRoleOverrides::default(),
         json!({}),
         default_roles.clone(),
     );
     let (_, page) = events_page(&restarted);
-    assert_eq!(page.events.len(), 4);
+    assert_eq!(page.events.len(), 5);
 
     let replay_clear_special = post_command(&restarted, true, &clear_special_body);
     let replay_clear_special_decoded = assert_role_override_cleared_response(
@@ -1875,7 +1937,7 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     assert_conflict_error(&conflict_clear_special, &restarted.token);
     assert_role_snapshot(
         &restarted,
-        4,
+        5,
         &record_id,
         ModelRoleOverrides::default(),
         json!({}),
@@ -1883,10 +1945,10 @@ fn role_override_commands_round_trip_project_and_survive_restart() {
     );
 
     let (raw_events, page) = events_page(&restarted);
-    assert_eq!(page.events.len(), 4);
+    assert_eq!(page.events.len(), 5);
     let raw_events = raw_events["events"].as_array().expect("events array");
-    assert_role_changed_event(raw_events, &page, 2, 3, json!({"role": "mind"}));
-    assert_role_changed_event(raw_events, &page, 3, 4, json!({"role": "drone"}));
+    assert_role_changed_event(raw_events, &page, 3, 4, json!({"role": "mind"}));
+    assert_role_changed_event(raw_events, &page, 4, 5, json!({"role": "drone"}));
 
     let output = shutdown_process(restarted_guard);
     assert_eq!(
@@ -1902,7 +1964,7 @@ fn role_override_validation_refuses_invalid_commands_without_writes() {
     let _serial = serial();
     let sandbox = Sandbox::new();
     let (guard, info) = spawn_hub(sandbox.command(), &sandbox.home);
-    let initial = assert_snapshot(&info, "Tessik", None, 0, None);
+    let initial = assert_snapshot(&info, "Tessik", None, 1, None);
     let record_id = initial.record_id.clone();
 
     let oversized_model_id = "m".repeat(129);
@@ -1994,7 +2056,7 @@ fn role_override_validation_refuses_invalid_commands_without_writes() {
         );
         assert_role_snapshot(
             &info,
-            0,
+            1,
             &record_id,
             ModelRoleOverrides::default(),
             json!({}),
@@ -2018,7 +2080,9 @@ fn role_override_validation_refuses_invalid_commands_without_writes() {
         );
         let message = format!("invalid command {command_id} wrote state");
         let (_, page) = events_page(&info);
-        assert!(page.events.is_empty(), "{message}");
+        // Invalid commands write nothing beyond the boot seed event.
+        assert_eq!(page.events.len(), 1, "{message}");
+        assert_eq!(page.events[0].event_type, EVENT_PROJECT_CREATED);
     }
 
     // Validation failures wrote no receipt: the first failed command id is
@@ -2047,7 +2111,7 @@ fn role_override_validation_refuses_invalid_commands_without_writes() {
     );
     assert_role_snapshot(
         &info,
-        1,
+        2,
         &record_id,
         ModelRoleOverrides {
             mind: Some(RoleAssignment {

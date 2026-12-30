@@ -451,7 +451,21 @@ fn real_contract_sources_generate_full_runtime_and_are_deterministic() {
         first_ts
             .contains("export function decodeProjectSnapshot(input: unknown): ProjectSnapshot {")
     );
-    assert!(first_ts.contains("return {} as unknown as ProjectSnapshot;"));
+    assert!(first_ts.contains(
+        "function decodeProjectSnapshotValue(input: unknown, path: string): ProjectSnapshot {"
+    ));
+    assert!(first_ts.contains(
+        "return decodeProjectSnapshotValue(parseJsonInput(input), \"ProjectSnapshot\");"
+    ));
+    assert!(
+        first_ts.contains(
+            "return canonicalJson(decodeProjectSnapshotValue(value, \"ProjectSnapshot\"))"
+        )
+    );
+    assert!(first_ts.contains("decodeProjectKindValue(raw3, fieldPath(path, \"kind\"));"));
+    assert!(first_ts.contains("decodeAutonomyLevelValue(raw4, fieldPath(path, \"autonomy\"));"));
+    assert!(first_ts.contains("result[\"curvedProjectKey\"] = raw9 === undefined || raw9 === null ? null : expectString(raw9, fieldPath(path, \"curvedProjectKey\"));"));
+    assert!(!first_ts.contains("return {} as unknown as ProjectSnapshot;"));
     assert!(first_ts.contains("export function decodeSnapshot(input: unknown): Snapshot {"));
     assert!(first_ts.contains("export function decodeEvent(input: unknown): Event {"));
     assert!(first_ts.contains("export function decodeEventRefs(input: unknown): EventRefs {"));

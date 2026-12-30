@@ -1,0 +1,1 @@
+{"error":{"code":"invalid_command","details":{"field":"riskyPaths"},"message":"risky path must be a relative glob","retryable":false}}
